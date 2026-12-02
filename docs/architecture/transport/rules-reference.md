@@ -12,9 +12,17 @@ fix whichever is wrong in the same change.
 ### Node-wide egress cap (#5940 decision 3)
 
 ```
-DemuxSocket owns one EgressCap (token bucket, allowed to go into debt) when
-total-bandwidth-limit is set, and charges EVERY datagram it sends. No setting
-→ no cap → one Option check per send.
+DemuxSocket holds one shared EgressCap (token bucket, allowed to go into debt)
+whenever global_bandwidth is present, starting disabled (rate == 0) when
+total-bandwidth-limit is unset so the local dashboard can toggle a cap live
+(#6375). When disabled, egress_cap() returns None after one relaxed atomic load
+and QUIC's SendPacer::is_active() short-circuits before taking a clock reading.
+When enabled (rate > 0), DemuxSocket charges EVERY datagram it sends. Live rate
+updates serialize under LiveBandwidthControl::persist_lock and
+EgressCap::rate_change_lock, rescale empty_at_ns before publishing the new rate,
+bracket rate_bytes_per_sec publication and retransmit-state resets with an
+even/odd rate_epoch seqlock (read by load_rate_and_epoch() on retransmit
+admission), and wake queued waiters when raising or disabling the cap.
 
 Only stream fragment tasks WAIT for the bucket (send_stream, pipe_stream;
 outbound_stream.rs::capped_attempt). With a cap, a fragment pays its
@@ -352,8 +360,8 @@ always-on; only reference-ping is gated.
 ### Transport-redesign baseline telemetry (`transport_snapshot`)
 
 `TRANSPORT_METRICS` carries period counters for loss and ACK overhead
-(`packets_sent`, `packets_retransmitted`, `packets_abandoned`,
-`rto_expiries`, `tlp_probes`, `standalone_ack_*`), NAT failure causes
+(`packets_sent`, `packets_retransmitted`, `bytes_retransmitted`,
+`packets_abandoned`, `rto_expiries`, `tlp_probes`, `standalone_ack_*`), NAT failure causes
 (`nat_fail_*`, which sum to `nat_traversal_failed_error + _version` with a
 different version/non-version split, plus up to 8 per-attempt
 `nat_fail_samples` per period with the sub-reason and what the attempt saw;
@@ -626,7 +634,7 @@ NAT traversal:
   2. Use exponential backoff: 50ms → 300ms → 1s → 5s
   3. First relay observes external address (ObservedAddress msg)
   4. Rate limit: 1 intro packet/second per source IP
-  5. Gateway ramp-up: 5/s for 30s, 20/s for 2min, unlimited after
+  5. Gateway ramp-up: 5/s for 30s, 20/s for 2min, unlimited after (per path; native admission has its own ramp, see "WHEN admitting native joiners")
      (prevents thundering herd after gateway restart)
 
 Handshake send failures (#5871):
@@ -917,17 +925,19 @@ Token reservation:
 - **A joiner is charged against the node's QUIC path cap from its admission.** `JoinerIncoming` holds a `JoinerCharge` (a `QuicJoinerPermit` from `QuicPathPermits::try_acquire_joiner`, plus a `QuicJoinerMark`). Dropping it releases both, which covers every exit: the handshake failing, the 8 s window passing (the `establish` future is dropped), the connection closing (end of the join, or of the handed-over connection) and an ignored attempt. `JoinerCharge::promote` re-charges at the full path rate (`QuicJoinerPermit::promote`, one atomic step; on no room the joiner keeps its charge). Do not add a parallel joiner counter: paths and joiners take from ONE unit total in `QuicPathPermits` (`config::PATH_PERMIT_UNITS` for a path, `config::JOINER_PERMIT_UNITS` for the handshake-phase charge, `config::QUIC_HANDSHAKE_PHASE_CHARGE_BYTES`).
 - **Joiners together hold at most 1/`JOINER_SHARE_DIVISOR` (a quarter) of the cap's units**, so established peers' path upgrades always keep the rest; refused joiners are ignored as when the cap is full. **The join window counts from the hub queueing the join** (`JoinerIncoming::stamp`, read by `establish_gateway_join`), so waiting for a join slot does not extend the hold. Promotion moves the `Arc` to the path permit (`QuicJoinerPermit` holds an `Option`); never `mem::forget` it.
 - **The cap is attached by the hub** (`QuicUpgrades::new` calls `attach_joiner_cap`). Until then every admitted attempt is ignored (`joiner_cap_full`): a missing cap fails closed.
-- **Order in `EndpointCore::admit`**: Retry, per-address, global, THEN the cap charge, THEN the allow-set. A refusal at any step drops the `AdmissionTicket` (refund) and the charge. Pinned by `with_admission_off_no_joiner_is_charged`.
-- **Unpromoted joiners share one slice of the established ingress queue** (`demux::QUIC_INGRESS_JOINER_DATAGRAMS`, 64 of 1024), not a per-source share and not per-IP keying (QUIC-NATIVE-CONNECT 10.2 item 23, decided in A7b PR 6): one host on many ports cannot take more than 64 slots, and established peers keep the rest. A joiner never uses the quiet reserve. The slot is recorded per datagram (`QuicDatagram::joiner_slot`) so promotion or release cannot leak it. Overflow counts `quic_gateway_admission_joiner_share_full` and `quic_ingress_source_full`.
+- **Order in `EndpointCore::accept_attempt` and `EndpointCore::admit`**: `accept_attempt` routes to `EndpointAttempt::Allowed` only when the source holds an active `QuicPeerPermit` (`expected_clients.hold` returns `Some`) AND is on the allow-set (`sources.allow_existing` returns `Some`). If either is absent (not on the allow-set, or on the allow-set without an active `QuicPeerPermit`, such as an existing native join, an overlapping second join attempt, an outbound connection, or an established server connection whose `QuicPeerPermit` has already dropped, including `Session::build_path` clearing `Attempt::allow`), the attempt falls through to `admit` when admission is enabled without bumping `sources.allowed` (pinned behaviorally by `a_gateway_admits_a_native_rejoin_from_an_address_already_in_the_allow_set`, `a_gateways_admission_admits_an_overlapping_second_native_join_attempt`, `a_gateway_admits_a_native_join_over_an_existing_upgrade_or_outbound_permit_but_keeps_active_allow_peer`, and `a_live_server_upgrade_session_drops_its_peer_permit_and_admits_native_rejoins`). Inside `admit`: Retry, per-address, global bucket, native restart ramp, THEN the cap charge, THEN the allow-set. A refusal at any step drops the `AdmissionTicket` (refund) and the charge (`admit` order pinned by `with_admission_off_no_joiner_is_charged`).
+- **Restart ramp**: in `admit` the native ramp is checked after the global bucket and the bucket is charged only once it accepts; UDP and native admission each have their own `RestartRamp` (`transport::ramp`), up to 2x the ramp combined; native's starts at bind and survives endpoint rebuilds; a ramp refusal (`ThrottledRamp`) starts the 600 s native cooldown. Canonical text: `.claude/rules/transport.md`.
+- **Unpromoted joiners share one slice of the established ingress queue** (`demux::QUIC_INGRESS_JOINER_DATAGRAMS`, 64 of 1024), not a per-source share and not per-IP keying (QUIC-NATIVE-CONNECT 10.2 item 23, decided in A7b PR 6): one host on many ports cannot take more than 64 slots, and established peers keep the rest. A joiner never uses the quiet reserve. When a joiner mark coexists with an established (non-joiner) source permit at the same address (`permits > marks`, for example during an overlapping join after promotion or a rejoin over a live established connection), `QuicIngress::queue_from` keeps that address on the established share so established traffic is neither throttled to the 64-slot joiner pool nor allowed to drain `joiner_queued` (`a_joiner_mark_beside_an_established_permit_keeps_the_established_share`). The slot is recorded per datagram (`QuicDatagram::joiner_slot`) so promotion or release cannot leak it. Overflow counts `quic_gateway_admission_joiner_share_full` and `quic_ingress_source_full`.
 - **Never `std::mem::forget` a charge or a mark.** A leaked charge shrinks the cap for the life of the process.
 
 ### WHEN a joiner dials a gateway natively (#5940, phase B; on since the floor release, `GATEWAY_NATIVE_JOIN_PERCENT`)
 
-- **The joiner alone decides**, in the handshake driver (`handshake::connect_outbound`, `GatewayJoinPolicy`): a UDP dial with origin `Gateway` tries a native join first only if `NativeConnectState::plan_gateway_join` says `NativeFirst` (can dial native, gateway marked `native = true` in the index, pair bucket below the percent, gateway not cooling down). Do not move the decision into the connect op or the event loop.
-- **Fallback is unconditional and immediate.** Any native failure runs the ordinary UDP dial in the same task; nothing is sticky. A failure cools that gateway down for `GATEWAY_NATIVE_FAILURE_COOLDOWN` (the index is read at startup, so un-marking does not reach running nodes).
+- **The joiner alone decides**, in the handshake driver (`handshake::connect_outbound`, `GatewayJoinPolicy`): a UDP dial with origin `Gateway` tries a native join first only if `NativeConnectState::plan_gateway_join` says `NativeFirst` (can dial native, gateway marked `native = true` in the index, pair bucket below the percent, and not cooling down while `breaker::udp_fallback()` is true). Do not move the decision into the connect op or the event loop.
+- **Fallback and cooldown are gated on `breaker::udp_fallback()`.** While `breaker::udp_fallback()` is true, a failed native join runs the ordinary UDP dial at once in the same task, and cools that gateway down for `GATEWAY_NATIVE_FAILURE_COOLDOWN` ONLY when the UDP fallback succeeds (if UDP also fails, such as during a gateway restart, transient outage, or a phase D gateway rejecting legacy UDP, no cooldown is recorded). If a UDP dial during `LegacyCoolingDown` fails, the stale cooldown is cleared immediately so the next join retries QUIC native. When `breaker::udp_fallback()` is false, `plan_gateway_join` never returns `LegacyCoolingDown`, `record_gateway_join` (including via `gateway_link_closed`) never inserts a cooldown, and a failed native gateway join fails directly (`ConnectionError::Timeout` on `TimedOut`, `ConnectionError::FailedConnectOp` otherwise) without dialling UDP, keeping `DialTransport::Udp` and `native_outcome = None` on `Event::OutboundFailed` so lifecycle peer backoff still applies without affecting P2P native metrics.
 - **The emitted event names the transport that connected** (`DialTransport::native_now()` on a native join), so the lifecycle's native arm handles it; `connection_lifecycle.rs` needs no gateway-join special case.
 - **`setup::join_native` is the client whatever the key order and never punches**; `NativeDial::join` selects it in `QuicUpgrades::run_native_setup`. Its ends are counted as `gateway_native_join_*` by the driver, never as `connect_native_setup_*` (the peer-to-peer comparison reads only that).
 - **A gateway hands a completed native join to the node** (`QuicUpgrades::hand_off_join`, `try_send` onto the listener's `native_joins` queue; full or no node: closed, `quic_gateway_admission_handoff_full`; finished after its stack was replaced by an endpoint rebuild: closed, `stack_gone`). Every stack the listener builds, the first and each rebuilt one, gets the same hand-off (`start_quic_stack`'s `join_handoff`). The connection holds the joiner's charge until the node promotes it under the proven key (`set_peer_identity` calls `JoinerCharge::promote`), and drops it with the connection. Do not mark a gateway in the index before it runs a release with this hand-off: an older gateway closes a completed join after the Hello, and a joiner whose setup succeeded has no fallback.
+- The zombie sweep keeps an unpromoted transport its remote still uses (a request within 90 s), up to `link_use_exempt_global_cap` = `max_connections / 2` across all remotes and 2 per IP. A transport whose remote sent a ConnectRequest in the last 120 s (`CONNECT_REQUEST_PROTECTION`) is spared from the global cap, bounded to half the cap so links in use keep the rest. The cap applies to every node, not only gateways. A cap eviction closes a native transport with CONNECTION_CLOSE; a legacy UDP transport has no close message.
 - **The node binds a native join to its proven key without promoting it** (`connection_lifecycle::accept_native_join`): the connect op promotes it at ConnectPeer, as for a legacy join, and a ConnectRequest naming another key closes it. A proven native join skips the UDP survivor rule: a newer native join for the same key at the address replaces the older entry, and one beside a UDP entry for its key is held (`hold_native`). A native join that sends no request within `NATIVE_JOIN_REQUEST_WITHIN` (5 s, a one-shot timer; the zombie sweep's 30 s tick is too coarse) is closed. Never pass a native join to `handle_successful_connection` with `Some(peer)`: on a gateway that promotes it into the ring at once, before CONNECT accepts it.
 
 ## Socket Abstraction Rules
@@ -1015,18 +1025,24 @@ separate queue of `UNKNOWN_SOURCE_QUEUE_DATAGRAMS` (128, in
 known version, and the Initial packet type), and counted as `forwarded`;
 anything else stays `not_allowed`. The endpoint reads the established queue
 first and the unknown-source queue only when it is empty.
-`EndpointCore::accept_attempt` decides each attempt from a source not on the
-allow-set, in order: no Retry token yet → Retry; an address admitted within
-the last second → ignored; the node-wide rate (50 a second) spent → ignored;
-otherwise admitted, recorded against both limits as an `AdmissionTicket`;
-then the joiner is charged against the node's QUIC path cap at the
-handshake-phase rate (`QuicPathPermits::try_acquire_joiner`; no room, joiners
-already at a quarter of the cap, or no cap attached yet → ignored,
-`joiner_cap_full`); then the address is put on the allow-set, marked as a
-joiner (`allow_joiner`), for the attempt and then the
-connection (the handshake's later, shorter datagrams take the established
-path), and the attempt is accepted with one server configuration built at
-enable (`server_tls_proven`). A ticket dropped before the join's handshake
+`EndpointCore::accept_attempt` routes an attempt to `EndpointAttempt::Allowed`
+only when its source holds an active expected-client `QuicPeerPermit`
+(`expected_clients.hold` returns `Some`) AND is on the allow-set
+(`sources.allow_existing` returns `Some`). Otherwise (a source not on the
+allow-set, or on the allow-set with no active `QuicPeerPermit`, such as an
+existing native join, an overlapping second join attempt, an outbound
+connection, or an established server connection whose `QuicPeerPermit` has
+already dropped), with admission on, `EndpointCore::admit` decides it in order: no Retry token yet -> Retry; an
+address admitted within the last second -> ignored; the node-wide rate (50 a
+second) spent -> ignored; otherwise admitted, recorded against both limits as
+an `AdmissionTicket`; then the joiner is charged against the node's QUIC path
+cap at the handshake-phase rate (`QuicPathPermits::try_acquire_joiner`; no
+room, joiners already at a quarter of the cap, or no cap attached yet ->
+ignored, `joiner_cap_full`); then the address is put on the allow-set, marked
+as a joiner (`allow_joiner`), for the attempt and then the connection (the
+handshake's later, shorter datagrams take the established path), and the
+attempt is accepted with one server configuration built at enable
+(`server_tls_proven`). A ticket dropped before the join's handshake
 starts gives the admission back (`refunded`): the allow-set full, the attempt
 dropped on a full accept or join queue, the node stopping. The attempt router
 hands each admitted join to one registered task, `quic_gateway_joins`
@@ -1040,7 +1056,7 @@ closed. (`driver::join_gateway` remains only as a `#[cfg(test)]` wrapper that
 closes a completed join.) Each outcome is
 counted under `quic_gateway_admission_*`: queued, queue_full, short_header,
 runt, unknown_version, not_initial, retried, throttled_address,
-throttled_global, allow_set_full, admitted, refunded, join_queue_full,
+throttled_global, throttled_ramp, allow_set_full, admitted, refunded, join_queue_full,
 handshake_failed, unproven, hello_failed, joined, handoff_full,
 stack_gone (a join that finished after a rebuild replaced its stack),
 no_connect_request, join_panicked,
@@ -1588,12 +1604,17 @@ runs the machine, so nothing of a negotiation runs inside `recv`, which only
 Upgrade policy (`quic/upgrade/policy.rs`):
 `QuicPolicy::from_config(QuicPolicyConfig::new(network_api, breaker), availability)`
 takes the config, the breaker's decision (`breaker::gate` returns it beside the settings, as
-`Gated`) and the endpoint's availability. `disabled_by()` names the first
-rule that stops upgrades: `Mode` (off), `Breaker`, `NoPaths`
+`Gated`) and the endpoint's availability. `QuicPolicyConfig::allows_native()` is true only when
+`transport-quic` is `prefer`, `quic-max-paths > 0`, and the breaker is not suppressing QUIC; it
+gates native-connect readiness, native-first gateway joins, and gateway native admission.
+`disabled_by()` names the first rule that stops upgrades: `Mode` (off), `Breaker`, `NoPaths`
 (`quic-max-paths` = 0) or `Endpoint(availability)` (not `Up`); `allowed()` is
 true when none does. `admit()` returns a `QuicPathPermit` or
-`PathRefusal::{Disabled(cause), Busy}`; `Ok` does not prove the endpoint is
-still up. `QuicPathPermits` holds at most `quic-max-paths` paths and, on a gateway
+`PathRefusal::{Disabled(cause), Busy}`; `admit_native()` additionally refuses any mode other
+than `prefer` as `Disabled(Mode)` before delegating to `admit()`, and `QuicUpgrades::setup_native`
+holds the returned permit across setup and on `NativePeerConnection` until drop (separate from
+`joiner`, so `native_joiner_key()` stays `None`). `Ok` does not prove the endpoint is
+still up. `QuicPathPermits` holds at most `quic-max-paths` paths (upgraded and native) and, on a gateway
 with admission on, native joiners, together in memory units (a path
 `PATH_PERMIT_UNITS`, a joiner `JOINER_PERMIT_UNITS`, joiners at most a quarter
 of the total); each permit is released on drop.
@@ -1862,7 +1883,17 @@ rustls's key exchange and the XEdDSA nonce use the OS RNG.
 In SimNetwork: `with_transport_quic` / `with_node_transport_quic` set the
 config value per node (`prefer` at a 100% data share unless set, whatever the
 node default: the harness writes both into every node's config and pins native
-connect and native gateway join at 0%; `"off"` opts a test back to legacy UDP,
+connect and native gateway join to the release's own percents
+(`QUIC_NATIVE_PERCENT`, `GATEWAY_NATIVE_JOIN_PERCENT`) with no gateway marked
+native, as in today's index (gateway joins over UDP); `with_marked_gateways`
+marks them, so joiners try native gateway joins,
+`with_udp_connect` turns native connects off for a test of the UDP connect.
+Default simulations still connect over UDP because SimNetwork pins the
+version ack (#5161) off; call `enable_gateway_ack_version()` for native
+connects. In a test build a loopback punch destination is counted per socket
+address, since every simulated node is `::1` and one shared per-host budget
+would refuse most native setups;
+`"off"` opts a test back to legacy UDP,
 `with_release_quic_data_share` reads the release's own share instead; an unknown value panics;
 tests that start nodes outside SimNetwork, in `crates/core/tests` and through
 freenet-test-network, get the platform default on purpose, as production does,
@@ -2215,15 +2246,20 @@ Readiness: NativeConnectState, one per node in the ConnectionManager. Ready
   when dialling is on (NATIVE_DIAL_READY, or the override), this node's own
   QUIC endpoint is up (its QuicAvailabilityWatch from TransportHandle, read
   per node: the process-wide quic_endpoint metric is shared by simulated
-  nodes), the configured transport-quic mode is prefer (set_endpoint's
-  `prefer`: a native connection carries application data, which shadow
-  keeps on UDP, so a shadow or off node is never ready in any role,
-  including gateway joins). The joiner's offer reads
+  nodes), and QuicPolicyConfig::allows_native() is true (set_endpoint's
+  `allows_native`: mode is prefer, quic-max-paths > 0, and the breaker is not
+  suppressing QUIC; a native connection carries application data, which shadow
+  keeps on UDP, so a shadow, off, zero-path, or breaker-suppressed node is
+  never ready in any role, including gateway joins). The joiner's offer reads
   readiness(); the relay's decision reads acceptor_readiness() (the same,
   except that a node whose joiner role is off in a simulation still decides).
 Dial: NodeEvent::ConnectPeer and HandshakeCommand::Connect carry a
   DialTransport. A native dial registers no UDP expectation and runs
-  OutboundConnector::connect_native -> QuicUpgrades::setup_native: the
+  OutboundConnector::connect_native -> QuicUpgrades::setup_native: first
+  checks QuicPolicy::admit_native() (refusing local policy disables as
+  `disabled` and a full `QuicPathPermits` cap as `paths_full` before touching
+  `native_setups` or `punch_budget`, holding the `QuicPathPermit` until setup
+  fails or the resulting `NativePeerConnection` drops); the
   higher key is the server (accept_native), the lower the client
   (connect_native); one PunchBudget per node shared by both roles; at most
   NATIVE_SETUPS_MAX (64, lowered to the connection limit) setups at once,
@@ -2455,8 +2491,9 @@ FrameHeader::decode refuses, never panics: unknown version or kind;
   None, deliberately); metadata or a nonzero
   stream_id on Short or Control; a Stream id that is not caller-named;
   fewer than 18 bytes. The sender builds headers through the same
-  checks. A new kind or field needs a new version, sent only to a peer
-  that said it reads it.
+  checks. New header fields need a new version; a new kind (StreamZstd,
+  kind 3, total_len > 8) is refused with UnknownKind by older peers and
+  must be version-gated (WIRE_ZSTD_MIN_VERSION).
 Sending (QuicPath::send_short_bounded / send_stream_bounded /
   send_stream_chunks_bounded / send_control_bounded; the forms without a
   deadline are #[cfg(test)]): returns when the peer's QUIC stack acked every byte, or
@@ -2525,8 +2562,10 @@ Sending (QuicPath::send_short_bounded / send_stream_bounded /
     on UDP, on a native path (no UDP session) it is sent again on the same path
     up to NOT_OPENED_RETRIES (2) times and dropped after that
     (QuicPath::retry_not_opened, only while the path still takes data; the
-    short worker, send_large_short_with and send_stream_with retry, a pipe does
-    not), so a short waits up to 3 s and a stream or large short up to 6 s. It
+    short worker, send_large_short_with, send_stream_with and pipe_stream_with
+    retry, with pipe_stream_with creating a fresh WatchedSource over
+    inbound_handle.chunks() on each attempt so chunk #1 is not lost), so a
+    short waits up to 3 s and a stream, large short, or pipe up to 6 s. It
     never ends MaybeDelivered, since nothing was written. Each attempt is counted
     quic_data_event_stream_limit_full when its open deadline ends the wait
     (a send cancelled earlier, by a teardown or shutdown, is not counted;
@@ -3425,10 +3464,12 @@ QUIC send route (#5940 e5b-6, quic/upgrade/data_route.rs,
   on UDP; the receiver closes the path. send_data has three states so a send racing the refusal does not trip
   debug_assert_carries_data. A small send acked before the stop is lost, and that
   count is the only sign of it.
-  Telemetry: a transfer on a path emits transfer_started, _completed and _failed
-  and reports through the same arm. What comes from the UDP congestion controller
-  and sent tracker does not exist there: those fields are None or 0. A send that
-  falls back reports two starts under one id. The counts are per path
+  Telemetry: a transfer on a path emits transfer_completed and transfer_failed
+  through the same arm (`transfer_started` is recorded only in `#[cfg(test)]`
+  builds because the collector drops it unconditionally in production). What
+  comes from the UDP congestion controller and sent tracker does not exist
+  there: those fields are None or 0. In `#[cfg(test)]` builds, a send that
+  falls back records two starts under one id. The counts are per path
   (QuicPathStats::send_count, send_event_count, stop_count).
   Clocks: a send's deadlines are on the path's clock (DataRoute::clock), a transfer's
   duration on the connection's. They differ in simulation.

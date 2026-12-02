@@ -222,7 +222,23 @@ async fn run_gateway_joins(
     let mut running = FuturesUnordered::new();
     let mut open = true;
     loop {
+        // Biased: an unbiased select takes its first arm from tokio's runtime RNG, which a
+        // simulation does not seed (see `every_quic_select_is_biased`). A finished join first:
+        // ready at most once per running join, so it cannot keep the queue from being read, and it
+        // frees a slot and records the outcome before the next admission. The queue is read
+        // whenever no join has just finished, up to `GATEWAY_JOINS_MAX` at once. Cancellation:
+        // `queue.recv` is cancel-safe and `running` is polled in place.
         tokio::select! {
+            biased;
+            Some(ended) = running.next(), if !running.is_empty() => {
+                // Typed here: `running` gets its type from the push in the arm below.
+                let ended: Result<GatewayAdmission, Box<dyn std::any::Any + Send>> = ended;
+                let outcome = ended.unwrap_or_else(|_| {
+                    tracing::error!("A gateway join panicked");
+                    GatewayAdmission::JoinPanicked
+                });
+                TRANSPORT_METRICS.record_gateway_admission(outcome);
+            }
             joiner = queue.recv(), if open && running.len() < GATEWAY_JOINS_MAX => match joiner {
                 Some(joiner) => {
                     let (clock, hub) = (clock.clone(), hub.clone());
@@ -244,13 +260,6 @@ async fn run_gateway_joins(
                 }
                 None => open = false,
             },
-            Some(ended) = running.next(), if !running.is_empty() => {
-                let outcome = ended.unwrap_or_else(|_| {
-                    tracing::error!("A gateway join panicked");
-                    GatewayAdmission::JoinPanicked
-                });
-                TRANSPORT_METRICS.record_gateway_admission(outcome);
-            }
             else => break,
         }
     }
@@ -357,6 +366,16 @@ impl TimeSource for PathClock {
         match self {
             Self::Real(time) => time.sleep_cancelable(duration),
             Self::Virtual(time) => time.sleep_cancelable(duration),
+        }
+    }
+
+    fn sleep_until_cancelable(
+        &self,
+        deadline_nanos: u64,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        match self {
+            Self::Real(time) => time.sleep_until_cancelable(deadline_nanos),
+            Self::Virtual(time) => time.sleep_until_cancelable(deadline_nanos),
         }
     }
 
@@ -954,11 +973,17 @@ impl QuicUpgrades {
     }
 
     /// The peer's version as the machine reads it.
-    fn peer_version(&self, reported: Option<(u8, u8, u16)>) -> Option<(u8, u8, u16)> {
+    fn peer_version(
+        &self,
+        peer: SocketAddr,
+        reported: Option<(u8, u8, u16)>,
+    ) -> Option<(u8, u8, u16)> {
         #[cfg(any(test, feature = "testing"))]
         if let Some(trace) = &self.trace {
-            return trace.peer_version(reported);
+            return trace.peer_version(peer, reported);
         }
+        #[cfg(not(any(test, feature = "testing")))]
+        let _ = peer;
         reported
     }
 
@@ -1567,6 +1592,13 @@ impl Session {
             held.tasks.push(pump);
             state.close_record = Some(path.close_record());
             held.path = Some(Arc::new(path));
+            // The established `QuicConnection` holds its own `QuicSourcePermit`
+            // and `KeyHold` (`holds == 1`, preserving `KeyConflict`), so the
+            // handshake-time `QuicPeerPermit` is no longer needed; dropping it
+            // lets `EndpointCore::accept_attempt` admit a later native rejoin
+            // from the same address instead of routing it to `on_incoming`
+            // where `held.path.is_some()` ignores it as `AttemptUnrouted`.
+            held.allow = None;
         }
     }
 
@@ -1761,7 +1793,7 @@ impl Session {
                 &mut state,
                 Event::Promoted {
                     peer_key: key,
-                    remote_version: self.hub.peer_version(self.remote_version),
+                    remote_version: self.hub.peer_version(self.remote, self.remote_version),
                     backoff,
                     own_caps,
                 },

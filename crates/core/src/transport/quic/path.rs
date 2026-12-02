@@ -1900,11 +1900,30 @@ impl QuicPath {
         observer: Option<&dyn StreamProgressObserver>,
     ) -> BoundedSend {
         bounded_send(time, deadlines, self.connection_progress(), |progress| {
-            self.send_stream_with(stream_id, metadata, payload, observer, progress)
+            self.send_stream_with_kind(stream_id, metadata, payload, observer, progress, false)
         })
         .await
     }
 
+    /// Like [`Self::send_stream_bounded`], but emits a `FrameKind::StreamZstd`
+    /// frame (`payload` must carry the 8-byte big-endian uncompressed length
+    /// followed by a single zstd frame).
+    pub(crate) async fn send_stream_zstd_bounded<T: TimeSource>(
+        &self,
+        time: &T,
+        deadlines: impl Into<SendDeadlines>,
+        stream_id: StreamId,
+        metadata: Option<&[u8]>,
+        payload: Bytes,
+        observer: Option<&dyn StreamProgressObserver>,
+    ) -> BoundedSend {
+        bounded_send(time, deadlines, self.connection_progress(), |progress| {
+            self.send_stream_with_kind(stream_id, metadata, payload, observer, progress, true)
+        })
+        .await
+    }
+
+    #[cfg(test)]
     async fn send_stream_with(
         &self,
         stream_id: StreamId,
@@ -1913,9 +1932,26 @@ impl QuicPath {
         observer: Option<&dyn StreamProgressObserver>,
         progress: SendProgress,
     ) -> Result<(), QuicSendError> {
+        self.send_stream_with_kind(stream_id, metadata, payload, observer, progress, false)
+            .await
+    }
+
+    async fn send_stream_with_kind(
+        &self,
+        stream_id: StreamId,
+        metadata: Option<&[u8]>,
+        payload: Bytes,
+        observer: Option<&dyn StreamProgressObserver>,
+        progress: SendProgress,
+        zstd_compressed: bool,
+    ) -> Result<(), QuicSendError> {
         self.debug_assert_carries_data();
         let metadata = frame_metadata(metadata);
-        let header = FrameHeader::stream(stream_id, payload.len() as u64, metadata.len())?;
+        let header = if zstd_compressed {
+            FrameHeader::stream_zstd(stream_id, payload.len() as u64, metadata.len())?
+        } else {
+            FrameHeader::stream(stream_id, payload.len() as u64, metadata.len())?
+        };
         let slot = self.stream_slot(header.total_len()).await?;
         let mut send = self
             .open(
@@ -1998,13 +2034,20 @@ impl QuicPath {
         let wait = deadlines
             .gap_for(true)
             .map_or(deadlines.total, |gap| gap.min(deadlines.total));
+        // Biased: an unbiased select takes its first arm from tokio's runtime RNG, which a
+        // simulation does not seed (see `every_quic_select_is_biased`). A single turn, so nothing
+        // starves. On a tie: a lost connection is reported as such, and a chunk is taken over the
+        // timer; when the wait was the whole deadline (`wait == total`) that chunk is still dropped
+        // as `TimedOut` just below. Cancellation: nothing is held yet (no permit, no stream), and
+        // `chunks` is the caller's.
         let first = tokio::select! {
+            biased;
+            error = connection.closed() => {
+                return BoundedSend::Failed(SendFailure::NotOpened(NotOpened::ConnectionLost(error)));
+            }
             first = chunks.next() => first,
             () = time.sleep_cancelable(wait) => {
                 return BoundedSend::Failed(SendFailure::NotOpened(NotOpened::TimedOut));
-            }
-            error = connection.closed() => {
-                return BoundedSend::Failed(SendFailure::NotOpened(NotOpened::ConnectionLost(error)));
             }
         };
         let first = match first_chunk(first, total_len) {
@@ -2122,11 +2165,16 @@ impl QuicPath {
         }
         self.stats.node.record_permit(true);
         let connection = self.connection.inner();
+        // Biased: an unbiased select takes its first arm from tokio's runtime RNG, which a
+        // simulation does not seed (see `every_quic_select_is_biased`). A single turn, so nothing
+        // starves; on a tie the lost connection is reported rather than a permit taken for a send
+        // that cannot happen. Cancellation: a permit not yet granted is not taken.
         let permit = tokio::select! {
+            biased;
+            error = connection.closed() => Err(error.into()),
             permit = Arc::clone(&self.stream_slots).acquire_owned() => {
                 permit.map_err(|_| QuicSendError::Closed)
             }
-            error = connection.closed() => Err(error.into()),
         };
         if permit.is_ok() {
             self.stream_opens.record(len);
@@ -2154,11 +2202,11 @@ impl QuicPath {
             self.controls_opening.wait().await;
         }
         let paid = match &pacing {
-            Some(pacing) => {
+            Some(pacing) if pacing.is_active() => {
                 let bytes = super::framing::HEADER_LEN + metadata.len();
-                Some(pace(pacing, bytes, &progress).await?)
+                pace(pacing, bytes, &progress).await?
             }
-            None => None,
+            _ => None,
         };
         // Polled once by hand, to tell an open that had to wait for the peer's
         // stream credit from one that did not (`quic_open_uni_waited`).
@@ -2300,13 +2348,17 @@ async fn pace(
     pacing: &pacer::Pacing,
     bytes: usize,
     progress: &SendProgress,
-) -> Result<pacer::PacedBytes, QuicSendError> {
+) -> Result<Option<pacer::PacedBytes>, QuicSendError> {
+    if !pacing.is_active() {
+        return Ok(None);
+    }
     match pacing.take(bytes, progress.time_left()) {
+        pacer::Paced::Uncapped => Ok(None),
         pacer::Paced::Taken { bytes, wait } => {
             if !wait.is_zero() {
                 pacing.pacer.sleep(wait).await;
             }
-            Ok(bytes)
+            Ok(Some(bytes))
         }
         pacer::Paced::Refused => {
             progress.refuse();
@@ -2388,8 +2440,13 @@ async fn supervise_receive<T: TimeSource>(
         &mut report,
     ))
     .catch_unwind();
+    // Biased: an unbiased select takes its first arm from tokio's runtime RNG, which a simulation
+    // does not seed (see `every_quic_select_is_biased`). A single turn. The watch first: when both
+    // end on the same poll, its panic is still logged, and the receive task's end is then taken
+    // by the `receive.await` in that arm, which is ready at once. Cancellation: `receive` is
+    // pinned and awaited in the watch's arm.
     let ended = tokio::select! {
-        ended = &mut receive => ended,
+        biased;
         watched = watch => {
             if watched.is_err() {
                 // The path still works; only guard 2 is gone for it.
@@ -2401,6 +2458,7 @@ async fn supervise_receive<T: TimeSource>(
             }
             receive.await
         }
+        ended = &mut receive => ended,
     };
     if ended.is_err() {
         stats.record(QuicInboundOutcome::ReceiveTaskPanicked);
@@ -3066,10 +3124,11 @@ impl Outgoing {
     /// racing a stop from the peer as every wait on an open stream does. A
     /// refusal ends the send as at its current deadline ([`pace`]).
     async fn pace(&mut self, bytes: usize) -> Result<Option<pacer::PacedBytes>, QuicSendError> {
-        let Some(pacing) = self.pacing.clone() else {
+        let Some(pacing) = self.pacing.as_ref().filter(|p| p.is_active()).cloned() else {
             return Ok(None);
         };
         match pacing.take(bytes, self.progress.time_left()) {
+            pacer::Paced::Uncapped => Ok(None),
             pacer::Paced::Taken { bytes, wait } => {
                 if !wait.is_zero() {
                     self.race(pacing.pacer.sleep(wait)).await?;
@@ -3129,18 +3188,28 @@ impl Outgoing {
     /// at once instead of holding its uni-stream credit (and, for a blocked
     /// write, the connection's flow-control credit).
     async fn race<F: Future>(&mut self, fut: F) -> Result<F::Output, QuicSendError> {
+        // Biased: an unbiased select takes its first arm from tokio's runtime RNG, which a
+        // simulation does not seed (see `every_quic_select_is_biased`). The peer's stop first, as
+        // the control arm: a stopped stream is reset at once rather than after one more write. One
+        // turn per call, so the work cannot be starved by it (a stop ends the stream).
+        // Cancellation: `fut` is dropped when the stop wins, as before.
         tokio::select! {
-            out = fut => Ok(out),
+            biased;
             stopped = &mut self.stopped => Err(self.stopped_early(stopped)),
+            out = fut => Ok(out),
         }
     }
 
     async fn write_all(&mut self, buf: &[u8]) -> Result<(), QuicSendError> {
         let Self { send, stopped, .. } = self;
         let send = send.as_mut().ok_or(QuicSendError::Closed)?;
+        // Biased (an unbiased select takes its first arm from tokio's runtime RNG, which a
+        // simulation does not seed): the stop first, as in [`Self::race`]. Cancellation: quinn's
+        // `write_all` may have buffered part of `buf`; the stream is ended by the stop anyway.
         let written = tokio::select! {
-            written = send.write_all(buf) => written,
+            biased;
             result = stopped => return Err(self.stopped_early(result)),
+            written = send.write_all(buf) => written,
         };
         self.written(written, buf.len())
     }
@@ -3172,16 +3241,19 @@ impl Outgoing {
         let len = chunk.len();
         let Self { send, stopped, .. } = self;
         let send = send.as_mut().ok_or(QuicSendError::Closed)?;
+        // Biased, the stop first, as in [`Self::write_all`].
         let written = tokio::select! {
-            written = send.write_chunk(chunk) => written,
+            biased;
             result = stopped => return Err(self.stopped_early(result)),
+            written = send.write_chunk(chunk) => written,
         };
         self.written(written, len)
     }
 
     /// The outcome of a write of `len` bytes. A stop the peer sent is handled as in
-    /// [`Self::stopped_early`]: on STOP_SENDING both the write and the
-    /// `stopped` future become ready, and `select!` may pick the write.
+    /// [`Self::stopped_early`]: on STOP_SENDING the write can fail before the
+    /// `stopped` future is ready (the biased select takes the stop only when
+    /// both are ready on the same poll), so the write's error lands here.
     /// Returned through `?` instead, the stream would be left open and
     /// `Drop` would reset it as an abort of this side's own
     /// ([`SendAborts`]), which it is not.
@@ -3313,7 +3385,11 @@ impl Outgoing {
             self.node,
             self.kind(),
         );
+        // Biased: an unbiased select takes its first arm from tokio's runtime RNG, which a
+        // simulation does not seed (see `every_quic_select_is_biased`). The watch never completes,
+        // so the order only fixes what is polled first.
         let stopped = tokio::select! {
+            biased;
             stopped = &mut self.stopped => stopped,
             () = late => unreachable!("the late-end watch never returns"),
         };
@@ -3518,12 +3594,20 @@ impl Drop for Outgoing {
                 false
             };
             let timed_out = match bound {
+                // Biased: an unbiased select takes its first arm from tokio's runtime RNG, which a
+                // simulation does not seed (see `every_quic_select_is_biased`). A single turn; on a
+                // tie the acknowledgement counts and the wait is not treated as timed out. The
+                // late-end watch never completes, but it records a late end when polled at its
+                // own deadline, so it is polled before the bound: on a tick where both fall due
+                // (common on a virtual clock) the late end is still counted.
                 Some(bound) => tokio::select! {
+                    biased;
                     stopped = stopped => ended(stopped),
-                    () = bound => true,
                     () = late => unreachable!("the late-end watch never returns"),
+                    () = bound => true,
                 },
                 None => tokio::select! {
+                    biased;
                     stopped = stopped => ended(stopped),
                     () = late => unreachable!("the late-end watch never returns"),
                 },
