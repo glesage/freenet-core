@@ -155,14 +155,17 @@ pub enum KekError {
 }
 
 /// Where an app that embeds the node keeps the KEK. The app must give every
-/// secrets directory its own entry: two directories sharing one would
-/// overwrite each other's only key.
+/// secrets directory its own entry: with a shared one, the second node adopts
+/// the first one's key or refuses to start.
 pub trait HostKeyStore: Send + Sync {
     /// The stored KEK, or `None` when there is none. Any other outcome,
     /// such as a locked device, must be an error: `None` can lead to a new
-    /// key being generated.
+    /// key being generated. Called whenever a store is opened, not only when
+    /// the node starts.
     fn load(&self) -> Result<Option<Zeroizing<[u8; KEK_SIZE]>>, KekError>;
-    /// Store the KEK, replacing any existing one.
+    /// Store the KEK. Must fail when one is already stored, and must return
+    /// only once the key would survive a power loss: `node_kek` is removed
+    /// next.
     fn save(&self, kek: &[u8; KEK_SIZE]) -> Result<(), KekError>;
 }
 

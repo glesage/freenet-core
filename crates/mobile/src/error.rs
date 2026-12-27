@@ -46,8 +46,9 @@ pub enum MobileError {
     #[error("the node failed to start: {reason}")]
     StartFailed { reason: String },
     /// The key that opens the node's secrets could not be read or stored.
-    /// Nothing was changed: retry when the device is unlocked. If the key is
-    /// gone for good, only a new data directory lets the node start.
+    /// No existing key was removed or replaced. Retry if the device was locked;
+    /// `reason` says when the cause is something else. If the key is gone for
+    /// good, only a new data directory lets the node start.
     #[error("the node's secrets key is not available: {reason}")]
     SecretsKey { reason: String },
     #[error("no gateway is known: {reason}")]

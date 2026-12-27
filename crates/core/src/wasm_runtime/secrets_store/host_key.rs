@@ -15,7 +15,7 @@ use std::path::Path;
 use zeroize::Zeroizing;
 
 use super::kek_check::KekCheckState;
-use super::store::{KekCheckInspection, inspect_kek_check};
+use super::store::inspect_kek_check;
 use crate::config::kek::FileKek;
 use crate::config::{
     HostKeyStore, KEK_SIZE, KekBackend, KekBackendKind, KekError, Secrets, read_backend_marker,
@@ -40,15 +40,33 @@ pub(super) fn resolve(
     static RESOLVING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     let _resolving = RESOLVING.lock();
 
-    let inspect = |kek: &Kek| inspect_kek_check(secrets_dir, kek, secrets);
+    // Whether `kek` can be taken for the key that wrote the secrets on disk.
+    let fits = |kek: &Kek| {
+        let found = inspect_kek_check(secrets_dir, kek, secrets);
+        found.state != KekCheckState::Mismatch
+            && found
+                .census
+                .is_none_or(|c| c.io_errors == 0 && (c.undecryptable == 0 || c.kek > 0))
+    };
     let marker = read_backend_marker(secrets_dir)?;
     let file = FileKek::new(secrets_dir);
     match marker {
         Some(KekBackendKind::Host) => {
-            let kek = store.load()?.ok_or_else(|| {
+            if let Some(kek) = store.load()? {
+                // Not `fits`: one unreadable entry must not stop a node whose
+                // key was already accepted.
+                if inspect_kek_check(secrets_dir, &kek, secrets).state == KekCheckState::Mismatch {
+                    return Err(refuse("its key does not match this node's secrets"));
+                }
+                remove_leftover_file(&file, &kek);
+                return Ok((KekBackendKind::Host, kek));
+            }
+            // The app lost the key before `node_kek` was removed.
+            let kek = file.load()?.filter(|kek| fits(kek)).ok_or_else(|| {
                 refuse("it no longer has this node's key, so its secrets cannot be read")
             })?;
-            remove_leftover_file(&file, &kek);
+            save_and_confirm(store, &kek)?;
+            // The file stays until a later start finds the key in the app.
             return Ok((KekBackendKind::Host, kek));
         }
         Some(other @ (KekBackendKind::Keyring | KekBackendKind::Systemd)) => {
@@ -60,15 +78,10 @@ pub(super) fn resolve(
     }
 
     if let Some(kek) = file.load()? {
-        if inspect(&kek).state == KekCheckState::Mismatch {
-            // Not the key that wrote the secrets. Leave it for whoever
-            // restores the right one, and run as a node without a key store
-            // would.
-            tracing::warn!("node_kek does not match this node's secrets; not moving it");
-            if marker.is_none() {
-                replace_backend_marker(secrets_dir, KekBackendKind::File)?;
-            }
-            return Ok((KekBackendKind::File, kek));
+        if !fits(&kek) {
+            return Err(refuse(
+                "node_kek could not be matched to this node's secrets, so it was not moved",
+            ));
         }
         match store.load()? {
             Some(held) if held == kek => {}
@@ -90,19 +103,19 @@ pub(super) fn resolve(
         // The app was reinstalled (the iOS Keychain outlives it), or a move
         // was cut short after the file was removed.
         Some(held) => {
-            let found = inspect(&held);
-            if found.state == KekCheckState::Mismatch || has_unreadable(&found) {
+            if !fits(&held) {
                 return Err(refuse(
                     "its key could not be matched to this node's secrets",
                 ));
             }
             held
         }
-        None if marker.is_some() => return Err(KekError::NoBackend),
+        None if marker.is_some() => {
+            return Err(refuse("neither it nor node_kek has this node's key"));
+        }
         None => {
             let kek = generate();
-            let found = inspect(&kek);
-            if has_unreadable(&found) || found.census.is_some_and(|c| c.undecryptable > 0) {
+            if !fits(&kek) {
                 return Err(refuse(
                     "it has no key, but this node already has secrets that need one",
                 ));
@@ -117,10 +130,6 @@ pub(super) fn resolve(
 
 fn refuse(reason: &str) -> KekError {
     KekError::Host(reason.to_string())
-}
-
-fn has_unreadable(found: &KekCheckInspection) -> bool {
-    found.census.is_some_and(|c| c.io_errors > 0)
 }
 
 fn save_and_confirm(store: &dyn HostKeyStore, kek: &Kek) -> Result<(), KekError> {
@@ -374,6 +383,10 @@ mod tests {
                 ..Default::default()
             },
             AppStore {
+                save_fails: true,
+                ..Default::default()
+            },
+            AppStore {
                 drops_saves: true,
                 ..Default::default()
             },
@@ -433,8 +446,35 @@ mod tests {
         let node = Node::with_secret().await;
         node.write_file_key(&KEK_B);
         let app = AppStore::default();
-        let (kind, _) = node.resolve(&app).unwrap();
-        assert_eq!(kind, KekBackendKind::File);
+        assert!(node.resolve(&app).is_err());
+        assert_eq!(*app.key.lock(), None);
+        assert_eq!(node.marker(), Some(KekBackendKind::File));
+        assert_eq!(node.file_key(), Some(KEK_B.to_vec()));
+    }
+
+    #[tokio::test]
+    async fn a_moved_node_does_not_start_on_a_key_that_does_not_fit() {
+        let node = Node::with_secret().await;
+        node.write_marker("host");
+        assert!(node.resolve(&AppStore::holding(KEK_B)).is_err());
+        assert_eq!(node.file_key(), Some(KEK_A.to_vec()));
+    }
+
+    #[tokio::test]
+    async fn a_key_the_app_lost_is_saved_again_from_a_fitting_file() {
+        let node = Node::with_secret().await;
+        node.write_marker("host");
+        let app = AppStore::default();
+        assert_eq!(*node.resolve(&app).unwrap().1, KEK_A);
+        assert_eq!(*app.key.lock(), Some(KEK_A));
+        assert_eq!(node.file_key(), Some(KEK_A.to_vec()));
+        // Removed once a later start finds the key in the app.
+        node.resolve(&app).unwrap();
+        assert_eq!(node.file_key(), None);
+
+        node.write_file_key(&KEK_B);
+        let app = AppStore::default();
+        assert!(node.resolve(&app).is_err());
         assert_eq!(*app.key.lock(), None);
         assert_eq!(node.file_key(), Some(KEK_B.to_vec()));
     }
