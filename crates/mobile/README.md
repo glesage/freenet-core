@@ -8,6 +8,8 @@ An embedded Freenet node for iOS and Android apps, with [UniFFI](https://mozilla
 | `settings` | Host-supplied directories and the per-mode store layout; discards a persisted config written for another data directory, mode or gateway source |
 | `client` | Put, get, update and subscribe for custom Swift and Kotlin screens |
 | `bundle` | Host-served web bundles checked against a per-file SHA-256 manifest |
+| `bundle_server` | Serves a bundle on loopback, because Core refuses a WebSocket from an app's own URL scheme |
+| `prompts` | Permission prompts for the host's own UI |
 | `bridge` | The WebView JSON bridge, handled here so iOS and Android answer every message the same way |
 | `conformance` | The Wasm backend suite, run on the device |
 | `fixtures` | Shared protocol fixtures compared with desktop values |
@@ -17,6 +19,8 @@ How the node runs:
 
 - One process-wide Tokio runtime; the node is built inside it. Nothing installs a signal, panic or abort handler, and stopping is an explicit call.
 - The client API listens on `127.0.0.1`, on the preferred port when it is free and any free port otherwise. `NodeInfo` reports the port the node got.
+- A bundled page loads from `BundleServer`, whose origin the node trusts. Hosts stop the server when the app goes to the background and start it when it returns. A start can return another origin, so load the URL it returned and rebuild the bridge for it.
+- `set_prompt_listener` reports the permission prompts delegates raise, and `answer_prompt` answers them. Without a listener only pages the node serves show them, and unanswered ones expire after a minute. A page the node serves shows prompts itself, so show a native one only while no such page is on screen.
 - *Local* mode is an isolated node with no peers, for fixtures and offline use. *Network* mode joins through gateway overrides or the public gateway index.
 - iOS runs Wasm through wasmtime's Pulley interpreter; Core refuses Cranelift there.
 

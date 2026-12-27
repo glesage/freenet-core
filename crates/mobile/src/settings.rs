@@ -323,21 +323,19 @@ fn persisted_data_dir(file: &Path) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Bind the client API's loopback listener: the preferred port when it is
-/// free, else any free port.
-pub(crate) fn bind_loopback(preferred: Option<u16>) -> Result<std::net::TcpListener, MobileError> {
+/// Bind a loopback listener: the preferred port when it is free, else any free
+/// port.
+pub(crate) fn bind_loopback(preferred: Option<u16>) -> std::io::Result<std::net::TcpListener> {
     if let Some(port) = preferred.filter(|port| *port != 0) {
         match std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
             Ok(listener) => return Ok(listener),
             Err(e) => tracing::info!(
                 port,
-                "preferred client API port is taken ({e}); using a free one"
+                "the preferred loopback port is taken ({e}); using a free one"
             ),
         }
     }
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| MobileError::StartFailed {
-        reason: format!("cannot bind a loopback port for the client API: {e}"),
-    })
+    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
 }
 
 /// A UDP port that is free right now.

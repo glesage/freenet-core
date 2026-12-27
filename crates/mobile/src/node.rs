@@ -16,9 +16,11 @@ use freenet::local_node::NodeConfig;
 use freenet_stdlib::client_api::{ClientRequest, HostResponse, NodeQuery, QueryResponse, WebApi};
 use parking_lot::Mutex;
 use serde::Serialize;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::error::{ClientErrorKind, MobileError};
+use crate::prompts::{self, PermissionPromptListener};
 use crate::runtime;
 use crate::settings::{
     Layout, NodeMode, NodeSettings, WasmBackendChoice, bind_loopback, config_args,
@@ -100,7 +102,8 @@ struct Running {
     info: NodeInfo,
     shutdown: ShutdownHandle,
     run_task: JoinHandle<()>,
-    monitor: Option<JoinHandle<()>>,
+    /// The peer monitor and the prompt watcher, which end with the session.
+    watchers: Vec<JoinHandle<()>>,
 }
 
 #[derive(uniffi::Object)]
@@ -110,6 +113,7 @@ pub struct MobileNode {
     status: Mutex<NodeStatus>,
     info: Mutex<Option<NodeInfo>>,
     listener: Mutex<Option<Arc<dyn NodeEventListener>>>,
+    prompt_listener: watch::Sender<Option<Arc<dyn PermissionPromptListener>>>,
     sessions: AtomicU64,
 }
 
@@ -210,8 +214,8 @@ impl MobileNode {
                 return Ok(running.info.clone());
             }
         }
-        if let Some(monitor) = slot.take().and_then(|exited| exited.monitor) {
-            monitor.abort();
+        for watcher in slot.take().into_iter().flat_map(|exited| exited.watchers) {
+            watcher.abort();
         }
         self.update_status(|s| {
             s.state = NodeState::Starting;
@@ -227,13 +231,13 @@ impl MobileNode {
                     s.session = info.session;
                     s.connected_peers = 0;
                 });
-                // After the status carries the new session, which the monitor
-                // checks to know it is still current.
-                running.monitor = Some(tokio::spawn(monitor_peers(
-                    Arc::downgrade(&self),
-                    info.ws_port,
-                    info.session,
-                )));
+                // After the status carries the new session, which the watchers
+                // check to know they are still current.
+                let (node, port) = (Arc::downgrade(&self), info.ws_port);
+                running.watchers = vec![
+                    tokio::spawn(monitor_peers(node.clone(), port, info.session)),
+                    tokio::spawn(prompts::watch_prompts(node, port, info.session)),
+                ];
                 *slot = Some(running);
                 tracing::info!(
                     port = info.ws_port,
@@ -293,7 +297,11 @@ impl MobileNode {
         layout_ms: f64,
         attempts: u32,
     ) -> Result<Running, LaunchError> {
-        let listener = bind_loopback(self.settings.preferred_ws_port)?;
+        let listener = bind_loopback(self.settings.preferred_ws_port).map_err(|e| {
+            MobileError::StartFailed {
+                reason: format!("cannot bind a loopback port for the client API: {e}"),
+            }
+        })?;
         listener
             .set_nonblocking(true)
             .map_err(|e| MobileError::StartFailed {
@@ -377,7 +385,7 @@ impl MobileNode {
             info,
             shutdown,
             run_task,
-            monitor: None,
+            watchers: Vec::new(),
         })
     }
 
@@ -420,8 +428,8 @@ impl MobileNode {
             return Ok(());
         };
         self.update_status(|s| s.state = NodeState::Stopping);
-        if let Some(monitor) = running.monitor {
-            monitor.abort();
+        for watcher in running.watchers {
+            watcher.abort();
         }
         running.shutdown.shutdown().await;
         let mut run_task = running.run_task;
@@ -455,6 +463,17 @@ impl MobileNode {
         }
     }
 
+    pub(crate) fn is_running_session(&self, session: u64) -> bool {
+        let status = self.status.lock();
+        status.state == NodeState::Running && status.session == session
+    }
+
+    pub(crate) fn prompt_listeners(
+        &self,
+    ) -> watch::Receiver<Option<Arc<dyn PermissionPromptListener>>> {
+        self.prompt_listener.subscribe()
+    }
+
     pub(crate) fn current_info(&self) -> Option<NodeInfo> {
         self.info.lock().clone()
     }
@@ -481,12 +500,29 @@ impl MobileNode {
             }),
             info: Mutex::new(None),
             listener: Mutex::new(None),
+            prompt_listener: watch::Sender::new(None),
             sessions: AtomicU64::new(0),
         }))
     }
 
     pub fn set_listener(&self, listener: Option<Arc<dyn NodeEventListener>>) {
         *self.listener.lock() = listener;
+    }
+
+    /// Receive permission prompts while the node runs, starting with those
+    /// already open. Without a listener only the node's own pages show them.
+    pub fn set_prompt_listener(&self, listener: Option<Arc<dyn PermissionPromptListener>>) {
+        self.prompt_listener.send_replace(listener);
+    }
+
+    /// Answer a permission prompt with the index of one of its labels.
+    pub async fn answer_prompt(
+        self: Arc<Self>,
+        id: String,
+        choice: u32,
+    ) -> Result<(), MobileError> {
+        let port = self.running_port()?;
+        runtime::run(prompts::answer(port, id, choice)).await
     }
 
     pub fn settings(&self) -> NodeSettings {
