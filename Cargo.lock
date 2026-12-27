@@ -2413,6 +2413,7 @@ dependencies = [
  "tracing-subscriber",
  "uniffi",
  "wasmtime",
+ "zeroize",
 ]
 
 [[package]]

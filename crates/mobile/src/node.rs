@@ -19,6 +19,7 @@ use serde::Serialize;
 use tokio::task::JoinHandle;
 
 use crate::error::{ClientErrorKind, MobileError};
+use crate::key_store::{self, SecretKeyStore};
 use crate::runtime;
 use crate::settings::{
     Layout, NodeMode, NodeSettings, WasmBackendChoice, bind_loopback, config_args,
@@ -106,6 +107,7 @@ struct Running {
 #[derive(uniffi::Object)]
 pub struct MobileNode {
     settings: NodeSettings,
+    key_store: Option<Arc<dyn SecretKeyStore>>,
     coordinator: tokio::sync::Mutex<Option<Running>>,
     status: Mutex<NodeStatus>,
     info: Mutex<Option<NodeInfo>>,
@@ -181,12 +183,41 @@ fn start_failure(stage: &str, err: anyhow::Error) -> LaunchError {
     if text.contains("without gateways") {
         return LaunchError::Fatal(MobileError::NoGateways { reason: text });
     }
+    if text.contains("KEK load failed") {
+        return LaunchError::Fatal(MobileError::SecretsKey { reason: text });
+    }
     LaunchError::Fatal(MobileError::StartFailed {
         reason: format!("{stage}: {text}"),
     })
 }
 
 impl MobileNode {
+    fn create(
+        settings: NodeSettings,
+        key_store: Option<Arc<dyn SecretKeyStore>>,
+    ) -> Result<Arc<Self>, MobileError> {
+        settings.validate()?;
+        crate::logging::install(
+            std::path::Path::new(&settings.log_dir),
+            settings.log_filter.as_deref(),
+        );
+        Ok(Arc::new(Self {
+            settings,
+            key_store,
+            coordinator: tokio::sync::Mutex::new(None),
+            status: Mutex::new(NodeStatus {
+                state: NodeState::Stopped,
+                ws_port: None,
+                connected_peers: 0,
+                session: 0,
+                last_error: None,
+            }),
+            info: Mutex::new(None),
+            listener: Mutex::new(None),
+            sessions: AtomicU64::new(0),
+        }))
+    }
+
     fn emit(&self, event: NodeEvent) {
         let listener = self.listener.lock().clone();
         if let Some(listener) = listener {
@@ -316,6 +347,10 @@ impl MobileNode {
         config.ws_api.address = Ipv4Addr::LOCALHOST.into();
         config.ws_api.port = port;
         config.ws_api.webapp_cache_dir = layout.webapp_cache.clone();
+        config.secrets.host_key_store = self
+            .key_store
+            .clone()
+            .map(|store| key_store::handle(store, self.settings.mode));
         let config_ms = elapsed_ms(phase);
 
         let phase = Instant::now();
@@ -462,27 +497,21 @@ impl MobileNode {
 
 #[uniffi::export]
 impl MobileNode {
+    /// A node that keeps the key to its secrets in a file in `data_dir`.
     #[uniffi::constructor]
     pub fn new(settings: NodeSettings) -> Result<Arc<Self>, MobileError> {
-        settings.validate()?;
-        crate::logging::install(
-            std::path::Path::new(&settings.log_dir),
-            settings.log_filter.as_deref(),
-        );
-        Ok(Arc::new(Self {
-            settings,
-            coordinator: tokio::sync::Mutex::new(None),
-            status: Mutex::new(NodeStatus {
-                state: NodeState::Stopped,
-                ws_port: None,
-                connected_peers: 0,
-                session: 0,
-                last_error: None,
-            }),
-            info: Mutex::new(None),
-            listener: Mutex::new(None),
-            sessions: AtomicU64::new(0),
-        }))
+        Self::create(settings, None)
+    }
+
+    /// A node whose secrets key the app holds. An existing key file moves to
+    /// `key_store` on the first start, and from then on the node only starts
+    /// with it.
+    #[uniffi::constructor]
+    pub fn with_key_store(
+        settings: NodeSettings,
+        key_store: Arc<dyn SecretKeyStore>,
+    ) -> Result<Arc<Self>, MobileError> {
+        Self::create(settings, Some(key_store))
     }
 
     pub fn set_listener(&self, listener: Option<Arc<dyn NodeEventListener>>) {

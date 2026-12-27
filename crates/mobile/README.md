@@ -6,6 +6,7 @@ An embedded Freenet node for iOS and Android apps, with [UniFFI](https://mozilla
 | --- | --- |
 | `node` | Start, stop, status, peer count and events. One coordinator runs every start and stop |
 | `settings` | Host-supplied directories and the per-mode store layout; discards a persisted config written for another data directory, mode or gateway source |
+| `key_store` | The app's Keychain or Keystore, holding the key to the node's secrets in place of a file beside them |
 | `client` | Put, get, update and subscribe for custom Swift and Kotlin screens |
 | `bundle` | Host-served web bundles checked against a per-file SHA-256 manifest |
 | `bridge` | The WebView JSON bridge, handled here so iOS and Android answer every message the same way |
