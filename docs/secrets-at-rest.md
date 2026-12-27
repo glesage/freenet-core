@@ -96,12 +96,82 @@ and re-upload via the post-#4146 client API. The HKDF derivation will
 produce a new DEK and the secrets will be re-encrypted under it on
 first write.
 
+## Detecting a mismatched KEK (#6368)
+
+A lost KEK fails at startup, but a mismatched one would not: another node's
+`node_kek`, a different keyring entry, or a deleted `kek_backend` marker
+followed by a regenerated KEK. Every secret would then read as absent, and
+delegates that start fresh on "absent" would write over the real data.
+
+`secrets_dir/kek_check` holds a small value sealed under a key derived from the
+KEK (HKDF info `freenet-kek-check-v1`; no secret data). At startup, when it does
+not verify, the node classifies every Local-scope secret blob and key registry:
+decrypts under the KEK-derived key, decrypts only under a legacy cipher (those
+do not depend on the KEK), decrypts under nothing, or unreadable. Each entry is
+read one at a time.
+
+| `kek_check` | Local entries | Result |
+|---|---|---|
+| verifies | (not examined) | normal |
+| absent | none, or some decrypt under the KEK and none fail or are unreadable | recorded now; normal |
+| absent | only legacy ones | unverified: nothing proves the KEK; not recorded |
+| absent | some fail, none decrypts, none legacy | **mismatch** (an upgrade onto the wrong KEK) |
+| absent | failing ones beside legacy ones | unverified (the failing ones may predate the KEK) |
+| absent | a mix, or unreadable entries | unverified; not recorded |
+| does not verify | none fail and none are unreadable | the check file was damaged; rewritten, WARN |
+| does not verify | some fail (even alongside ones that decrypt) | **mismatch** |
+| does not verify | unreadable entries, none fail | unverified |
+
+Unverified changes nothing (as before #6368). An I/O error on the check file
+never stops the node. Independently of all states, a write over a single secret
+blob that does not authenticate is always refused (#6323) and counted in
+`secret_overwrites_refused_unauthenticated`; once the KEK is confirmed right,
+`remove_secret` clears that one secret.
+
+On a mismatch the node still runs, but every change to Local-scope delegate
+secrets (write, remove, import, snapshot restore) is refused with a storage
+error, an ERROR is logged at startup with the recovery steps and again on the
+1st, 2nd, 4th, 8th, ... refusal, and the `resource_utilization` telemetry event
+carries `secrets_kek_mismatch: true` and `secret_writes_refused_kek_mismatch`.
+Secrets that do not decrypt read as absent, as before. User-scope (hosted)
+secrets are keyed by the user's token, not the node KEK, and are not affected.
+`freenet secrets kek-status` shows the check, the classification and the state.
+If the node is started with `--cipher` / `--nonce` (or `CIPHER` / `NONCE`), pass
+the same to `kek-status`, `kek-reset` and `snapshot-restore`, or blobs written
+under that cipher are counted as undecryptable.
+
+Recovery:
+
+- **Restore the right KEK** (the backend recorded in `kek_backend`, its
+  `node_kek` file, keyring entry or systemd credential). The next start
+  verifies and everything is readable again.
+- **If it is lost**, stop the node and run, as the user that owns the secrets
+  dir, `freenet secrets kek-reset --secrets-dir <path> --db-dir <path>`. It
+  runs only on a mismatch, refuses when run as another user (files it creates
+  would not be readable by the node), and asks you to type `reset` (or pass
+  `--yes`). It deletes nothing and leaves every entry that still decrypts in
+  place: each blob that decrypts under nothing, with its snapshot history, and
+  any key registry that does not decrypt, is moved into
+  `secrets_dir/quarantine-<utc time>/<delegate>/`. The node's Local index is
+  pruned to the blobs still present, and the current KEK is recorded. `users/`
+  stays. Nothing removes quarantine directories automatically; `kek-status`
+  lists them.
+- **If the old KEK turns up after a reset**, put it back FIRST, then delete
+  `kek_check` and move the files back. Deleting `kek_check` while the wrong KEK
+  is still in place lets delegates write under it. Blobs written since the
+  reset under the same secret ids will be overwritten by the moved-back ones,
+  so move aside anything you want to keep first.
+
+`kek-migrate` moves the same KEK, so `kek_check` stays valid. A future
+`kek-rotate` must rewrite it.
+
 ## `freenet secrets` CLI
 
 ```
 freenet secrets kek-status       --secrets-dir <path>
 freenet secrets kek-init          --secrets-dir <path> --backend {keyring|systemd|file} --yes
 freenet secrets kek-migrate       --secrets-dir <path> --to     {keyring|systemd|file} --yes
+freenet secrets kek-reset         --secrets-dir <path> --db-dir <path> [--yes]
 freenet secrets kek-rotate        --secrets-dir <path> --yes   # NOT YET IMPLEMENTED (#4137)
 freenet secrets snapshot-list     --secrets-dir <path> [--delegate <key>] [--secret <id>]
 freenet secrets snapshot-restore  --secrets-dir <path> --delegate <key> --secret <id> \
@@ -180,9 +250,11 @@ A snapshot is taken only when a write actually **changes** the secret's
 plaintext. Re-writing a byte-identical value is a no-op for history: the
 snapshot would be a second copy of a value already on disk, and since
 every write draws a fresh AEAD nonce, that copy is a distinct ciphertext
-no deduplication can reclaim later. Any uncertainty about the current
-on-disk value (unreadable file, unexpected size, a blob that does not
-decrypt) falls back to taking the snapshot.
+no deduplication can reclaim later. An existing blob that cannot be read or
+does not authenticate never gets this far: the write is refused before any
+snapshot is taken (#6323), and the blob stays where it is. For a blob that
+does authenticate, any remaining uncertainty in the unchanged-check
+(unexpected size, for instance) falls back to taking the snapshot.
 
 Retained history per secret is bounded on three axes:
 
@@ -235,6 +307,28 @@ This is the knob for "I want more history". The separate
 `FREENET_DISABLE_SECRET_SNAPSHOTS` variable turns snapshotting off
 entirely, which is the opposite.
 
+##### Global aggregate cap and background maintenance sweep
+
+A background maintenance sweep runs once 60 seconds after startup and every
+24 hours thereafter (skipped while a KEK mismatch guard is active or when
+`FREENET_DISABLE_SECRET_SNAPSHOTS` is set). Phase 1 applies the per-secret
+retention policy across all delegate `.snapshots/` directories, including
+dormant or superseded delegates that no longer receive writes. Phase 2
+enforces a node-wide aggregate snapshot cap controlled by
+`FREENET_SECRET_SNAPSHOT_TOTAL_BYTES`:
+
+| Value | Effect |
+|-------|--------|
+| unset, empty, or unparseable | 64 MiB default (unparseable values warn and keep the default) |
+| `0` | global aggregate cap **disabled** (per-secret thinning still runs) |
+| any other positive integer | that many bytes across all delegate snapshots |
+
+When total snapshots exceed the global cap, the sweep evicts oldest-first
+from unregistered (superseded) delegates before registered delegates, while
+preserving at least 1 newest snapshot for every secret whose active blob
+still exists on disk. Active secret files, `.keys` registries, and
+`quarantine-*` directories are never touched.
+
 ##### Recovery is exempt
 
 `snapshot-restore` — both the CLI and the node runtime's restore path —
@@ -251,10 +345,11 @@ difference matters:
   so no delegate write can intervene — you can list, restore, inspect and
   restore again across the whole retained history.
 - **The in-process `SecretsStore::restore_snapshot` API:** it lasts only
-  until the next write to that secret. An ordinary write thins with the
-  full policy, so on a *running* node a delegate touching that secret
-  collapses the restored history to the three-snapshot floor. This is one
-  more reason the supported recovery procedure stops the node first.
+  until the next write to that secret or the next periodic background
+  snapshot maintenance sweep. Both apply the full retention policy, so on a
+  *running* node a delegate touching that secret or a scheduled sweep
+  collapses the restored history. This is one more reason the supported
+  recovery procedure stops the node first.
 
 ### Export / import a portable secrets bundle (#4035, P3 of #4381)
 
@@ -317,11 +412,25 @@ bundle FILE, by contrast, is never written in plaintext.
 
 **Collision handling.** On import, a secret that already exists at the
 same delegate+id is left untouched and reported as skipped, unless
-`--overwrite` is passed (in which case the prior value is snapshotted
-first). That snapshot is unconditional — unlike an ordinary delegate
-write, an import does not skip it when the content happens to match,
-because an import is where foreign data lands on top of local data.
-`--out` on export refuses to overwrite an existing file.
+`--overwrite` is passed. There are two exceptions, both lists an app reads to
+find its other secrets. The first is a delegate's own list of its
+keys (a secret named `<app>:::key_index` holding the CBOR map
+`{"keys": [...]}`, as River's chat delegate keeps): the two lists are combined,
+with or without `--overwrite`, because either list alone would hide the other
+side's secrets from the app. A secret whose name the node does not know (one
+that arrived in an earlier import, for example) is judged by its form alone. A
+stored list in a form the node does not know cannot be combined and follows the
+ordinary rule. The second is Delta's list of sites (the secret named
+`delta:known_sites`, a CBOR array of site records). It is combined in the same
+way, by site: the stored record wins, a site removed on the importing node stays
+removed, and a site owned on either side is listed as owned.
+
+For `--local` imports, `--overwrite` snapshots the
+prior value first (unconditionally, even if content matches, because foreign
+data is landing on top of local data) and then thins snapshot history per
+the retention policy. For `--into-user` imports, snapshots are disabled
+just like normal hosted-user writes. `--out` on export refuses to overwrite
+an existing file.
 
 ## File permissions (PR #4195 / issue #4141)
 

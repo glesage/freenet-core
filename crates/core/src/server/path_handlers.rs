@@ -62,11 +62,11 @@ use tracing::{debug, instrument};
 /// target directory, corrupting the unpacked tree and sometimes leaving a
 /// valid-looking hash file pointing at a partially-written archive.
 ///
-/// Entries are retained for the lifetime of the process. Each lock is a
-/// three-word `tokio::sync::Mutex`, so the memory overhead for a node that
-/// has seen N distinct web contracts is trivially bounded.
+/// Entries are pruned on webapp cache eviction, failed unpacks, and negative
+/// cache hits when no other task holds a handle to the lock. Each lock is a
+/// three-word `tokio::sync::Mutex`.
 static CONTRACT_CACHE_LOCKS: LazyLock<DashMap<ContractInstanceId, Arc<tokio::sync::Mutex<()>>>> =
-    LazyLock::new(DashMap::new);
+    LazyLock::new(crate::util::compact_dashmap);
 
 async fn acquire_cache_lock(instance_id: &ContractInstanceId) -> tokio::sync::OwnedMutexGuard<()> {
     let mutex = CONTRACT_CACHE_LOCKS
@@ -74,6 +74,22 @@ async fn acquire_cache_lock(instance_id: &ContractInstanceId) -> tokio::sync::Ow
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
         .clone();
     mutex.lock_owned().await
+}
+
+/// Reclaim a per-contract cache lock only when no other task holds a clone of
+/// the `Arc` (such as a waiter queued in `acquire_cache_lock`).
+/// `DashMap::remove_if` holds the shard write lock across the strong-count
+/// check, preventing a concurrent `acquire_cache_lock` from cloning this `Arc`
+/// before the removal decision completes.
+fn prune_idle_cache_lock(instance_id: &ContractInstanceId) {
+    CONTRACT_CACHE_LOCKS.remove_if(instance_id, |_, lock| {
+        if Arc::strong_count(lock) == 1 {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            true
+        } else {
+            false
+        }
+    });
 }
 
 /// How long a contract's extracted webapp cache is trusted before the next
@@ -103,11 +119,10 @@ const PRESENCE_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// `ensure_contract_cached`. Used to gate the TTL refresh so the sandbox and
 /// subresource paths don't issue a network GET on every request.
 ///
-/// Like `CONTRACT_CACHE_LOCKS`, entries are retained for the process lifetime;
-/// each is a single `Instant`, so the footprint is bounded by the number of
-/// distinct web contracts the node has served.
+/// Entries are removed alongside the contract directory on webapp cache
+/// eviction (`enforce_webapp_cache_budget`). Each entry is a single `Instant`.
 static CONTRACT_CACHE_REFRESH: LazyLock<DashMap<ContractInstanceId, Instant>> =
-    LazyLock::new(DashMap::new);
+    LazyLock::new(crate::util::compact_dashmap);
 
 /// Per-contract lock serializing the *decision* to issue a staleness-refresh
 /// GET, so a fan-out of concurrent subresource requests after the TTL expiry
@@ -127,7 +142,7 @@ static CONTRACT_CACHE_REFRESH: LazyLock<DashMap<ContractInstanceId, Instant>> =
 /// per-key-collection rule in `.claude/rules/code-style.md`.
 static CONTRACT_REFRESH_LOCKS: LazyLock<
     DashMap<ContractInstanceId, Arc<tokio::sync::Mutex<RefreshState>>>,
-> = LazyLock::new(DashMap::new);
+> = LazyLock::new(crate::util::compact_dashmap);
 
 /// Which terminal-absence answer a suppressed cold fetch should replay.
 ///
@@ -155,6 +170,31 @@ enum TerminalAbsenceKind {
     ArchiveRefused(std::sync::Arc<str>),
 }
 
+/// The terminal proof of absence a fetch's outcome carries, if any:
+/// `MissingContract` (the node's own `GetResponse` carried `contract: None`),
+/// `ContractNotFound` (the GET's retry loop exhausted without locating it), or
+/// an archive the node refuses to unpack. Anything else (a timeout, a closed
+/// channel, `NodeUnavailable`, the `NewId` handshake timing out) is transient
+/// and returns `None`.
+fn terminal_absence_of(outcome: &FetchOutcome) -> Option<TerminalAbsenceKind> {
+    match outcome {
+        Err(WebSocketApiError::ContractNotFound { .. }) => {
+            Some(TerminalAbsenceKind::ContractNotFound)
+        }
+        Err(WebSocketApiError::MissingContract { .. }) => {
+            Some(TerminalAbsenceKind::MissingContract)
+        }
+        Err(WebSocketApiError::InvalidParam { error_cause })
+            if error_cause.starts_with(UNPACK_FAILED_PREFIX) =>
+        {
+            Some(TerminalAbsenceKind::ArchiveRefused(
+                error_cause.as_str().into(),
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// Prefix of the error `unpack_if_stale` returns for an archive it refuses,
 /// followed by the contract key and, for a `Refused` archive, `: <reason>`.
 /// `ensure_contract_cached`'s caller recognises the prefix to record the
@@ -162,16 +202,19 @@ enum TerminalAbsenceKind {
 const UNPACK_FAILED_PREFIX: &str = "failed unpacking contract: ";
 
 /// The error `unpack_if_stale` returns when unpacking `key`'s archive fails:
-/// always an `InvalidParam` (400) carrying [`unpack_failed_message`], which
-/// the negative cache records.
+/// always an `InvalidParam` (400) carrying [`unpack_failed_message`].
 ///
-/// That includes a [`WebContractError::StoringError`], although it can be a
-/// node fault (disk full). Extraction also reads the entry's data and refuses
-/// a duplicate entry (`create_new(true)`), so a truncated or corrupt stream,
-/// the decoder cap tripping mid-file, or a crafted duplicate all surface as
-/// the same variant. Leaving those uncached
-/// would let a hostile archive be fetched and unpacked again on every request;
-/// caching a real disk fault only delays its retry to the end of the window.
+/// Two negative caches build on this:
+/// - `RefreshState::last_cold_failure` suppresses repeated cold-cache network
+///   GETs on `variable_content` / `serve_sandbox_content` for the TTL window
+///   whenever `InvalidParam` starts with [`UNPACK_FAILED_PREFIX`].
+/// - `WebappCache::negative_unpack_cache` caches deterministic archive failures
+///   (`Refused` and `UnpackingError`, including duplicate/colliding entries,
+///   stream-limit violations, and mid-file truncation) by
+///   `(ContractInstanceId, blake3 state_hash)` inside `unpack_if_stale` so all
+///   routes (including `contract_home`) skip re-unpacking until the contract
+///   state changes. Genuine local filesystem errors (`StoringError`) are
+///   excluded from `negative_unpack_cache` so disk faults recover on retry.
 fn unpack_error(key: &str, err: &WebContractError) -> WebSocketApiError {
     WebSocketApiError::InvalidParam {
         error_cause: unpack_failed_message(key, err),
@@ -378,7 +421,7 @@ async fn acquire_refresh_lock(
 ///
 /// Be precise about what it bounds: CONCURRENT speculative GETs, not their
 /// rate. A GET for a key nobody has ends when its retry loop is exhausted,
-/// which is usually well before the 30s timeout ceiling, so the sustained rate
+/// which is usually well before the stall timeout, so the sustained rate
 /// is 32 divided by however long a failing GET actually takes. What bounds the
 /// rate for a REPEATED key is `RefreshState::last_cold_failure`, which stops
 /// the same dead contract being re-fetched inside the TTL window; a sprayer
@@ -415,8 +458,9 @@ fn try_acquire_cache_lock(
 // Webapp cache size bound (LRU)
 // =============================================================================
 
-/// Total on-disk size the extracted webapp cache may occupy before the
-/// least-recently-used entries are evicted.
+/// Total charged size (file bytes plus a per-entry allowance, see `dir_size`)
+/// the extracted webapp cache may occupy before the least-recently-used entries
+/// are evicted.
 ///
 /// The cache is a pure, recomputable artifact — an unpacked web archive that
 /// `unpack_if_stale` re-extracts whenever the contract state hash changes — so
@@ -427,9 +471,11 @@ fn try_acquire_cache_lock(
 /// (measured: 325 MB / 61 entries on one peer, 1.2 GB / 82 entries on another,
 /// with entries up to six months untouched).
 ///
-/// The budget must hold one maximal archive (`MAX_UNPACKED_TOTAL_BYTES`, 256
-/// MiB, sized to admit a measured 53 MB media-heavy site with headroom), so it
-/// is 512 MiB. A typical unpacked webapp is a few hundred KB to a few MB, so
+/// Sizes are charged, not raw: each file's bytes plus a per-entry allowance
+/// for every file and folder (see `dir_size`). The budget must hold one maximal
+/// archive (`MAX_UNPACKED_TOTAL_BYTES`, 256 MiB, sized to admit a measured 53
+/// MB media-heavy site with headroom, plus 4 KiB for each of up to 16384
+/// entries: 320 MiB), so it is 512 MiB. A typical unpacked webapp is a few hundred KB to a few MB, so
 /// the budget still keeps the last dozens of distinct webapps the user browsed
 /// while cutting about 60% of the worst observed footprint (1.2 GB).
 /// This LRU cap is the only thing that bounds these bytes. Since #5007
@@ -441,15 +487,20 @@ const WEBAPP_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
 
 // One archive must fit the budget on its own: the sweep never evicts the entry
 // that triggered it (`in_use`), so an entry larger than the budget would stay
-// over it. The unpack limits guarantee that cannot happen.
-const _: () = assert!(super::app_packaging::MAX_UNPACKED_TOTAL_BYTES < WEBAPP_CACHE_MAX_BYTES);
+// over it. The unpack limits guarantee that cannot happen. `dir_size` charges
+// every file and folder `TAR_ENTRY_OVERHEAD_BYTES` on top of its bytes, and
+// unpack counts every folder it creates as an entry, so the most one archive
+// can be charged is its byte limit plus that allowance per entry:
+// `MAX_DECOMPRESSED_STREAM_BYTES`, 320 MiB.
+const _: () = assert!(super::app_packaging::MAX_DECOMPRESSED_STREAM_BYTES < WEBAPP_CACHE_MAX_BYTES);
 
 /// Most archives this node unpacks to disk at once.
 ///
 /// `unpack_if_stale` holds only a per-contract lock, so without this bound N
 /// different contracts could each write up to `MAX_UNPACKED_TOTAL_BYTES` before
 /// the cache sweep runs. Worst-case transient disk is
-/// `MAX_CONCURRENT_UNPACKS * MAX_UNPACKED_TOTAL_BYTES` = 4 x 256 MiB = 1 GiB,
+/// `MAX_CONCURRENT_UNPACKS * MAX_DECOMPRESSED_STREAM_BYTES` = 4 x 320 MiB
+/// (bytes plus a block per entry) = 1.25 GiB,
 /// which exceeds [`WEBAPP_CACHE_MAX_BYTES`] until the sweep catches up. Further
 /// unpacks queue for a permit rather than being refused.
 const MAX_CONCURRENT_UNPACKS: usize = 4;
@@ -488,8 +539,9 @@ async fn read_file_bounded(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> 
 /// This is the in-flight-request guard: a request records an access before it
 /// touches the cache, so a sweep running concurrently skips the entry instead of
 /// competing with the request for it. It must therefore comfortably exceed the
-/// 30s network fetch timeout in `ensure_contract_cached` (a request may spend
-/// that long merely waiting on the node before reading the unpacked files).
+/// [`SHARED_FETCH_MAX_WAIT`] a request may spend in `ensure_contract_cached`
+/// merely waiting on the node before reading the unpacked files; a const
+/// assertion below pins that.
 ///
 /// The guard is a *strong preference*, not an interlock: the check and the
 /// `remove_dir_all` are not atomic, and the record is per-process while the
@@ -503,7 +555,13 @@ async fn read_file_bounded(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> 
 /// Being time-bounded is load-bearing (see the cleanup-exemption rule in
 /// AGENTS.md): the exemption always expires, so no entry can become permanently
 /// un-evictable by being touched once.
-const WEBAPP_CACHE_EVICTION_MIN_IDLE: Duration = Duration::from_secs(120);
+const WEBAPP_CACHE_EVICTION_MIN_IDLE: Duration = Duration::from_secs(180);
+
+// The guard must outlast the longest a request waits on a fetch.
+const _: () = assert!(
+    WEBAPP_CACHE_EVICTION_MIN_IDLE.as_secs() > SHARED_FETCH_MAX_WAIT.as_secs(),
+    "the eviction in-flight guard must exceed the longest request wait"
+);
 
 /// How often an entry's on-disk last-used marker (the `{key}.hash` mtime) is
 /// refreshed while it is being served.
@@ -568,7 +626,7 @@ struct CacheAccess {
 /// per-key map (see the per-key-collection rule in
 /// `.claude/rules/code-style.md`).
 static WEBAPP_CACHE_ACCESS: LazyLock<DashMap<ContractInstanceId, CacheAccess>> =
-    LazyLock::new(DashMap::new);
+    LazyLock::new(crate::util::compact_dashmap);
 
 /// What caused a budget sweep to be considered.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -588,11 +646,67 @@ struct SweepState {
     in_progress: bool,
 }
 
+/// Cap on entries retained in [`WebappCache`]'s negative unpack cache.
+///
+/// Each entry holds one `ContractInstanceId`, its 32-byte `blake3` state hash,
+/// and the bounded refusal/unpack error message, keeping worst-case memory well
+/// under 512 KiB. Uses LRU eviction so busy keys never starve newcomers.
+const MAX_NEGATIVE_UNPACK_ENTRIES: usize = 512;
+
+/// Bounded LRU negative cache of deterministic web-archive unpack failures
+/// (`Refused` and `UnpackingError`), keyed by `(ContractInstanceId, state_hash)`.
+///
+/// Transient local filesystem errors (`StoringError`) are excluded so disk
+/// faults can recover on retry.
+struct UnpackNegativeCache {
+    entries: lru::LruCache<ContractInstanceId, ([u8; 32], Arc<str>)>,
+}
+
+impl std::fmt::Debug for UnpackNegativeCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnpackNegativeCache")
+            .field("len", &self.entries.len())
+            .finish()
+    }
+}
+
+impl Default for UnpackNegativeCache {
+    fn default() -> Self {
+        Self {
+            // Infallible by construction: MAX_NEGATIVE_UNPACK_ENTRIES is 512 > 0.
+            // Use `sparse` so the cache allocates lazily rather than eagerly sizing
+            // its hash table for 512 entries up front.
+            entries: lru::LruCache::sparse(
+                std::num::NonZeroUsize::new(MAX_NEGATIVE_UNPACK_ENTRIES).unwrap(),
+            ),
+        }
+    }
+}
+
+impl UnpackNegativeCache {
+    fn get(&mut self, id: &ContractInstanceId, state_hash: &[u8; 32]) -> Option<Arc<str>> {
+        if let Some((cached_hash, _)) = self.entries.peek(id) {
+            if cached_hash == state_hash {
+                return self.entries.get(id).map(|(_, msg)| Arc::clone(msg));
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, id: ContractInstanceId, state_hash: [u8; 32], error_cause: Arc<str>) {
+        self.entries.put(id, (state_hash, error_cause));
+    }
+
+    fn remove(&mut self, id: &ContractInstanceId) {
+        self.entries.pop(id);
+    }
+}
+
 /// Where the extracted webapp cache lives, how large it may grow, and how often
 /// that bound is enforced.
 ///
 /// **Injected from the node's configuration, never read from a global.** Every
-/// path the handlers touch — `<key>/`, `<key>.hash`, and the sweep root — is
+/// path the handlers touch (`<key>/`, `<key>.hash`, and the sweep root) is
 /// derived from `root`, which the router builds once from
 /// `WebsocketApiConfig::webapp_cache_dir` and hands to every handler through the
 /// axum `State`.
@@ -601,13 +715,13 @@ struct SweepState {
 /// attempts to get right. The sweep DELETES, and several tests drive
 /// `unpack_if_stale` end to end, so a root read from a process global made
 /// `cargo test -p freenet` evict the developer's real
-/// `~/.cache/freenet/webapp_cache` down to the production budget — and, because
+/// `~/.cache/freenet/webapp_cache` down to the production budget, and, because
 /// the in-flight guards are per-process while the directory is per-user, it
 /// could evict entries a node running as the same user was actively serving.
 /// The first fix gated a temp-dir redirect on `#[cfg(test)]`, which covers unit
 /// tests only: `cfg(test)` is false when an integration test links the lib as an
-/// ordinary dependency, so `tests/playwright_shell.rs` — which boots a real node
-/// and fetches a shell page on a plain `cargo test` — still swept the real cache.
+/// ordinary dependency, so `tests/playwright_shell.rs` (which boots a real node
+/// and fetches a shell page on a plain `cargo test`) still swept the real cache.
 /// Threading the root has no such blind spot: a caller that does not supply one
 /// does not compile.
 ///
@@ -619,7 +733,7 @@ pub(crate) struct WebappCache {
     root: PathBuf,
     max_bytes: u64,
     sweep: Arc<parking_lot::Mutex<SweepState>>,
-    /// Permits for in-flight speculative fetches — see
+    /// Permits for in-flight speculative fetches - see
     /// [`SPECULATIVE_FETCH_LIMIT`].
     ///
     /// Carried here rather than in a process global for the same reason `root`
@@ -630,9 +744,39 @@ pub(crate) struct WebappCache {
     /// Permits for in-flight unpacks, see [`MAX_CONCURRENT_UNPACKS`]. Per node
     /// for the same reason as `speculative_fetches`.
     unpacks: Arc<Semaphore>,
+    /// Bounded LRU negative cache of deterministic unpack failures by
+    /// `(ContractInstanceId, state_hash)`. Per node so simulated nodes and
+    /// tests stay isolated.
+    negative_unpack_cache: Arc<parking_lot::Mutex<UnpackNegativeCache>>,
+    /// Contract fetches running right now, so a reload or a concurrent request
+    /// for the same contract attaches to the GET in flight instead of starting
+    /// another (#6639). See [`InflightFetches`]. Per node, like the other
+    /// shared state here.
+    inflight_fetches: InflightFetches,
+    /// Names this node among the nodes of one process, for the progress cells
+    /// its gateway fetches register (`util::get_progress`). Filled when the node
+    /// wires its `OpManager` into the server, shared with `HttpClientApi`.
+    node_key: Arc<std::sync::OnceLock<crate::util::get_progress::NodeKey>>,
 }
 
 impl WebappCache {
+    /// The handle the node fills with its identity at startup.
+    pub(crate) fn node_key_handle(
+        &self,
+    ) -> Arc<std::sync::OnceLock<crate::util::get_progress::NodeKey>> {
+        self.node_key.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn node_key_for_test(&self) -> Option<crate::util::get_progress::NodeKey> {
+        self.node_key.get().copied()
+    }
+
+    #[cfg(test)]
+    fn set_node_key_for_test(&self, key: crate::util::get_progress::NodeKey) {
+        self.node_key.set(key).expect("set once per test cache");
+    }
+
     /// The cache a node serves from, bounded by [`WEBAPP_CACHE_MAX_BYTES`].
     ///
     /// One instance per server, cloned into the router state, so the sweep
@@ -675,6 +819,11 @@ impl WebappCache {
             sweep: Arc::new(parking_lot::Mutex::new(SweepState::default())),
             speculative_fetches: Arc::new(Semaphore::new(SPECULATIVE_FETCH_LIMIT)),
             unpacks: Arc::new(Semaphore::new(MAX_CONCURRENT_UNPACKS)),
+            inflight_fetches: InflightFetches::default(),
+            node_key: Arc::default(),
+            negative_unpack_cache: Arc::new(
+                parking_lot::Mutex::new(UnpackNegativeCache::default()),
+            ),
         }
     }
 
@@ -683,7 +832,7 @@ impl WebappCache {
     ///
     /// The wait is bounded rather than absent so the lane stays fair (see
     /// [`SPECULATIVE_FETCH_WAIT`]), and bounded rather than open-ended so a
-    /// request never queues behind a 30s network GET — that would be the
+    /// request never queues behind a network GET — that would be the
     /// resource exhaustion the bound exists to prevent.
     async fn speculative_fetch_slot(&self) -> Option<OwnedSemaphorePermit> {
         let lane = self.speculative_fetches.clone();
@@ -712,6 +861,21 @@ impl WebappCache {
     /// the "cache is populated" marker and as the LRU last-used timestamp.
     fn hash_path(&self, instance_id: &ContractInstanceId) -> PathBuf {
         self.root.join(format!("{}.hash", instance_id.encode()))
+    }
+
+    fn get_negative_unpack(
+        &self,
+        instance_id: &ContractInstanceId,
+        state_hash: &[u8; 32],
+    ) -> Option<Arc<str>> {
+        self.negative_unpack_cache
+            .lock()
+            .get(instance_id, state_hash)
+    }
+
+    #[cfg(test)]
+    fn clear_negative_unpack(&self, instance_id: &ContractInstanceId) {
+        self.negative_unpack_cache.lock().remove(instance_id);
     }
 }
 
@@ -793,6 +957,10 @@ fn accessed_recently(instance_id: &ContractInstanceId) -> bool {
 /// state hash that `unpack_if_stale` compares against, and rewriting them would
 /// race a concurrent unpack. Best effort — a missing file (cold cache) or a
 /// read-only cache dir must never fail a user request.
+#[allow(
+    deprecated,
+    reason = "filetime deprecates set_file_mtime on rustc >= 1.99 in favour of std::fs::set_times, which needs rustc 1.99; our rust-version is 1.95"
+)]
 async fn persist_cache_access_marker(hash_path: PathBuf) {
     let result = tokio::task::spawn_blocking(move || {
         filetime::set_file_mtime(&hash_path, filetime::FileTime::now())
@@ -816,11 +984,15 @@ async fn note_cache_access(cache: &WebappCache, instance_id: ContractInstanceId)
     }
 }
 
-/// Recursively sum the size of every regular file under `dir`. Unreadable
-/// entries contribute 0 rather than erroring: an under-count only means the
-/// sweep evicts less than it could, which is the safe direction for a cache
-/// whose deletion is the destructive operation.
+/// Recursively sum the size of every regular file under `dir`, plus
+/// [`TAR_ENTRY_OVERHEAD_BYTES`](super::app_packaging::TAR_ENTRY_OVERHEAD_BYTES)
+/// for every file and folder: a file occupies an inode and at least one block
+/// whatever its length, so every entry is charged a fixed allowance.
+/// Unreadable entries contribute 0 rather than erroring: an under-count only
+/// means the sweep evicts less than it could, which is the safe direction for a
+/// cache whose deletion is the destructive operation.
 fn dir_size(dir: &Path) -> u64 {
+    use super::app_packaging::TAR_ENTRY_OVERHEAD_BYTES as ENTRY_CHARGE;
     let mut total: u64 = 0;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(path) = stack.pop() {
@@ -832,10 +1004,11 @@ fn dir_size(dir: &Path) -> u64 {
                 continue;
             };
             if file_type.is_dir() {
+                total = total.saturating_add(ENTRY_CHARGE);
                 stack.push(entry.path());
             } else if file_type.is_file() {
                 if let Ok(meta) = entry.metadata() {
-                    total = total.saturating_add(meta.len());
+                    total = total.saturating_add(meta.len().saturating_add(ENTRY_CHARGE));
                 }
             }
         }
@@ -1028,7 +1201,7 @@ async fn enforce_webapp_cache_budget(
         let Some(guard) = try_acquire_cache_lock(&entry.instance_id) else {
             continue;
         };
-        match remove_cache_entry(&root, &entry.encoded).await {
+        let evicted = match remove_cache_entry(&root, &entry.encoded).await {
             Ok(()) => {
                 live = live.saturating_sub(entry.bytes);
                 sweep.bytes_freed = sweep.bytes_freed.saturating_add(entry.bytes);
@@ -1039,15 +1212,20 @@ async fn enforce_webapp_cache_budget(
                 // live timer would serve 404s from the now-empty directory
                 // until the TTL expired.
                 CONTRACT_CACHE_REFRESH.remove(&entry.instance_id);
+                true
             }
             Err(err) => {
                 tracing::warn!(
                     "webapp cache: could not evict {}: {err}",
                     entry.encoded.as_str()
                 );
+                false
             }
-        }
+        };
         drop(guard);
+        if evicted {
+            prune_idle_cache_lock(&entry.instance_id);
+        }
     }
 
     if !sweep.evicted.is_empty() {
@@ -1208,7 +1386,7 @@ const ONE_SHOT_CALLBACK_CAPACITY: usize = 4;
 /// GET (fan-out to remote peers) + unpack. Subresource URLs are
 /// machine-fetchable, so an attacker can spray random keys and force the
 /// node to issue outbound GETs it would never otherwise issue. Per-key rate
-/// is bounded by the 30s fetch timeout but the parallel fan-out was not.
+/// is bounded by the stall timeout but the parallel fan-out was not.
 ///
 /// #4417 made this a hard GATE on the cold fetch, which closed the vector by
 /// also closing #3940 for any contract the node had never seen: a link to an
@@ -1329,6 +1507,23 @@ pub(super) async fn is_locally_known(
     known
 }
 
+/// The end of a refresh that attached to another request's fetch: the same
+/// bookkeeping a request that ran the fetch itself does on success, and the
+/// access is recorded again because the wait may have outlasted the one made
+/// when the request began. A terminal absence is recorded by the fetch's own
+/// task (see [`FetchHold::record_cold_failure`]), so attaching needs no
+/// bookkeeping for it.
+async fn finish_attached_refresh(
+    instance_id: ContractInstanceId,
+    cache: &WebappCache,
+    outcome: Result<(), WebSocketApiError>,
+) -> Result<(), WebSocketApiError> {
+    outcome?;
+    CONTRACT_CACHE_REFRESH.insert(instance_id, Instant::now());
+    note_cache_access(cache, instance_id).await;
+    Ok(())
+}
+
 /// Ensures the contract's webapp cache is populated and not stale before it is
 /// served from disk.
 ///
@@ -1409,9 +1604,31 @@ async fn refresh_cache_if_due(
         return Ok(());
     }
 
+    // A fetch for this contract is already running: attach to it WITHOUT the
+    // refresh lock. The lock is held across a fetch's whole wait, so queuing on
+    // it first would stack one wait per queued request (#6639).
+    //
+    // The whole request, lock queue included, is held to one
+    // `SHARED_FETCH_MAX_WAIT`.
+    let deadline = tokio::time::Instant::now() + SHARED_FETCH_MAX_WAIT;
+    if let Some(rx) = cache.inflight_fetches.follow(&instance_id) {
+        return finish_attached_refresh(
+            instance_id,
+            cache,
+            await_shared_fetch_until(rx, deadline).await,
+        )
+        .await;
+    }
+
     // Slow path: refresh looks due. Serialize concurrent refreshers for this
     // contract so only the first issues a GET; the rest re-check below.
-    let mut refresh = acquire_refresh_lock(&instance_id).await;
+    let Ok(mut refresh) =
+        tokio::time::timeout_at(deadline, acquire_refresh_lock(&instance_id)).await
+    else {
+        return Err(WebSocketApiError::AxumError {
+            error: ErrorKind::RequestError(RequestError::Timeout),
+        });
+    };
     // Re-check under the lock, and RE-STAT rather than trusting the timer
     // alone. The timer is per-process; the cache directory is per-USER, and the
     // documented multi-peer setup (peer-manager.sh) runs several nodes as one
@@ -1426,6 +1643,18 @@ async fn refresh_cache_if_due(
     let still_warm = tokio::fs::try_exists(&hash_path).await.unwrap_or(false);
     if still_warm && cache_reconciled_recently(&instance_id) {
         return Ok(());
+    }
+
+    // A fetch started while this request queued for the lock: release the lock
+    // and attach, so the lock is not held across the wait.
+    if let Some(rx) = cache.inflight_fetches.follow(&instance_id) {
+        drop(refresh);
+        return finish_attached_refresh(
+            instance_id,
+            cache,
+            await_shared_fetch_until(rx, deadline).await,
+        )
+        .await;
     }
 
     // Cold path only: bound how many contracts this node will speculatively
@@ -1483,7 +1712,11 @@ async fn refresh_cache_if_due(
     // removing the concurrency bound. Pinned by
     // `an_in_flight_fetch_holds_its_speculative_permit`.
     let mut _speculative_slot = None;
-    if cold {
+    // A fetch already running for this contract needs no permit: this request
+    // attaches to it and starts nothing. Taking one first would let a full lane
+    // refuse the very reload #6639 is about. (If that fetch ends before the
+    // attach, this request starts one unpermitted: a one-fetch overshoot.)
+    if cold && !cache.inflight_fetches.contains(&instance_id) {
         match cache.speculative_fetch_slot().await {
             Some(slot) => _speculative_slot = Some(slot),
             None if is_locally_known(instance_id, request_sender).await => {}
@@ -1496,7 +1729,18 @@ async fn refresh_cache_if_due(
         }
     }
 
-    let fetched = ensure_contract_cached(instance_id, request_sender, None, cache).await;
+    let fetched = ensure_contract_cached_holding(
+        instance_id,
+        request_sender,
+        None,
+        cache,
+        FetchHold {
+            speculative_slot: _speculative_slot.take(),
+            deadline: Some(deadline),
+            record_cold_failure: cold,
+        },
+    )
+    .await;
     if cold {
         // Only a TERMINAL proof of absence suppresses the next cold fetch —
         // `MissingContract` (the node's own `GetResponse` carried
@@ -1509,22 +1753,7 @@ async fn refresh_cache_if_due(
         // recording it here would suppress a locally-stored contract's own
         // retry for the full `CONTRACT_CACHE_REFRESH_TTL` on nothing more
         // than a network hiccup.
-        let terminal_absence_kind = match &fetched {
-            Err(WebSocketApiError::ContractNotFound { .. }) => {
-                Some(TerminalAbsenceKind::ContractNotFound)
-            }
-            Err(WebSocketApiError::MissingContract { .. }) => {
-                Some(TerminalAbsenceKind::MissingContract)
-            }
-            Err(WebSocketApiError::InvalidParam { error_cause })
-                if error_cause.starts_with(UNPACK_FAILED_PREFIX) =>
-            {
-                Some(TerminalAbsenceKind::ArchiveRefused(
-                    error_cause.as_str().into(),
-                ))
-            }
-            _ => None,
-        };
+        let terminal_absence_kind = terminal_absence_of(&fetched);
         refresh.last_cold_failure =
             terminal_absence_kind.map(|kind| (instance_id, Instant::now(), kind));
     }
@@ -1536,7 +1765,7 @@ async fn refresh_cache_if_due(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[instrument(level = "debug", skip(request_sender, cache))]
+#[instrument(level = "debug", skip(request_sender, cache, query_string))]
 pub(super) async fn contract_home(
     key: String,
     request_sender: HttpClientApiRequest,
@@ -1546,6 +1775,8 @@ pub(super) async fn contract_home(
     sub_path: Option<&str>,
     hosted_mode: bool,
     cache: &WebappCache,
+    custom_domain: Option<&super::custom_domains::CustomDomainRequest>,
+    handoff_sources: &[String],
 ) -> Result<impl IntoResponse + use<>, WebSocketApiError> {
     let instance_id = ContractInstanceId::from_base58(&key).map_err(|err| {
         debug!("contract_home: Failed to parse contract key: {}", err);
@@ -1582,13 +1813,19 @@ pub(super) async fn contract_home(
     // Return the shell page instead of the contract HTML directly.
     // The shell page wraps the contract in a sandboxed iframe for
     // origin isolation (GHSA-824h-7x5x-wfmf).
-    match shell_page(
+    // Clean-URL mode only for the contract the custom domain maps to. The
+    // custom-domain middleware already refuses every other contract on such a
+    // host; this keeps the shell from ever trusting the extension otherwise.
+    let custom_domain = custom_domain.filter(|c| c.contract == instance_id);
+    match shell_page_for(
         &assigned_token,
         &key,
         api_version,
         query_string,
         sub_path,
         hosted_mode,
+        custom_domain,
+        handoff_sources,
     ) {
         Ok(b) => Ok(b.into_response()),
         Err(err) => {
@@ -1622,17 +1859,415 @@ pub(super) async fn ensure_contract_cached(
     assigned_token: Option<(AuthToken, ContractInstanceId)>,
     cache: &WebappCache,
 ) -> Result<(), WebSocketApiError> {
+    ensure_contract_cached_holding(
+        instance_id,
+        request_sender,
+        assigned_token,
+        cache,
+        FetchHold::default(),
+    )
+    .await
+}
+
+/// What a request brings to [`ensure_contract_cached_holding`] besides the
+/// contract.
+#[derive(Default)]
+pub(super) struct FetchHold {
+    /// A speculative-fetch permit, held for as long as the fetch runs. That is
+    /// up to [`FETCH_CEILING`] for a peer that sends one fragment every 30 s or
+    /// less: the stall timer never fires on it, so the permit stays taken.
+    speculative_slot: Option<OwnedSemaphorePermit>,
+    /// When the request stops waiting. `None` starts the
+    /// [`SHARED_FETCH_MAX_WAIT`] count when the call begins; a request that has
+    /// been waiting already (on the refresh lock) passes its own, so it is
+    /// never held longer in all.
+    deadline: Option<tokio::time::Instant>,
+    /// The fetch is a cold-cache refresh: if it ends in a terminal proof of
+    /// absence the fetch's own task records it in `last_cold_failure`, so
+    /// requests that merely attached, and the next cold request, see it
+    /// whether or not the request that started the fetch is still there.
+    record_cold_failure: bool,
+}
+
+/// [`ensure_contract_cached`] for a caller holding a speculative-fetch permit.
+///
+/// The permit bounds fetches IN FLIGHT, so when this call starts the fetch the
+/// permit moves onto the fetch's own task and is returned when the GET ends,
+/// not when the request that started it goes away. A call that only attaches to
+/// a fetch someone else started returns the permit at once: it is running no
+/// fetch of its own.
+pub(super) async fn ensure_contract_cached_holding(
+    instance_id: ContractInstanceId,
+    request_sender: &HttpClientApiRequest,
+    assigned_token: Option<(AuthToken, ContractInstanceId)>,
+    cache: &WebappCache,
+    hold: FetchHold,
+) -> Result<(), WebSocketApiError> {
+    let FetchHold {
+        speculative_slot,
+        deadline,
+        record_cold_failure,
+    } = hold;
+    let deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + SHARED_FETCH_MAX_WAIT);
+    // A fetch that binds an auth token to its own connection cannot be shared.
+    let role = if assigned_token.is_some() {
+        FetchRole::Unshared
+    } else {
+        cache.inflight_fetches.attach(instance_id)
+    };
+    match role {
+        FetchRole::Follower(rx) => {
+            drop(speculative_slot);
+            tracing::debug!(
+                instance_id = %instance_id.encode(),
+                "contract fetch already in flight; attaching to it"
+            );
+            await_shared_fetch_until(rx, deadline).await
+        }
+        FetchRole::Leader { done, rx, guard } => {
+            // The fetch runs on its own task so it outlives the request that
+            // started it: that request may time out into the retry page, and
+            // the reload must find this GET still running, not start another.
+            let sender = request_sender.clone();
+            let cache = cache.clone();
+            // Not registered with `BackgroundTaskMonitor`: the task is
+            // per-fetch work, bounded as a whole (sends included) by
+            // `LEADER_BOUND`. A panic drops `done`, which wakes every follower
+            // with `ChannelClosed`, and the runtime dropping it at shutdown
+            // drops the same handles.
+            crate::config::GlobalExecutor::spawn(async move {
+                let slot = speculative_slot;
+                let run = tokio::time::timeout(
+                    LEADER_BOUND,
+                    run_contract_fetch(instance_id, &sender, None, &cache),
+                )
+                .await;
+                let (outcome, disconnect) = match run {
+                    Ok(run) => (run.outcome, run.disconnect),
+                    // A node that stopped answering mid-handshake: the
+                    // unfinished fetch future (and its disconnect guard) is
+                    // dropped here.
+                    Err(_elapsed) => (
+                        Err(WebSocketApiError::AxumError {
+                            error: ErrorKind::RequestError(RequestError::Timeout),
+                        }),
+                        None,
+                    ),
+                };
+                // Leave the map and publish BEFORE releasing the client, so a
+                // slow or wedged node cannot hold waiters or the entry past
+                // the outcome. A request arriving after this point starts
+                // fresh rather than adopting a finished (possibly failed)
+                // result.
+                drop(guard);
+                let absence = record_cold_failure
+                    .then(|| terminal_absence_of(&outcome))
+                    .flatten();
+                let _no_waiters_left = done.send(Some(outcome));
+                // The GET is over: free the lane before the bounded cleanup below.
+                drop(slot);
+                if let Some(kind) = absence {
+                    note_cold_failure(instance_id, kind).await;
+                }
+                if let Some(disconnect) = disconnect {
+                    // Bounded; if the send is cut off the guard's own `Drop`
+                    // sends it.
+                    let _bounded = tokio::time::timeout(
+                        PRESENCE_QUERY_TIMEOUT,
+                        disconnect.finish("ensure_contract_cached"),
+                    )
+                    .await;
+                }
+            });
+            await_shared_fetch_until(rx, deadline).await
+        }
+        FetchRole::Unshared => {
+            let _slot = speculative_slot;
+            // Held to the request's deadline like the shared paths; the fetch
+            // is this request's own, so it ends with the wait.
+            tokio::time::timeout_at(
+                deadline,
+                fetch_contract_once(instance_id, request_sender, assigned_token, cache),
+            )
+            .await
+            .unwrap_or(Err(WebSocketApiError::AxumError {
+                error: ErrorKind::RequestError(RequestError::Timeout),
+            }))
+        }
+    }
+}
+
+/// Longest one HTTP request waits on a shared fetch before it is answered with
+/// the retry page (#6639). The fetch itself keeps running, and the reload
+/// attaches to it. Long enough that the traced 88 s transfer completes inside
+/// one request; short enough that the browser is never left on a blank page
+/// for minutes.
+const SHARED_FETCH_MAX_WAIT: Duration = Duration::from_secs(120);
+
+/// How long a fetch may go without a reply or any fragment arriving before it
+/// is treated as stalled. This is the whole wait it had before #6639, so a
+/// fetch that never starts streaming behaves as it always did.
+const FETCH_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Backstop on one fetch however much progress it reports. The stall timeout
+/// is the real test; this only bounds a peer that trickles fragments forever.
+const FETCH_CEILING: Duration = Duration::from_secs(10 * 60);
+
+/// Most fetches shared at once. The entries are keyed by an id an
+/// unauthenticated caller chooses and each holds a task and a client
+/// connection, so the map is bounded (see the per-key-collection rule in
+/// `.claude/rules/code-style.md`). Past it, callers fetch unshared, which is
+/// what every caller did before. The check is approximate under concurrency.
+const MAX_INFLIGHT_FETCHES: usize = 64;
+
+/// Bound on the whole detached fetch, handshake and store included: the
+/// ceiling on the wait for the reply, plus room for the sends before it and
+/// the unpack after it. A wedged node must not pin the in-flight entry or the
+/// speculative permit longer than this.
+const LEADER_BOUND: Duration = Duration::from_secs(FETCH_CEILING.as_secs() + 60);
+
+type FetchOutcome = Result<(), WebSocketApiError>;
+
+/// Fetches in flight on this node, keyed by contract. See [`FetchRole`].
+#[derive(Clone, Debug)]
+pub(crate) struct InflightFetches {
+    map: Arc<DashMap<ContractInstanceId, InflightFetch>>,
+}
+
+impl Default for InflightFetches {
+    fn default() -> Self {
+        Self {
+            map: Arc::new(crate::util::compact_dashmap()),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct InflightFetch {
+    /// Tells apart this fetch's entry from a successor's, so a guard never
+    /// removes an entry it does not own.
+    token: u64,
+    outcome: tokio::sync::watch::Receiver<Option<FetchOutcome>>,
+}
+
+enum FetchRole {
+    /// A fetch for this contract is running; wait for its outcome.
+    Follower(tokio::sync::watch::Receiver<Option<FetchOutcome>>),
+    /// Nothing was running: the caller starts the fetch, publishes on `done`
+    /// and drops `guard` before doing so.
+    Leader {
+        done: tokio::sync::watch::Sender<Option<FetchOutcome>>,
+        rx: tokio::sync::watch::Receiver<Option<FetchOutcome>>,
+        guard: InflightFetchGuard,
+    },
+    /// Fetch without sharing: the fetch is bound to the caller's own
+    /// connection, or the map is full.
+    Unshared,
+}
+
+/// Removes a fetch's map entry when dropped, on every path out of the leader
+/// task: success, failure, stall and panic.
+struct InflightFetchGuard {
+    map: Arc<DashMap<ContractInstanceId, InflightFetch>>,
+    instance_id: ContractInstanceId,
+    token: u64,
+}
+
+impl Drop for InflightFetchGuard {
+    fn drop(&mut self) {
+        let token = self.token;
+        self.map
+            .remove_if(&self.instance_id, |_, entry| entry.token == token);
+    }
+}
+
+impl InflightFetches {
+    fn attach(&self, instance_id: ContractInstanceId) -> FetchRole {
+        static NEXT_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if let Some(entry) = self.map.get(&instance_id) {
+            return FetchRole::Follower(entry.outcome.clone());
+        }
+        if self.map.len() >= MAX_INFLIGHT_FETCHES {
+            // Visible in release builds, thinned to the first and then every
+            // 64th so a spray of keys cannot flood the log.
+            static SATURATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SATURATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n % 64 == 0 {
+                tracing::info!(
+                    cap = MAX_INFLIGHT_FETCHES,
+                    refusals = n + 1,
+                    "shared contract fetches at capacity; fetching without sharing"
+                );
+            }
+            return FetchRole::Unshared;
+        }
+        match self.map.entry(instance_id) {
+            dashmap::mapref::entry::Entry::Occupied(e) => {
+                FetchRole::Follower(e.get().outcome.clone())
+            }
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                let token = NEXT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let (done, rx) = tokio::sync::watch::channel(None);
+                v.insert(InflightFetch {
+                    token,
+                    outcome: rx.clone(),
+                });
+                FetchRole::Leader {
+                    done,
+                    rx,
+                    guard: InflightFetchGuard {
+                        map: self.map.clone(),
+                        instance_id,
+                        token,
+                    },
+                }
+            }
+        }
+    }
+
+    fn contains(&self, instance_id: &ContractInstanceId) -> bool {
+        self.map.contains_key(instance_id)
+    }
+
+    /// Attach to a fetch already in flight, without starting one.
+    fn follow(
+        &self,
+        instance_id: &ContractInstanceId,
+    ) -> Option<tokio::sync::watch::Receiver<Option<FetchOutcome>>> {
+        self.map.get(instance_id).map(|e| e.outcome.clone())
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+/// Record a cold fetch's terminal proof of absence where the next cold request
+/// for the contract looks for it. Runs on the fetch's own task after the outcome
+/// is published, once the request that started the fetch (which holds the
+/// refresh lock across its wait) has let go; bounded so a stuck lock cannot pin
+/// the task.
+async fn note_cold_failure(instance_id: ContractInstanceId, kind: TerminalAbsenceKind) {
+    if let Ok(mut refresh) =
+        tokio::time::timeout(PRESENCE_QUERY_TIMEOUT, acquire_refresh_lock(&instance_id)).await
+    {
+        refresh.last_cold_failure = Some((instance_id, Instant::now(), kind));
+    }
+}
+
+/// Wait for a shared fetch's outcome until `deadline`, which a request sets
+/// [`SHARED_FETCH_MAX_WAIT`] after it began, however it spent the time before
+/// attaching. Dropping this (the browser went away) leaves the fetch running.
+async fn await_shared_fetch_until(
+    mut rx: tokio::sync::watch::Receiver<Option<FetchOutcome>>,
+    deadline: tokio::time::Instant,
+) -> Result<(), WebSocketApiError> {
+    let waited = tokio::time::timeout_at(deadline, rx.wait_for(|outcome| outcome.is_some())).await;
+    match waited {
+        Err(_) => Err(WebSocketApiError::AxumError {
+            error: ErrorKind::RequestError(RequestError::Timeout),
+        }),
+        // The leader task ended without publishing (it panicked).
+        Ok(Err(_)) => Err(WebSocketApiError::AxumError {
+            error: ErrorKind::ChannelClosed,
+        }),
+        Ok(Ok(outcome)) => match outcome.as_ref() {
+            Some(result) => result.clone(),
+            None => Err(WebSocketApiError::AxumError {
+                error: ErrorKind::ChannelClosed,
+            }),
+        },
+    }
+}
+
+/// Wait for the node's reply to a GET, following its progress (#6639).
+///
+/// Times out when nothing has arrived for [`FETCH_STALL_TIMEOUT`], counting a
+/// streamed reply's fragments as arrivals, or when [`FETCH_CEILING`] passes.
+async fn recv_following_progress(
+    progress: Option<&crate::util::get_progress::ProgressCell>,
+    response_recv: &mut mpsc::Receiver<HostCallbackResult>,
+) -> Result<Option<HostCallbackResult>, tokio::time::error::Elapsed> {
+    let started = tokio::time::Instant::now();
+    let ceiling = started + FETCH_CEILING;
+    let last_sign_of_life = || progress.map_or(started, |p| p.last_progress().max(started));
+    loop {
+        let deadline = (last_sign_of_life() + FETCH_STALL_TIMEOUT).min(ceiling);
+        match tokio::time::timeout_at(deadline, response_recv.recv()).await {
+            Ok(reply) => return Ok(reply),
+            Err(elapsed) => {
+                // Progress may have been recorded while we slept; only a
+                // deadline that no progress has since moved is a stall.
+                let now = tokio::time::Instant::now();
+                if now >= ceiling || last_sign_of_life() + FETCH_STALL_TIMEOUT <= now {
+                    return Err(elapsed);
+                }
+            }
+        }
+    }
+}
+
+/// What one fetch produced, with the transient client still to be released.
+struct FetchRun {
+    outcome: FetchOutcome,
+    /// Sends the `Disconnect` that releases the client, on `finish` or on drop.
+    disconnect: Option<DisconnectOnDrop>,
+}
+
+impl FetchRun {
+    fn failed(error: WebSocketApiError) -> Self {
+        Self {
+            outcome: Err(error),
+            disconnect: None,
+        }
+    }
+}
+
+/// One fetch of the contract from the node: a transient client connection, a
+/// GET, and unpacking the reply into the cache. [`ensure_contract_cached`]
+/// shares it between callers. Releases the client before returning.
+async fn fetch_contract_once(
+    instance_id: ContractInstanceId,
+    request_sender: &HttpClientApiRequest,
+    assigned_token: Option<(AuthToken, ContractInstanceId)>,
+    cache: &WebappCache,
+) -> Result<(), WebSocketApiError> {
+    let run = run_contract_fetch(instance_id, request_sender, assigned_token, cache).await;
+    // Disconnect regardless of whether the fetch succeeded, so the node
+    // can reap the transient client registration. A send failure means the
+    // node is gone, which is already the important signal — we don't fail
+    // the user's request over it, but we log at warn! so an operator sees
+    // the trail if WebSocket connections subsequently hang. If the handler is
+    // dropped before reaching here (the browser aborted the load) the guard
+    // sends it instead.
+    if let Some(disconnect) = run.disconnect {
+        disconnect.finish("ensure_contract_cached").await;
+    }
+    run.outcome
+}
+
+/// The fetch itself, leaving the `Disconnect` to the caller so a detached
+/// fetch can publish its outcome before releasing the client.
+async fn run_contract_fetch(
+    instance_id: ContractInstanceId,
+    request_sender: &HttpClientApiRequest,
+    assigned_token: Option<(AuthToken, ContractInstanceId)>,
+    cache: &WebappCache,
+) -> FetchRun {
     let (response_sender, mut response_recv) = mpsc::channel(ONE_SHOT_CALLBACK_CAPACITY);
-    request_sender
+    if let Err(err) = request_sender
         .send(ClientConnection::NewConnection {
             callbacks: response_sender,
             assigned_token,
             evict: None,
         })
         .await
-        .map_err(|err| WebSocketApiError::NodeError {
+    {
+        return FetchRun::failed(WebSocketApiError::NodeError {
             error_cause: format!("{err}"),
-        })?;
+        });
+    }
     // Bound the wait for the connection id. A node that accepts the connection
     // and then never assigns one would otherwise pin this task forever — and
     // with it the speculative-fetch permit the caller is holding, so a wedged
@@ -1646,13 +2281,30 @@ pub(super) async fn ensure_contract_cached(
     let client_id = match tokio::time::timeout(PRESENCE_QUERY_TIMEOUT, response_recv.recv()).await {
         Ok(Some(HostCallbackResult::NewId { id })) => id,
         _ => {
-            return Err(WebSocketApiError::NodeError {
+            return FetchRun::failed(WebSocketApiError::NodeError {
                 error_cause: "Couldn't register new client in the node".into(),
             });
         }
     };
     let disconnect = DisconnectOnDrop::new(request_sender, client_id);
-    request_sender
+    let run = |outcome| FetchRun {
+        outcome,
+        disconnect: Some(disconnect),
+    };
+    // Register the fetch's progress cell BEFORE the GET is sent, so the driver
+    // finds it where the client's GET starts. It lives until this fetch ends,
+    // on every path (including the leader's bound cutting the future off).
+    let registration = match cache.node_key.get() {
+        Some(node) => crate::util::get_progress::ProgressRegistration::register(*node, client_id),
+        None => {
+            tracing::debug!(
+                "gateway fetch: the node has not wired its identity into the server; \
+                 this fetch's wait will not follow its GET's progress"
+            );
+            None
+        }
+    };
+    if let Err(err) = request_sender
         .send(ClientConnection::Request {
             client_id,
             req: Box::new(
@@ -1675,24 +2327,17 @@ pub(super) async fn ensure_contract_cached(
             api_version: Default::default(),
         })
         .await
-        .map_err(|err| WebSocketApiError::NodeError {
+    {
+        return run(Err(WebSocketApiError::NodeError {
             error_cause: format!("{err}"),
-        })?;
+        }));
+    }
 
     let recv_result =
-        tokio::time::timeout(std::time::Duration::from_secs(30), response_recv.recv()).await;
+        recv_following_progress(registration.as_ref().map(|r| r.cell()), &mut response_recv).await;
     let outcome = handle_get_response(instance_id, recv_result, cache).await;
-
-    // Disconnect regardless of whether the fetch succeeded, so the node
-    // can reap the transient client registration. A send failure means the
-    // node is gone, which is already the important signal — we don't fail
-    // the user's request over it, but we log at warn! so an operator sees
-    // the trail if WebSocket connections subsequently hang. If the handler is
-    // dropped before reaching here (the browser aborted the load) the guard
-    // sends it instead.
-    disconnect.finish("ensure_contract_cached").await;
-
-    outcome
+    drop(registration);
+    run(outcome)
 }
 
 /// Processes the GetResponse from the node, unpacking into the cache if needed.
@@ -1702,7 +2347,8 @@ async fn handle_get_response(
     cache: &WebappCache,
 ) -> Result<(), WebSocketApiError> {
     match recv_result {
-        // Transient: the 30s fetch wrapper elapsed before the node answered.
+        // Transient: the fetch stalled (no reply or fragment for the stall
+        // timeout) or hit its ceiling before the node answered.
         // Use RequestError(Timeout) (not the dual-use OperationError) so the
         // HTTP layer can serve the retry page without also catching terminal
         // node-returned OperationErrors (e.g. banned contracts) — see #3472
@@ -1796,16 +2442,43 @@ async fn handle_get_response(
         Ok(Some(HostCallbackResult::Result {
             result: Err(err), ..
         })) => {
-            tracing::error!("error getting contract `{}`: {err}", instance_id.encode());
+            // Expected on a node that is offline or still joining (#4166).
+            if matches!(err.kind(), ErrorKind::EmptyRing | ErrorKind::PeerNotJoined) {
+                tracing::info!(
+                    "not connected; cannot get contract `{}`: {err}",
+                    instance_id.encode()
+                );
+            } else {
+                tracing::error!("error getting contract `{}`: {err}", instance_id.encode());
+            }
             Err(WebSocketApiError::AxumError {
                 error: err.kind().clone(),
             })
         }
         Ok(other) => {
-            tracing::error!("Unexpected node response: {other:?}");
+            // Use a concise payload-free summary for logs and client-visible error_cause (#6601, #6653).
+            let described = describe_host_callback_result(&other);
+            tracing::error!("Unexpected node response: {described}");
             Err(WebSocketApiError::NodeError {
-                error_cause: format!("Unexpected response from node: {other:?}"),
+                error_cause: format!("Unexpected response from node: {described}"),
             })
+        }
+    }
+}
+
+/// Payload-free description of a node callback result for logs and error text.
+fn describe_host_callback_result(result: &Option<HostCallbackResult>) -> String {
+    match result {
+        None => "no response".to_string(),
+        Some(HostCallbackResult::NewId { id }) => format!("NewId({id:?})"),
+        // `HostResponse`'s Display names the variant and key, never the state.
+        Some(HostCallbackResult::Result {
+            result: Ok(response),
+            ..
+        }) => format!("Result(Ok({response}))"),
+        Some(HostCallbackResult::Result { result: Err(e), .. }) => format!("Result(Err({e}))"),
+        Some(HostCallbackResult::SubscriptionChannel { key, .. }) => {
+            format!("SubscriptionChannel({key})")
         }
     }
 }
@@ -1841,7 +2514,21 @@ async fn unpack_if_stale(
     let contract_key = contract.key();
     let instance_id = *contract_key.id();
     let path = cache.entry_dir(&instance_id);
-    let current_hash = hash_state(state_bytes);
+    // One owned copy of the state, shared across off-worker hashing and unpack
+    // without extra copies. Large states (> 64 KiB) hash on `spawn_blocking`
+    // so multi-megabyte archives never stall Tokio async workers.
+    const ASYNC_HASH_INLINE_THRESHOLD: usize = 64 * 1024;
+    let state_shared: Arc<[u8]> = Arc::from(state_bytes);
+    let current_hash = if state_shared.len() > ASYNC_HASH_INLINE_THRESHOLD {
+        let bytes = Arc::clone(&state_shared);
+        tokio::task::spawn_blocking(move || hash_state(&bytes))
+            .await
+            .map_err(|e| WebSocketApiError::NodeError {
+                error_cause: format!("webapp state hash task failed: {e}"),
+            })?
+    } else {
+        hash_state(&state_shared)
+    };
     let hash_path = cache.hash_path(&instance_id);
 
     let _guard = acquire_cache_lock(&instance_id).await;
@@ -1868,6 +2555,32 @@ async fn unpack_if_stale(
         return Ok(());
     }
 
+    // Check the per-node negative cache before spawning a blocking unpack task:
+    // if this exact `(instance_id, state_hash)` already failed deterministically
+    // (`Refused` or `UnpackingError`), return the cached HTTP 400 immediately
+    // at DEBUG without re-decompressing or repeating WARN.
+    let state_hash: [u8; 32] = if state_shared.len() > ASYNC_HASH_INLINE_THRESHOLD {
+        let bytes = Arc::clone(&state_shared);
+        tokio::task::spawn_blocking(move || *blake3::hash(&bytes).as_bytes())
+            .await
+            .map_err(|e| WebSocketApiError::NodeError {
+                error_cause: format!("webapp blake3 hash task failed: {e}"),
+            })?
+    } else {
+        *blake3::hash(&state_shared).as_bytes()
+    };
+    if let Some(cached_cause) = cache.get_negative_unpack(&instance_id, &state_hash) {
+        debug!(
+            contract = %contract_key,
+            "web archive unpack skipped (negatively cached state hash): {cached_cause}"
+        );
+        drop(_guard);
+        prune_idle_cache_lock(&instance_id);
+        return Err(WebSocketApiError::InvalidParam {
+            error_cause: cached_cause.to_string(),
+        });
+    }
+
     debug!("State changed or not cached, unpacking webapp");
 
     // The mutation below runs in a DETACHED task that owns the per-contract
@@ -1878,11 +2591,10 @@ async fn unpack_if_stale(
     // concurrently. The task finishes (and releases the lock) regardless of
     // whether anyone is still waiting on it.
     let contract_owned = contract.clone();
-    // One owned copy of the state, shared with the blocking task by refcount.
-    let state_shared: Arc<[u8]> = Arc::from(state_bytes);
     let path_owned = path.clone();
     let hash_path_owned = hash_path.clone();
     let unpack_slots = cache.unpacks.clone();
+    let negative_cache = cache.negative_unpack_cache.clone();
     crate::config::GlobalExecutor::spawn(async move {
         let _guard = _guard;
         // Queue for a node-wide unpack slot, held until the unpack finishes.
@@ -1899,12 +2611,6 @@ async fn unpack_if_stale(
         let contract = &contract_owned;
         let path = path_owned;
         let hash_path = hash_path_owned;
-
-        fn err(err: WebContractError, contract: &ContractContainer) -> WebSocketApiError {
-            let key = contract.key();
-            tracing::error!(contract = %key, "web archive not unpacked: {err}");
-            unpack_error(&key.to_string(), &err)
-        }
 
         // Clear existing cache if any; NotFound is already treated as Ok(()).
         // Propagate genuine cleanup failures as NodeError so a local disk/lock
@@ -1925,13 +2631,45 @@ async fn unpack_if_stale(
         let unpack_path = path.clone();
         #[cfg(test)]
         unpack_test_gate(&instance_id).await;
-        let unpacked = tokio::task::spawn_blocking(move || {
+        let unpack_result = tokio::task::spawn_blocking(move || {
             WebApp::try_from(&*state_shared).and_then(|mut web| web.unpack(&unpack_path))
         })
-        .await
-        .map_err(|e| WebContractError::UnpackingError(anyhow::anyhow!(e)))
-        .and_then(|result| result)
-        .map_err(|e| err(e, contract));
+        .await;
+        let unpacked: Result<(), WebSocketApiError> = match unpack_result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => {
+                let key = contract.key();
+                let api_err = unpack_error(&key.to_string(), &err);
+                match err {
+                    WebContractError::Refused(_)
+                    | WebContractError::UnpackingError(_)
+                    | WebContractError::FileNotFound(_) => {
+                        tracing::warn!(contract = %key, "web archive not unpacked: {err}");
+                        if let WebSocketApiError::InvalidParam { ref error_cause } = api_err {
+                            negative_cache.lock().insert(
+                                instance_id,
+                                state_hash,
+                                Arc::<str>::from(error_cause.as_str()),
+                            );
+                        }
+                    }
+                    WebContractError::StoringError(_) => {
+                        // Local I/O fault (or extraction write error): log at
+                        // ERROR and do NOT negatively cache so transient disk
+                        // faults recover on retry.
+                        tracing::error!(contract = %key, "web archive not unpacked: {err}");
+                    }
+                }
+                Err(api_err)
+            }
+            Err(join_err) => {
+                let key = contract.key();
+                tracing::error!(contract = %key, "web archive unpack task failed: {join_err}");
+                Err(WebSocketApiError::NodeError {
+                    error_cause: format!("webapp unpack blocking task failed: {join_err}"),
+                })
+            }
+        };
         if let Err(unpack_failed) = unpacked {
             // Take the directory back out. A contract that is not a web archive
             // fails here every time it is requested, and the sweep would never
@@ -1948,6 +2686,8 @@ async fn unpack_if_stale(
             if let Err(e) = tokio::fs::remove_file(&hash_path).await {
                 debug!("webapp cache: could not remove stale hash: {e}");
             }
+            drop(_guard);
+            prune_idle_cache_lock(&instance_id);
             return Err(unpack_failed);
         }
 
@@ -1958,6 +2698,9 @@ async fn unpack_if_stale(
             .map_err(|e| WebSocketApiError::NodeError {
                 error_cause: format!("Failed to write state hash: {e}"),
             })?;
+
+        // Evict any prior negative cache entry now that a valid state unpacked.
+        negative_cache.lock().remove(&instance_id);
 
         Ok::<(), WebSocketApiError>(())
     })
@@ -2355,10 +3098,87 @@ pub(super) fn sanitize_shell_sub_path(sub_path: &str) -> Result<String, WebSocke
     Ok(sub_path.to_string())
 }
 
-/// Generates the shell page HTML that wraps the contract in a sandboxed iframe.
-///
-/// The shell page holds the auth token and proxies WebSocket connections via
-/// postMessage, providing origin isolation between contracts.
+/// Test access to the shell HTML for the identity-handoff tests
+/// (`server::identity_handoff::tests`).
+#[cfg(test)]
+pub(crate) async fn shell_html_for_handoff_test(
+    hosted_mode: bool,
+    handoff_sources: &[String],
+) -> String {
+    let token = AuthToken::generate();
+    let resp = shell_page_for(
+        &token,
+        "EqJ5YpEEV3XLqEvKWLQHFhGAac2qXzSUoE6k2zbdnXBr",
+        ApiVersion::V1,
+        None,
+        None,
+        hosted_mode,
+        None,
+        handoff_sources,
+    )
+    .expect("shell page renders")
+    .into_response();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("shell body");
+    String::from_utf8(body.to_vec()).expect("shell body is UTF-8")
+}
+
+/// Test access to the hosted-mode shell HTML on a custom domain.
+#[cfg(test)]
+pub(crate) async fn shell_html_for_custom_domain_test(
+    contract_key: &str,
+    custom: &super::custom_domains::CustomDomainRequest,
+) -> String {
+    let token = AuthToken::generate();
+    let resp = shell_page_for(
+        &token,
+        contract_key,
+        ApiVersion::V1,
+        None,
+        None,
+        true,
+        Some(custom),
+        &[],
+    )
+    .expect("shell page renders")
+    .into_response();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("shell body");
+    String::from_utf8(body.to_vec()).expect("shell body is UTF-8")
+}
+
+/// The hosted shell of a custom domain that is also an identity-handoff
+/// receiving origin.
+#[cfg(test)]
+pub(crate) async fn shell_html_for_trusted_domain_test(
+    contract_key: &str,
+    custom: &super::custom_domains::CustomDomainRequest,
+    handoff_sources: &[String],
+) -> String {
+    let token = AuthToken::generate();
+    let resp = shell_page_for(
+        &token,
+        contract_key,
+        ApiVersion::V1,
+        None,
+        None,
+        true,
+        Some(custom),
+        handoff_sources,
+    )
+    .expect("shell page renders")
+    .into_response();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("shell body");
+    String::from_utf8(body.to_vec()).expect("shell body is UTF-8")
+}
+
+/// Test-only shorthand for [`shell_page_for`] on a request that did not come
+/// in on a custom domain.
+#[cfg(test)]
 fn shell_page(
     auth_token: &AuthToken,
     contract_key: &str,
@@ -2366,6 +3186,110 @@ fn shell_page(
     query_string: Option<String>,
     sub_path: Option<&str>,
     hosted_mode: bool,
+) -> Result<impl IntoResponse, WebSocketApiError> {
+    shell_page_for(
+        auth_token,
+        contract_key,
+        api_version,
+        query_string,
+        sub_path,
+        hosted_mode,
+        None,
+        &[],
+    )
+}
+
+/// Test access to [`custom_domain_bridge_options`].
+#[cfg(test)]
+pub(crate) fn custom_domain_bridge_options_for_test(
+    custom: &super::custom_domains::CustomDomainRequest,
+) -> String {
+    custom_domain_bridge_options(custom)
+}
+
+/// The bridge's fourth argument on a custom domain: clean-URL mode and the
+/// public origin cross-contract links go to. `public_origin` is `https://`
+/// plus a validated LDH hostname; it is still JSON-encoded with `<` escaped so
+/// it can never close the surrounding `<script>`.
+fn custom_domain_bridge_options(custom: &super::custom_domains::CustomDomainRequest) -> String {
+    serde_json::json!({
+        "cleanUrls": true,
+        "publicOrigin": &*custom.public_origin,
+    })
+    .to_string()
+    .replace('<', "\\u003c")
+}
+
+/// The hosted bar's migration source as a JS literal: the node's public origin
+/// on a custom domain, `null` (use the page's own origin) elsewhere. JSON-encoded
+/// with `<` escaped so it can never close the surrounding `<script>`.
+fn hosted_bar_migrate_source(
+    custom_domain: Option<&super::custom_domains::CustomDomainRequest>,
+) -> String {
+    match custom_domain {
+        Some(custom) => serde_json::Value::from(&*custom.public_origin),
+        None => serde_json::Value::Null,
+    }
+    .to_string()
+    .replace('<', "\\u003c")
+}
+
+/// The hosted bar. `foreign_domain` is a custom domain that is not one of the
+/// operator's identity-handoff origins: there the bar names the host and has no
+/// controls that replace the access key.
+fn hosted_bar_html(foreign_domain: Option<&super::custom_domains::CustomDomainRequest>) -> String {
+    let Some(custom) = foreign_domain else {
+        return HOSTED_BAR_HTML.replace("<!--host--><!--/host-->", "");
+    };
+    let host = html_escape_attr(&custom.host);
+    let own_key = format!(
+        "This key is your login to your data on this server, at any of its addresses, \
+         and whoever controls <bdi dir=\"ltr\">{host}</bdi> can read it. \
+         Lose it and your data here can't be recovered."
+    );
+    let html = replace_marked(HOSTED_BAR_HTML, "key-text", &own_key);
+    let html = replace_marked(&html, "key-replace", "");
+    // Lets the style sheet wrap the bar, so the host name is never cut off.
+    let html = html.replacen(
+        "<div id=\"fnbar\"",
+        "<div id=\"fnbar\" class=\"fncustom\"",
+        1,
+    );
+    replace_marked(
+        &html,
+        "host",
+        &format!("<span class=\"fnhost\">You are on <bdi dir=\"ltr\">{host}</bdi>. </span>"),
+    )
+}
+
+/// Replace what lies between `<!--name-->` and `<!--/name-->` in `html`.
+fn replace_marked(html: &str, name: &str, with: &str) -> String {
+    let (open, close) = (format!("<!--{name}-->"), format!("<!--/{name}-->"));
+    match (html.split_once(&open), html.split_once(&close)) {
+        (Some((before, _)), Some((_, after))) => format!("{before}{open}{with}{close}{after}"),
+        _ => html.to_string(),
+    }
+}
+
+/// Generates the shell page HTML that wraps the contract in a sandboxed iframe.
+///
+/// The shell page holds the auth token and proxies WebSocket connections via
+/// postMessage, providing origin isolation between contracts. When the request
+/// arrived on a custom domain (`custom_domain`), the bridge runs in clean-URL
+/// mode; with `None` the page is what it was before custom domains existed.
+#[allow(clippy::too_many_arguments)]
+fn shell_page_for(
+    auth_token: &AuthToken,
+    contract_key: &str,
+    api_version: ApiVersion,
+    query_string: Option<String>,
+    sub_path: Option<&str>,
+    hosted_mode: bool,
+    custom_domain: Option<&super::custom_domains::CustomDomainRequest>,
+    // The identity-handoff source origins, in order of preference, when this
+    // shell is on a receiving origin (see `server::identity_handoff`); empty
+    // otherwise. Only honoured in hosted mode.
+    handoff_sources: &[String],
 ) -> Result<impl IntoResponse, WebSocketApiError> {
     let version_prefix = api_version.prefix();
     // For a deep-link reload (#3841) the iframe must load the requested
@@ -2453,18 +3377,65 @@ fn shell_page(
     // branch that never fires when the bridge is called with one argument. The
     // token is generated client-side from `crypto.getRandomValues` and is NEVER
     // derived from any request input, so there is no injection vector.
-    let (user_token_script, bridge_call) = if hosted_mode {
-        (
+    let (user_token_script, bridge_call) = match (hosted_mode, custom_domain) {
+        (true, None) => (
             format!("<script>\n{SHELL_USER_TOKEN_JS}\n</script>\n"),
             // Third arg `true` puts the bridge in hosted mode so it can fail
             // closed when it has no per-user token (http, or storage failure) —
             // see the hostedNoToken branch in SHELL_BRIDGE_JS.
             format!("freenetBridge(\"{auth_token}\", __freenet_user_token, true);"),
-        )
-    } else {
+        ),
         // Non-hosted: the original 1-arg call. `hostedMode` is undefined, so the
         // fail-closed branch never triggers and behavior is unchanged.
-        (String::new(), format!("freenetBridge(\"{auth_token}\");"))
+        (false, None) => (String::new(), format!("freenetBridge(\"{auth_token}\");")),
+        // Custom domain: the same calls plus the clean-URL options. Only ever
+        // reached for a request the custom-domain middleware verified.
+        (true, Some(custom)) => (
+            format!("<script>\n{SHELL_USER_TOKEN_JS}\n</script>\n"),
+            format!(
+                "freenetBridge(\"{auth_token}\", __freenet_user_token, true, {});",
+                custom_domain_bridge_options(custom)
+            ),
+        ),
+        // Not reached in production: custom domains require hosted mode
+        // (`server::build_custom_domains`). Kept so the match stays total
+        // without a panic path; the bridge then has no user token, as on any
+        // non-hosted node.
+        (false, Some(custom)) => (
+            String::new(),
+            format!(
+                "freenetBridge(\"{auth_token}\", undefined, undefined, {});",
+                custom_domain_bridge_options(custom)
+            ),
+        ),
+    };
+
+    // Identity handoff (`server::identity_handoff`): on a receiving origin the
+    // key is loaded or minted only after the handoff script has asked the
+    // source origins for an existing one, so the token snippet and the bridge
+    // call run inside its completion callback. The snippet declares its `var`
+    // inside that callback, so the global the hosted bar reads is set
+    // explicitly. Hosted mode only: without it there is no token at all.
+    let (user_token_script, bridge_call) = if hosted_mode && !handoff_sources.is_empty() {
+        // Validated origins, JSON-encoded with `<` escaped so it can never
+        // close the `<script>`.
+        let sources = serde_json::to_string(handoff_sources)
+            .unwrap_or_else(|_| "[]".to_string())
+            .replace('<', "\\u003c");
+        (
+            format!(
+                "<script>\n{}\n</script>\n",
+                super::identity_handoff::RECEIVER_JS
+            ),
+            format!(
+                "freenetIdentityHandoff({sources}, function () {{\n\
+                     {SHELL_USER_TOKEN_JS}\n\
+                     window.__freenet_user_token = __freenet_user_token;\n\
+                     {bridge_call}\n}});"
+            ),
+        )
+    } else {
+        (user_token_script, bridge_call)
     };
 
     // Hosted-mode "shell chrome": a thin, host-controlled bar rendered OUTSIDE
@@ -2477,9 +3448,23 @@ fn shell_page(
     // export endpoint lands (P3 `secrets export` over HTTP, scoped to the
     // connection's user token).
     let (hosted_styles, hosted_bar) = if hosted_mode {
+        // The migration link names the origin the user's own peer pulls the
+        // bundle from, and that peer accepts only the sources in
+        // `ALLOWED_MIGRATION_HOSTS` (the public Freenet node's own hostnames, so
+        // this works when the first custom-domain target is one of them). On a
+        // custom domain the page's own origin
+        // is the domain owner's name, which is never on that list, so the bar
+        // is given the node's public origin instead. The pull token lives in
+        // this node's store, so pulling through the public origin reaches the
+        // same bundle. Elsewhere the bar uses the page's own origin.
+        let migrate_source = hosted_bar_migrate_source(custom_domain);
+        // An identity-handoff receiving origin is the operator's own.
+        let bar_html = hosted_bar_html(custom_domain.filter(|_| handoff_sources.is_empty()));
         (
             format!("\n<style>{HOSTED_BAR_STYLES}</style>"),
-            format!("{HOSTED_BAR_HTML}\n<script>{HOSTED_BAR_JS}</script>"),
+            format!(
+                "{bar_html}\n<script>var FREENET_MIGRATE_SOURCE = {migrate_source};\n{HOSTED_BAR_JS}</script>"
+            ),
         )
     } else {
         (String::new(), String::new())
@@ -2510,7 +3495,7 @@ fn shell_page(
 ///
 /// The `sub_path` parameter allows serving pages other than `index.html` for
 /// multi-page websites. When `None`, defaults to `index.html`.
-#[instrument(level = "debug", skip(request_sender))]
+#[instrument(level = "debug", skip(request_sender, cache))]
 pub(super) async fn serve_sandbox_content(
     key: String,
     api_version: ApiVersion,
@@ -2667,15 +3652,17 @@ async fn sandbox_content_body(
     body = body.replace("\"/./", &format!("\"{prefix}"));
     body = body.replace("'/./", &format!("'{prefix}"));
 
-    // Inject the WebSocket shim, navigation interceptor, and title sync before
-    // any other scripts. The shim overrides window.WebSocket so that
+    // Inject the WebSocket shim, navigation interceptor, title sync and
+    // geolocation shim before the first `</head>` (before <body> scripts, after any
+    // script in <head>). The shim overrides window.WebSocket so that
     // wasm-bindgen routes connections through the shell page's bridge. The
     // interceptor catches <a> clicks AND overrides programmatic window.open,
     // routing both through postMessage for multi-page navigation without a
     // sandbox-inheriting popup (#4645). The title sync forwards this page's
-    // <title> to the shell so the browser tab reflects it.
+    // <title> to the shell so the browser tab reflects it. The geolocation
+    // shim routes navigator.geolocation through the shell's per-app consent.
     let injected_scripts = format!(
-        "<script>{WEBSOCKET_SHIM_JS}</script><script>{NAVIGATION_INTERCEPTOR_JS}</script><script>{TITLE_SYNC_JS}</script>"
+        "<script>{WEBSOCKET_SHIM_JS}</script><script>{NAVIGATION_INTERCEPTOR_JS}</script><script>{TITLE_SYNC_JS}</script><script>{GEOLOCATION_SHIM_JS}</script>"
     );
     if let Some(pos) = body.find("</head>") {
         body.insert_str(pos, &injected_scripts);
@@ -2802,6 +3789,17 @@ const NAVIGATION_INTERCEPTOR_JS: &str =
 /// "Freenet" forever. Injected into every sandboxed page unconditionally so
 /// the tab title is correct with zero per-app opt-in.
 const TITLE_SYNC_JS: &str = include_str!("path_handlers/assets/title_sync.js");
+
+/// JavaScript that gives the sandboxed app frame a working
+/// `navigator.geolocation`.
+///
+/// The frame has an opaque origin, which browsers refuse geolocation to before
+/// any prompt, whatever the iframe's `allow=` says. The shim forwards
+/// `getCurrentPosition` / `watchPosition` / `clearWatch` to the shell over
+/// postMessage; the shell asks the user per app (`makeGeoBroker` in
+/// `SHELL_BRIDGE_JS`) and calls the real API from the node's origin. The
+/// sandbox itself is unchanged.
+const GEOLOCATION_SHIM_JS: &str = include_str!("path_handlers/assets/geolocation_shim.js");
 
 /// Strips the version + contract + key prefix from a request path and returns
 /// the remaining relative asset path (e.g. `assets/app.js`, or `my image.png`).
@@ -3002,6 +4000,41 @@ fn state_hash_path(instance_id: &ContractInstanceId) -> PathBuf {
 mod tests {
     use super::*;
 
+    /// #6601: an unexpected node response is described in the ERROR log and
+    /// in the client-visible `error_cause`. Neither may carry the state.
+    #[test]
+    fn unexpected_node_response_description_has_no_state() {
+        use freenet_stdlib::client_api::{ContractResponse, HostResponse};
+        use freenet_stdlib::prelude::{
+            CodeHash, ContractInstanceId, ContractKey, State, UpdateData,
+        };
+
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([7u8; 32]),
+            CodeHash::new([0u8; 32]),
+        );
+        // `UpdateData` derives `Debug`, which prints every byte, so this is
+        // the response the old `{other:?}` turned into a multi-megabyte line.
+        let response = HostResponse::ContractResponse(ContractResponse::UpdateNotification {
+            key,
+            update: UpdateData::State(State::from(vec![0xCDu8; 1_000_000])),
+        });
+        let described = describe_host_callback_result(&Some(HostCallbackResult::Result {
+            id: crate::client_events::ClientId::next(),
+            result: Ok(response),
+            delegate_origin: None,
+        }));
+        assert!(
+            described.len() < 300,
+            "description is {} bytes: state leaked",
+            described.len()
+        );
+        assert!(
+            described.contains(&key.to_string()),
+            "description should still name the contract: {described}"
+        );
+    }
+
     /// Builds a pair (sender, receiver) suitable for capturing what
     /// `ensure_contract_cached` emits on the client-connection channel.
     fn request_channel() -> (
@@ -3030,6 +4063,7 @@ mod tests {
             .ok();
         CONTRACT_CACHE_REFRESH.remove(instance_id);
         CONTRACT_REFRESH_LOCKS.remove(instance_id);
+        test_webapp_cache().clear_negative_unpack(instance_id);
     }
 
     // =========================================================================
@@ -3044,7 +4078,7 @@ mod tests {
     // =========================================================================
 
     /// Size of the `{key}.hash` sentinel `seed_cache_entry` writes; entry sizes
-    /// the sweep sees are payload + this.
+    /// the sweep sees are payload + per-entry charge + this.
     const SENTINEL_BYTES: u64 = 8;
 
     /// A cache over `root` with an explicit budget and its own sweep state.
@@ -3063,6 +4097,11 @@ mod tests {
             sweep: Arc::new(parking_lot::Mutex::new(SweepState::default())),
             speculative_fetches: Arc::new(Semaphore::new(SPECULATIVE_FETCH_LIMIT)),
             unpacks: Arc::new(Semaphore::new(MAX_CONCURRENT_UNPACKS)),
+            inflight_fetches: InflightFetches::default(),
+            node_key: Arc::default(),
+            negative_unpack_cache: Arc::new(
+                parking_lot::Mutex::new(UnpackNegativeCache::default()),
+            ),
         }
     }
 
@@ -3094,9 +4133,30 @@ mod tests {
         let hash_path = root.join(format!("{encoded}.hash"));
         std::fs::write(&hash_path, 0u64.to_be_bytes()).expect("write sentinel");
         set_marker_age(&hash_path, age);
-        payload as u64 + SENTINEL_BYTES
+        // `dir_size` charges the one file its entry allowance on top of its bytes.
+        payload as u64 + super::super::app_packaging::TAR_ENTRY_OVERHEAD_BYTES + SENTINEL_BYTES
     }
 
+    /// `dir_size` charges every file and folder a fixed allowance on top of
+    /// its bytes, matching how the unpack limits are derived (#6551).
+    #[test]
+    fn dir_size_charges_a_fixed_allowance_per_entry() {
+        use super::super::app_packaging::TAR_ENTRY_OVERHEAD_BYTES as CHARGE;
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(dir_size(root.path()), 0, "the measured dir itself is free");
+
+        std::fs::create_dir(root.path().join("sub")).unwrap();
+        for i in 0..10 {
+            std::fs::write(root.path().join(format!("sub/e{i}")), b"").unwrap();
+        }
+        std::fs::write(root.path().join("page.html"), vec![b'x'; 100]).unwrap();
+        assert_eq!(dir_size(root.path()), 12 * CHARGE + 100);
+    }
+
+    #[allow(
+        deprecated,
+        reason = "filetime deprecates set_file_mtime on rustc >= 1.99 in favour of std::fs::set_times, which needs rustc 1.99; our rust-version is 1.95"
+    )]
     fn set_marker_age(path: &Path, age: Duration) {
         let when = SystemTime::now() - age;
         filetime::set_file_mtime(path, filetime::FileTime::from_system_time(when))
@@ -3242,6 +4302,88 @@ mod tests {
         assert!(!dir_present(root.path(), &ids[1]));
         assert!(dir_present(root.path(), &ids[2]));
         assert!(dir_present(root.path(), &ids[3]));
+    }
+
+    #[tokio::test]
+    async fn webapp_cache_sweep_prunes_evicted_contract_cache_locks() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let victim = cache_id(191, 0);
+        let waiter_victim = cache_id(191, 2);
+        let keeper = cache_id(191, 1);
+
+        let _victim_size =
+            seed_cache_entry(root.path(), &victim, 4096, Duration::from_secs(86_400));
+        let _waiter_size = seed_cache_entry(
+            root.path(),
+            &waiter_victim,
+            4096,
+            Duration::from_secs(43_200),
+        );
+        let keeper_size = seed_cache_entry(root.path(), &keeper, 4096, Duration::from_secs(60));
+
+        // Populate CONTRACT_CACHE_LOCKS for all three contracts as unpack_if_stale does.
+        drop(acquire_cache_lock(&victim).await);
+        drop(acquire_cache_lock(&waiter_victim).await);
+        drop(acquire_cache_lock(&keeper).await);
+        // Simulate an in-flight waiter holding an Arc clone of waiter_victim's mutex
+        // (unlocked, so try_acquire_cache_lock succeeds, while strong_count == 2).
+        let held_waiter_arc = CONTRACT_CACHE_LOCKS
+            .get(&waiter_victim)
+            .expect("waiter_victim lock present")
+            .value()
+            .clone();
+
+        let sweep = enforce_webapp_cache_budget(&cache(root.path(), keeper_size), None).await;
+        assert_eq!(sweep.evicted, vec![victim, waiter_victim]);
+        assert!(
+            !CONTRACT_CACHE_LOCKS.contains_key(&victim),
+            "evicted webapp must be removed from CONTRACT_CACHE_LOCKS when idle"
+        );
+        let retained_waiter_arc = CONTRACT_CACHE_LOCKS
+            .get(&waiter_victim)
+            .expect("lock with an active Arc clone must stay in CONTRACT_CACHE_LOCKS")
+            .value()
+            .clone();
+        assert!(
+            Arc::ptr_eq(&held_waiter_arc, &retained_waiter_arc),
+            "retained lock must be the exact same Mutex instance held by the waiter"
+        );
+        assert!(
+            CONTRACT_CACHE_LOCKS.contains_key(&keeper),
+            "non-evicted webapp lock must remain intact"
+        );
+        // Clean up global static entries used by this test.
+        drop(retained_waiter_arc);
+        drop(held_waiter_arc);
+        CONTRACT_CACHE_LOCKS.remove(&waiter_victim);
+        CONTRACT_CACHE_LOCKS.remove(&keeper);
+    }
+
+    #[tokio::test]
+    async fn unpack_if_stale_prunes_cache_lock_on_failed_unpack_and_negative_cache() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let cache = WebappCache::with_root(root.path().to_path_buf());
+        let (contract, bad_state) = oversized_archive_contract_and_state(&[0x5B; 16]);
+        let instance_id = *contract.key().id();
+
+        let first_err = unpack_if_stale(&contract, bad_state.as_ref(), &cache)
+            .await
+            .expect_err("oversized archive must fail");
+        assert!(matches!(first_err, WebSocketApiError::InvalidParam { .. }));
+        assert!(
+            !CONTRACT_CACHE_LOCKS.contains_key(&instance_id),
+            "failed unpack must not leave an idle entry in CONTRACT_CACHE_LOCKS"
+        );
+
+        // Second request hits the negative cache and must also leave no idle lock entry.
+        let second_err = unpack_if_stale(&contract, bad_state.as_ref(), &cache)
+            .await
+            .expect_err("negatively cached archive must still fail");
+        assert!(matches!(second_err, WebSocketApiError::InvalidParam { .. }));
+        assert!(
+            !CONTRACT_CACHE_LOCKS.contains_key(&instance_id),
+            "negative-cache hit must not leave an idle entry in CONTRACT_CACHE_LOCKS"
+        );
     }
 
     /// A legacy cache entry containing `0o500`/`0o000` subdirectories (from an
@@ -3406,10 +4548,10 @@ mod tests {
         // Pin the window itself, not just that *some* window elapses: the
         // advance below is expressed in terms of the constant, so without this
         // the test would keep passing if the exemption were widened to
-        // effectively-permanent. It must outlast the 30s network fetch in
+        // effectively-permanent. It must outlast the longest wait in
         // `ensure_contract_cached` and stay far short of a browsing session.
         assert!(
-            WEBAPP_CACHE_EVICTION_MIN_IDLE > Duration::from_secs(30)
+            WEBAPP_CACHE_EVICTION_MIN_IDLE > SHARED_FETCH_MAX_WAIT
                 && WEBAPP_CACHE_EVICTION_MIN_IDLE < Duration::from_secs(3_600),
             "in-flight exemption is not a sane finite window: {WEBAPP_CACHE_EVICTION_MIN_IDLE:?}"
         );
@@ -3963,6 +5105,8 @@ mod tests {
                     None,
                     false,
                     &webapp_cache,
+                    None,
+                    &[],
                 )
                 .await
                 .map(|_| ())
@@ -4644,16 +5788,25 @@ mod tests {
              messages, and above all no Get"
         );
 
-        // Drop the in-flight fetch: its permit returns and the lane reopens.
+        // The request that started the fetch goes away. The fetch runs on
+        // (a reload would attach to it), so it keeps its permit: the bound is on
+        // GETs in flight, not on requests waiting.
         in_flight.abort();
         assert!(
             in_flight.await.is_err(),
-            "the in-flight fetch must be cancelled, not have completed on its own"
+            "the request must be cancelled, not have completed on its own"
         );
-        // Dropping the handler releases its client registration with the node.
+        assert_eq!(
+            webapp_cache.speculative_fetches.available_permits(),
+            0,
+            "a fetch still in flight must keep its permit after its request is gone"
+        );
+        // The fetch ends (the node closes its channel): the permit returns and
+        // the lane reopens.
+        drop(_in_flight_callbacks);
         let released = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
             .await
-            .expect("an aborted fetch must send Disconnect")
+            .expect("a finished fetch must send Disconnect")
             .expect("channel must remain open");
         assert!(
             matches!(
@@ -4661,7 +5814,7 @@ mod tests {
                 ClientConnection::Request { req, .. }
                     if matches!(req.as_ref(), ClientRequest::Disconnect { .. })
             ),
-            "an aborted fetch must release its client, got: {released:?}"
+            "a finished fetch must release its client, got: {released:?}"
         );
         let retried = {
             let (sender, webapp_cache) = (sender.clone(), webapp_cache.clone());
@@ -4677,8 +5830,8 @@ mod tests {
     /// A page embedding several subresources from a contract nobody can find
     /// must pay ONE network GET, not one per subresource. Each follower queues
     /// on the refresh lock, finds the cache still cold, and would otherwise
-    /// fetch again — 30 images means 30 sequential GETs, each up to the 30s
-    /// ceiling, for 30 identical answers. The recorded failure is what stops
+    /// fetch again — 30 images means 30 sequential GETs, each up to the stall
+    /// timeout, for 30 identical answers. The recorded failure is what stops
     /// them, and this test is the only thing standing between that record and a
     /// future cleanup that drops it as redundant with the refresh timer (it is
     /// not: the timer is only set on SUCCESS, deliberately, so a transient
@@ -4708,6 +5861,7 @@ mod tests {
                 result: Ok(HostResponse::ContractResponse(ContractResponse::NotFound {
                     instance_id,
                 })),
+                delegate_origin: None,
             })
             .expect("callback receiver live for the NotFound reply");
         assert!(
@@ -4792,6 +5946,7 @@ mod tests {
                         state: WrappedState::new(Vec::new()),
                     },
                 )),
+                delegate_origin: None,
             })
             .expect("callback receiver live for the GetResponse");
         assert!(
@@ -4895,6 +6050,7 @@ mod tests {
                 result: Ok(HostResponse::ContractResponse(ContractResponse::NotFound {
                     instance_id,
                 })),
+                delegate_origin: None,
             })
             .expect("callback receiver live for the NotFound reply");
         assert!(
@@ -5746,12 +6902,12 @@ mod tests {
         );
     }
 
-    /// A crafted duplicate entry fails during extraction as a
-    /// `StoringError`, the same variant a full disk produces. It must still
-    /// come back as a recordable refusal (`InvalidParam` with
-    /// `UNPACK_FAILED_PREFIX`, which `refresh_cache_if_due` negative-caches),
-    /// or a hostile archive is fetched and unpacked again on every request.
-    /// The body stays generic: an I/O error can name a local path.
+    /// A crafted duplicate entry fails during extraction as an
+    /// `UnpackingError`, which `UnpackNegativeCache` caches per
+    /// `(ContractInstanceId, state_hash)` and `unpack_error` maps to a
+    /// recordable refusal (`InvalidParam` with `UNPACK_FAILED_PREFIX`),
+    /// preventing a hostile archive from being re-extracted on every request.
+    /// The body stays generic so internal details are never leaked.
     #[test]
     fn an_archive_failing_inside_unpack_in_is_still_a_cached_refusal() {
         let mut archive = tar::Builder::new(std::io::Cursor::new(Vec::new()));
@@ -5768,8 +6924,8 @@ mod tests {
             .unpack(tempfile::tempdir().unwrap().path())
             .expect_err("premise: the duplicate entry is refused");
         assert!(
-            matches!(err, WebContractError::StoringError(_)),
-            "premise: a duplicate surfaces as StoringError, got {err:?}"
+            matches!(err, WebContractError::UnpackingError(_)),
+            "premise: a duplicate entry surfaces as UnpackingError, got {err:?}"
         );
         assert!(matches!(
             unpack_error("KEY", &err),
@@ -5829,6 +6985,7 @@ mod tests {
                         state,
                     },
                 )),
+                delegate_origin: None,
             })
             .expect("callback receiver live for the GetResponse");
         let first = tokio::time::timeout(std::time::Duration::from_secs(10), first)
@@ -6757,6 +7914,7 @@ mod tests {
                 result: Ok(HostResponse::QueryResponse(QueryResponse::NodeDiagnostics(
                     build_reply(query_id),
                 ))),
+                delegate_origin: None,
             })
             .expect("callback receiver live for NodeDiagnostics reply");
         // Drain the trailing Disconnect the query helper sends on its way out.
@@ -7053,6 +8211,7 @@ mod tests {
                         state: state.clone(),
                     },
                 )),
+                delegate_origin: None,
             })
             .expect("callback receiver live for GetResponse");
         // Drain the trailing Disconnect the handler sends on the way out.
@@ -7186,6 +8345,7 @@ mod tests {
                         state: WrappedState::new(Vec::new()),
                     },
                 )),
+                delegate_origin: None,
             })
             .expect("callback receiver live for GetResponse");
 
@@ -7232,6 +8392,7 @@ mod tests {
                         state: WrappedState::new(Vec::new()),
                     },
                 )),
+                delegate_origin: None,
             })),
             &test_webapp_cache(),
         )
@@ -7246,7 +8407,7 @@ mod tests {
         );
     }
 
-    /// Companion to the above: a `tokio::time::error::Elapsed` (30s fetch
+    /// Companion to the above: a `tokio::time::error::Elapsed` (fetch stall
     /// timeout) surfaces as an `AxumError(RequestError(Timeout))`, not a panic
     /// or hang.  `WebSocketApiError::into_response` maps this to a 503 with
     /// `<meta http-equiv="refresh">` — see #3472.  We use RequestError(Timeout)
@@ -7310,6 +8471,7 @@ mod tests {
                 result: Ok(HostResponse::ContractResponse(ContractResponse::NotFound {
                     instance_id,
                 })),
+                delegate_origin: None,
             }));
 
         let result = handle_get_response(instance_id, recv_result, &test_webapp_cache()).await;
@@ -7385,6 +8547,7 @@ mod tests {
                 result: Ok(HostResponse::ContractResponse(
                     ContractResponse::PutResponse { key },
                 )),
+                delegate_origin: None,
             }));
 
         let result = handle_get_response(instance_id, recv_result, &test_webapp_cache()).await;
@@ -7418,6 +8581,7 @@ mod tests {
                     cause: "contract banned".into(),
                 }
                 .into()),
+                delegate_origin: None,
             }));
 
         let result = handle_get_response(instance_id, recv_result, &test_webapp_cache()).await;
@@ -7649,6 +8813,91 @@ mod tests {
         );
     }
 
+    fn custom_domain_request(origin: &str) -> crate::server::custom_domains::CustomDomainRequest {
+        crate::server::custom_domains::CustomDomainRequest {
+            host: "app.example.com".into(),
+            contract: freenet_stdlib::prelude::ContractInstanceId::new([1; 32]),
+            public_origin: std::sync::Arc::from(origin),
+        }
+    }
+
+    #[test]
+    fn hosted_bar_migrate_source_is_the_json_public_origin_or_null() {
+        let req = custom_domain_request("https://try.example.org");
+        assert_eq!(
+            hosted_bar_migrate_source(Some(&req)),
+            r#""https://try.example.org""#
+        );
+        assert_eq!(hosted_bar_migrate_source(None), "null");
+
+        // `<` is escaped so the literal can never close the surrounding script.
+        let hostile = custom_domain_request("https://try.example.org</script><b>");
+        let lit = hosted_bar_migrate_source(Some(&hostile));
+        assert!(!lit.contains('<'), "{lit}");
+        let v: serde_json::Value = serde_json::from_str(&lit).unwrap();
+        assert_eq!(v, "https://try.example.org</script><b>");
+    }
+
+    /// On a custom domain the bar names the host and has no controls that
+    /// replace the access key.
+    #[tokio::test]
+    async fn a_custom_domain_shell_offers_no_key_restore_and_names_the_host() {
+        let key = "EqJ5YpEEV3XLqEvKWLQHFhGAac2qXzSUoE6k2zbdnXBr";
+        let req = custom_domain_request("https://try.example.org");
+        let custom = shell_html_for_custom_domain_test(key, &req).await;
+        for id in ["id=\"fnrestore\"", "id=\"fnnewid\""] {
+            assert!(!custom.contains(id), "{id} must not be on a custom domain");
+        }
+        assert!(
+            custom.contains(&format!("<bdi dir=\"ltr\">{}</bdi>", req.host)),
+            "the bar must name the hostname: {custom}"
+        );
+        assert!(custom.contains("class=\"fncustom\""));
+        assert!(custom.contains("at any of its addresses"));
+        // The visitor can still back up and take their data with them.
+        for id in ["id=\"fncopy\"", "id=\"fnexport\"", "id=\"fnmigrate\""] {
+            assert!(custom.contains(id), "{id} missing: {custom}");
+        }
+
+        // The node's own hosts, and domains the operator listed as identity
+        // handoff receivers (their own), keep every control.
+        let plain = shell_html_for_handoff_test(true, &[]).await;
+        let trusted =
+            shell_html_for_trusted_domain_test(key, &req, &["https://try.example.org".to_string()])
+                .await;
+        for html in [plain, trusted] {
+            for id in ["id=\"fncopy\"", "id=\"fnrestore\"", "id=\"fnnewid\""] {
+                assert!(html.contains(id), "{id} missing: {html}");
+            }
+            assert!(!html.contains("class=\"fnhost\""));
+            assert!(!html.contains("class=\"fncustom\""));
+        }
+    }
+
+    #[tokio::test]
+    async fn hosted_shell_names_the_public_origin_as_migrate_source_on_a_custom_domain() {
+        let key = "EqJ5YpEEV3XLqEvKWLQHFhGAac2qXzSUoE6k2zbdnXBr";
+        let req = custom_domain_request("https://try.example.org");
+        let custom = shell_html_for_custom_domain_test(key, &req).await;
+        assert!(
+            custom.contains(r#"var FREENET_MIGRATE_SOURCE = "https://try.example.org";"#),
+            "custom-domain hosted shell must name the public origin: {custom}"
+        );
+        // The assignment must precede the bar script that reads it.
+        let set = custom.find("var FREENET_MIGRATE_SOURCE").unwrap();
+        let used = custom.find("buildMigrateLink").unwrap();
+        assert!(
+            set < used,
+            "FREENET_MIGRATE_SOURCE must be set before the bar runs"
+        );
+
+        let plain = shell_html_for_handoff_test(true, &[]).await;
+        assert!(
+            plain.contains("var FREENET_MIGRATE_SOURCE = null;"),
+            "a non-custom hosted shell must leave the bar on the page origin: {plain}"
+        );
+    }
+
     #[tokio::test]
     async fn shell_page_hosted_mode_renders_proxy_chrome_bar() {
         // The hosted-mode "shell chrome" bar lives OUTSIDE the sandboxed iframe
@@ -7714,6 +8963,48 @@ mod tests {
             !plain.contains("Export data"),
             "non-hosted shell must not render the export control"
         );
+    }
+
+    /// Regression test for freenet/river#1118: the shell page painted no
+    /// background, so iOS Safari in dark mode showed white around a dark app
+    /// (Safari fills toolbars, safe areas and overscroll from the top-level
+    /// page). Substring pin only: `shell-theme.spec.ts` checks what browsers
+    /// actually paint.
+    #[tokio::test]
+    async fn shell_page_background_follows_dark_mode_and_app_frame_stays_white() {
+        let token = AuthToken::generate();
+        for hosted in [false, true] {
+            let html = response_body(
+                shell_page(&token, "testkey123", ApiVersion::V1, None, None, hosted).unwrap(),
+            )
+            .await;
+            // The shell's own style block is the first one; hosted mode adds a
+            // second for its bar.
+            let style = html
+                .split_once("<style>")
+                .and_then(|(_, rest)| rest.split_once("</style>"))
+                .map(|(style, _)| style)
+                .expect("shell style block");
+            assert!(
+                style.contains("@media (prefers-color-scheme:dark){html,body{background:#0a0a0b}}"),
+                "hosted={hosted}: dark background rule missing: {style}"
+            );
+            // An app that paints no background shows whatever is behind its
+            // transparent frame, and expects white there.
+            assert!(
+                style.contains("#app{background:#fff}"),
+                "hosted={hosted}: app frame must stay white: {style}"
+            );
+            // Declaring a color-scheme on the shell would give the frame of
+            // every app that declares none an opaque canvas of the other scheme.
+            assert!(
+                !style
+                    .replace("prefers-color-scheme", "")
+                    .contains("color-scheme"),
+                "hosted={hosted}: the shell must not declare color-scheme: {style}"
+            );
+            assert!(!html.contains(r#"name="color-scheme""#));
+        }
     }
 
     #[tokio::test]
@@ -7881,7 +9172,7 @@ mod tests {
         );
         // The WebSocket has no auto-reconnect (EventSource did), so the shell
         // owns reconnection. Without it a single node restart would leave
-        // every open tab permanently on the 3s polling fallback.
+        // every open tab permanently on the backed-off polling fallback.
         assert!(
             html.contains("schedulePermReconnect"),
             "shell JS must reconnect the permission WebSocket itself (#5213)"
@@ -7972,21 +9263,18 @@ mod tests {
                 && !html.contains("window.open(\"/permission/"),
             "shell must no longer open /permission/{{nonce}} as a popup (#3836)"
         );
-        // The visibility-gated polling loop was replaced by a pushed channel
-        // (SSE originally, a WebSocket since #5213). A push arrives
-        // regardless of tab visibility, so the visibility-skip code
-        // path that caused the originating tab to silently miss prompts
-        // when in the background MUST NOT be reintroduced. Pin this
-        // contract by asserting `visibilityState` no longer appears in the
-        // overlay path. If a future change needs visibility gating for some
-        // *other* reason, that change must move this assertion or replace
-        // the visibility-related JS with a deliberate no-op rather than
-        // bringing back the polling-skip loop.
+        // The primary prompt channel is a pushed WebSocket (since #5213).
+        // Pushed events must still arrive regardless of tab visibility; the
+        // behavioral invariant (prompt_added, prompt_removed, and resync while
+        // document.hidden === true) is pinned directly in
+        // shell_bridge_permission_ws.test.mjs. Degraded fallback polling
+        // pauses on `document.hidden` and reconciles immediately on
+        // `visibilitychange`, so keep `visibilityState` out of the shell asset
+        // as a secondary guard against reintroducing the old visibility-skip path.
         assert!(
             !html.contains("visibilityState"),
-            "overlay must not gate on document.visibilityState; \
-             visibility-skip caused background tabs to miss prompts (the permission \
-             channel replaces polling)"
+            "shell asset must not reintroduce the legacy document.visibilityState skip path; \
+             pushed WebSocket prompt delivery must remain independent of tab visibility"
         );
 
         // Regression test for issue #3857: the overlay must read the new
@@ -8286,6 +9574,8 @@ mod tests {
                     Some("news/"),
                     false,
                     &test_webapp_cache(),
+                    None,
+                    &[],
                 )
                 .await
                 .map(|resp| resp.into_response())
@@ -8384,6 +9674,50 @@ mod tests {
         );
     }
 
+    /// Every sandboxed page gets the geolocation shim, so an app that calls
+    /// the standard `navigator.geolocation` reaches the shell's per-app
+    /// consent instead of failing on the frame's opaque origin. Scope: this
+    /// only shows the shim is in the page; what it may do is decided by the
+    /// shell (`shell_bridge_geolocation.test.mjs`) and exercised in a real
+    /// browser by `tests/playwright/tests/geolocation.spec.ts`.
+    #[tokio::test]
+    async fn sandbox_content_injects_geolocation_shim() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "testkey123";
+        let html = r#"<!DOCTYPE html><html><head><title>Map</title><script>var appHeadScript = 1;</script></head><body></body></html>"#;
+        std::fs::write(dir.path().join("index.html"), html).unwrap();
+
+        let result = response_body(
+            sandbox_content_body(dir.path(), key, ApiVersion::V1, "index.html")
+                .await
+                .unwrap(),
+        )
+        .await;
+
+        assert!(
+            result.contains(GEOLOCATION_SHIM_JS),
+            "geolocation shim not injected into the sandboxed page"
+        );
+        // Injected before the first `</head>`, like the other shims: after
+        // the app's <head> scripts and before its <body> scripts. A <head>
+        // script that calls geolocation while the page loads gets the
+        // browser's refusal; calls made later (a button, an event) use the
+        // shim.
+        let shim_at = result.find(GEOLOCATION_SHIM_JS).unwrap();
+        let head_end = result.find("</head>").unwrap();
+        let app_head_script = result.find("appHeadScript").unwrap();
+        assert!(shim_at < head_end, "shim must be injected inside <head>");
+        assert!(
+            app_head_script < shim_at,
+            "shim must come after the app's own <head> scripts"
+        );
+        assert_eq!(
+            result.matches(GEOLOCATION_SHIM_JS).count(),
+            1,
+            "shim must be injected exactly once"
+        );
+    }
+
     #[tokio::test]
     async fn ws_shim_injected_without_head_tag() {
         let dir = tempfile::tempdir().unwrap();
@@ -8409,6 +9743,14 @@ mod tests {
         assert!(
             shim_pos < body_pos,
             "shim should be injected before <body> tag"
+        );
+        // The geolocation shim rides along on the same fallback path.
+        let geo_pos = result
+            .find(GEOLOCATION_SHIM_JS)
+            .expect("geolocation shim not injected when no </head> tag");
+        assert!(
+            geo_pos < body_pos,
+            "geolocation shim should be injected before <body> tag"
         );
     }
 
@@ -8692,7 +10034,7 @@ mod tests {
     fn bridge_js_calls_the_freload_hygiene_helpers() {
         assert!(
             SHELL_BRIDGE_JS.contains("var newIframePath = sameContractFramePath(")
-                && SHELL_BRIDGE_JS.contains("iframe.src = newIframePath;")
+                && SHELL_BRIDGE_JS.contains("navigateFrame(newIframePath);")
                 && SHELL_BRIDGE_JS.contains("iframePath: newIframePath"),
             "same-contract navigation must build the frame src and \
              history.state.iframePath from sameContractFramePath (drops _freload)"
@@ -8779,7 +10121,8 @@ mod tests {
     #[test]
     fn bridge_js_appends_user_token_param() {
         assert!(
-            SHELL_BRIDGE_JS.contains("function freenetBridge(authToken, userToken, hostedMode)"),
+            SHELL_BRIDGE_JS
+                .contains("function freenetBridge(authToken, userToken, hostedMode, options)"),
             "bridge function must accept the per-user token and hosted-mode arguments"
         );
         assert!(
@@ -9547,9 +10890,16 @@ mod tests {
             html.contains(&format!("freenetBridge(\"{}\");", token.as_str())),
             "non-hosted shell must use the 1-arg freenetBridge call; got: {html}"
         );
-        assert!(
-            !html.contains(", true);"),
-            "non-hosted shell must not pass the hosted-mode flag to the bridge"
+        // Checked on the bridge call itself: the bridge source is inlined in
+        // the same page and has its own `, true);` calls.
+        assert_eq!(
+            html.matches("freenetBridge(").count(),
+            html.matches(&format!("freenetBridge(\"{}\");", token.as_str()))
+                .count()
+                + html.matches("function freenetBridge(").count(),
+            "non-hosted shell must not pass the hosted-mode flag to the bridge \
+             (every `freenetBridge(` in the page, comments in the inlined bridge \
+             source included, must be the 1-arg call or the declaration)"
         );
     }
 
@@ -9848,10 +11198,21 @@ mod tests {
         // app-level routing arguments on the link survive the hop. Dropping
         // `resolved.search` previously stripped query parameters that the
         // destination webapp depended on.
+        // The hop goes through `crossContractTarget` (custom domains send it
+        // to the public origin); outside clean-URL mode that helper returns
+        // exactly `path + search + hash`, so both halves are pinned.
+        let flat: String = SHELL_BRIDGE_JS.split_whitespace().collect();
         assert!(
-            SHELL_BRIDGE_JS
-                .contains("window.location.assign(cleanPath + resolved.search + cappedHash)"),
+            flat.contains(
+                "window.location.assign(crossContractTarget(cleanPath,resolved.search,cappedHash,"
+            ),
             "cross-contract branch must preserve the query string via resolved.search"
+        );
+        assert!(
+            flat.contains(
+                "varrel=path+search+hash;returncleanUrls&&publicOrigin?publicOrigin+rel:rel;"
+            ),
+            "crossContractTarget must keep path + query + hash in both modes"
         );
         // Navigate handler must validate same-origin
         assert!(
@@ -11014,9 +12375,16 @@ mod tests {
         );
         // The pushState URL must be the clean path (without __sandbox=1) so the
         // address bar shows the user-visible subpage URL, not the sandbox flag.
+        // `addressBarPath` returns its input unchanged outside clean-URL mode
+        // (custom domains only strip the contract prefix), pinned behaviourally
+        // by shell_bridge_clean_urls.test.mjs.
+        let flat: String = SHELL_BRIDGE_JS.split_whitespace().collect();
         assert!(
-            SHELL_BRIDGE_JS.contains("cleanPath + cappedHash"),
-            "pushState URL must be the clean (non-sandbox) path"
+            flat.contains(
+                "addressBarPath(cleanPath,contractPrefix,CLEAN_URLS)+addressBarSearch(resolved.href)+cappedHash"
+            ),
+            "pushState URL must be the clean (non-sandbox) path plus the link's \
+             filtered query (#6550)"
         );
     }
 
@@ -11037,8 +12405,18 @@ mod tests {
             "popstate handler must validate the restored iframe path stays under the contract prefix"
         );
         assert!(
-            SHELL_BRIDGE_JS.contains("iframe.src = state.iframePath"),
-            "popstate handler must restore iframe.src from state"
+            SHELL_BRIDGE_JS.contains("navigateFrame(state.iframePath)"),
+            "popstate handler must restore the frame from state"
+        );
+        // Both the hop and the restore navigate the frame with
+        // `location.replace`: a push navigation of the frame adds a history
+        // entry of its own, so Back stepped only the frame and left the address
+        // bar on the later URL (#6550). Scope: a spelling pin; the behaviour is
+        // asserted in all three engines by shell.spec.ts ("browser Back
+        // restores the previous subpage") and custom-domain.spec.ts.
+        assert!(
+            SHELL_BRIDGE_JS.contains("iframe.contentWindow.location.replace(abs)"),
+            "navigateFrame must replace the frame's location, not push"
         );
     }
 
@@ -11093,9 +12471,12 @@ mod tests {
     fn bridge_js_popstate_skips_reload_when_iframe_on_target() {
         // bfcache restore can fire popstate while the iframe is already on
         // the target path. Re-assigning iframe.src would tear down live
-        // WebSockets for no reason.
+        // WebSockets for no reason. The frame's current URL is `iframeUrl`
+        // (hops navigate with `location.replace`, which leaves `iframe.src`
+        // at the first load, #6550).
+        let flat: String = SHELL_BRIDGE_JS.split_whitespace().collect();
         assert!(
-            SHELL_BRIDGE_JS.contains("iframe.src.indexOf(state.iframePath) === -1"),
+            flat.contains("(iframeUrl||iframe.src)!==newURL(state.iframePath,location.href).href"),
             "popstate handler must skip reload when iframe is already on the target"
         );
     }
@@ -11112,5 +12493,1435 @@ mod tests {
             SHELL_BRIDGE_JS.contains("connections.clear()"),
             "navigate handler must clear the connections map"
         );
+    }
+
+    #[cfg(feature = "trace")]
+    #[tokio::test]
+    async fn unpack_if_stale_negative_caches_bad_state_hash_and_recovers_on_new_hash() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = WebappCache::with_root(root.path().to_path_buf());
+        let (contract, bad_state) = oversized_archive_contract_and_state(&[0x5A; 16]);
+        let instance_id = *contract.key().id();
+
+        let (logs, log_guard) = crate::util::test_log_capture::install();
+
+        // 1. First unpack with bad state fails with InvalidParam, logs WARN once,
+        // and records `(instance_id, state_hash)` in the negative cache.
+        let first_err = unpack_if_stale(&contract, bad_state.as_ref(), &cache)
+            .await
+            .expect_err("oversized archive must fail");
+        let WebSocketApiError::InvalidParam {
+            error_cause: first_cause,
+        } = first_err
+        else {
+            panic!("expected InvalidParam, got {first_err:?}");
+        };
+
+        // 2. Drain all unpack permits on a clone sharing the same negative cache:
+        // a cache hit must return immediately without acquiring an unpack slot
+        // or spawning the blocking unpack task.
+        let zero_slot_cache = WebappCache {
+            unpacks: Arc::new(Semaphore::new(0)),
+            ..cache.clone()
+        };
+        let second_err = tokio::time::timeout(
+            Duration::from_secs(2),
+            unpack_if_stale(&contract, bad_state.as_ref(), &zero_slot_cache),
+        )
+        .await
+        .expect("negatively cached replay must not block on unpack semaphore")
+        .expect_err("cached bad state must still return error");
+        let WebSocketApiError::InvalidParam {
+            error_cause: second_cause,
+        } = second_err
+        else {
+            panic!("expected InvalidParam on replay, got {second_err:?}");
+        };
+        assert_eq!(second_cause, first_cause);
+
+        // 3. Updating to a new valid state hash bypasses the negative cache,
+        // unpacks successfully, and evicts the negative entry.
+        let mut good_tar = tar::Builder::new(std::io::Cursor::new(Vec::new()));
+        let html = b"<html><body>ok</body></html>";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(html.len() as u64);
+        header.set_mode(0o644);
+        good_tar
+            .append_data(&mut header, "index.html", &html[..])
+            .unwrap();
+        let good_state = WebApp::from_data(Vec::new(), good_tar)
+            .unwrap()
+            .pack()
+            .unwrap();
+        unpack_if_stale(&contract, &good_state, &cache)
+            .await
+            .expect("new valid state hash must unpack cleanly");
+        assert!(
+            tokio::fs::try_exists(cache.entry_dir(&instance_id).join("index.html"))
+                .await
+                .unwrap(),
+            "valid archive must be unpacked to disk"
+        );
+        let bad_hash = *blake3::hash(bad_state.as_ref()).as_bytes();
+        assert!(
+            cache.get_negative_unpack(&instance_id, &bad_hash).is_none(),
+            "successful unpack must evict prior negative cache entry"
+        );
+
+        drop(log_guard);
+        let captured = logs.lock().unwrap();
+        let warn_count = captured
+            .iter()
+            .filter(|line| line.starts_with("WARN ") && line.contains("web archive not unpacked:"))
+            .count();
+        let error_count = captured
+            .iter()
+            .filter(|line| line.starts_with("ERROR ") && line.contains("web archive not unpacked:"))
+            .count();
+        let debug_skip_count = captured
+            .iter()
+            .filter(|line| {
+                line.starts_with("DEBUG ")
+                    && line.contains("web archive unpack skipped (negatively cached state hash)")
+            })
+            .count();
+        assert_eq!(
+            warn_count, 1,
+            "bad archive must emit WARN once, not on replay: {captured:?}"
+        );
+        assert_eq!(
+            error_count, 0,
+            "Refused/UnpackingError must log at WARN, not ERROR: {captured:?}"
+        );
+        assert_eq!(
+            debug_skip_count, 1,
+            "second call with same bad state hash must log DEBUG skip: {captured:?}"
+        );
+    }
+
+    #[cfg(all(unix, feature = "trace"))]
+    #[tokio::test]
+    async fn unpack_if_stale_does_not_negative_cache_storing_error() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = WebappCache::with_root(root.path().to_path_buf());
+        let mut archive = tar::Builder::new(std::io::Cursor::new(Vec::new()));
+        let html = b"<html><body>valid</body></html>";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(html.len() as u64);
+        header.set_mode(0o644);
+        archive
+            .append_data(&mut header, "index.html", &html[..])
+            .unwrap();
+        let packed = WebApp::from_data(Vec::new(), archive)
+            .unwrap()
+            .pack()
+            .unwrap();
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            Arc::new(ContractCode::from(vec![0x6B; 16])),
+            Parameters::from(vec![0]),
+        )));
+        let instance_id = *contract.key().id();
+        let state_hash = *blake3::hash(&packed).as_bytes();
+
+        // Pause unpack right after `create_dir_all` and plant a pre-existing
+        // dangling symlink at `entry_dir/index.html` so `WebApp::unpack` hits a
+        // genuine local filesystem `WebContractError::StoringError` (works
+        // identically under root and non-root test runners).
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(Semaphore::new(0));
+        UNPACK_TEST_GATES.insert(instance_id, (started.clone(), release.clone()));
+
+        let (logs, log_guard) = crate::util::test_log_capture::install();
+
+        let first_handle = {
+            let contract = contract.clone();
+            let packed = packed.clone();
+            let cache = cache.clone();
+            tokio::spawn(async move { unpack_if_stale(&contract, &packed, &cache).await })
+        };
+        started.notified().await;
+        std::os::unix::fs::symlink(
+            root.path().join("nonexistent-target"),
+            cache.entry_dir(&instance_id).join("index.html"),
+        )
+        .expect("plant blocker symlink");
+        UNPACK_TEST_GATES.remove(&instance_id);
+        release.add_permits(1);
+
+        let err1 = first_handle
+            .await
+            .unwrap()
+            .expect_err("local filesystem StoringError must fail unpack");
+        assert!(matches!(err1, WebSocketApiError::InvalidParam { .. }));
+        assert!(
+            cache
+                .get_negative_unpack(&instance_id, &state_hash)
+                .is_none(),
+            "StoringError must NOT be negatively cached"
+        );
+
+        // Second call with the same state recovers cleanly once the local fault is gone.
+        unpack_if_stale(&contract, &packed, &cache)
+            .await
+            .expect("retry after transient local StoringError must succeed");
+        assert!(
+            tokio::fs::try_exists(cache.entry_dir(&instance_id).join("index.html"))
+                .await
+                .unwrap()
+        );
+
+        drop(log_guard);
+        let captured = logs.lock().unwrap();
+        let error_count = captured
+            .iter()
+            .filter(|line| line.starts_with("ERROR ") && line.contains("web archive not unpacked:"))
+            .count();
+        assert_eq!(
+            error_count, 1,
+            "StoringError must log at ERROR once on the failed attempt: {captured:?}"
+        );
+    }
+
+    #[cfg(feature = "trace")]
+    #[tokio::test]
+    async fn unpack_if_stale_negative_caches_unpacking_error_and_contract_home_replays_it() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = WebappCache::with_root(root.path().to_path_buf());
+
+        // Duplicate entry produces WebContractError::UnpackingError.
+        let mut dup_tar = tar::Builder::new(std::io::Cursor::new(Vec::new()));
+        for _ in 0..2 {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(1);
+            header.set_mode(0o644);
+            dup_tar
+                .append_data(&mut header, "dup.txt", &b"x"[..])
+                .unwrap();
+        }
+        let dup_state = WebApp::from_data(Vec::new(), dup_tar)
+            .unwrap()
+            .pack()
+            .unwrap();
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            Arc::new(ContractCode::from(vec![0x7C; 16])),
+            Parameters::from(vec![0]),
+        )));
+        let instance_id = *contract.key().id();
+        let key_str = instance_id.encode();
+
+        let (logs, log_guard) = crate::util::test_log_capture::install();
+
+        // Drive two consecutive `contract_home` calls against the same bad
+        // contract state; the second uses a 0-permit unpack semaphore to prove
+        // it hits `negative_unpack_cache` without spawning a blocking unpack.
+        let (sender, mut rx) = request_channel();
+        let first_task = {
+            let sender = sender.clone();
+            let cache = cache.clone();
+            let key_str = key_str.clone();
+            tokio::spawn(async move {
+                contract_home(
+                    key_str,
+                    sender,
+                    AuthToken::generate(),
+                    ApiVersion::V1,
+                    None,
+                    None,
+                    false,
+                    &cache,
+                    None,
+                    &[],
+                )
+                .await
+            })
+        };
+        let cb1 = expect_fetch_pair_holding_callbacks(&mut rx, instance_id).await;
+        cb1.try_send(HostCallbackResult::Result {
+            id: crate::client_events::ClientId::next(),
+            result: Ok(HostResponse::ContractResponse(
+                ContractResponse::GetResponse {
+                    key: contract.key(),
+                    contract: Some(contract.clone()),
+                    state: WrappedState::new(dup_state.clone()),
+                },
+            )),
+            delegate_origin: None,
+        })
+        .unwrap();
+        let first_err = first_task
+            .await
+            .unwrap()
+            .err()
+            .expect("first contract_home with corrupt archive must fail");
+        let WebSocketApiError::InvalidParam {
+            error_cause: first_cause,
+        } = first_err
+        else {
+            panic!("expected InvalidParam, got {first_err:?}");
+        };
+        // Drain the trailing Disconnect from the first call.
+        let _ = rx.recv().await;
+
+        let zero_slot_cache = WebappCache {
+            unpacks: Arc::new(Semaphore::new(0)),
+            ..cache.clone()
+        };
+        let second_task = {
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                contract_home(
+                    key_str,
+                    sender,
+                    AuthToken::generate(),
+                    ApiVersion::V1,
+                    None,
+                    None,
+                    false,
+                    &zero_slot_cache,
+                    None,
+                    &[],
+                )
+                .await
+            })
+        };
+        let cb2 = expect_fetch_pair_holding_callbacks(&mut rx, instance_id).await;
+        cb2.try_send(HostCallbackResult::Result {
+            id: crate::client_events::ClientId::next(),
+            result: Ok(HostResponse::ContractResponse(
+                ContractResponse::GetResponse {
+                    key: contract.key(),
+                    contract: Some(contract.clone()),
+                    state: WrappedState::new(dup_state),
+                },
+            )),
+            delegate_origin: None,
+        })
+        .unwrap();
+        let second_err = tokio::time::timeout(Duration::from_secs(2), second_task)
+            .await
+            .expect("second contract_home must hit negative cache without waiting on unpack slot")
+            .unwrap()
+            .err()
+            .expect("second contract_home must still fail");
+        let WebSocketApiError::InvalidParam {
+            error_cause: second_cause,
+        } = second_err
+        else {
+            panic!("expected InvalidParam on replay, got {second_err:?}");
+        };
+        assert_eq!(second_cause, first_cause);
+
+        drop(log_guard);
+        let captured = logs.lock().unwrap();
+        let warn_count = captured
+            .iter()
+            .filter(|line| line.starts_with("WARN ") && line.contains("web archive not unpacked:"))
+            .count();
+        let error_count = captured
+            .iter()
+            .filter(|line| line.starts_with("ERROR ") && line.contains("web archive not unpacked:"))
+            .count();
+        let debug_skips = captured
+            .iter()
+            .filter(|line| {
+                line.starts_with("DEBUG ")
+                    && line.contains("web archive unpack skipped (negatively cached state hash)")
+            })
+            .count();
+        assert_eq!(warn_count, 1, "UnpackingError must WARN once: {captured:?}");
+        assert_eq!(
+            error_count, 0,
+            "UnpackingError must not log ERROR: {captured:?}"
+        );
+        assert_eq!(debug_skips, 1, "replay must log DEBUG skip: {captured:?}");
+    }
+
+    #[test]
+    fn unpack_negative_cache_evicts_lru_at_capacity() {
+        let mut neg = UnpackNegativeCache::default();
+        let mut ids = Vec::new();
+        for i in 0..=MAX_NEGATIVE_UNPACK_ENTRIES {
+            let mut b = [0u8; 32];
+            b[0..8].copy_from_slice(&(i as u64).to_be_bytes());
+            ids.push(ContractInstanceId::new(b));
+        }
+        let h = [0xAAu8; 32];
+        let wrong_h = [0xBBu8; 32];
+        for id in &ids[..MAX_NEGATIVE_UNPACK_ENTRIES] {
+            neg.insert(*id, h, Arc::from("refused"));
+        }
+        // Wrong-hash miss on ids[0] must NOT promote ids[0] in the LRU (peek guard).
+        assert!(neg.get(&ids[0], &wrong_h).is_none());
+        neg.insert(ids[MAX_NEGATIVE_UNPACK_ENTRIES], h, Arc::from("newest"));
+        assert!(
+            neg.get(&ids[0], &h).is_none(),
+            "wrong-hash miss must not have promoted ids[0]; ids[0] should be evicted as LRU"
+        );
+        assert!(neg.get(&ids[1], &h).is_some(), "ids[1] remains cached");
+
+        // Now ids[1] was touched (promoted), so ids[2] is LRU when inserting another key.
+        let extra_id = ContractInstanceId::new([0xFFu8; 32]);
+        neg.insert(extra_id, h, Arc::from("extra"));
+
+        assert_eq!(neg.entries.len(), MAX_NEGATIVE_UNPACK_ENTRIES);
+        assert!(
+            neg.get(&ids[1], &h).is_some(),
+            "matching-hash hit must promote entry so it survives eviction"
+        );
+        assert!(
+            neg.get(&ids[2], &h).is_none(),
+            "unaccessed LRU entry must be evicted at capacity"
+        );
+        assert!(neg.get(&extra_id, &h).is_some(), "newest entry inserted");
+    }
+}
+
+/// Shared contract fetches (#6639): a reload, or any concurrent request for the
+/// same contract, attaches to the GET already in flight, and the wait follows
+/// the transfer's progress instead of a fixed 30 s.
+///
+/// These drive the real `ensure_contract_cached` against a scripted node, with
+/// paused time. Each test uses its own cache and contract id, so none shares
+/// the in-flight map, the progress cells or the disk.
+#[cfg(test)]
+mod shared_fetch_tests {
+    use super::*;
+    use crate::client_events::ClientId;
+    use crate::util::get_progress::{
+        AssemblyProgress, NodeKey, ProgressRegistration, with_progress_scope,
+    };
+    use tokio::sync::mpsc::{Receiver, Sender};
+
+    fn fresh_cache() -> (WebappCache, tempfile::TempDir) {
+        static NEXT_NODE: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(1 << 20);
+        let dir = tempfile::tempdir().expect("cache root");
+        let cache = WebappCache::with_root(dir.path().to_path_buf());
+        // Each test is its own node: the progress map is process-wide.
+        cache.set_node_key_for_test(NodeKey::for_test(
+            NEXT_NODE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        ));
+        (cache, dir)
+    }
+
+    /// The reports the GET driver makes for `client`'s GET: what an assembly
+    /// running in the scope `start_client_get` sets up would call. Fails if the
+    /// gateway fetch did not register a cell under its client id before
+    /// sending the GET.
+    async fn report_for(cache: &WebappCache, client: ClientId) -> AssemblyProgress {
+        let node = *cache.node_key.get().expect("fresh_cache sets the node");
+        with_progress_scope(node, client, async {
+            AssemblyProgress::for_current_scope()
+                .expect("the gateway fetch must register a progress cell for its client")
+        })
+        .await
+    }
+
+    fn contract_id(n: u8) -> ContractInstanceId {
+        ContractInstanceId::new([n; 32])
+    }
+
+    fn request_channel_of(capacity: usize) -> (HttpClientApiRequest, Receiver<ClientConnection>) {
+        let (tx, rx) = tokio::sync::mpsc::channel::<ClientConnection>(capacity);
+        (HttpClientApiRequest::from_sender(tx), rx)
+    }
+
+    fn request_channel() -> (HttpClientApiRequest, Receiver<ClientConnection>) {
+        request_channel_of(16)
+    }
+
+    /// One scripted fetch: the channel replies go on, and the client the node
+    /// assigned (the key the GET driver would report progress under).
+    struct Fetch {
+        callbacks: Sender<HostCallbackResult>,
+        client: ClientId,
+    }
+
+    /// Plays the node's side of one fetch up to and including the `Get`.
+    async fn accept_get(rx: &mut Receiver<ClientConnection>) -> Fetch {
+        let callbacks = loop {
+            match rx.recv().await.expect("a fetch must open a connection") {
+                ClientConnection::NewConnection { callbacks, .. } => break callbacks,
+                // A finished fetch releases its transient client.
+                ClientConnection::Request { req, .. }
+                    if matches!(req.as_ref(), ClientRequest::Disconnect { .. }) => {}
+                other => panic!("expected NewConnection, got: {other:?}"),
+            }
+        };
+        let client = ClientId::next();
+        callbacks
+            .try_send(HostCallbackResult::NewId { id: client })
+            .expect("callback receiver live");
+        match rx.recv().await.expect("Get must follow NewConnection") {
+            ClientConnection::Request { req, .. } => assert!(
+                matches!(
+                    req.as_ref(),
+                    ClientRequest::ContractOp(ContractRequest::Get { .. })
+                ),
+                "expected Get, got: {req:?}"
+            ),
+            other => panic!("expected Get request, got: {other:?}"),
+        }
+        Fetch { callbacks, client }
+    }
+
+    /// Plays the node for `n` fetches running at once, whose handshakes
+    /// interleave: replies to each `NewConnection`, and returns once every
+    /// fetch's `Get` has arrived.
+    async fn accept_gets(rx: &mut Receiver<ClientConnection>, n: usize) -> Vec<Fetch> {
+        let mut pending: Vec<(ClientId, Sender<HostCallbackResult>)> = Vec::new();
+        let mut ready = Vec::new();
+        while ready.len() < n {
+            match rx.recv().await.expect("node channel open") {
+                ClientConnection::NewConnection { callbacks, .. } => {
+                    let client = ClientId::next();
+                    callbacks
+                        .try_send(HostCallbackResult::NewId { id: client })
+                        .expect("callback receiver live");
+                    pending.push((client, callbacks));
+                }
+                ClientConnection::Request { client_id, req, .. }
+                    if matches!(
+                        req.as_ref(),
+                        ClientRequest::ContractOp(ContractRequest::Get { .. })
+                    ) =>
+                {
+                    let at = pending.iter().position(|(c, _)| *c == client_id).unwrap();
+                    let (client, callbacks) = pending.remove(at);
+                    ready.push(Fetch { callbacks, client });
+                }
+                // A finished fetch releasing its client.
+                ClientConnection::Request { .. } => {}
+            }
+        }
+        ready
+    }
+
+    /// [`accept_gets`] that fails the test instead of hanging when a fetch
+    /// never arrives (a regression that serialized or shared the fetches).
+    async fn accept_gets_within(rx: &mut Receiver<ClientConnection>, n: usize) -> Vec<Fetch> {
+        tokio::time::timeout(Duration::from_secs(5), accept_gets(rx, n))
+            .await
+            .expect("every fetch must reach the node")
+    }
+
+    /// Answers with `contract: None`, which the gateway maps to
+    /// `MissingContract`: a terminal outcome that needs no archive on disk.
+    fn answer_missing(callbacks: &Sender<HostCallbackResult>, id: ContractInstanceId) {
+        callbacks
+            .try_send(HostCallbackResult::Result {
+                id: ClientId::next(),
+                result: Ok(HostResponse::ContractResponse(
+                    ContractResponse::GetResponse {
+                        key: ContractKey::from_id_and_code(id, CodeHash::new([2u8; 32])),
+                        contract: None,
+                        state: WrappedState::new(Vec::new()),
+                    },
+                )),
+                delegate_origin: None,
+            })
+            .expect("callback receiver live for GetResponse");
+    }
+
+    /// True when the node was sent nothing further. Waits long enough, in
+    /// paused time, for any second fetch to have been issued.
+    async fn no_second_fetch(rx: &mut Receiver<ClientConnection>) -> bool {
+        tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .is_err()
+    }
+
+    fn is_missing(result: &Result<(), WebSocketApiError>) -> bool {
+        matches!(result, Err(WebSocketApiError::MissingContract { .. }))
+    }
+
+    fn is_timeout(result: &Result<(), WebSocketApiError>) -> bool {
+        matches!(
+            result,
+            Err(WebSocketApiError::AxumError {
+                error: ErrorKind::RequestError(RequestError::Timeout)
+            })
+        )
+    }
+
+    fn spawn_request(
+        id: ContractInstanceId,
+        sender: &HttpClientApiRequest,
+        cache: &WebappCache,
+    ) -> tokio::task::JoinHandle<Result<(), WebSocketApiError>> {
+        let (sender, cache) = (sender.clone(), cache.clone());
+        tokio::spawn(async move { ensure_contract_cached(id, &sender, None, &cache).await })
+    }
+
+    /// The bug: every request for a contract started its own network GET.
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_requests_for_one_contract_share_one_get() {
+        let (cache, _dir) = fresh_cache();
+        let id = contract_id(0xA1);
+        let (sender, mut rx) = request_channel();
+
+        let callers: Vec<_> = (0..3).map(|_| spawn_request(id, &sender, &cache)).collect();
+
+        let fetch = accept_get(&mut rx).await;
+        assert!(
+            no_second_fetch(&mut rx).await,
+            "three requests for one contract must produce one network GET"
+        );
+        answer_missing(&fetch.callbacks, id);
+
+        for caller in callers {
+            let result = caller.await.unwrap();
+            assert!(
+                is_missing(&result),
+                "every caller gets the outcome: {result:?}"
+            );
+        }
+        assert_eq!(cache.inflight_fetches.len(), 0, "the entry must be removed");
+    }
+
+    /// The traced failure: the first request gave up at the retry page, and the
+    /// reload started a second GET. The reload must find the first running.
+    #[tokio::test(start_paused = true)]
+    async fn reload_after_the_first_request_leaves_attaches_to_the_running_get() {
+        let (cache, _dir) = fresh_cache();
+        let id = contract_id(0xA2);
+        let (sender, mut rx) = request_channel();
+
+        let first = spawn_request(id, &sender, &cache);
+        let fetch = accept_get(&mut rx).await;
+
+        // The first requester goes away (browser abort / handler dropped).
+        first.abort();
+        first
+            .await
+            .expect_err("an aborted task reports cancellation");
+        assert_eq!(
+            cache.inflight_fetches.len(),
+            1,
+            "the fetch must outlive the request that started it"
+        );
+
+        let reload = spawn_request(id, &sender, &cache);
+        assert!(
+            no_second_fetch(&mut rx).await,
+            "the reload must attach, not start a second GET"
+        );
+        answer_missing(&fetch.callbacks, id);
+        assert!(is_missing(&reload.await.unwrap()));
+        assert_eq!(cache.inflight_fetches.len(), 0);
+    }
+
+    /// A transfer that is still receiving fragments is not stalled, however
+    /// long it runs.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_fetch_that_keeps_progressing_is_not_cut_off_at_30s() {
+        let (cache, _dir) = fresh_cache();
+        let id = contract_id(0xA3);
+        let (sender, mut rx) = request_channel();
+        let caller = spawn_request(id, &sender, &cache);
+        let fetch = accept_get(&mut rx).await;
+
+        // 90 s of steady fragments, three times the old fixed wait.
+        let guard = report_for(&cache, fetch.client).await;
+        for fragments in 1..=9 {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            guard.observe(fragments * 100);
+        }
+        answer_missing(&fetch.callbacks, id);
+        drop(guard);
+
+        let result = caller.await.unwrap();
+        assert!(
+            is_missing(&result),
+            "a progressing fetch must complete, not time out: {result:?}"
+        );
+    }
+
+    /// The stall timer counts from the LAST progress, not from the start: a
+    /// fetch with fragments at 25 s and 50 s is alive at 70 s, though 30 s have
+    /// long passed since it began.
+    #[tokio::test(start_paused = true)]
+    async fn the_stall_timer_counts_from_the_last_progress() {
+        let (cache, _dir) = fresh_cache();
+        let id = contract_id(0xA6);
+        let (sender, mut rx) = request_channel();
+        let caller = spawn_request(id, &sender, &cache);
+        let fetch = accept_get(&mut rx).await;
+
+        let guard = report_for(&cache, fetch.client).await;
+        tokio::time::sleep(Duration::from_secs(25)).await;
+        guard.observe(100);
+        tokio::time::sleep(Duration::from_secs(25)).await;
+        guard.observe(200);
+        tokio::time::sleep(Duration::from_secs(20)).await; // 70 s in, 20 s since progress
+        answer_missing(&fetch.callbacks, id);
+
+        let result = caller.await.unwrap();
+        assert!(
+            is_missing(&result),
+            "must not be cut at 30 s or 55 s: {result:?}"
+        );
+    }
+
+    /// Another client's GET of the same contract must neither keep this fetch
+    /// alive nor mask its stall.
+    #[tokio::test(start_paused = true)]
+    async fn another_clients_progress_does_not_keep_a_stalled_fetch_alive() {
+        let (cache, _dir) = fresh_cache();
+        let id = contract_id(0xA7);
+        let (sender, mut rx) = request_channel();
+        let started = tokio::time::Instant::now();
+        let caller = spawn_request(id, &sender, &cache);
+        let fetch = accept_get(&mut rx).await;
+
+        let stranger_client = ClientId::next();
+        let node = *cache.node_key.get().unwrap();
+        let _stranger_cell = ProgressRegistration::register(node, stranger_client).unwrap();
+        let stranger = with_progress_scope(node, stranger_client, async {
+            AssemblyProgress::for_current_scope().unwrap()
+        })
+        .await;
+        let ticker = tokio::spawn(async move {
+            for fragments in 1..=20 {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                stranger.observe(fragments * 10);
+            }
+        });
+
+        let result = caller.await.unwrap();
+        assert!(is_timeout(&result), "{result:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(35),
+            "the fetch's own stall decides, waited {:?}",
+            started.elapsed()
+        );
+        ticker.abort();
+        drop(fetch);
+    }
+
+    /// A fetch that has genuinely stalled still ends in the retry page, and
+    /// leaves nothing behind for the next request to adopt.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_fetch_times_out_and_cleans_up() {
+        let (cache, _dir) = fresh_cache();
+        let id = contract_id(0xA4);
+        let (sender, mut rx) = request_channel();
+        let started = tokio::time::Instant::now();
+        let caller = spawn_request(id, &sender, &cache);
+        let fetch = accept_get(&mut rx).await;
+
+        // Fragments arrive for a while, then stop.
+        let guard = report_for(&cache, fetch.client).await;
+        guard.observe(100);
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        guard.observe(200);
+
+        let result = caller.await.unwrap();
+        let waited = started.elapsed();
+        assert!(
+            is_timeout(&result),
+            "a stall must give the retry page: {result:?}"
+        );
+        assert!(
+            waited >= Duration::from_secs(50) && waited < Duration::from_secs(60),
+            "stall is 30 s after the LAST fragment (at 20 s), waited {waited:?}"
+        );
+        assert_eq!(
+            cache.inflight_fetches.len(),
+            0,
+            "a stall must remove the entry"
+        );
+
+        // The next request starts a fresh GET rather than adopting the dead one.
+        let again = spawn_request(id, &sender, &cache);
+        let second = accept_get(&mut rx).await;
+        answer_missing(&second.callbacks, id);
+        assert!(is_missing(&again.await.unwrap()));
+        drop((guard, fetch));
+    }
+
+    /// The gap between retry attempts, and the store after the last assembly,
+    /// report no fragments. They count from the moment the assembly ended, so a
+    /// long transfer is not judged against its start time.
+    #[tokio::test(start_paused = true)]
+    async fn the_gap_after_an_assembly_is_not_judged_from_the_fetch_start() {
+        let (cache, _dir) = fresh_cache();
+        let id = contract_id(0xA8);
+        let (sender, mut rx) = request_channel();
+        let caller = spawn_request(id, &sender, &cache);
+        let fetch = accept_get(&mut rx).await;
+
+        let guard = report_for(&cache, fetch.client).await;
+        for fragments in 1..=8 {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            guard.observe(fragments * 100);
+        }
+        drop(guard); // assembly ends at 80 s; the store takes 20 s more
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        answer_missing(&fetch.callbacks, id);
+
+        let result = caller.await.unwrap();
+        assert!(
+            is_missing(&result),
+            "100 s after the start is not a stall: {result:?}"
+        );
+    }
+
+    /// One request never holds past its own ceiling, but the fetch it was
+    /// waiting on keeps running for the reload.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_gives_up_at_its_ceiling_while_the_fetch_runs_on() {
+        let (cache, _dir) = fresh_cache();
+        let id = contract_id(0xA5);
+        let (sender, mut rx) = request_channel();
+        let first = spawn_request(id, &sender, &cache);
+        let fetch = accept_get(&mut rx).await;
+
+        let guard = report_for(&cache, fetch.client).await;
+        let ticker = tokio::spawn(async move {
+            for fragments in 1..=40 {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                guard.observe(fragments * 100);
+            }
+        });
+
+        let result = first.await.unwrap();
+        assert!(
+            is_timeout(&result),
+            "the request must hit its ceiling: {result:?}"
+        );
+        assert_eq!(
+            cache.inflight_fetches.len(),
+            1,
+            "the progressing fetch must keep its entry"
+        );
+
+        let reload = spawn_request(id, &sender, &cache);
+        assert!(no_second_fetch(&mut rx).await, "the reload must attach");
+        answer_missing(&fetch.callbacks, id);
+        assert!(is_missing(&reload.await.unwrap()));
+        ticker.abort();
+    }
+
+    /// A trickle that never stops is cut at the fetch ceiling even though no
+    /// waiter is left, and the client is released.
+    #[tokio::test(start_paused = true)]
+    async fn the_fetch_ceiling_ends_a_fetch_that_never_stalls() {
+        let (cache, _dir) = fresh_cache();
+        let id = contract_id(0xA9);
+        let (sender, mut rx) = request_channel();
+        let started = tokio::time::Instant::now();
+        let first = spawn_request(id, &sender, &cache);
+        let fetch = accept_get(&mut rx).await;
+        let guard = report_for(&cache, fetch.client).await;
+        let ticker = tokio::spawn(async move {
+            for fragments in 1..=100 {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                guard.observe(fragments);
+            }
+        });
+
+        // The only waiter leaves at its own ceiling; nobody is left.
+        assert!(is_timeout(&first.await.unwrap()));
+        assert_eq!(cache.inflight_fetches.len(), 1);
+
+        let released = tokio::time::timeout(Duration::from_secs(700), rx.recv())
+            .await
+            .expect("the ceiling must end the fetch")
+            .expect("channel open");
+        assert!(matches!(
+            &released,
+            ClientConnection::Request { req, .. }
+                if matches!(req.as_ref(), ClientRequest::Disconnect { .. })
+        ));
+        let at = started.elapsed();
+        assert!(
+            at >= FETCH_CEILING && at < FETCH_CEILING + Duration::from_secs(30),
+            "ended at {at:?}, ceiling is {FETCH_CEILING:?}"
+        );
+        assert_eq!(cache.inflight_fetches.len(), 0);
+        ticker.abort();
+        drop(fetch);
+    }
+
+    /// A wedged node (the request channel never drained) must not hold the
+    /// entry, the waiters or the permit behind a blocked `Disconnect`.
+    #[tokio::test(start_paused = true)]
+    async fn a_blocked_disconnect_does_not_hold_the_outcome_or_the_entry() {
+        let (cache, _dir) = fresh_cache();
+        let id = contract_id(0xAA);
+        // Capacity 1: the Get fills the channel once the node stops reading.
+        let (sender, mut rx) = request_channel_of(1);
+        let lane = Arc::new(Semaphore::new(1));
+        let slot = lane.clone().try_acquire_owned().unwrap();
+        let caller = {
+            let (sender, cache) = (sender.clone(), cache.clone());
+            tokio::spawn(async move {
+                ensure_contract_cached_holding(
+                    id,
+                    &sender,
+                    None,
+                    &cache,
+                    FetchHold {
+                        speculative_slot: Some(slot),
+                        ..Default::default()
+                    },
+                )
+                .await
+            })
+        };
+        let callbacks = match rx.recv().await.unwrap() {
+            ClientConnection::NewConnection { callbacks, .. } => callbacks,
+            other => panic!("expected NewConnection, got: {other:?}"),
+        };
+        callbacks
+            .try_send(HostCallbackResult::NewId {
+                id: ClientId::next(),
+            })
+            .unwrap();
+        // The node never reads the Get (it sits in the channel), answers
+        // anyway, and never reads the Disconnect behind it.
+        answer_missing(&callbacks, id);
+
+        let started = tokio::time::Instant::now();
+        let result = caller.await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the outcome must not wait out the blocked Disconnect, waited {:?}",
+            started.elapsed()
+        );
+        assert!(
+            is_missing(&result),
+            "outcome must not wait on the Disconnect: {result:?}"
+        );
+        assert_eq!(
+            cache.inflight_fetches.len(),
+            0,
+            "entry must not wait on it either"
+        );
+
+        // The blocked Disconnect is cut off at its bound; then the permit returns.
+        tokio::time::sleep(PRESENCE_QUERY_TIMEOUT + Duration::from_secs(1)).await;
+        assert_eq!(lane.available_permits(), 1, "the permit must return");
+        drop(rx);
+    }
+
+    /// A node that never answers the handshake cannot pin the fetch.
+    #[tokio::test(start_paused = true)]
+    async fn a_node_that_never_assigns_a_client_fails_the_fetch() {
+        let (cache, _dir) = fresh_cache();
+        let id = contract_id(0xAB);
+        let (sender, mut rx) = request_channel();
+        let caller = spawn_request(id, &sender, &cache);
+        let _conn = rx.recv().await.expect("NewConnection");
+        let result = caller.await.unwrap();
+        assert!(
+            matches!(result, Err(WebSocketApiError::NodeError { .. })),
+            "{result:?}"
+        );
+        assert_eq!(cache.inflight_fetches.len(), 0);
+    }
+
+    /// Past the cap, callers fetch unshared: exactly one extra GET each, and
+    /// the map does not grow.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_map_falls_back_to_an_unshared_fetch() {
+        let (cache, _dir) = fresh_cache();
+        let mut roles = Vec::new();
+        for n in 0..MAX_INFLIGHT_FETCHES {
+            let role = cache
+                .inflight_fetches
+                .attach(ContractInstanceId::new([n as u8; 32]));
+            assert!(matches!(role, FetchRole::Leader { .. }));
+            roles.push(role);
+        }
+        let id = contract_id(0xFF);
+        let (sender, mut rx) = request_channel();
+        let first = spawn_request(id, &sender, &cache);
+        let second = spawn_request(id, &sender, &cache);
+        let [fetch_a, fetch_b]: [Fetch; 2] = accept_gets_within(&mut rx, 2)
+            .await
+            .try_into()
+            .ok()
+            .unwrap();
+        assert_eq!(cache.inflight_fetches.len(), MAX_INFLIGHT_FETCHES);
+        answer_missing(&fetch_a.callbacks, id);
+        answer_missing(&fetch_b.callbacks, id);
+        assert!(is_missing(&first.await.unwrap()));
+        assert!(is_missing(&second.await.unwrap()));
+        drop(roles);
+    }
+
+    /// A fetch bound to an auth token is the caller's own connection and is
+    /// never shared.
+    #[tokio::test(start_paused = true)]
+    async fn a_fetch_with_an_assigned_token_is_not_shared() {
+        let (cache, _dir) = fresh_cache();
+        let id = contract_id(0xAC);
+        let (sender, mut rx) = request_channel();
+        let spawn_with_token = || {
+            let (sender, cache) = (sender.clone(), cache.clone());
+            tokio::spawn(async move {
+                ensure_contract_cached(id, &sender, Some((AuthToken::generate(), id)), &cache).await
+            })
+        };
+        let (a, b) = (spawn_with_token(), spawn_with_token());
+        let [fetch_a, fetch_b]: [Fetch; 2] = accept_gets_within(&mut rx, 2)
+            .await
+            .try_into()
+            .ok()
+            .unwrap();
+        assert_eq!(
+            cache.inflight_fetches.len(),
+            0,
+            "tokened fetches are not shared"
+        );
+        answer_missing(&fetch_a.callbacks, id);
+        answer_missing(&fetch_b.callbacks, id);
+        assert!(is_missing(&a.await.unwrap()));
+        assert!(is_missing(&b.await.unwrap()));
+    }
+
+    /// A leader that dies without publishing wakes its followers with a
+    /// transient error and leaves no entry.
+    #[tokio::test(start_paused = true)]
+    async fn a_leader_that_dies_wakes_followers_and_clears_the_map() {
+        let (cache, _dir) = fresh_cache();
+        let id = contract_id(0xAD);
+        let FetchRole::Leader { done, rx, guard } = cache.inflight_fetches.attach(id) else {
+            panic!("first attach must lead");
+        };
+        let FetchRole::Follower(follower_rx) = cache.inflight_fetches.attach(id) else {
+            panic!("second attach must follow");
+        };
+        let follower = tokio::spawn(await_shared_fetch_until(
+            follower_rx,
+            tokio::time::Instant::now() + SHARED_FETCH_MAX_WAIT,
+        ));
+        // The leader task panics: its guard and sender are dropped unpublished.
+        drop((done, guard));
+        let result = follower.await.unwrap();
+        assert!(
+            matches!(
+                result,
+                Err(WebSocketApiError::AxumError {
+                    error: ErrorKind::ChannelClosed
+                })
+            ),
+            "{result:?}"
+        );
+        assert_eq!(cache.inflight_fetches.len(), 0);
+        drop(rx);
+    }
+
+    /// A follower runs no fetch, so it returns its speculative permit at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_follower_returns_its_permit_at_once() {
+        let (cache, _dir) = fresh_cache();
+        let id = contract_id(0xAE);
+        let (sender, mut rx) = request_channel();
+        let leader = spawn_request(id, &sender, &cache);
+        let fetch = accept_get(&mut rx).await;
+
+        let lane = Arc::new(Semaphore::new(1));
+        let slot = lane.clone().try_acquire_owned().unwrap();
+        let follower = {
+            let (sender, cache) = (sender.clone(), cache.clone());
+            tokio::spawn(async move {
+                ensure_contract_cached_holding(
+                    id,
+                    &sender,
+                    None,
+                    &cache,
+                    FetchHold {
+                        speculative_slot: Some(slot),
+                        ..Default::default()
+                    },
+                )
+                .await
+            })
+        };
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(
+            lane.available_permits(),
+            1,
+            "a follower must not hold a permit while it waits"
+        );
+        answer_missing(&fetch.callbacks, id);
+        assert!(is_missing(&leader.await.unwrap()));
+        assert!(is_missing(&follower.await.unwrap()));
+    }
+
+    /// `no_second_fetch` for tests on the real clock.
+    /// A real-clock await that fails the test instead of hanging it when a
+    /// regression leaves the future pending.
+    async fn within<T>(fut: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(10), fut)
+            .await
+            .expect("must finish; a regression here would otherwise hang the test")
+    }
+
+    /// A real contract and its state, whose `GetResponse` the unpack step
+    /// accepts without writing anything when the cache already holds the
+    /// state's hash. `seed` varies the id.
+    fn warm_contract(
+        cache: &WebappCache,
+        seed: u8,
+    ) -> (ContractContainer, WrappedState, ContractInstanceId) {
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            Arc::new(ContractCode::from(vec![seed, 2, 3, 4])),
+            Parameters::from(vec![seed]),
+        )));
+        let id = *contract.key().id();
+        let state = WrappedState::new(vec![seed; 3]);
+        std::fs::create_dir_all(cache.hash_path(&id).parent().unwrap()).unwrap();
+        std::fs::write(
+            cache.hash_path(&id),
+            hash_state(state.as_ref()).to_be_bytes(),
+        )
+        .unwrap();
+        (contract, state, id)
+    }
+
+    fn answer_found(
+        callbacks: &Sender<HostCallbackResult>,
+        contract: &ContractContainer,
+        state: &WrappedState,
+    ) {
+        callbacks
+            .try_send(HostCallbackResult::Result {
+                id: ClientId::next(),
+                result: Ok(HostResponse::ContractResponse(
+                    ContractResponse::GetResponse {
+                        key: contract.key(),
+                        contract: Some(contract.clone()),
+                        state: state.clone(),
+                    },
+                )),
+                delegate_origin: None,
+            })
+            .expect("callback receiver live for GetResponse");
+    }
+
+    async fn no_second_fetch_real(rx: &mut Receiver<ClientConnection>) -> bool {
+        tokio::time::timeout(Duration::from_millis(300), rx.recv())
+            .await
+            .is_err()
+    }
+
+    /// A request for a contract already being fetched needs no permit, so a
+    /// full lane cannot refuse the reload (#6639 under load).
+    ///
+    /// Real clock: the refresh path stats the filesystem, and a paused clock
+    /// auto-advances while that blocking call is pending.
+    #[tokio::test]
+    async fn a_reload_attaches_even_when_the_speculative_lane_is_full() {
+        let (cache, _dir) = fresh_cache();
+        let id = contract_id(0xAF);
+        let (sender, mut rx) = request_channel();
+        let leader = spawn_request(id, &sender, &cache);
+        let fetch = within(accept_get(&mut rx)).await;
+
+        let lane = Semaphore::new(0);
+        lane.close();
+        let full = WebappCache {
+            speculative_fetches: Arc::new(lane),
+            ..cache.clone()
+        };
+        let reload = {
+            let sender = sender.clone();
+            tokio::spawn(async move { refresh_cache_if_due(id, &sender, &full).await })
+        };
+        assert!(no_second_fetch_real(&mut rx).await, "no new GET");
+        answer_missing(&fetch.callbacks, id);
+        assert!(is_missing(&within(leader).await.unwrap()));
+        let reloaded = within(reload).await.unwrap();
+        assert!(
+            is_missing(&reloaded),
+            "the reload must attach and get the fetch's outcome, not 'lane full': {reloaded:?}"
+        );
+    }
+
+    /// The refresh lock is held across a fetch's whole wait by the request that
+    /// started it. A request for the same contract must attach to that fetch
+    /// without queuing on the lock, or each queued request would then start its
+    /// own wait behind the last.
+    #[tokio::test]
+    async fn a_refresh_attaches_to_a_running_fetch_without_the_refresh_lock() {
+        let (cache, _dir) = fresh_cache();
+        let id = contract_id(0xB0);
+        let (sender, mut rx) = request_channel();
+        let leader = spawn_request(id, &sender, &cache);
+        let fetch = within(accept_get(&mut rx)).await;
+
+        let _held = acquire_refresh_lock(&id).await;
+        let follower = {
+            let (sender, cache) = (sender.clone(), cache.clone());
+            tokio::spawn(async move { refresh_cache_if_due(id, &sender, &cache).await })
+        };
+        assert!(no_second_fetch_real(&mut rx).await, "no new GET");
+        answer_missing(&fetch.callbacks, id);
+        assert!(is_missing(&within(leader).await.unwrap()));
+        let result = tokio::time::timeout(Duration::from_secs(5), follower)
+            .await
+            .expect("the follower must not wait on the held refresh lock")
+            .unwrap();
+        assert!(is_missing(&result), "{result:?}");
+    }
+
+    /// A request queued on the refresh lock is held to one request wait, not
+    /// to however long the holder takes.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_queued_on_the_refresh_lock_gives_up_at_its_deadline() {
+        let (cache, _dir) = fresh_cache();
+        let id = contract_id(0xB1);
+        let (sender, _rx) = request_channel();
+        let _held = acquire_refresh_lock(&id).await;
+        let started = tokio::time::Instant::now();
+        let queued = {
+            let (sender, cache) = (sender.clone(), cache.clone());
+            tokio::spawn(async move { refresh_cache_if_due(id, &sender, &cache).await })
+        };
+        let result = queued.await.unwrap();
+        assert!(is_timeout(&result), "{result:?}");
+        let waited = started.elapsed();
+        assert!(
+            waited >= SHARED_FETCH_MAX_WAIT
+                && waited < SHARED_FETCH_MAX_WAIT + Duration::from_secs(5),
+            "waited {waited:?}"
+        );
+    }
+
+    /// A request that queued on the refresh lock while a fetch started must
+    /// attach to it AFTER releasing the lock: holding the lock across the wait
+    /// would stack one wait per queued request.
+    #[tokio::test]
+    async fn a_request_queued_on_the_lock_attaches_to_a_fetch_started_meanwhile() {
+        let (cache, _dir) = fresh_cache();
+        let id = contract_id(0xB3);
+        let (sender, mut rx) = request_channel();
+
+        let held = acquire_refresh_lock(&id).await;
+        let queued = {
+            let (sender, cache) = (sender.clone(), cache.clone());
+            tokio::spawn(async move { refresh_cache_if_due(id, &sender, &cache).await })
+        };
+        // It is queued on the lock: it has started no fetch of its own.
+        assert!(no_second_fetch_real(&mut rx).await, "queued, not fetching");
+
+        // Someone else starts the fetch while it waits.
+        let leader = spawn_request(id, &sender, &cache);
+        let fetch = within(accept_get(&mut rx)).await;
+        drop(held);
+
+        // The queued request attaches (no second GET) and has let the lock go:
+        // the lock is free while the fetch is still unanswered.
+        assert!(
+            no_second_fetch_real(&mut rx).await,
+            "attached, not fetching"
+        );
+        drop(within(acquire_refresh_lock(&id)).await);
+
+        answer_missing(&fetch.callbacks, id);
+        assert!(is_missing(&within(leader).await.unwrap()));
+        let attached = within(queued).await.unwrap();
+        assert!(is_missing(&attached), "{attached:?}");
+    }
+
+    /// A refresh that attached to a fetch someone else started records the
+    /// success the same way the request that ran it would: the refresh timer
+    /// (so the next request is not due) and the access.
+    #[tokio::test]
+    async fn an_attached_refresh_records_the_timer_and_the_access() {
+        let (cache, _dir) = fresh_cache();
+        let (contract, state, id) = warm_contract(&cache, 0xB4);
+        CONTRACT_CACHE_REFRESH.remove(&id);
+        let (sender, mut rx) = request_channel();
+
+        let leader = spawn_request(id, &sender, &cache);
+        let fetch = within(accept_get(&mut rx)).await;
+        let attached = {
+            let (sender, cache) = (sender.clone(), cache.clone());
+            tokio::spawn(async move { refresh_cache_if_due(id, &sender, &cache).await })
+        };
+        assert!(
+            no_second_fetch_real(&mut rx).await,
+            "attached, not fetching"
+        );
+        assert!(!cache_reconciled_recently(&id), "nothing recorded yet");
+        let accessed_before = WEBAPP_CACHE_ACCESS
+            .get(&id)
+            .expect("noted on entry")
+            .last_access;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        answer_found(&fetch.callbacks, &contract, &state);
+        within(leader).await.unwrap().expect("fetch succeeds");
+        within(attached).await.unwrap().expect("attached succeeds");
+        assert!(cache_reconciled_recently(&id), "refresh timer recorded");
+        assert!(
+            WEBAPP_CACHE_ACCESS.get(&id).unwrap().last_access > accessed_before,
+            "access recorded again after the wait"
+        );
+        CONTRACT_CACHE_REFRESH.remove(&id);
+    }
+
+    /// A cold fetch that proves the contract absent is remembered by the
+    /// fetch's own task, so it holds when the request that started the fetch
+    /// is gone and only attached requests saw the outcome. The next cold
+    /// request then replays the answer instead of fetching again.
+    #[tokio::test]
+    async fn a_terminal_absence_is_recorded_when_only_attached_requests_saw_it() {
+        let (cache, _dir) = fresh_cache();
+        let id = contract_id(0xB5);
+        let (sender, mut rx) = request_channel();
+
+        let starter = {
+            let (sender, cache) = (sender.clone(), cache.clone());
+            tokio::spawn(async move { refresh_cache_if_due(id, &sender, &cache).await })
+        };
+        let fetch = within(accept_get(&mut rx)).await;
+        let attached = {
+            let (sender, cache) = (sender.clone(), cache.clone());
+            tokio::spawn(async move { refresh_cache_if_due(id, &sender, &cache).await })
+        };
+        assert!(
+            no_second_fetch_real(&mut rx).await,
+            "attached, not fetching"
+        );
+        // The request that started the fetch goes away without seeing it end.
+        starter.abort();
+        starter.await.expect_err("aborted");
+
+        answer_missing(&fetch.callbacks, id);
+        let result = within(attached).await.unwrap();
+        assert!(is_missing(&result), "{result:?}");
+
+        // The fetch's task records it just after publishing.
+        within(async {
+            while acquire_refresh_lock(&id)
+                .await
+                .cold_fetch_failed_recently(&id)
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let next = within(refresh_cache_if_due(id, &sender, &cache)).await;
+        assert!(
+            is_missing(&next),
+            "the next cold request replays the absence: {next:?}"
+        );
+        // Releasing the client is all the node is sent after the first fetch.
+        while let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await
+        {
+            assert!(
+                matches!(
+                    &msg,
+                    ClientConnection::Request { req, .. }
+                        if matches!(req.as_ref(), ClientRequest::Disconnect { .. })
+                ),
+                "no second fetch: {msg:?}"
+            );
+        }
+    }
+
+    /// The request's one wait, however it spent the time before it started the
+    /// fetch, also bounds a request that STARTS the fetch (the leader path), and
+    /// one that attaches. The fetch runs on.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_starts_or_joins_a_fetch_keeps_its_own_deadline() {
+        let (cache, _dir) = fresh_cache();
+        let id = contract_id(0xB6);
+        let (sender, mut rx) = request_channel();
+        let started = tokio::time::Instant::now();
+
+        let leader = {
+            let (sender, cache) = (sender.clone(), cache.clone());
+            tokio::spawn(async move {
+                ensure_contract_cached_holding(
+                    id,
+                    &sender,
+                    None,
+                    &cache,
+                    FetchHold {
+                        deadline: Some(started + Duration::from_secs(5)),
+                        ..Default::default()
+                    },
+                )
+                .await
+            })
+        };
+        let _fetch = accept_get(&mut rx).await;
+        let joiner = {
+            let (sender, cache) = (sender.clone(), cache.clone());
+            tokio::spawn(async move {
+                ensure_contract_cached_holding(
+                    id,
+                    &sender,
+                    None,
+                    &cache,
+                    FetchHold {
+                        deadline: Some(started + Duration::from_secs(3)),
+                        ..Default::default()
+                    },
+                )
+                .await
+            })
+        };
+        let joined = joiner.await.unwrap();
+        assert!(is_timeout(&joined), "{joined:?}");
+        assert_eq!(started.elapsed(), Duration::from_secs(3));
+        let led = leader.await.unwrap();
+        assert!(is_timeout(&led), "{led:?}");
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_secs(5),
+            "the starter stops waiting at its deadline, not a fresh 120 s"
+        );
+        assert_eq!(cache.inflight_fetches.len(), 1, "the fetch runs on");
+    }
+
+    /// A node that stops reading mid-handshake (here: its channel is full when
+    /// the fetch sends the GET) cannot hold the entry past `LEADER_BOUND`.
+    #[tokio::test(start_paused = true)]
+    async fn a_wedged_node_cannot_hold_the_fetch_past_the_leader_bound() {
+        let (cache, _dir) = fresh_cache();
+        let id = contract_id(0xB2);
+        let (sender, mut rx) = request_channel_of(1);
+        let started = tokio::time::Instant::now();
+        let caller = spawn_request(id, &sender, &cache);
+        let callbacks = match rx.recv().await.unwrap() {
+            ClientConnection::NewConnection { callbacks, .. } => callbacks,
+            other => panic!("expected NewConnection, got: {other:?}"),
+        };
+        // Fill the one slot so the GET send blocks, then assign the client.
+        let client = ClientId::next();
+        sender
+            .send(DisconnectOnDrop::message(ClientId::next()))
+            .await
+            .unwrap();
+        callbacks
+            .try_send(HostCallbackResult::NewId { id: client })
+            .unwrap();
+
+        // The request leaves at its own ceiling; the fetch is still pinned.
+        assert!(is_timeout(&caller.await.unwrap()));
+        assert_eq!(
+            cache.inflight_fetches.len(),
+            1,
+            "the fetch is wedged, not done"
+        );
+
+        tokio::time::sleep(LEADER_BOUND).await;
+        assert_eq!(
+            cache.inflight_fetches.len(),
+            0,
+            "LEADER_BOUND must end the fetch ({:?} in)",
+            started.elapsed()
+        );
+        drop((rx, callbacks));
     }
 }

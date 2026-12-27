@@ -65,11 +65,23 @@ pub(crate) const PUT_RELAY_OVERLOADED_CAUSE: &str = "PUT relay: peer overloaded,
 pub(crate) const PUT_RELATED_UNAVAILABLE_CAUSE: &str =
     "PUT relay: related contract unavailable, try another";
 
+/// The `PutMsg::Error` cause a relay sends when it declined to store a transit
+/// PUT locally (`AdmissionPolicy::Offer`) and its downstream forward failed
+/// transiently (disconnect, timeout, send failure, wrong-key, or unexpected
+/// reply). Handled like [`PUT_RELAY_OVERLOADED_CAUSE`]: an upstream hop that
+/// holds a copy finalizes locally, and the originator tries its next peer
+/// instead of aborting the PUT with zero retries (#6636).
+pub(crate) const PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE: &str =
+    "PUT relay: forward failed without local copy, try another";
+
 /// Whether a relayed PUT's error cause means "this peer could not take the PUT
 /// now; another peer may" ([`PUT_RELAY_OVERLOADED_CAUSE`],
-/// [`PUT_RELATED_UNAVAILABLE_CAUSE`]), as opposed to a definite rejection.
+/// [`PUT_RELATED_UNAVAILABLE_CAUSE`], [`PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE`]),
+/// as opposed to a definite rejection.
 pub(crate) fn is_retryable_put_cause(cause: &str) -> bool {
-    cause == PUT_RELAY_OVERLOADED_CAUSE || cause == PUT_RELATED_UNAVAILABLE_CAUSE
+    cause == PUT_RELAY_OVERLOADED_CAUSE
+        || cause == PUT_RELATED_UNAVAILABLE_CAUSE
+        || cause == PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE
 }
 
 /// Relay requests refused by any [`RelayDriverAdmission`], for telemetry.
@@ -99,6 +111,38 @@ pub(crate) fn put_finalized_local_after_forward_failure_total() -> u64 {
     PUT_FINALIZED_LOCAL_AFTER_FORWARD_FAILURE_TOTAL.load(Ordering::Relaxed)
 }
 
+/// PUT relays whose stop rule fired but which were under-connected (see
+/// `ConnectionManager::is_underconnected_for_put_terminus`) and decided to
+/// forward instead. Counted where the decision is made
+/// (`PutHopCtx::resolve`), by the two real PUT drivers only.
+static PUT_UNDERCONNECTED_FORWARD_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn record_put_underconnected_forward() {
+    PUT_UNDERCONNECTED_FORWARD_TOTAL.fetch_add(1, Ordering::Relaxed);
+    #[cfg(any(test, feature = "testing"))]
+    PUT_UNDERCONNECTED_FORWARD_THIS_THREAD.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static PUT_UNDERCONNECTED_FORWARD_THIS_THREAD: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Test hook: forwards counted on the calling thread only. A simulation runs
+/// on the thread that drives it, so a delta of this is not polluted by other
+/// simulations running concurrently in the same process (`cargo test`), which
+/// the process-wide total is.
+#[cfg(any(test, feature = "testing"))]
+pub fn put_underconnected_forward_total_this_thread() -> u64 {
+    PUT_UNDERCONNECTED_FORWARD_THIS_THREAD.with(|c| c.get())
+}
+
+/// Total of [`record_put_underconnected_forward`] so far.
+pub(crate) fn put_underconnected_forward_total() -> u64 {
+    PUT_UNDERCONNECTED_FORWARD_TOTAL.load(Ordering::Relaxed)
+}
+
 /// `(relay admission refusals, overload NotFounds)` so far, for the telemetry
 /// snapshot.
 pub(crate) fn telemetry_counts() -> (u64, u64) {
@@ -117,9 +161,9 @@ pub(crate) mod sim_overload {
     use std::net::SocketAddr;
     use std::sync::OnceLock;
 
-    fn saturated() -> &'static dashmap::DashSet<SocketAddr> {
-        static SATURATED: OnceLock<dashmap::DashSet<SocketAddr>> = OnceLock::new();
-        SATURATED.get_or_init(dashmap::DashSet::new)
+    fn saturated() -> &'static crate::util::CompactDashSet<SocketAddr> {
+        static SATURATED: OnceLock<crate::util::CompactDashSet<SocketAddr>> = OnceLock::new();
+        SATURATED.get_or_init(crate::util::CompactDashSet::new)
     }
 
     pub(crate) fn saturate(addr: SocketAddr) {

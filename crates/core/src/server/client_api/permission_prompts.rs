@@ -19,7 +19,8 @@
 //! and #5272.
 //!
 //! The `/permission/pending` JSON polling endpoint is retained as the
-//! always-on fallback while the socket is down or its handshake is hanging,
+//! fallback while the socket is down or its handshake is hanging (backed off
+//! while visible and paused while hidden),
 //! for bootstrap reconciliation on connect/reconnect/resync, for environments
 //! with no `WebSocket`, and for tests. The
 //! standalone `/permission/{nonce}` HTML page is retained as a fallback
@@ -100,6 +101,7 @@
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -110,6 +112,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
+use dashmap::{DashMap, Entry};
 use futures::stream::{self, Stream, StreamExt};
 use serde::Deserialize;
 use tokio_stream::wrappers::BroadcastStream;
@@ -122,9 +125,11 @@ use crate::client_events::websocket::{
 use crate::contract::delegate_capabilities::{AppIdentity, Grant, capability_description};
 use crate::contract::user_input::{
     CallerIdentity, PendingPrompts, PromptEvent, PromptSnapshot, emit_prompt_event, prompt_events,
+    remaining_secs_from,
 };
 use crate::server::client_api::hosted_export::ExportOpManagerHandle;
 use crate::server::{AllowedHosts, AllowedSourceCidrs, HostedMode};
+use crate::util::log_limiter::LogLimiter;
 use crate::wasm_runtime::UserId;
 use freenet_stdlib::prelude::{Capability, ContractInstanceId};
 use zeroize::Zeroizing;
@@ -409,11 +414,12 @@ pub(super) fn peer_is_loopback(connect_info: Option<&ConnectInfo<SocketAddr>>) -
 /// ~6-connections-per-origin limit meant one profile could never hold more
 /// than about six subscribers — which is the very bug #5213 fixed. WebSockets
 /// pool at ~255 per profile, so 65 tabs in one browser now reaches this cap.
-/// It is kept at 64 deliberately: past it, tabs degrade to the 3s
-/// `/permission/pending` poll rather than losing prompts, and 64 concurrent
+/// It is kept at 64 deliberately: past it, visible tabs degrade to the
+/// backed-off `/permission/pending` poll (3s to 30s, paused while hidden), and 64 concurrent
 /// pump tasks plus broadcast receivers is a reasonable ceiling for a local
 /// node. Raise it only with a reason to believe the degraded path is being
-/// hit in practice.
+/// hit in practice. On a hosted node it was, so sockets there have their own
+/// ceiling ([`MAX_HOSTED_PERMISSION_SUBSCRIBERS`]).
 ///
 /// The cap is deliberately shared rather than per-transport: it bounds the
 /// number of live broadcast receivers and pump tasks, and that cost is the
@@ -422,6 +428,36 @@ pub(super) fn peer_is_loopback(connect_info: Option<&ConnectInfo<SocketAddr>>) -
 /// while freshly-loaded tabs use the WebSocket), and two independent caps
 /// would silently allow twice the intended ceiling.
 const MAX_PERMISSION_SUBSCRIBERS: usize = 64;
+
+/// Cap on simultaneous permission-event sockets on a hosted node, over all its
+/// users.
+///
+/// There the tabs are many people's, not one person's: with the ordinary cap
+/// try.freenet.org was full from 13:00 to the evening of 2026-12-25 (US
+/// Central), and every tab past it polled every
+/// 3 s and retried the socket every 30 s, which costs the node far more than an
+/// idle socket does.
+///
+/// What it bounds, per socket: one pump task, one broadcast receiver and the
+/// connection's buffers (the read buffer is cut to 1 KiB). Per prompt event:
+/// one wake-up of each pump, which gets a shared pointer to the prompt and drops
+/// it before serializing anything unless the prompt is that user's
+/// ([`PromptViewer::may_see`]); the node holds at most 32 prompts at a time, two
+/// events each.
+///
+/// One user may hold [`MAX_PERMISSION_SUBSCRIBERS`] of these, as on their own
+/// node. User tokens are free to mint, so that stops one user's many tabs, not
+/// a determined client; what such a client can do is push others to the poll.
+const MAX_HOSTED_PERMISSION_SUBSCRIBERS: usize = 4096;
+
+/// Limit the lines a refused subscriber writes: a refused tab tries again for
+/// as long as it is open (17,000 lines an hour on try.freenet.org). One limiter
+/// per reason, so a common refusal does not hide a rare one.
+static SSE_CAP_LOG: LogLimiter = LogLimiter::once_a_minute();
+static WS_CAP_LOG: LogLimiter = LogLimiter::once_a_minute();
+static WS_USER_CAP_LOG: LogLimiter = LogLimiter::once_a_minute();
+/// Limits the line a lagging socket writes: a stall lags every socket at once.
+static WS_LAGGED_LOG: LogLimiter = LogLimiter::once_a_minute();
 
 /// Ceiling for the LEGACY SSE transport specifically, below
 /// [`MAX_PERMISSION_SUBSCRIBERS`], so SSE can never consume the last slots and
@@ -434,7 +470,7 @@ const MAX_PERMISSION_SUBSCRIBERS: usize = 64;
 /// `PermissionSubscriberGuard` for as long as the peer keeps the socket open.
 /// With a single shared ceiling, stalled SSE streams could therefore occupy all
 /// 64 slots indefinitely and every new tab's WebSocket handshake would 503,
-/// degrading the whole browser to the 3s poll with nothing surfaced — the same
+/// degrading the whole browser to fallback polling with nothing surfaced — the same
 /// "nothing errors, so nothing is visible" shape as #5213 itself.
 ///
 /// A small ABSOLUTE cap rather than a fraction of the total. Fractions get this
@@ -447,11 +483,14 @@ const MAX_PERMISSION_SUBSCRIBERS: usize = 64;
 /// mechanism disappears with the route in #5272.
 const MAX_SSE_SUBSCRIBERS: usize = 16;
 
-/// Which transport is claiming a subscriber slot. Only affects the ceiling
+/// Which transport is claiming a subscriber slot. Only affects the ceilings
 /// applied; the slot itself, and the counter, are shared.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SubscriberTransport {
     WebSocket,
+    /// A hosted user's WebSocket. The legacy SSE route is not served on a
+    /// hosted node, so there is no hosted variant of it.
+    HostedWebSocket(UserId),
     LegacySse,
 }
 
@@ -459,28 +498,54 @@ impl SubscriberTransport {
     fn ceiling(self) -> usize {
         match self {
             SubscriberTransport::WebSocket => MAX_PERMISSION_SUBSCRIBERS,
+            SubscriberTransport::HostedWebSocket(_) => MAX_HOSTED_PERMISSION_SUBSCRIBERS,
             SubscriberTransport::LegacySse => MAX_SSE_SUBSCRIBERS,
         }
     }
 }
 
 /// Live permission-event subscriber count (WebSocket + SSE). Used to enforce
-/// `MAX_PERMISSION_SUBSCRIBERS`.
+/// [`SubscriberTransport::ceiling`].
 static PERMISSION_SUBSCRIBERS: AtomicUsize = AtomicUsize::new(0);
 
-/// Decrements `PERMISSION_SUBSCRIBERS` on drop. The count must always be
-/// released even if the stream/socket is dropped mid-handshake or panics in a
-/// downstream layer.
-struct PermissionSubscriberGuard;
+/// Live sockets per hosted user, for the per-user limit. A user with none has
+/// no entry, so the map holds at most [`MAX_HOSTED_PERMISSION_SUBSCRIBERS`].
+static HOSTED_SOCKETS_PER_USER: LazyLock<DashMap<UserId, usize>> =
+    LazyLock::new(crate::util::compact_dashmap);
+
+/// Decrements `PERMISSION_SUBSCRIBERS`, and the hosted user's own count, on
+/// drop. The counts must always be released even if the stream/socket is
+/// dropped mid-handshake or panics in a downstream layer.
+struct PermissionSubscriberGuard {
+    /// Set once the slot is also counted against a hosted user.
+    user: Option<UserId>,
+}
 
 impl Drop for PermissionSubscriberGuard {
     fn drop(&mut self) {
         PERMISSION_SUBSCRIBERS.fetch_sub(1, Ordering::Relaxed);
+        if let Some(user) = self.user
+            && let Entry::Occupied(mut held) = HOSTED_SOCKETS_PER_USER.entry(user)
+        {
+            *held.get_mut() -= 1;
+            if *held.get() == 0 {
+                held.remove();
+            }
+        }
     }
 }
 
-/// Claims one permission-event subscriber slot, or returns `None` when the cap
-/// is already reached.
+/// Why [`try_claim_subscriber_slot`] refused.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SlotRefused {
+    /// The node is at [`SubscriberTransport::ceiling`].
+    NodeFull,
+    /// This hosted user is at [`MAX_PERMISSION_SUBSCRIBERS`].
+    UserFull,
+}
+
+/// Claims one permission-event subscriber slot, or says which cap is already
+/// reached.
 ///
 /// CAS-loop instead of `fetch_add` + rollback so concurrent reconnects can
 /// never overshoot the cap: an earlier `fetch_add` version of this check had a
@@ -490,12 +555,14 @@ impl Drop for PermissionSubscriberGuard {
 ///
 /// `transport` selects the ceiling: see [`MAX_SSE_SUBSCRIBERS`] for why the
 /// legacy path gets a lower one.
-fn try_claim_subscriber_slot(transport: SubscriberTransport) -> Option<PermissionSubscriberGuard> {
+fn try_claim_subscriber_slot(
+    transport: SubscriberTransport,
+) -> Result<PermissionSubscriberGuard, SlotRefused> {
     let ceiling = transport.ceiling();
     let mut current = PERMISSION_SUBSCRIBERS.load(Ordering::Relaxed);
-    loop {
+    let mut guard = loop {
         if current >= ceiling {
-            return None;
+            return Err(SlotRefused::NodeFull);
         }
         match PERMISSION_SUBSCRIBERS.compare_exchange_weak(
             current,
@@ -503,10 +570,20 @@ fn try_claim_subscriber_slot(transport: SubscriberTransport) -> Option<Permissio
             Ordering::AcqRel,
             Ordering::Relaxed,
         ) {
-            Ok(_) => return Some(PermissionSubscriberGuard),
+            Ok(_) => break PermissionSubscriberGuard { user: None },
             Err(actual) => current = actual,
         }
+    };
+    if let SubscriberTransport::HostedWebSocket(user) = transport {
+        let mut held = HOSTED_SOCKETS_PER_USER.entry(user).or_insert(0);
+        if *held >= MAX_PERMISSION_SUBSCRIBERS {
+            // Dropping `guard` gives the node-wide slot back.
+            return Err(SlotRefused::UserFull);
+        }
+        *held += 1;
+        guard.user = Some(user);
     }
+    Ok(guard)
 }
 
 /// Maximum message length returned to the shell-page overlay. Caps the
@@ -662,6 +739,7 @@ async fn pending_prompts(
                 "labels": labels,
                 "delegate_key": sanitize_display(&prompt.delegate_key, OVERLAY_KEY_CHARS_MAX),
                 "caller": caller_to_json(&prompt.caller),
+                "remaining_secs": remaining_secs_from(prompt.created_at),
             })
         })
         .collect();
@@ -1258,10 +1336,14 @@ fn origin_matches_allowed_host(
 /// True iff the request carries an `Origin` whose authority is byte-equal
 /// (case-insensitively) to its `Host` header — i.e. exact same-origin.
 ///
-/// This is STRICTER than [`is_caller_trusted`] and exists solely for the
-/// permission-event WebSocket. `is_origin_trusted` accepts any localhost
-/// origin on ANY port, and on the SSE path that leniency was harmless because
-/// the trusted branch deliberately sets no `Access-Control-Allow-Origin` (see
+/// This is STRICTER than [`is_caller_trusted`]. It was written for the
+/// permission-event WebSocket, which the rest of this comment describes; the
+/// node's own state-changing JSON endpoints (`bandwidth_limit`, `telemetry` and
+/// the pull-import in `hosted_migrate`) and the approve and revoke actions in
+/// `app_grants` require it too.
+///
+/// `is_origin_trusted` accepts any localhost origin on ANY port, and on the SSE
+/// path that leniency was harmless because the trusted branch deliberately sets no `Access-Control-Allow-Origin` (see
 /// the rationale on [`pending_prompts`]): a page on `http://localhost:3000`
 /// passed the server gate but the BROWSER withheld the body. CORS was doing
 /// the real enforcement.
@@ -1314,6 +1396,16 @@ pub(super) fn origin_is_exactly_same_origin(headers: &HeaderMap) -> bool {
     origin_scheme_matches_forwarded_proto(headers, origin)
 }
 
+/// True iff the request declares its body as `application/json` (parameters such
+/// as `charset` are allowed). A missing `Content-Type` is not JSON.
+pub(super) fn is_json_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+}
+
 /// The `Host` header carries no scheme, so an authority comparison alone treats
 /// `http://h` and `https://h` as the same origin. They are NOT the same origin,
 /// and on the reverse-proxy deployment `config.rs` documents as supported the
@@ -1341,7 +1433,7 @@ pub(super) fn origin_is_exactly_same_origin(headers: &HeaderMap) -> bool {
 /// as "therefore http": a TLS-terminating proxy that rewrites `Host` correctly
 /// but omits `X-Forwarded-Proto` is a common misconfiguration, and rejecting it
 /// would refuse the socket for a legitimate deployment and drop every tab to
-/// the 3s poll with nothing surfaced — reintroducing the silent-degradation
+/// fallback polling with nothing surfaced — reintroducing the silent-degradation
 /// class this whole change exists to remove. Where the scheme cannot be
 /// determined this falls back to the authority-only comparison, which is no
 /// weaker than the behaviour before this check existed.
@@ -1399,7 +1491,7 @@ fn origin_scheme_matches_forwarded_proto(headers: &HeaderMap, origin: &str) -> b
         // Present-but-blank (a proxy interpolating an unset variable) must be
         // treated as ABSENT. Comparing against "" matches no scheme, which
         // would refuse every handshake on that deployment and drop every tab to
-        // the 3s poll with nothing surfaced — the silent degradation this whole
+        // fallback polling with nothing surfaced — the silent degradation this whole
         // change exists to remove.
         .filter(|v| !v.is_empty())
     else {
@@ -1479,12 +1571,13 @@ fn snapshot_to_json(snapshot: &PromptSnapshot) -> serde_json::Value {
         "labels": labels,
         "delegate_key": sanitize_display(&snapshot.delegate_key, OVERLAY_KEY_CHARS_MAX),
         "caller": caller_to_json(&snapshot.caller),
+        "remaining_secs": remaining_secs_from(snapshot.created_at),
     })
 }
 
 /// Server-Sent Events stream for permission prompts.
 ///
-/// Replaces the 3-second polling loop in the shell page with a push-based
+/// Replaces the polling loop in the shell page with a push-based
 /// channel. A new prompt becomes visible to every open Freenet tab as soon
 /// as the broadcast event lands, with no polling-floor latency.
 ///
@@ -1532,16 +1625,20 @@ async fn permission_events(
     // Subscriber cap, shared with the WebSocket transport but with a lower
     // ceiling for this legacy path so it cannot starve the WebSocket one.
     let guard = match try_claim_subscriber_slot(SubscriberTransport::LegacySse) {
-        Some(guard) => guard,
-        None => {
-            tracing::warn!(
-                // The ceiling this path ENFORCES, which is the SSE sub-cap, not
-                // the shared total. Logging the total on a refusal that happened
-                // lower makes an operator conclude the counter is broken.
-                limit = SubscriberTransport::LegacySse.ceiling(),
-                total = MAX_PERMISSION_SUBSCRIBERS,
-                "permission subscriber cap reached, refusing new /permission/events subscriber"
-            );
+        Ok(guard) => guard,
+        Err(_) => {
+            if let Some(suppressed) = SSE_CAP_LOG.permit() {
+                tracing::warn!(
+                    // The ceiling this path ENFORCES, which is the SSE sub-cap, not
+                    // the shared total. Logging the total on a refusal that happened
+                    // lower makes an operator conclude the counter is broken.
+                    limit = SubscriberTransport::LegacySse.ceiling(),
+                    total = MAX_PERMISSION_SUBSCRIBERS,
+                    suppressed,
+                    "permission subscriber cap reached, refusing new /permission/events \
+                     subscriber. Logged at most once a minute"
+                );
+            }
             let stream = stream::once(async {
                 Ok::<_, Infallible>(Event::default().comment("connection-cap-reached"))
             });
@@ -1567,6 +1664,7 @@ async fn permission_events(
                 labels: entry.value().labels.clone(),
                 delegate_key: entry.value().delegate_key.clone(),
                 caller: entry.value().caller.clone(),
+                created_at: entry.value().created_at,
                 owner: entry.value().owner,
             };
             Ok(Event::default()
@@ -1619,7 +1717,7 @@ const PERMISSION_WS_PING_INTERVAL: Duration = Duration::from_secs(25);
 ///
 /// A client that stops reading (suspended tab, wedged renderer) would
 /// otherwise stall its pump task inside `send`, holding a subscriber slot
-/// against `MAX_PERMISSION_SUBSCRIBERS` indefinitely. This is the same hazard
+/// against the subscriber cap indefinitely. This is the same hazard
 /// `.claude/rules/channel-safety.md` describes for bounded channels, applied
 /// to the socket sink: bound the wait, then drop the connection so the slot is
 /// released. The client re-establishes and re-bootstraps from
@@ -1695,13 +1793,26 @@ async fn permission_events_ws(
     }
 
     // Subscriber cap, shared with the SSE transport.
-    let guard = match try_claim_subscriber_slot(SubscriberTransport::WebSocket) {
-        Some(guard) => guard,
-        None => {
-            tracing::warn!(
-                limit = MAX_PERMISSION_SUBSCRIBERS,
-                "permission subscriber cap reached, refusing new /permission/events/ws subscriber"
-            );
+    let transport = match viewer {
+        PromptViewer::Node => SubscriberTransport::WebSocket,
+        PromptViewer::User(user) => SubscriberTransport::HostedWebSocket(user),
+    };
+    let guard = match try_claim_subscriber_slot(transport) {
+        Ok(guard) => guard,
+        Err(refused) => {
+            let (limiter, limit) = match refused {
+                SlotRefused::NodeFull => (&WS_CAP_LOG, transport.ceiling()),
+                SlotRefused::UserFull => (&WS_USER_CAP_LOG, MAX_PERMISSION_SUBSCRIBERS),
+            };
+            if let Some(suppressed) = limiter.permit() {
+                tracing::warn!(
+                    reason = ?refused,
+                    limit,
+                    suppressed,
+                    "permission subscriber cap reached, refusing new /permission/events/ws \
+                     subscriber. Logged at most once a minute"
+                );
+            }
             return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     };
@@ -1724,6 +1835,7 @@ async fn permission_events_ws(
                 labels: entry.value().labels.clone(),
                 delegate_key: entry.value().delegate_key.clone(),
                 caller: entry.value().caller.clone(),
+                created_at: entry.value().created_at,
                 owner: entry.value().owner,
             };
             ws_envelope("prompt_added", snapshot_to_json(&snapshot))
@@ -1846,10 +1958,14 @@ async fn pump_permission_events<Si, St, E>(
                     // capacity is 128, each prompt lifecycle is two events,
                     // and at most 32 prompts can be in flight.
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::warn!(
-                            skipped = n,
-                            "permission WebSocket subscriber lagged, requesting resync"
-                        );
+                        if let Some(suppressed) = WS_LAGGED_LOG.permit() {
+                            tracing::warn!(
+                                skipped = n,
+                                suppressed,
+                                "permission WebSocket subscriber lagged, requesting resync. \
+                                 Logged at most once a minute"
+                            );
+                        }
                         ws_envelope("resync", serde_json::json!({}))
                     }
                     // Sender dropped: no further events can arrive, so holding
@@ -1990,6 +2106,7 @@ mod tests {
                 labels: labels.into_iter().map(String::from).collect(),
                 delegate_key: delegate_key.to_string(),
                 caller,
+                created_at: tokio::time::Instant::now(),
                 owner: None,
                 response_tx: tx,
             },
@@ -2174,6 +2291,7 @@ mod tests {
                     labels,
                     delegate_key: "d".to_string(),
                     caller: webapp_caller("c"),
+                    created_at: tokio::time::Instant::now(),
                     owner: None,
                     response_tx: tx,
                 },
@@ -2752,9 +2870,10 @@ mod tests {
             labels: vec!["Allow".into(), "Deny".into()],
             delegate_key: "dkey-added-001".into(),
             caller: webapp_caller("cid-added-001"),
+            created_at: tokio::time::Instant::now(),
             owner: None,
         };
-        wait_subscribers_then_send(initial_subs + 1, PromptEvent::Added(snapshot)).await;
+        wait_subscribers_then_send(initial_subs + 1, PromptEvent::added(snapshot)).await;
 
         let frame = frame_matching(
             &mut body,
@@ -2872,8 +2991,11 @@ mod tests {
             assert!(!is_caller_trusted(&with_host(bad), None, None), "{bad}");
         }
         assert!(!is_caller_trusted(&HeaderMap::new(), None, None), "no Host");
-        let hosts: AllowedHosts =
-            std::sync::Arc::new(["try.freenet.org".to_string()].into_iter().collect());
+        let hosts: AllowedHosts = crate::server::AllowedHosts::from(
+            ["try.freenet.org".to_string()]
+                .into_iter()
+                .collect::<std::collections::HashSet<String>>(),
+        );
         assert!(is_caller_trusted(
             &with_host("try.freenet.org"),
             Some(&hosts),
@@ -3025,6 +3147,21 @@ mod tests {
             "dkey-bootstrap",
             webapp_caller("cid-bootstrap"),
         );
+        // Backdate created_at by 20s (or wait 1.1s on fresh VMs with <20s
+        // monotonic uptime) so the replay path proves it copies
+        // `entry.value().created_at` instead of stamping `Instant::now()`.
+        let now = tokio::time::Instant::now();
+        let created_at = match now.checked_sub(std::time::Duration::from_secs(20)) {
+            Some(t) => {
+                pending.get_mut(&nonce).unwrap().created_at = t;
+                t
+            }
+            None => {
+                tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+                pending.get(&nonce).unwrap().created_at
+            }
+        };
+        let upper_bound = crate::contract::user_input::remaining_secs_from(created_at);
 
         let mut body = open_sse_with_origin(Some("http://localhost:7509")).await;
 
@@ -3032,20 +3169,35 @@ mod tests {
         // running in parallel may have left additional pending entries in
         // the shared global registry; any of them being replayed first is
         // fine.
-        let mut found = false;
+        let mut found_frame = None;
         for _ in 0..16 {
             let Some(frame) = next_event_frame(&mut body, 500).await else {
                 break;
             };
             if frame.contains("event: prompt_added") && frame.contains(&nonce) {
-                found = true;
+                found_frame = Some(frame);
                 break;
             }
         }
+        let lower_bound = crate::contract::user_input::remaining_secs_from(created_at);
         // Cleanup runs even if the assertion below fails so a panicking test
         // does not pollute the shared global registry for siblings.
         let _cleanup = cleanup_on_drop(pending.clone(), nonce.clone());
-        assert!(found, "bootstrap replay did not include {nonce}");
+        let frame =
+            found_frame.unwrap_or_else(|| panic!("bootstrap replay did not include {nonce}"));
+        let data_line = frame
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .expect("SSE prompt_added frame must contain a data line");
+        let payload: serde_json::Value =
+            serde_json::from_str(data_line).expect("SSE data line must be valid JSON");
+        let rem = payload["remaining_secs"]
+            .as_u64()
+            .expect("replayed SSE prompt must include remaining_secs");
+        assert!(
+            upper_bound < 60 && (lower_bound..=upper_bound).contains(&rem),
+            "replayed SSE prompt must preserve aged created_at (expected {lower_bound}..={upper_bound}, got {rem})"
+        );
     }
 
     /// Bootstrap replay must arrive BEFORE any live broadcast event, so a
@@ -3081,9 +3233,10 @@ mod tests {
             labels: vec!["OK".into()],
             delegate_key: "dkey-order-live".into(),
             caller: webapp_caller("cid-order-live"),
+            created_at: tokio::time::Instant::now(),
             owner: None,
         };
-        wait_subscribers_then_send(initial_subs + 1, PromptEvent::Added(snapshot)).await;
+        wait_subscribers_then_send(initial_subs + 1, PromptEvent::added(snapshot)).await;
 
         // Walk frames; we must see pre-existing nonce before live nonce.
         let mut saw_pre = false;
@@ -3301,7 +3454,7 @@ mod tests {
             set.insert(lower.clone());
             set.insert(format!("{lower}:{port}"));
         }
-        Arc::new(set)
+        AllowedHosts::from(set)
     }
 
     fn allowed_cidrs_with(list: &[&str]) -> AllowedSourceCidrs {
@@ -3906,7 +4059,7 @@ mod tests {
         let pending = empty_pending();
         let _rx = insert_prompt(&pending, "rt2", "m", vec!["OK"], "d", webapp_caller("c"));
 
-        let hosts: AllowedHosts = Arc::new(HashSet::new());
+        let hosts: AllowedHosts = crate::server::AllowedHosts::from(HashSet::new());
         let cidrs = AllowedSourceCidrs::default();
         let app = super::routes()
             .layer(Extension(HostedMode(false)))
@@ -4001,7 +4154,9 @@ mod tests {
             super::routes()
                 .layer(Extension(HostedMode(false)))
                 .layer(Extension(pending.clone()))
-                .layer(Extension::<AllowedHosts>(Arc::new(HashSet::new())))
+                .layer(Extension::<AllowedHosts>(
+                    crate::server::AllowedHosts::from(HashSet::new()),
+                ))
                 .layer(Extension(AllowedSourceCidrs::default()))
         };
 
@@ -4052,7 +4207,9 @@ mod tests {
         let app = super::routes()
             .layer(Extension(HostedMode(false)))
             .layer(Extension(pending.clone()))
-            .layer(Extension::<AllowedHosts>(Arc::new(HashSet::new())))
+            .layer(Extension::<AllowedHosts>(
+                crate::server::AllowedHosts::from(HashSet::new()),
+            ))
             .layer(Extension(AllowedSourceCidrs::default()));
         let lan = SocketAddr::from(([192, 168, 1, 50], 40000));
         let resp = app
@@ -4117,7 +4274,9 @@ mod tests {
         let app = super::routes()
             .layer(Extension(HostedMode(false)))
             .layer(Extension(pending.clone()))
-            .layer(Extension::<AllowedHosts>(Arc::new(HashSet::new())))
+            .layer(Extension::<AllowedHosts>(
+                crate::server::AllowedHosts::from(HashSet::new()),
+            ))
             .layer(Extension(AllowedSourceCidrs::default()));
 
         // Off-box LAN peer, no Origin: the SSE stream must be refused outright
@@ -4189,11 +4348,12 @@ mod tests {
     /// `ConnectInfo` extension entirely, which is the fail-closed case.
     fn ws_test_app(pending: PendingPrompts, peer: Option<SocketAddr>) -> Router {
         use std::collections::HashSet;
-        use std::sync::Arc;
         let app = super::routes()
             .layer(Extension(HostedMode(false)))
             .layer(Extension(pending))
-            .layer(Extension::<AllowedHosts>(Arc::new(HashSet::new())))
+            .layer(Extension::<AllowedHosts>(
+                crate::server::AllowedHosts::from(HashSet::new()),
+            ))
             .layer(Extension(AllowedSourceCidrs::default()));
         match peer {
             Some(p) => app.layer(Extension(ConnectInfo(p))),
@@ -4270,12 +4430,13 @@ mod tests {
         hosts: &[&str],
     ) -> Router {
         use std::collections::HashSet;
-        use std::sync::Arc;
         let set: HashSet<String> = hosts.iter().map(|h| h.to_string()).collect();
         let app = super::routes()
             .layer(Extension(HostedMode(false)))
             .layer(Extension(pending))
-            .layer(Extension::<AllowedHosts>(Arc::new(set)))
+            .layer(Extension::<AllowedHosts>(
+                crate::server::AllowedHosts::from(set),
+            ))
             .layer(Extension(AllowedSourceCidrs::default()));
         match peer {
             Some(p) => app.layer(Extension(ConnectInfo(p))),
@@ -4326,7 +4487,7 @@ mod tests {
         // A PRESENT-BUT-BLANK header (a proxy interpolating an unset variable)
         // must also be treated as absent. Comparing against "" matches no
         // scheme, so without the filter this refuses every handshake on that
-        // deployment and drops every tab to the 3s poll.
+        // deployment and drops every tab to fallback polling.
         for blank in ["", "   "] {
             let admitted_blank = try_ws_connect_with(
                 addr,
@@ -4345,7 +4506,7 @@ mod tests {
         // And with NO X-Forwarded-Proto the scheme is unknowable, so it must
         // NOT be guessed at. A TLS proxy that rewrites Host correctly but omits
         // the header is a common misconfiguration; refusing it would drop every
-        // tab of a legitimate deployment to the 3s poll with nothing surfaced,
+        // tab of a legitimate deployment to fallback polling with nothing surfaced,
         // which is the silent-degradation class this change exists to remove.
         let unknown_scheme = try_ws_connect(addr, Some(&format!("https://{addr}"))).await;
         assert!(
@@ -4421,7 +4582,7 @@ mod tests {
     /// timeout; the SSE path has no equivalent, so a backpressured stream holds
     /// its slot for as long as the peer keeps the socket open. Sharing one
     /// ceiling would let stalled SSE streams take all 64 and silently degrade
-    /// every new tab to the 3s poll.
+    /// every new tab to fallback polling.
     #[tokio::test]
     #[serial_test::serial(permission_subscriber_counter)]
     async fn legacy_sse_cannot_starve_the_websocket_transport() {
@@ -4440,13 +4601,13 @@ mod tests {
         }
 
         assert!(
-            try_claim_subscriber_slot(SubscriberTransport::LegacySse).is_none(),
+            try_claim_subscriber_slot(SubscriberTransport::LegacySse).is_err(),
             "SSE must be refused at its own lower ceiling"
         );
 
         let ws = try_claim_subscriber_slot(SubscriberTransport::WebSocket);
         assert!(
-            ws.is_some(),
+            ws.is_ok(),
             "the WebSocket transport must still have reserved headroom when SSE \
              has taken everything it is allowed to"
         );
@@ -4666,7 +4827,7 @@ mod tests {
     /// as `_guard`) — a regression dropping it early would admit unlimited
     /// sockets with every existing test still green. Nor does anything prove
     /// release on disconnect; a leak there wedges the channel at 64 for the
-    /// node's lifetime and silently degrades every tab to 3s polling, which is
+    /// node's lifetime and silently degrades every tab to fallback polling, which is
     /// the same failure class as #5213 itself.
     #[tokio::test]
     #[serial_test::serial(permission_subscriber_counter)]
@@ -4748,13 +4909,14 @@ mod tests {
         let nonce = "wstest_added_001".to_string();
         wait_subscribers_then_send(
             initial_subs + 1,
-            PromptEvent::Added(PromptSnapshot {
+            PromptEvent::added(PromptSnapshot {
                 author: crate::contract::user_input::PromptAuthor::Delegate,
                 nonce: nonce.clone(),
                 message: "approve?".into(),
                 labels: vec!["Allow".into(), "Deny".into()],
                 delegate_key: "dkey-ws-001".into(),
                 caller: webapp_caller("cid-ws-001"),
+                created_at: tokio::time::Instant::now(),
                 owner: None,
             }),
         )
@@ -4801,6 +4963,21 @@ mod tests {
             "dkey-ws-replay",
             webapp_caller("cid-ws-replay"),
         );
+        // Backdate created_at by 20s (or wait 1.1s on fresh VMs with <20s
+        // monotonic uptime) so the WS replay path proves it copies
+        // `entry.value().created_at` instead of stamping `Instant::now()`.
+        let now = tokio::time::Instant::now();
+        let created_at = match now.checked_sub(std::time::Duration::from_secs(20)) {
+            Some(t) => {
+                pending.get_mut(&nonce).unwrap().created_at = t;
+                t
+            }
+            None => {
+                tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+                pending.get(&nonce).unwrap().created_at
+            }
+        };
+        let upper_bound = crate::contract::user_input::remaining_secs_from(created_at);
         let addr = spawn_ws_server(ws_test_app(pending, Some(loopback_peer()))).await;
         let mut sock = try_ws_connect(addr, Some(&same_origin(addr)))
             .await
@@ -4813,7 +4990,15 @@ mod tests {
         )
         .await
         .expect("already-pending prompt must be replayed to a fresh subscriber");
+        let lower_bound = crate::contract::user_input::remaining_secs_from(created_at);
         assert_eq!(replayed["data"]["message"], "pre-existing");
+        let rem = replayed["data"]["remaining_secs"]
+            .as_u64()
+            .expect("replayed WS prompt must include remaining_secs");
+        assert!(
+            upper_bound < 60 && (lower_bound..=upper_bound).contains(&rem),
+            "replayed WS prompt must preserve aged created_at (expected {lower_bound}..={upper_bound}, got {rem})"
+        );
     }
 
     /// `ws_envelope` must wrap its payload without altering it: the bridge
@@ -4835,14 +5020,15 @@ mod tests {
             labels: vec!["OK".into()],
             delegate_key: "dk".into(),
             caller: webapp_caller("c1"),
+            created_at: tokio::time::Instant::now(),
             owner: None,
         };
+        let expected = snapshot_to_json(&snapshot);
         let added: serde_json::Value =
-            serde_json::from_str(&ws_envelope("prompt_added", snapshot_to_json(&snapshot)))
-                .unwrap();
+            serde_json::from_str(&ws_envelope("prompt_added", expected.clone())).unwrap();
         assert_eq!(added["event"], "prompt_added");
         // `data` is the SSE `data:` payload unchanged.
-        assert_eq!(added["data"], snapshot_to_json(&snapshot));
+        assert_eq!(added["data"], expected);
 
         let removed: serde_json::Value = serde_json::from_str(&ws_envelope(
             "prompt_removed",
@@ -5195,6 +5381,7 @@ mod tests {
                 labels: vec!["Allow".to_string(), "Deny".to_string()],
                 delegate_key: "dkey".to_string(),
                 caller: CallerIdentity::None,
+                created_at: tokio::time::Instant::now(),
                 owner,
                 response_tx: tx,
             },
@@ -5209,7 +5396,9 @@ mod tests {
         super::routes()
             .layer(Extension(pending))
             .layer(Extension(HostedMode(hosted)))
-            .layer(Extension::<AllowedHosts>(Arc::new(HashSet::new())))
+            .layer(Extension::<AllowedHosts>(
+                crate::server::AllowedHosts::from(HashSet::new()),
+            ))
             .layer(Extension(AllowedSourceCidrs::default()))
     }
 
@@ -5422,6 +5611,176 @@ mod tests {
         }
     }
 
+    /// Wait for sockets of earlier tests to give their slots back; see
+    /// `permission_ws_honours_shared_subscriber_cap`.
+    async fn settle_subscriber_count() -> usize {
+        let settle = tokio::time::Instant::now() + Duration::from_secs(5);
+        while PERMISSION_SUBSCRIBERS.load(Ordering::Relaxed) != 0
+            && tokio::time::Instant::now() < settle
+        {
+            tokio::task::yield_now().await;
+        }
+        PERMISSION_SUBSCRIBERS.load(Ordering::Relaxed)
+    }
+
+    async fn hosted_socket(addr: SocketAddr, token: &str) -> Result<TestWsStream, u16> {
+        try_ws_connect_path(
+            addr,
+            &format!("?userToken={token}"),
+            Some(&format!("https://{addr}")),
+            &[("x-forwarded-proto", "https")],
+        )
+        .await
+    }
+
+    /// A hosted node holds a live socket for more visitors than an ordinary
+    /// node's tab limit, and a prompt still goes to its own user's socket only.
+    ///
+    /// FALSIFY by giving hosted sockets the ordinary ceiling: visitor 64 gets
+    /// 503. FALSIFY the second half by dropping the `may_see` check in the
+    /// pump: every socket receives the prompt.
+    #[tokio::test]
+    #[serial_test::serial(permission_subscriber_counter)]
+    async fn a_hosted_node_holds_sockets_for_many_visitors_and_keeps_prompts_private() {
+        const VISITORS: usize = 150;
+        let addr = spawn_ws_server(hosted_ws_app(empty_pending(), true)).await;
+        settle_subscriber_count().await;
+        let mut sockets = Vec::new();
+        for n in 0..VISITORS {
+            let sock = hosted_socket(addr, &format!("many-visitors-{n}")).await;
+            sockets.push(sock.unwrap_or_else(|status| panic!("visitor {n} got {status}")));
+        }
+
+        let owner = VISITORS - 1;
+        let owner_id = *crate::wasm_runtime::UserSecretContext::from_token(
+            format!("many-visitors-{owner}").as_bytes(),
+        )
+        .user_id();
+        emit_prompt_event(PromptEvent::Removed {
+            nonce: "many-visitors-nonce".to_string(),
+            owner: Some(owner_id),
+        });
+        let got = tokio::time::timeout(Duration::from_secs(10), sockets[owner].next())
+            .await
+            .expect("the owner's socket receives the event")
+            .expect("open")
+            .expect("a frame");
+        assert!(got.to_text().unwrap().contains("many-visitors-nonce"));
+        // The owner's frame has arrived, so the others' pumps have had the same
+        // event; give any wrong frame time to arrive.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for (n, sock) in sockets.iter_mut().enumerate().take(owner) {
+            assert!(
+                futures::FutureExt::now_or_never(sock.next()).is_none(),
+                "visitor {n} was sent another user's event"
+            );
+        }
+    }
+
+    /// A refused tab tries again for as long as it is open, so a full channel
+    /// must not write a line per attempt.
+    ///
+    /// FALSIFY by logging every refusal: 20 lines.
+    #[cfg(feature = "trace")]
+    #[tokio::test]
+    #[serial_test::serial(permission_subscriber_counter)]
+    async fn repeated_permission_refusals_do_not_repeat_the_log_line() {
+        let addr = spawn_ws_server(ws_test_app(empty_pending(), Some(loopback_peer()))).await;
+        let baseline = settle_subscriber_count().await;
+        let _held: Vec<_> = (baseline..MAX_PERMISSION_SUBSCRIBERS)
+            .map(|_| try_claim_subscriber_slot(SubscriberTransport::WebSocket).expect("below cap"))
+            .collect();
+        let (logs, _guard) = crate::util::test_log_capture::install();
+        WS_CAP_LOG.reset();
+        for _ in 0..20 {
+            let refused = try_ws_connect(addr, Some(&same_origin(addr))).await;
+            assert_eq!(refused.err(), Some(503));
+        }
+        let lines = logs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains("permission subscriber cap reached"))
+            .count();
+        assert_eq!(lines, 1, "20 refusals write one line");
+    }
+
+    /// The hosted ceiling is a ceiling, and a node that is not hosted keeps its
+    /// own: a token on such a node does not buy the higher one.
+    ///
+    /// FALSIFY by giving every viewer the hosted ceiling: the ordinary node
+    /// admits the socket.
+    #[tokio::test]
+    #[serial_test::serial(permission_subscriber_counter)]
+    async fn hosted_sockets_are_capped_and_ordinary_nodes_keep_their_cap() {
+        let hosted = spawn_ws_server(hosted_ws_app(empty_pending(), true)).await;
+        let ordinary = spawn_ws_server(hosted_ws_app(empty_pending(), false)).await;
+        let baseline = settle_subscriber_count().await;
+        let mut held: Vec<_> = (baseline..MAX_PERMISSION_SUBSCRIBERS)
+            .map(|_| try_claim_subscriber_slot(SubscriberTransport::WebSocket).expect("below cap"))
+            .collect();
+        assert_eq!(
+            hosted_socket(ordinary, "cap-user").await.err(),
+            Some(503),
+            "a node that is not hosted keeps the ordinary cap"
+        );
+        // Many users, each below their own limit.
+        for n in held.len()..MAX_HOSTED_PERMISSION_SUBSCRIBERS - baseline {
+            let user = uid(&format!("cap-filler-{}", n / MAX_PERMISSION_SUBSCRIBERS));
+            held.push(
+                try_claim_subscriber_slot(SubscriberTransport::HostedWebSocket(user))
+                    .expect("below both caps"),
+            );
+        }
+        assert_eq!(
+            PERMISSION_SUBSCRIBERS.load(Ordering::Relaxed),
+            MAX_HOSTED_PERMISSION_SUBSCRIBERS
+        );
+        assert_eq!(hosted_socket(hosted, "cap-user").await.err(), Some(503));
+        held.pop();
+        assert!(hosted_socket(hosted, "cap-user").await.is_ok());
+    }
+
+    /// One hosted user's tabs cannot take every slot: past the ordinary limit
+    /// that user is refused while others are still admitted, and a closed tab
+    /// gives its slot back.
+    ///
+    /// FALSIFY by dropping the per-user check in `try_claim_subscriber_slot`:
+    /// the user's next socket is admitted. FALSIFY the end by not counting down
+    /// in the guard's `drop`: the user stays refused.
+    #[tokio::test]
+    #[serial_test::serial(permission_subscriber_counter)]
+    async fn one_hosted_user_is_held_to_the_ordinary_socket_cap() {
+        const TOKEN: &str = "one-user-many-tabs";
+        let addr = spawn_ws_server(hosted_ws_app(empty_pending(), true)).await;
+        settle_subscriber_count().await;
+        let mut tabs = Vec::new();
+        for n in 0..MAX_PERMISSION_SUBSCRIBERS {
+            let tab = hosted_socket(addr, TOKEN).await;
+            tabs.push(tab.unwrap_or_else(|status| panic!("tab {n} got {status}")));
+        }
+        assert_eq!(
+            hosted_socket(addr, TOKEN).await.err(),
+            Some(503),
+            "one user is held to the ordinary cap"
+        );
+        assert!(
+            hosted_socket(addr, "another-user").await.is_ok(),
+            "another user is still admitted"
+        );
+
+        drop(tabs);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while HOSTED_SOCKETS_PER_USER.contains_key(&uid(TOKEN)) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "closed tabs must give their slots back"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(hosted_socket(addr, TOKEN).await.is_ok());
+    }
+
     /// A hosted user cannot answer another user's prompt: the answer gets the
     /// same 404 as an unknown nonce, and the prompt stays pending and
     /// unanswered. Its owner can still answer it.
@@ -5559,13 +5918,14 @@ mod tests {
             labels: vec!["OK".into()],
             delegate_key: "dk".into(),
             caller: CallerIdentity::None,
+            created_at: tokio::time::Instant::now(),
             owner,
         };
         let a = Some(uid(TOKEN_A));
         let b = Some(uid(TOKEN_B));
-        drop(tx.send(PromptEvent::Added(snap("b-added", b))));
-        drop(tx.send(PromptEvent::Added(snap("none-added", None))));
-        drop(tx.send(PromptEvent::Added(snap("a-added", a))));
+        drop(tx.send(PromptEvent::added(snap("b-added", b))));
+        drop(tx.send(PromptEvent::added(snap("none-added", None))));
+        drop(tx.send(PromptEvent::added(snap("a-added", a))));
         drop(tx.send(PromptEvent::Removed {
             nonce: "b-removed".into(),
             owner: b,
@@ -5687,13 +6047,14 @@ mod tests {
         // A live event for A after connecting marks the end of the replay: the
         // pump sends every replay frame before any live one, so the frames
         // before it are exactly the replay.
-        drop(prompt_events().send(PromptEvent::Added(PromptSnapshot {
+        drop(prompt_events().send(PromptEvent::added(PromptSnapshot {
             nonce: "replay-end-of-a".into(),
             author: crate::contract::user_input::PromptAuthor::Delegate,
             message: "m".into(),
             labels: vec!["OK".into()],
             delegate_key: "dk".into(),
             caller: CallerIdentity::None,
+            created_at: tokio::time::Instant::now(),
             owner: Some(uid(TOKEN_A)),
         })));
         let mut replayed = Vec::new();
@@ -5884,7 +6245,9 @@ mod tests {
         let unflagged = || {
             super::routes()
                 .layer(Extension(pending.clone()))
-                .layer(Extension::<AllowedHosts>(Arc::new(HashSet::new())))
+                .layer(Extension::<AllowedHosts>(
+                    crate::server::AllowedHosts::from(HashSet::new()),
+                ))
                 .layer(Extension(AllowedSourceCidrs::default()))
         };
         for (method, uri, body) in [
@@ -6120,6 +6483,49 @@ mod tests {
             "a node that is not hosted serves the route without a token"
         );
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_and_snapshot_report_remaining_secs() {
+        let pending = empty_pending();
+        let created_at = tokio::time::Instant::now();
+        let _rx = insert_prompt(
+            &pending,
+            "rem-1",
+            "approve?",
+            vec!["Allow", "Deny"],
+            "dkey",
+            CallerIdentity::None,
+        );
+        let snapshot = PromptSnapshot {
+            nonce: "rem-1".into(),
+            author: crate::contract::user_input::PromptAuthor::Delegate,
+            message: "approve?".into(),
+            labels: vec!["Allow".into(), "Deny".into()],
+            delegate_key: "dkey".into(),
+            caller: CallerIdentity::None,
+            created_at,
+            owner: None,
+        };
+
+        let (_, initial) = call_pending(trusted_header(), pending.clone()).await;
+        assert_eq!(initial[0]["remaining_secs"], 60);
+        assert_eq!(snapshot_to_json(&snapshot)["remaining_secs"], 60);
+
+        tokio::time::advance(std::time::Duration::from_secs(36)).await;
+        let (_, late) = call_pending(trusted_header(), pending.clone()).await;
+        assert_eq!(late[0]["remaining_secs"], 24);
+        assert_eq!(snapshot_to_json(&snapshot)["remaining_secs"], 24);
+
+        tokio::time::advance(std::time::Duration::from_millis(23_500)).await; // 59.5s total
+        let (_, almost_done) = call_pending(trusted_header(), pending.clone()).await;
+        assert_eq!(almost_done[0]["remaining_secs"], 1);
+        assert_eq!(snapshot_to_json(&snapshot)["remaining_secs"], 1);
+
+        tokio::time::advance(std::time::Duration::from_secs(5)).await; // past 60s
+        let (_, expired) = call_pending(trusted_header(), pending).await;
+        assert_eq!(expired[0]["remaining_secs"], 0);
+        assert_eq!(snapshot_to_json(&snapshot)["remaining_secs"], 0);
+    }
 }
 
 #[cfg(test)]
@@ -6238,8 +6644,11 @@ mod grant_endpoint_tests {
             !grants_read_trusted(&HeaderMap::new(), None, None),
             "no Host"
         );
-        let allowed: AllowedHosts =
-            std::sync::Arc::new(["node.lan:7509".to_string()].into_iter().collect());
+        let allowed: AllowedHosts = crate::server::AllowedHosts::from(
+            ["node.lan:7509".to_string()]
+                .into_iter()
+                .collect::<std::collections::HashSet<String>>(),
+        );
         assert!(grants_read_trusted(
             &host("node.lan:7509"),
             Some(&allowed),

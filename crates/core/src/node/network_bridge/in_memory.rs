@@ -40,17 +40,23 @@ pub struct NetworkStats {
     pub messages_delivered: u64,
     /// Messages dropped due to message loss rate
     pub messages_dropped_loss: u64,
+    /// Messages dropped due to one end's own lossy link
+    /// (`FaultConfig::node_loss_rates`)
+    pub messages_dropped_node_loss: u64,
     /// Messages dropped due to network partitions
     pub messages_dropped_partition: u64,
     /// Messages dropped due to crashed nodes
     pub messages_dropped_crash: u64,
     /// QUIC-class datagrams dropped by a `QuicDatagramDrop` rule
     pub messages_dropped_quic_datagram: u64,
-    /// Messages queued for delayed delivery (VirtualTime mode)
+    /// Messages that passed every drop rule and were given a latency drawn
+    /// from `FaultConfig::latency_range`
     pub messages_queued: u64,
-    /// Messages delivered after delay
+    /// Messages delivered by `FaultInjectorState::advance_time` (the
+    /// `QueuedDelivery` path, which no runner uses today)
     pub messages_delayed_delivered: u64,
-    /// Total latency added (in nanoseconds) across all delayed messages
+    /// Total latency drawn from `latency_range` (in nanoseconds), summed over
+    /// the `messages_queued` messages
     pub total_latency_nanos: u64,
 }
 
@@ -58,6 +64,7 @@ impl NetworkStats {
     /// Returns the total number of dropped messages.
     pub fn total_dropped(&self) -> u64 {
         self.messages_dropped_loss
+            + self.messages_dropped_node_loss
             + self.messages_dropped_partition
             + self.messages_dropped_crash
             + self.messages_dropped_quic_datagram
@@ -72,10 +79,11 @@ impl NetworkStats {
         }
     }
 
-    /// Returns the average latency added per delayed message.
+    /// Returns the average latency drawn from `latency_range` per message
+    /// that received one (`total_latency_nanos / messages_queued`).
     pub fn average_latency(&self) -> Duration {
         self.total_latency_nanos
-            .checked_div(self.messages_delayed_delivered)
+            .checked_div(self.messages_queued)
             .map_or(Duration::ZERO, Duration::from_nanos)
     }
 }
@@ -99,16 +107,6 @@ pub struct FaultInjectorState {
     pub stats: NetworkStats,
     /// Network name for delivering pending messages
     pub network_name: Option<String>,
-    /// Opt-in: when true, the network's packet-delivery callback DROPS every
-    /// packet to/from a crashed node (`config.crashed_nodes`, counted in
-    /// `stats.messages_dropped_crash`) OR blocked by an active partition
-    /// (`config.partitions`, counted in `stats.messages_dropped_partition`).
-    /// Off by default so merely installing the callback does not silently
-    /// change fault behavior for networks that never opted in. Both
-    /// `SimNetwork::run_controlled_simulation` (scripted `CrashNode`, #4642 piece F)
-    /// and `SimNetwork::run_simulation_direct` (churn driver crashes, #4694) set it
-    /// so their injected faults are real packet drops rather than silent no-ops.
-    pub enforce_fault_drops: bool,
     /// QUIC datagram cuts (`SimNetwork::drop_quic_datagrams_between_after`),
     /// each with the bytes it has let through so far. Kept here rather than in
     /// [`FaultConfig`], whose rules are values.
@@ -131,7 +129,6 @@ impl FaultInjectorState {
             pending_messages: Vec::new(),
             stats: NetworkStats::default(),
             network_name: None,
-            enforce_fault_drops: false,
             quic_datagram_cuts: Vec::new(),
             quic_datagram_delay: None,
             udp_intro_delay: None,
@@ -232,7 +229,7 @@ impl FaultInjectorState {
 /// This eliminates lock contention when multiple networks are being
 /// configured or queried simultaneously during test setup.
 static FAULT_INJECTORS: LazyLock<DashMap<String, Arc<std::sync::Mutex<FaultInjectorState>>>> =
-    LazyLock::new(DashMap::new);
+    LazyLock::new(crate::util::compact_dashmap);
 
 /// Sets the fault injector for a specific network.
 ///
@@ -310,11 +307,12 @@ mod tests {
             messages_sent: 100,
             messages_delivered: 80,
             messages_dropped_loss: 10,
+            messages_dropped_node_loss: 0,
             messages_dropped_partition: 5,
             messages_dropped_crash: 5,
             messages_dropped_quic_datagram: 0,
-            messages_queued: 0,
-            messages_delayed_delivered: 20,
+            messages_queued: 20,
+            messages_delayed_delivered: 0,
             total_latency_nanos: 200_000_000, // 200ms total
         };
 

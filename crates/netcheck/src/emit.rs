@@ -32,7 +32,28 @@ use crate::scenarios::put_get;
 /// That is the safe default: a new check that fails, fails.
 fn soft_dimensions(scenario: &str) -> &'static [&'static str] {
     if scenario == put_get::SCENARIO {
-        &["24h", "48h", "7d"]
+        &[
+            "24h",
+            "48h",
+            "7d",
+            "15d",
+            "24h-untouched",
+            "48h-untouched",
+            "7d-untouched",
+            "15d-untouched",
+        ]
+    } else {
+        &[]
+    }
+}
+
+/// Dimensions whose failure is the harness's own, per scenario: the check
+/// could not take its measurement, so the night says nothing about the
+/// network. Such a failure publishes as `error`, unless a hard failure
+/// elsewhere in the run already makes it a `fail`.
+fn harness_dimensions(scenario: &str) -> &'static [&'static str] {
+    if scenario == put_get::SCENARIO {
+        &[put_get::JOIN_HARNESS_DIMENSION]
     } else {
         &[]
     }
@@ -54,7 +75,8 @@ pub enum Verdict {
 /// are not a duration (a hop, a phase) have none, and the consumer falls back
 /// to showing the label as it is.
 fn dimension_secs(dimension: &str) -> Option<i64> {
-    let (value, unit) = dimension.split_at(dimension.len().checked_sub(1)?);
+    let base = dimension.strip_suffix("-untouched").unwrap_or(dimension);
+    let (value, unit) = base.split_at(base.len().checked_sub(1)?);
     let mult = match unit {
         "s" => 1,
         "m" => 60,
@@ -140,16 +162,23 @@ pub fn parse_report(input: &str) -> ParsedReport {
 
 pub fn verdict(scenario: &str, ops: &[OpReport], exit_code: i32) -> Verdict {
     let soft = soft_dimensions(scenario);
-    let (mut hard, mut degraded) = (0usize, 0usize);
+    let harness = harness_dimensions(scenario);
+    let (mut hard, mut degraded, mut harness_failed) = (0usize, 0usize, 0usize);
     for op in ops.iter().filter(|o| !o.ok) {
         if soft.contains(&op.age.as_str()) {
             degraded += 1;
+        } else if harness.contains(&op.age.as_str()) {
+            harness_failed += 1;
         } else {
             hard += 1;
         }
     }
     if hard > 0 {
         Verdict::Fail
+    } else if harness_failed > 0 {
+        // The measurement was not taken, so a soft failure alongside it
+        // cannot describe the night either.
+        Verdict::Error
     } else if degraded > 0 {
         Verdict::Degraded
     } else if exit_code != 0 {
@@ -383,6 +412,37 @@ mod tests {
     fn only_soft_failures_are_degraded() {
         let ops = [op("get", "7d", false), op("get", "0h", true)];
         assert_eq!(verdict(put_get::SCENARIO, &ops, 0), Verdict::Degraded);
+        let ops_15d = [op("get", "15d", false), op("get", "0h", true)];
+        assert_eq!(verdict(put_get::SCENARIO, &ops_15d, 0), Verdict::Degraded);
+    }
+
+    /// Drift guard: every retention window in `manifest::WINDOWS` must be soft
+    /// for `put_get` and parseable by `dimension_secs`, so adding or renaming a
+    /// window in `manifest.rs` cannot silently turn it into a hard page.
+    #[test]
+    fn every_manifest_window_is_soft_and_parseable() {
+        let soft = soft_dimensions(put_get::SCENARIO);
+        for &(label, _, _) in crate::manifest::WINDOWS {
+            let untouched = format!("{label}-untouched");
+            for dim in [label, untouched.as_str()] {
+                assert!(
+                    soft.contains(&dim),
+                    "manifest window {dim:?} is missing from soft_dimensions(put_get)"
+                );
+                assert!(
+                    dimension_secs(dim).is_some(),
+                    "manifest window {dim:?} is not parseable by dimension_secs"
+                );
+                let ops = [op("get", dim, false), op("get", "0h", true)];
+                assert_eq!(verdict(put_get::SCENARIO, &ops, 0), Verdict::Degraded);
+                assert_eq!(verdict("update_propagation", &ops, 0), Verdict::Fail);
+            }
+            assert_eq!(
+                dimension_secs(&untouched),
+                dimension_secs(label),
+                "untouched dimension must parse to the same duration as its base window"
+            );
+        }
     }
 
     #[test]
@@ -390,6 +450,30 @@ mod tests {
         let ops = [op("get", "0h", true)];
         assert_eq!(verdict(put_get::SCENARIO, &ops, 0), Verdict::Pass);
         assert_eq!(verdict(put_get::SCENARIO, &[], 1), Verdict::Error);
+    }
+
+    /// A getter that could not take the measurement is an `error`; one that
+    /// ran and could not join is a `fail`. A failed PUT still makes the night
+    /// a `fail` whatever the getter did.
+    #[test]
+    fn a_harness_join_failure_is_an_error_and_a_network_one_a_failure() {
+        let harness = op(put_get::JOIN_OP, put_get::JOIN_HARNESS_DIMENSION, false);
+        let network = op(put_get::JOIN_OP, put_get::JOIN_DIMENSION, false);
+        assert_eq!(
+            verdict(put_get::SCENARIO, std::slice::from_ref(&harness), 1),
+            Verdict::Error
+        );
+        assert_eq!(verdict(put_get::SCENARIO, &[network], 1), Verdict::Fail);
+        assert_eq!(
+            verdict(
+                put_get::SCENARIO,
+                &[harness.clone(), op("put", "0h", false)],
+                1
+            ),
+            Verdict::Fail
+        );
+        // Another scenario reusing the label does not inherit the exemption.
+        assert_eq!(verdict("update_propagation", &[harness], 1), Verdict::Fail);
     }
 
     /// A scenario nobody has classified must not inherit another's leniency.
@@ -404,6 +488,7 @@ mod tests {
         assert_eq!(dimension_secs("0h"), Some(0));
         assert_eq!(dimension_secs("24h"), Some(86_400));
         assert_eq!(dimension_secs("7d"), Some(604_800));
+        assert_eq!(dimension_secs("15d"), Some(1_296_000));
         assert_eq!(dimension_secs("hop-1"), None);
         assert_eq!(dimension_secs(""), None);
     }

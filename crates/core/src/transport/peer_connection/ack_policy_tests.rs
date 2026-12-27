@@ -2,7 +2,10 @@
 //! cancellation-safe `recv()` timers (#5795).
 //!
 //! All tests run on a paused tokio clock with `RealTime`, so the keepalive
-//! task is live (as in production) and timing is deterministic.
+//! task is live (as in production) and timing is deterministic. The
+//! `quic_send` and `quic_data` rigs pause it too ([`frozen_single`]), but
+//! there nothing advances it: a tokio timer or timeout in those tests never
+//! fires, so they bound waits in turns or on the path's `VirtualTime`.
 
 use aes_gcm::KeyInit;
 use bytes::Bytes;
@@ -147,7 +150,6 @@ fn end_with_options(
         inbound_symmetric_key_bytes: inbound.0,
         my_address: None,
         remote_protoc_version: remote_version,
-        transport_secret_key: TransportKeypair::new().secret,
         congestion_controller: cc_config.build_arc_with_time_source(time_source.clone()),
         token_bucket: Arc::new(TokenBucket::new_with_time_source(
             1_000_000,
@@ -165,6 +167,7 @@ fn end_with_options(
             remote_addr,
             time_source.clone(),
         ),
+        _peer_stats: crate::transport::TRANSPORT_METRICS.track_peer(remote_addr),
         time_source,
     };
     End {
@@ -189,6 +192,27 @@ fn addr(port: u16) -> SocketAddr {
 /// A single connection end facing a remote of the given version.
 fn single(remote_version: Option<(u8, u8, u16)>) -> End {
     end(addr(1), addr(2), random_key(), random_key(), remote_version)
+}
+
+/// A capable connection end for a test that drives a QUIC path on
+/// `VirtualTime` (`quic_send`, `quic_data`), with tokio's clock paused first.
+///
+/// The end runs on `RealTime`, which reads tokio's clock. Those tests run on
+/// a real-clock runtime (`run_bounded`) and count on `RealTime` not moving,
+/// so that only the path's virtual deadlines come due. On the real clock a
+/// stall of the test thread longer than the UDP retransmission timeout (a
+/// loaded machine) let the end resend unacknowledged fragments, and a test
+/// counting the bytes UDP carried saw them twice (#6804). Paused, the clock
+/// only moves when the runtime has nothing to run, which `drive`'s loop never
+/// allows. Call it inside the runtime, once per test.
+///
+/// The flip side: no tokio timer or timeout fires in such a test (a
+/// `tokio::time::timeout`, `claim_or_wait`'s limit, a `RealTime` sleep).
+/// Bound a wait in turns or on the path's `VirtualTime` instead, or a
+/// regression hangs until `bounded`'s real-time watchdog.
+fn frozen_single() -> End {
+    tokio::time::pause();
+    single(CAPABLE)
 }
 
 const CAPABLE: Option<(u8, u8, u16)> = Some(UNTRACKED_ACK_NOOP_MIN_VERSION);
@@ -1953,6 +1977,111 @@ async fn fragment_declaring_the_maximum_length_is_admitted() {
     );
 }
 
+/// The UDP sweep ends a stream below its minimum progress rate with that
+/// reason: never idle (a fragment every 4 s) but far under the floor for its
+/// declared length, it is evicted as `EvictedBelowRate` soon after the grace
+/// period, and a consumer holding it sees `BelowMinimumRate`, not
+/// `Cancelled`.
+#[tokio::test(start_paused = true)]
+async fn the_sweep_ends_a_stream_below_its_floor_with_that_reason() {
+    use super::streaming::{MAX_STREAM_TOTAL_BYTES, STREAM_PROGRESS_GRACE, StreamError};
+    use crate::transport::metrics::InboundStreamOutcome as O;
+    let mut e = single(CAPABLE);
+    let id = StreamId::next();
+    feed(&mut e, fragment(id, MAX_STREAM_TOTAL_BYTES, 1)).await;
+    let consumer = e.conn.streaming_registry.get(id).expect("registered");
+    let start = tokio::time::Instant::now();
+    let mut n = 1;
+    while e.conn.inbound_outcomes[O::EvictedBelowRate as usize] == 0 {
+        assert!(
+            start.elapsed() <= STREAM_PROGRESS_GRACE + Duration::from_secs(10),
+            "not evicted soon after the grace period"
+        );
+        tokio::time::advance(Duration::from_secs(4)).await;
+        n += 1;
+        feed(&mut e, fragment(id, MAX_STREAM_TOTAL_BYTES, n)).await;
+        e.conn.sweep_inbound_streams();
+    }
+    assert!(start.elapsed() >= STREAM_PROGRESS_GRACE);
+    assert_eq!(e.conn.inbound_outcomes[O::EvictedIdle as usize], 0);
+    assert!(!e.conn.streaming_handles.contains_key(&id));
+    assert!(e.conn.streaming_registry.get(id).is_none());
+    assert_eq!(
+        consumer.assemble().await,
+        Err(StreamError::BelowMinimumRate)
+    );
+}
+
+/// The floor's leniency on UDP, at literal rates so a stricter floor cannot
+/// rescale them: the design's floor for a 32 MiB stream is 32 MiB / 8 h,
+/// about 1,165 B/s. A stream at 1,223 B/s (1.05 times that) from admission
+/// (full fragments, each within the consumer's gap), with its remainder sent
+/// before its age limit, is never ended by the sweep and assembles whole;
+/// one at 1,107 B/s (0.95 times) is ended below its floor about 600 s in.
+#[tokio::test(start_paused = true)]
+async fn an_honest_udp_stream_just_above_the_floor_completes() {
+    use super::streaming::{StreamError, max_inbound_stream_age};
+    use super::streaming_buffer::FRAGMENT_PAYLOAD_SIZE;
+    use crate::transport::metrics::InboundStreamOutcome as O;
+    for (rate, completes) in [(1223.0f64, true), (1107.0, false)] {
+        let mut e = single(CAPABLE);
+        let id = StreamId::next();
+        let total: u64 = 32 * 1024 * 1024;
+        let fragments = total.div_ceil(FRAGMENT_PAYLOAD_SIZE as u64) as u32;
+        let piece = |n: u32| {
+            let left = total - u64::from(n - 1) * FRAGMENT_PAYLOAD_SIZE as u64;
+            fragment_with(
+                id,
+                total,
+                n,
+                bytes::Bytes::from(vec![7u8; left.min(FRAGMENT_PAYLOAD_SIZE as u64) as usize]),
+            )
+        };
+        let paced = max_inbound_stream_age(total) - Duration::from_secs(30);
+        let start = tokio::time::Instant::now();
+        feed(&mut e, piece(1)).await;
+        let consumer = e.conn.streaming_registry.get(id).expect("registered");
+        let mut n = 1;
+        let mut ended_at = None;
+        while start.elapsed() < paced {
+            tokio::time::advance(Duration::from_millis(500)).await;
+            let due = (rate * start.elapsed().as_secs_f64()) as u64;
+            while u64::from(n) * (FRAGMENT_PAYLOAD_SIZE as u64) < due {
+                n += 1;
+                feed(&mut e, piece(n)).await;
+            }
+            e.conn.sweep_inbound_streams();
+            if e.conn.inbound_outcomes[O::EvictedBelowRate as usize] > 0 {
+                ended_at = Some(start.elapsed());
+                break;
+            }
+        }
+        assert_eq!(e.conn.inbound_outcomes[O::EvictedIdle as usize], 0);
+        if completes {
+            assert_eq!(ended_at, None, "rate {rate}");
+            for n in n + 1..=fragments {
+                feed(&mut e, piece(n)).await;
+            }
+            e.conn.sweep_inbound_streams();
+            assert_eq!(e.conn.inbound_outcomes[O::EvictedBelowRate as usize], 0);
+            assert_eq!(
+                consumer.assemble().await.map(|d| d.len()),
+                Ok(total as usize)
+            );
+        } else {
+            let at = ended_at.expect("ended below the floor");
+            assert!(
+                at >= Duration::from_secs(580) && at <= Duration::from_secs(630),
+                "{at:?}"
+            );
+            assert_eq!(
+                consumer.assemble().await,
+                Err(StreamError::BelowMinimumRate)
+            );
+        }
+    }
+}
+
 /// A refused stream stays refused: a later fragment declaring a valid length
 /// creates no state, since its earlier fragments were already dropped.
 #[tokio::test(start_paused = true)]
@@ -2987,6 +3116,159 @@ async fn unclaimed_streams_go_with_the_connection() {
     assert_eq!(registry.orphan_count(), 0);
 }
 
+/// UDP admission refusal (invalid length / budget) notifies the registry once;
+/// trailing `PreviouslyRefused` fragments and late `AlreadyCompleted`
+/// retransmissions do NOT notify again.
+#[tokio::test(start_paused = true)]
+async fn udp_admission_refusal_notifies_once_and_skips_previously_refused_and_already_completed() {
+    use std::sync::Mutex;
+
+    struct RecordingRegistry {
+        failed: Mutex<Vec<(SocketAddr, StreamId)>>,
+    }
+    impl crate::transport::InboundStreamRegistry for RecordingRegistry {
+        fn register_inbound_stream(
+            &self,
+            _peer_addr: SocketAddr,
+            _stream_id: StreamId,
+            _stream: crate::transport::IncomingStream,
+        ) {
+        }
+        fn fail_inbound_stream(&self, peer_addr: SocketAddr, stream_id: StreamId) {
+            self.failed.lock().unwrap().push((peer_addr, stream_id));
+        }
+        fn register_connection(&self, _peer_addr: SocketAddr) -> u64 {
+            1
+        }
+        fn cancel_unclaimed_streams(
+            &self,
+            _peer_addr: SocketAddr,
+            _streams: &mut dyn Iterator<Item = (StreamId, crate::transport::StreamIdentity)>,
+        ) {
+        }
+        fn cancel_peer_waiters(&self, _peer_addr: SocketAddr, _conn_gen: u64) {}
+    }
+
+    let recorder = Arc::new(RecordingRegistry {
+        failed: Mutex::new(Vec::new()),
+    });
+    let mut e = single(CAPABLE);
+    e.conn.set_inbound_stream_registry(recorder.clone());
+
+    // 1. Invalid declared length (0 bytes) refuses and notifies ONCE.
+    let bad_id = StreamId::next();
+    feed(
+        &mut e,
+        fragment_with(bad_id, 0, 1, bytes::Bytes::from_static(b"x")),
+    )
+    .await;
+    assert_eq!(
+        recorder.failed.lock().unwrap().len(),
+        1,
+        "first UDP admission refusal must notify fail_inbound_stream"
+    );
+    assert_eq!(recorder.failed.lock().unwrap()[0].1, bad_id);
+
+    // 2. Trailing fragment for the same stream hits PreviouslyRefused -> MUST NOT notify again.
+    feed(
+        &mut e,
+        fragment_with(bad_id, 0, 2, bytes::Bytes::from_static(b"y")),
+    )
+    .await;
+    assert_eq!(
+        recorder.failed.lock().unwrap().len(),
+        1,
+        "PreviouslyRefused trailing fragment must NOT call fail_inbound_stream again"
+    );
+
+    // 3. Complete stream retired, then late retransmission hits AlreadyCompleted -> MUST NOT notify.
+    let done_id = StreamId::next();
+    let payload = bytes::Bytes::from_static(b"complete");
+    feed(
+        &mut e,
+        fragment_with(done_id, payload.len() as u64, 1, payload.clone()),
+    )
+    .await;
+    feed(
+        &mut e,
+        fragment_with(done_id, payload.len() as u64, 1, payload),
+    )
+    .await;
+    assert_eq!(
+        recorder.failed.lock().unwrap().len(),
+        1,
+        "AlreadyCompleted late retransmission must NOT call fail_inbound_stream"
+    );
+}
+
+/// `PeerConnection::drop` wakes its own parked waiter with `Disconnected`
+/// without cancelling a replacement connection's waiter on the same `SocketAddr`.
+#[tokio::test]
+async fn peer_connection_drop_wakes_own_waiter_and_spares_replacement_waiter() {
+    use crate::operations::orphan_streams::{
+        OrphanStreamError, OrphanStreamRegistry, STREAM_CLAIM_TIMEOUT,
+    };
+
+    let registry = Arc::new(OrphanStreamRegistry::new());
+    let mut old_conn = single(CAPABLE);
+    old_conn.conn.set_inbound_stream_registry(registry.clone());
+    let addr = old_conn.conn.remote_conn.remote_addr;
+
+    let old_sid = StreamId::next();
+    let reg1 = registry.clone();
+    let old_waiter = tokio::spawn(async move {
+        reg1.claim_or_wait(addr, old_sid, STREAM_CLAIM_TIMEOUT)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while registry.waiter_count() != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("old waiter must register");
+
+    // Replacement connection attaches for the same SocketAddr before old_conn drops.
+    let mut new_conn = single(CAPABLE);
+    new_conn.conn.set_inbound_stream_registry(registry.clone());
+    assert_eq!(new_conn.conn.remote_conn.remote_addr, addr);
+
+    let new_sid = StreamId::next();
+    let reg2 = registry.clone();
+    let new_waiter = tokio::spawn(async move {
+        reg2.claim_or_wait(addr, new_sid, STREAM_CLAIM_TIMEOUT)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while registry.waiter_count() != 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("new waiter must register");
+
+    // Dropping old_conn wakes old_waiter immediately while sparing new_waiter.
+    drop(old_conn);
+    let old_res = tokio::time::timeout(Duration::from_secs(1), old_waiter)
+        .await
+        .expect("dropping old PeerConnection must wake its waiter")
+        .expect("join old_waiter");
+    assert!(matches!(old_res, Err(OrphanStreamError::Disconnected)));
+    assert_eq!(
+        registry.waiter_count(),
+        1,
+        "replacement connection's waiter must remain parked"
+    );
+
+    // Dropping new_conn wakes new_waiter immediately too.
+    drop(new_conn);
+    let new_res = tokio::time::timeout(Duration::from_secs(1), new_waiter)
+        .await
+        .expect("dropping replacement PeerConnection must wake its waiter")
+        .expect("join new_waiter");
+    assert!(matches!(new_res, Err(OrphanStreamError::Disconnected)));
+}
+
 /// A stream whose bytes all arrive except fragment #1 (using the extra
 /// fragment number) holds its full length but is not complete, so it is
 /// still evicted, on either path.
@@ -3140,8 +3422,106 @@ async fn undecodable_authenticated_packet_is_dropped_not_fatal() {
         e.pump(Duration::from_millis(10)).await.as_deref(),
         Some(&b"after"[..])
     );
-    assert_eq!(e.conn.failure_count, 0);
+    assert_eq!(e.conn.telemetry_test_counts.undecryptable_dropped, 0);
     assert_eq!(e.conn.undecodable_count, 1);
+}
+
+/// A packet the session cannot authenticate: random bytes marked symmetric,
+/// a packet under some other key, or an intro-typed packet (`i % 3`).
+fn unauthenticated_packet(i: u32) -> PacketData<UnknownEncryption> {
+    match i % 3 {
+        0 => {
+            let mut junk = vec![0u8; 64];
+            crate::config::GlobalRng::fill_bytes(&mut junk);
+            junk[0] = crate::transport::crypto::PACKET_TYPE_SYMMETRIC;
+            PacketData::from_buf(&junk)
+        }
+        1 => {
+            let (_, other) = random_key();
+            let packet =
+                SymmetricMessage::serialize_msg_to_packet_data(i, short(b"x"), &other, vec![])
+                    .expect("encrypt");
+            PacketData::from_buf(packet.data())
+        }
+        _ => {
+            let mut payload = crate::transport::connection_handler::native_version::OWN.to_vec();
+            payload.extend_from_slice(&[7u8; 16]);
+            let intro = PacketData::<_, { crate::transport::packet_data::MAX_PACKET_SIZE }>::encrypt_with_pubkey(
+                &payload,
+                TransportKeypair::new().public(),
+            );
+            PacketData::from_buf(intro.data())
+        }
+    }
+}
+
+/// Packets that do not decrypt under the session key are dropped: however
+/// many arrive, they neither end the session nor refresh its idle timer, and
+/// the next authenticated packet is delivered.
+#[tokio::test(start_paused = true)]
+async fn unauthenticated_packets_neither_close_nor_refresh_the_session() {
+    let mut e = single(CAPABLE);
+    e.deliver(1, short(b"first"), vec![]).await;
+    assert_eq!(
+        e.pump(Duration::from_millis(10)).await.as_deref(),
+        Some(&b"first"[..])
+    );
+    let last_authenticated = e.conn.last_received_nanos;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    for i in 0..100 {
+        e.inbound
+            .send(e.queued(unauthenticated_packet(i)))
+            .await
+            .expect("deliver");
+    }
+    // `pump` panics if `recv()` errors, which is how a closed session shows.
+    assert!(e.pump(Duration::from_millis(10)).await.is_none());
+    assert_eq!(e.conn.telemetry_test_counts.undecryptable_dropped, 100);
+    assert_eq!(
+        e.conn.last_received_nanos, last_authenticated,
+        "an unauthenticated packet must not refresh the idle timer"
+    );
+    e.deliver(2, short(b"after"), vec![]).await;
+    assert_eq!(
+        e.pump(Duration::from_millis(10)).await.as_deref(),
+        Some(&b"after"[..])
+    );
+}
+
+/// A session that receives only unauthenticated packets is ended by the idle
+/// timeout, as if it received nothing.
+#[tokio::test(start_paused = true)]
+async fn the_idle_timeout_ends_a_session_hearing_only_unauthenticated_packets() {
+    let mut e = single(CAPABLE);
+    let feeder = e.inbound.clone();
+    let clock = e.clock.clone();
+    let feed = tokio::spawn(async move {
+        for i in 0.. {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let packet = InboundPacket {
+                packet: unauthenticated_packet(i),
+                queued_nanos: clock.now_nanos(),
+            };
+            if feeder.send(packet).await.is_err() {
+                break;
+            }
+        }
+    });
+    let start = tokio::time::Instant::now();
+    let ended = tokio::time::timeout(Duration::from_secs(300), e.conn.recv()).await;
+    feed.abort();
+    assert!(
+        matches!(ended, Ok(Err(_))),
+        "the session must end, got {:?}",
+        ended.map(|r| r.map(|m| m.len()))
+    );
+    let elapsed = start.elapsed();
+    let idle = RealTime::new().connection_idle_timeout();
+    assert!(
+        elapsed >= idle && elapsed < idle + Duration::from_secs(10),
+        "ended by the idle timeout, after {elapsed:?}"
+    );
+    assert!(e.conn.telemetry_test_counts.undecryptable_dropped >= 50);
 }
 
 // ---------------------------------------------------------------------------
@@ -3199,7 +3579,7 @@ async fn upgrade_control_with_quic_off_is_counted_and_only_an_offer_is_answered(
                 >= 3,
             "{version:?}: each upgrade message must reach TRANSPORT_METRICS"
         );
-        assert_eq!(e.conn.failure_count, 0);
+        assert_eq!(e.conn.telemetry_test_counts.undecryptable_dropped, 0);
         assert_eq!(e.conn.undecodable_count, 0);
 
         assert!(e.pump(Duration::from_secs(2)).await.is_none());
@@ -3306,7 +3686,7 @@ async fn upgrade_control_with_unknown_inner_variant_is_dropped() {
         Some(&b"after"[..])
     );
     assert_eq!(e.conn.undecodable_count, 1);
-    assert_eq!(e.conn.failure_count, 0);
+    assert_eq!(e.conn.telemetry_test_counts.undecryptable_dropped, 0);
     assert_eq!(e.conn.telemetry_test_counts.upgrade_controls_ignored, 0);
     assert!(e.pump(Duration::from_millis(300)).await.is_none());
     let sent = e.drain_sent();
@@ -5489,4 +5869,44 @@ async fn partial_ack_during_resend_yield_window_preserves_yield_floor() {
         post_yield_sends.iter().any(|m| m.packet_id == pkt2),
         "pkt2 must retransmit once the resend yield window elapses"
     );
+}
+
+/// Clicking "Unlimited" in the local dashboard calls
+/// `GlobalBandwidthManager::clear_per_connection_limit()`. An existing UDP
+/// `PeerConnection` that started with a legacy per-connection `bandwidth_limit`
+/// detects the policy change via `current_bandwidth_state()` even when the
+/// global pool stays at 0 (uncapped) and lifts its `TokenBucket` rate back to
+/// the congestion controller's rate (#6045).
+#[tokio::test(start_paused = true)]
+async fn clearing_per_connection_limit_raises_udp_token_bucket_rate_live() {
+    use crate::transport::global_bandwidth::GlobalBandwidthManager;
+
+    let mut e = single(CAPABLE);
+    let gbm = Arc::new(GlobalBandwidthManager::new(0, None));
+    e.conn.remote_conn.global_bandwidth = Some(Arc::clone(&gbm));
+    e.conn.remote_conn.bandwidth_limit = Some(500_000);
+
+    // Initial sync applies the startup per-connection bandwidth_limit.
+    e.conn.maybe_update_pacing_rate();
+    assert_eq!(e.conn.remote_conn.token_bucket.rate(), 500_000);
+    assert_eq!(e.conn.current_bandwidth_state(), (None, false));
+    assert_eq!(e.conn.last_applied_bandwidth_state, (None, false));
+
+    // Advance past the RTT-adaptive rate-update throttle and clear the
+    // startup per-connection limit as `LiveBandwidthControl::set_limit` does.
+    tokio::time::advance(Duration::from_millis(600)).await;
+    gbm.clear_per_connection_limit();
+    assert_ne!(
+        e.conn.current_bandwidth_state(),
+        e.conn.last_applied_bandwidth_state,
+        "clearing per-connection limit must trigger rate refresh even while global limit stays None"
+    );
+
+    e.conn.maybe_update_pacing_rate();
+    assert!(
+        e.conn.remote_conn.token_bucket.rate() > 500_000,
+        "token bucket rate must rise above cleared 500 KB/s limit, got {}",
+        e.conn.remote_conn.token_bucket.rate()
+    );
+    assert_eq!(e.conn.last_applied_bandwidth_state, (None, true));
 }

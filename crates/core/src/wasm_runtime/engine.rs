@@ -15,8 +15,9 @@
 //!
 //! The engine provides two calling conventions, both synchronous at the trait level:
 //!
-//! - **Synchronous** (`call_3i64`): Used for delegate `process()` calls.
-//!   Wasmtime internally uses `call_async()` via a `block_on_async` helper.
+//! - **Delegate execution** (`call_3i64`): Used for delegate `process()` calls.
+//!   Offloads synchronous Wasmtime `TypedFunc::call` onto a blocking thread with
+//!   the epoch deadline, wall-clock backstop, and panic capture.
 //!
 //! - **Blocking with timeout** (`call_2i64_blocking`, `call_3i64_blocking`): Offloads
 //!   WASM to a blocking thread with timeout. Used for contract operations that may
@@ -31,14 +32,14 @@ pub(crate) mod compile_worker;
 #[cfg(feature = "wasmtime-backend")]
 mod wasmtime_engine;
 
+#[cfg(all(test, feature = "wasmtime-backend"))]
+pub(crate) use wasmtime_engine::{MemoryReservation, delegate_memory_reservation};
 /// Retired-instance bytes ONE wasmtime Store may hold before it is refreshed, for
-/// a host with `total_ram` bytes and `pool_size` executors. Re-exported because
-/// there is one Store per executor, so it is a per-worker term in the node's
-/// aggregate memory commitment — consulted by
-/// `contract::executor::declared_cache_ceiling`, which is test-only since #5647
-/// (it feeds `cache_byte_budgets_are_aggregate_safe`).
-#[cfg(all(feature = "wasmtime-backend", test))]
-pub(crate) use wasmtime_engine::store_arena_budget_for;
+/// a host with `total_ram` bytes and `pool_size` executors. Re-exported so
+/// executors can size each Store against the node's memory profile and
+/// `contract::executor::declared_cache_ceiling` can sum the same function.
+#[cfg(feature = "wasmtime-backend")]
+pub(crate) use wasmtime_engine::{STORE_ARENA_FALLBACK_TOTAL_RAM_BYTES, store_arena_budget_for};
 
 /// Retired-instance bytes the node's ONE delegate executor's Store may hold
 /// before it is refreshed (`contract::executor::runtime::pool::
@@ -221,7 +222,8 @@ pub(crate) trait WasmEngine: Send {
     // Used for delegate process() calls where thread-local state is needed.
 
     /// Call a WASM function `name() -> ()` synchronously (no args, no return).
-    #[allow(dead_code)] // Used in tests via concrete Engine type
+    /// Test-only: production guest entries must go through `execute_wasm_blocking`.
+    #[cfg(test)]
     fn call_void(&mut self, handle: &InstanceHandle, name: &str) -> Result<(), WasmError>;
 
     /// Call a WASM function `name(a, b, c) -> i64` synchronously.
@@ -264,10 +266,14 @@ pub(crate) trait WasmEngine: Send {
 #[cfg(feature = "wasmtime-backend")]
 pub(crate) type Engine = wasmtime_engine::WasmtimeEngine;
 
-/// The underlying backend engine type shared across RuntimePool executors.
+/// The underlying backend engine type shared across executors that share a
+/// `ModuleCache`.
 ///
-/// All executors in a pool MUST share the same backend engine because compiled
-/// modules store references to the compiling engine's internal data structures.
-/// Using a Module compiled by one Engine with a different Engine can cause errors.
+/// All contract executors in a `RuntimePool` share one `BackendEngine`
+/// (`Bounded`), and the pool's dedicated `PooledDelegateRunner` owns a separate
+/// `BackendEngine` (`GuardElided` on eligible 64-bit hosts) with an isolated
+/// `ModuleCache` (#6690). Any executors sharing a `ModuleCache` MUST share the
+/// same `BackendEngine` because compiled modules store references to the
+/// compiling engine's internal data structures.
 #[cfg(feature = "wasmtime-backend")]
 pub(crate) type BackendEngine = wasmtime_engine::SharedBackend;

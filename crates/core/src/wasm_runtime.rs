@@ -21,10 +21,12 @@ mod secrets_store;
 // chmod-ed afterwards), and the conformance focus salt needs it too. Widening the
 // whole module for one helper would expose the secrets store's internals crate-wide
 // for convenience.
+pub(crate) use secrets_store::kek_check::kek_mismatch_detected;
 #[cfg(test)]
 pub(crate) use secrets_store::read_failures::FailureKind;
 pub(crate) use secrets_store::read_failures::{SECRET_READ_FAILURES, SecretReadFailures};
 pub(crate) use secrets_store::sweep::create_owner_only;
+pub(crate) use secrets_store::{refused_unauthenticated_overwrites, refused_under_kek_mismatch};
 pub(crate) mod simulation_runtime;
 mod state_store;
 #[cfg(all(test, feature = "wasmtime-backend"))]
@@ -35,9 +37,7 @@ pub(crate) use contract::{
     classify_result,
 };
 pub use contract_store::{ContractStore, SharedCodeCache, SharedContractIndex, new_code_cache};
-#[cfg(test)]
-pub(crate) use delegate::DelegateExecError;
-pub(crate) use delegate::DelegateRuntimeInterface;
+pub(crate) use delegate::{DelegateExecError, DelegateRuntimeInterface};
 pub(crate) use delegate_store::key_derives_from;
 pub use delegate_store::{
     DelegateStore, ParamsUnavailable, SharedDelegateCodeCache, SharedDelegateIndex,
@@ -70,9 +70,9 @@ impl SharedStores {
     #[allow(dead_code)]
     pub fn new(max_size: u64) -> Self {
         Self {
-            contract_index: SharedContractIndex::default(),
+            contract_index: std::sync::Arc::new(crate::util::compact_dashmap()),
             contract_code: contract_store::new_code_cache(max_size),
-            delegate_index: SharedDelegateIndex::default(),
+            delegate_index: std::sync::Arc::new(crate::util::compact_dashmap()),
             delegate_code: delegate_store::new_code_cache(max_size),
             clean_delegate_tmp_records: false,
         }
@@ -83,28 +83,31 @@ impl SharedStores {
     /// keeps a single `SOURCE_CODE_CACHE_MAX_BYTES` contract-code cache).
     pub fn with_contract_code(max_size: u64, contract_code: SharedCodeCache) -> Self {
         Self {
-            contract_index: SharedContractIndex::default(),
+            contract_index: std::sync::Arc::new(crate::util::compact_dashmap()),
             contract_code,
-            delegate_index: SharedDelegateIndex::default(),
+            delegate_index: std::sync::Arc::new(crate::util::compact_dashmap()),
             delegate_code: delegate_store::new_code_cache(max_size),
             clean_delegate_tmp_records: false,
         }
     }
 }
 pub(crate) use engine::compile_limits::MAX_MODULE_BYTES;
-pub(crate) use engine::{BackendEngine, DELEGATE_STORE_ARENA_BYTES};
+pub(crate) use engine::{
+    BackendEngine, DELEGATE_STORE_ARENA_BYTES, STORE_ARENA_FALLBACK_TOTAL_RAM_BYTES,
+    store_arena_budget_for,
+};
 pub(crate) use error::{
     ContractError, DELEGATE_HOSTED_RUN_WITHOUT_USER, DELEGATE_PARAMS_MISMATCH,
     DELEGATE_UNREGISTER_HOSTED, DELEGATE_UNREGISTER_NOT_LOCAL, RuntimeInnerError, RuntimeResult,
 };
 pub use mock_state_storage::MockStateStorage;
-#[cfg(test)]
+// Linux: the compile worker sizes against the same min(MemTotal, cgroup).
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) use module_cache::combine_ram_limits;
 pub use module_cache::default_module_cache_budget_bytes;
 pub(crate) use module_cache::{
     DELEGATE_MODULE_CACHE_BUDGET_DIVISOR, InterestPredicate, ModuleCache, ModuleCacheMetrics,
-    contract_cache_interested_occupancy_pct, contract_cache_occupancy_pct, interest_tiered_enabled,
-    migration_admission_recovered_now, read_own_rss_bytes, read_total_ram_bytes,
+    default_module_cache_budget_bytes_for_profile, read_own_rss_bytes, read_total_ram_bytes,
 };
 // Only `contract::executor::declared_cache_ceiling` reads this through the
 // module root, and that is test-only since #5647.
@@ -118,10 +121,12 @@ pub(crate) use module_cache::budget_for_ram;
 pub(crate) use module_cache::{
     MAX_DEFAULT_MODULE_CACHE_BUDGET_BYTES, MIN_DEFAULT_MODULE_CACHE_BUDGET_BYTES,
 };
+#[cfg(test)]
+pub(crate) use native_api::new_delegate_context_cache;
 pub(crate) use native_api::{
-    DelegateContextCache, SharedDelegateCounter, SharedInheritedOrigins,
-    new_delegate_context_cache, new_delegate_counter, new_inherited_origins,
-    release_created_delegate_slot,
+    DELEGATE_CONTEXT_FALLBACK_TOTAL_RAM_BYTES, DelegateContextCache, SharedDelegateCounter,
+    SharedInheritedOrigins, new_delegate_context_cache_with_memory_limit, new_delegate_counter,
+    new_inherited_origins, release_created_delegate_slot,
 };
 // Narrow re-export rather than making `native_api` crate-visible: only the
 // conformance test driver (outside the `wasm_runtime` subtree) needs the
@@ -142,15 +147,18 @@ pub(crate) use native_api::DelegateContextEntry;
 // Read only by the test-only `declared_cache_ceiling_terms` aggregate.
 #[cfg(test)]
 pub(crate) use native_api::delegate_context_budget_for;
-pub use runtime::{ContractExecError, Runtime};
 pub(crate) use runtime::{
+    CONFIGURED_DISK_BUDGET_ALLOWANCE_DIVISOR, MIN_WASMTIME_CACHE_SIZE_BYTES_FOR_DISK,
     RuntimeConfig, SharedModuleCache, default_wasmtime_cache_size_bytes_for_dir,
 };
+pub use runtime::{ContractExecError, Runtime};
 pub use secrets_store::{
-    DEFAULT_LAST_SEEN_DEBOUNCE_SECS, DEFAULT_PER_USER_INACTIVE_TTL_SECS,
-    DEFAULT_PER_USER_SECRET_QUOTA_BYTES, ExportSecretEntry, MigrationReport, SecretScope,
-    SecretStoreError, SecretsStore, UserId, UserSecretContext, should_spawn_inactive_user_sweep,
-    spawn_inactive_user_sweep, stamp_user_last_seen, wall_clock_unix_secs,
+    BlobCensus, DEFAULT_LAST_SEEN_DEBOUNCE_SECS, DEFAULT_LOCAL_DELEGATE_SECRET_QUOTA_BYTES,
+    DEFAULT_PER_USER_INACTIVE_TTL_SECS, DEFAULT_PER_USER_SECRET_QUOTA_BYTES, ExportSecretEntry,
+    KekCheckInspection, KekCheckState, KekResetError, KekResetReport, MigrationReport, SecretScope,
+    SecretStoreError, SecretsStore, UserId, UserSecretContext, inspect_kek_check, kek_reset,
+    should_spawn_inactive_user_sweep, spawn_inactive_user_sweep, stamp_user_last_seen,
+    wall_clock_unix_secs,
 };
 // NOTE: InMemoryContractStore and SimulationStores are available but currently unused
 // They provide infrastructure for more sophisticated simulation scenarios
@@ -159,7 +167,10 @@ pub(crate) use simulation_runtime::{InMemoryContractStore, SimulationStores};
 pub use state_store::StateStore;
 // `MAX_STATE_SIZE` is `pub` (not `pub(crate)`) so it can be re-exported from the
 // crate root as `dev_tool::MAX_CONTRACT_STATE_SIZE` for fdev's client-side check.
+#[cfg(test)]
+pub(crate) use state_store::MAX_PARAMETERS_SIZE;
 pub use state_store::MAX_STATE_SIZE;
+pub use state_store::{ParametersTooLarge, check_new_contract_parameters};
 pub(crate) use state_store::{StateStorage, StateStoreError, state_hash};
 
 /// Rename a code-hash-named WASM file from the legacy all-lowercase Base58

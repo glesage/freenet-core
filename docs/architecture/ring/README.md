@@ -173,6 +173,7 @@ connection distances in log-distance space:
 | Kleinberg gap score | Inbound candidates are scored by how much they fill a gap in log-distance coverage | `small_world_rand::kleinberg_score`, `ConnectionManager::should_accept` |
 | Topology swaps | At steady state, a connection may be replaced by one targeting the largest gap, with probability proportional to how far that gap exceeds the expected `ln(k)/k` | `TopologyManager::maybe_swap_connection` |
 | Protected pruning | Peers whose removal would open a gap more than 2x the expected size are excluded from composite-score pruning and from swaps. A fallback drops the lowest-topology-value peer when every removal candidate is protected, or when over `max_connections` and composite pruning finds no candidate | `TopologyManager::select_connections_to_remove`, `TOPOLOGY_PROTECTION_THRESHOLD` |
+| Lossy victims | When pruning, a swap or the fallback drops a connection, a persistently lossy one (measured per peer from QUIC loss counts) is taken first, unless it is a protected lattice edge or most links are lossy. Loss alone never starts a drop or swap | `ring::link_quality::LossView::persistently_lossy`, `TopologyManager::set_lossy_peers` |
 
 In addition, peers configured with `max_connections` of at least 25 (production uses 64 for regular peers and 200 for gateways)
 maintain their nearest ring neighbor on each side (the nearest-neighbor lattice): a new
@@ -215,6 +216,17 @@ flowchart TD
     style Accept fill:#d4edda,stroke:#28a745
 ```
 
+A relay with a public address also applies an address-scope rule (#6378). It routes a
+public joiner only to neighbours it sees on public addresses. It never forwards a joiner it
+sees on a private address: under hairpin NAT that address is the router's, with a port only
+this relay's own flow maps, so the relay accepts the joiner itself if `should_accept`
+allows, and otherwise rejects it (`JoinerOutOfScope`). A joiner treats that like any
+relay `Rejected`: its gateway driver backs off the gateway, and it also backs off that
+location (escalating at or above `min_connections`, short and non-escalating below). It also refuses outright a private
+joiner address that a relay across the internet filled in. A private joiner, and a public
+one whose only closer neighbours are private, are the cases where a relay far from the
+target can be the terminus.
+
 This ensures the new connection lands near the target the joiner chose, rather than at the
 gateway or an early relay. It does not by itself produce a small-world distribution: the
 distance distribution comes from target selection and the acceptance gap score above.
@@ -230,7 +242,7 @@ Joiner (0.5) sends request toward location 0.3
 Result: Joiner connects to Node C, near its chosen target 0.3
 ```
 
-**Code reference:** `crates/core/src/operations/connect.rs` (module docs, `RelayState::step`)
+**Code reference:** `crates/core/src/operations/connect.rs` (module docs, `RelayState::handle_request`)
 
 ## Bootstrap Process
 
@@ -263,23 +275,30 @@ sequenceDiagram
 zero-connection fallback share one bootstrap pacer. A round (one CONNECT per gateway) runs in
 the background: the next starts after a jittered backoff of 5, 10, 20, then 30 s, without
 waiting for earlier rounds' CONNECTs, which still collect replies to their 60 s TTL (live
-replies are often slow: first reply p50 3.5 s, p95 41 s). At most 3 paced rounds are
-outstanding (an unpaced round started while the peer still had a connection can add one).
+replies are often slow: first reply p50 3.5 s, p95 41 s). At most 4 paced rounds are
+outstanding (covering the 0, 5, 15, 35 s initial ramp inside the 60 s TTL; an unpaced round
+started while the peer still had a connection can add one).
 The backoff resets once a ring connection has lasted 30 s; isolation recovery shortens a
-stale wait to a jittered 5 s unless a round started in the last 30 s. Once connected, no
-new bootstrap rounds start but outstanding CONNECTs run on. Acceptors are dialled
-concurrently (up to 4 at once; at most 2x `min_connections`, and no fewer than 4, per
-CONNECT), and every end of
-collection (Rejected, TTL, waiter closed) still finishes the dials already taken. While
-the joiner does not know its own address, the gateway's `ObservedAddress` shows the link
-is alive; two joins in a row through a configured gateway without one after 15 s drop that
-transport for a fresh handshake (the joins keep collecting), at most once per 2 min. A
-CONNECT request dropped because its gateway handshake failed ends its driver at once.
-With no gateway answering, rounds start at most at 0, 5, 15, 35, 65, 95 s and then every
-~30 s (the old loop: one per ~62 s); that doubles CONNECT messages, while the per-address
-dial backoff keeps wire handshakes near main's rate. The join loop still clears every
-gateway reservation when fully isolated (#3319); the maintenance bootstrap clears only
-those its paced rounds made.
+stale wait to a jittered 5 s unless a round started in the last 30 s, and when all 4 slots
+are saturated it cancels expired rounds (or the single oldest active round) so recovery is
+never blocked for the full TTL. On suspend/resume, pre-suspend connections are dropped first
+and then `force_reset_for_suspend` cancels all pre-suspend bootstrap rounds and clears the
+wait. Once connected, no new bootstrap rounds start while outstanding CONNECTs run on.
+Acceptors are dialled concurrently (up to 4 at once; at most 2x `min_connections`, and no
+fewer than 4, per CONNECT), and every end of
+collection (Rejected, TTL, RoundCancelled, waiter closed) still finishes the dials already
+taken. While the joiner does not know its own address, the gateway's `ObservedAddress` shows
+the link is alive; two joins in a row through a configured gateway without one after 15 s
+drop that transport for a fresh handshake (the joins keep collecting), at most once per
+2 min. A CONNECT request dropped because its gateway handshake failed ends its driver at
+once. With no gateway answering, rounds start at most at 0, 5, 15, 35, 65, 95 s and then
+every ~30 s (the old loop: one per ~62 s); that doubles CONNECT messages, while the
+per-address dial backoff keeps wire handshakes near main's rate. Both the startup join loop
+and the maintenance bootstrap clear their own paced rounds' reservations via
+`take_owned_reservations` before starting the next zero-connection round; if non-owned
+gateway reservations still block all gateways while fully isolated (#3319), the join loop
+clears them, logs a single warning only when `cleared > 0`, and recomputes the unconnected
+gateway list so recovery routes as a gateway round.
 
 **Target selection in `join_ring_request`** (gateway joins, cached-peer reconnects, the
 startup loop):

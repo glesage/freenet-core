@@ -19,10 +19,15 @@ use crate::{
     dev_tool::PeerId,
     local_node::OperationMode,
     tracing::tracer::get_log_dir,
-    transport::{CongestionControlAlgorithm, CongestionControlConfig, TransportKeypair},
+    transport::{
+        CongestionControlAlgorithm, CongestionControlConfig, TransportKeypair, TransportPublicKey,
+    },
 };
 
 pub(crate) mod kek;
+/// Used by the `freenet` binary's `service report`; not a stable API.
+#[doc(hidden)]
+pub mod report_redaction;
 mod secret;
 mod wasm_backend;
 pub use kek::{
@@ -35,9 +40,24 @@ pub use wasm_backend::WasmBackend;
 /// Default maximum number of connections for regular (non-gateway) peers.
 pub const DEFAULT_MAX_CONNECTIONS: usize = crate::ring::Ring::DEFAULT_MAX_CONNECTIONS;
 
+/// Default node-wide upload cap for regular (non-gateway, non-hosted) peers
+/// (#6045): 1 MB/s (8 Mbit/s).
+///
+/// Leaves the median home peer's p95 one-second burst (~850 KB/s) untouched
+/// while preventing multi-connection bursts from saturating a home uplink.
+/// Gateways and `--hosted-mode` servers stay uncapped unless explicitly
+/// configured, and any node can opt out by setting `total-bandwidth-limit = 0`
+/// (or choosing "Unlimited" in the local dashboard).
+pub const DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT: usize = 1_000_000;
+
 /// Default maximum number of connections for gateway nodes.
 pub const DEFAULT_GATEWAY_MAX_CONNECTIONS: usize =
     crate::ring::Ring::DEFAULT_GATEWAY_MAX_CONNECTIONS;
+
+/// Subdirectory of the config dir holding `freenet local`'s own `config.toml`
+/// and `gateways.toml`, so a local run never rewrites the files the network
+/// service reads (#6779).
+pub const LOCAL_CONFIG_SUBDIR: &str = "local";
 
 /// Prior non-gateway default persisted into `config.toml` by releases `<= 0.2.168`.
 /// Skipped when merging `config.toml` for non-gateway peers (unless overridden by
@@ -46,7 +66,7 @@ const LEGACY_DEFAULT_MAX_CONNECTIONS: usize = 200;
 
 /// Memory assumed for sizing the QUIC windows when the OS query fails: 1 GiB,
 /// the same fallback the caches use.
-const QUIC_FALLBACK_TOTAL_RAM: usize = 1024 * 1024 * 1024;
+pub(crate) const QUIC_FALLBACK_TOTAL_RAM: usize = 1024 * 1024 * 1024;
 /// Default minimum number of connections for the peer.
 pub const DEFAULT_MIN_CONNECTIONS: usize = crate::ring::Ring::DEFAULT_MIN_CONNECTIONS;
 /// Default threshold for randomizing potential peers for new connections.
@@ -72,6 +92,11 @@ pub const DEFAULT_GATEWAY_PORT: u16 = 31337;
 /// How long an operation (GET, PUT, SUBSCRIBE, etc.) can run before timing out.
 pub(crate) const OPERATION_TTL: Duration = Duration::from_secs(60);
 
+/// The OpManager GC stops waiting for an op still in `under_progress` once it
+/// is this many `OPERATION_TTL`s old. `ring::live_tx::LIVE_TX_RETENTION` is
+/// asserted to stay above it.
+pub(crate) const UNDER_PROGRESS_TTL_MULTIPLIER: u64 = 5;
+
 /// Current version of the crate.
 pub(crate) const PCK_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -93,8 +118,8 @@ const APPLICATION: &str = "Freenet";
 
 const FREENET_GATEWAYS_INDEX: &str = "https://freenet.org/keys/gateways.toml";
 
-/// Official gateways compiled into the binary as `("host:port", hex X25519
-/// public key)`, mirroring [`FREENET_GATEWAYS_INDEX`]. The address is spelled
+/// Official gateways compiled into the binary as `("host:port", X25519 public
+/// key)` (hex or base58; the shipped entries are hex), mirroring [`FREENET_GATEWAYS_INDEX`]. The address is spelled
 /// exactly as the index spells it (`hostname = "..."`), because entries are
 /// deduplicated against the cached index by [`Address`] equality and
 /// `Address::Hostname` never equals the same gateway as `Address::Host`.
@@ -157,86 +182,47 @@ pub struct ConfigArgs {
     #[arg(long, env = "MAX_BLOCKING_THREADS")]
     pub max_blocking_threads: Option<usize>,
 
-    /// Budget in bytes for hosted contract state. Once it is exceeded,
-    /// contracts are evicted (least valuable first) and their on-disk state is
-    /// reclaimed. This counts contract state only, which is kept on disk (only
-    /// memory-bounded caches of it are held in RAM); WASM code blobs and
-    /// database overhead are extra. Default: one eighth of the memory available
-    /// to the node (system RAM, or the cgroup limit if lower), clamped to
-    /// 128 MiB - 1 GiB.
+    /// Optional cap in bytes for hosted contract state. Once exceeded, the
+    /// unified hosting solver sheds the lowest-value unsubscribed contracts
+    /// and reclaims their on-disk state. Contract state lives on disk (resident
+    /// memory overhead is bounded independently at 1/8 of the host/cgroup
+    /// memory limit); WASM code blobs and the compile cache share the disk
+    /// budget (`--hosting-disk-pct` of reachable disk up to `--max-hosting-disk`,
+    /// default 5 GiB on a desktop peer, 32 GiB on a gateway or hosted server).
     ///
-    /// Set it higher to contribute more disk to the network, but keep it a
-    /// few GiB BELOW the disk budget. The disk budget is the smaller of
-    /// `--hosting-disk-pct` of the space available to Freenet (Freenet's own
-    /// usage plus free space) and `--max-hosting-disk` (default 32 GiB), and it
-    /// counts WASM code and the compile cache (up to about 512 MiB) as well as
-    /// state, so the headroom is for those. If this value is not at least that
-    /// far below the disk budget, the node can stop accepting new contracts
-    /// and state growth instead of evicting to make room. For example, with
-    /// 40 GiB available and default settings the disk budget is
-    /// min(0.5 x 40 GiB, 32 GiB) = 20 GiB, so set this to about 17 GiB; on a
-    /// larger disk the 32 GiB cap binds unless `--max-hosting-disk` is raised
-    /// too. Allow more headroom if the node hosts many contracts with distinct
-    /// code, since WASM grows with those. The number of contracts hosted is
-    /// limited separately by available memory, so raising this does not make a
-    /// node take on more contracts than its memory can hold.
-    // Internal: the explicit value is passed to `HostingManager` unclamped;
-    // only the DEFAULT is RAM-scaled. (One exception: a config.toml value of
-    // exactly 1 GiB is the legacy flat-default sentinel and re-derives from RAM,
-    // see `ConfigArgs::build`; a CLI or env value of 1 GiB still wins.) The
-    // resident-overhead (contract-count) budget derives from
-    // `budget_for_ram(total_ram)`, not from this value, so an override cannot
-    // move it. Pinned by `explicit_state_budget_above_ram_clamp_survives_recompute`.
-    //
-    // The "keep this below the disk budget" advice exists because eviction
-    // compares STATE bytes against `min(this, disk_budget)` while the admission
-    // gates (`admit_state_write` / `admit_state_update` / `admit_wasm_write`)
-    // refuse against `disk_budget` using state + WASM + compile cache. Whenever
-    // this value is within (WASM + compile cache) of disk_budget, or above it,
-    // there is a band — state in (disk_budget - WASM - cache, min(this,
-    // disk_budget)] — where writes are refused and eviction never fires. It is phrased against the DISK BUDGET, not the
-    // `--max-hosting-disk` flag, because `disk_budget = min(pct * (freenet_used
-    // + free), cap)`: an operator giving "half the disk" at the default pct hits
-    // the band via the pct term no matter how high the cap is set.
-    // That mismatch is a code gap (#5652); until it is fixed the help text must
-    // steer operators away from it.
+    /// When omitted, state storage tracks available disk headroom directly
+    /// (`disk_budget - wasm_bytes - compile_cache_bytes`, up to `--max-hosting-disk`,
+    /// eliminating the `#5652` dead-band). Set this explicitly to cap contract
+    /// state below the disk budget. A value above the profile's default disk
+    /// cap leaves an unset `--max-hosting-disk` at 32 GiB, as on releases
+    /// before the 5 GiB desktop default, and that 32 GiB is then saved to
+    /// `config.toml` as the disk cap; to return to the default later, remove
+    /// both `max-hosting-storage` and `max-hosting-disk` from the file.
     #[arg(long, env = "MAX_HOSTING_STORAGE")]
     pub max_hosting_storage: Option<u64>,
 
     /// Fraction (0.0 to 1.0) of the disk space available to Freenet (Freenet's
     /// own usage plus the free space on the data-dir mount) used to size the
-    /// disk budget. The disk budget bounds contract state, WASM code and the
-    /// compile cache together (database overhead is extra), and also caps
-    /// `--max-hosting-storage`, which should be kept a few GiB below it.
-    /// Default: 0.5.
-    // Internal (#4683): `effective_budget = min(ram_budget, disk_budget)`.
+    /// aggregate disk budget. Bounds contract state, WASM code, and the compile
+    /// cache together (database overhead is extra). Default: 0.5.
     #[arg(long, env = "HOSTING_DISK_PCT")]
     pub hosting_disk_pct: Option<f64>,
 
-    /// Upper limit in bytes on the disk budget, so a host with a very large
-    /// data disk does not get an unbounded budget. It bounds contract state,
-    /// WASM code and the compile cache together (database overhead is extra).
-    /// To contribute more than about 32 GiB of state, raise this so the disk
-    /// budget stays a few GiB above `--max-hosting-storage`. Raising it has no
-    /// effect if `--hosting-disk-pct` of the available disk space is already the
-    /// smaller limit; raise that instead, leaving room for database overhead
-    /// and anything else on the disk. Default: 32 GiB.
-    // Internal: #4683.
+    /// Upper limit in bytes on the aggregate disk budget, so a host with a very
+    /// large data disk does not get an unbounded budget. Bounds contract state,
+    /// WASM code, and the compile cache together (database overhead is extra).
+    /// Raising this automatically raises default state storage capacity unless
+    /// `--max-hosting-storage` is set lower. Default: 5 GiB on a desktop peer,
+    /// 32 GiB on a gateway or hosted-mode server. Lowering it (including the
+    /// 32 GiB -> 5 GiB default change for desktop peers) sheds the excess
+    /// gradually, lowest-value unsubscribed contracts first.
     #[arg(long, env = "MAX_HOSTING_DISK")]
     pub max_hosting_disk: Option<u64>,
 
-    /// Fraction (0.0 to 1.0) of this node's memory limit that hosted contracts
-    /// may hold in RAM (mainly the summaries neighbours send so the node can
-    /// keep each hosted contract up to date). The limit is physical RAM, or a
-    /// smaller cgroup / systemd `MemoryMax` limit when one applies; the budget
-    /// is never below 64 MiB. Past it, the node stops hosting its
-    /// least-demanded contracts. A separate axis from `--max-hosting-storage`,
-    /// which bounds state bytes on disk. Default: 0.125.
-    // Internal (#5647): before #5647 this was a share of LIVE spare memory added
-    // to current RSS, applied to a count-based estimate; a persisted
-    // non-default value now means a share of the whole limit. The 1/8 default
-    // matches this codebase's other RAM-scaled budgets.
-    #[arg(long, env = "HOSTING_MEM_SHARE")]
+    /// Deprecated no-op retained for 2 releases while `--hosting-mem-share` is
+    /// retired (#6636). Ignored when set; resident hosting memory is sized
+    /// automatically at 1/8 of the host/cgroup memory limit.
+    #[arg(long, env = "HOSTING_MEM_SHARE", hide = true)]
     pub hosting_mem_share: Option<f64>,
 
     /// Per-user secret-storage quota in bytes, for hosted mode. Limits the total
@@ -253,6 +239,17 @@ pub struct ConfigArgs {
     // single-user secrets keep their snapshots.
     #[arg(long = "per-user-secret-quota", env = "PER_USER_SECRET_QUOTA")]
     pub per_user_secret_quota_bytes: Option<u64>,
+
+    /// Per-delegate secret-storage quota in bytes for this node's own (non-hosted)
+    /// delegate secrets. Limits the on-disk size of one delegate's secrets,
+    /// including their key index and overwrite history. Writes that would grow
+    /// past the quota are rejected; nothing is evicted, and a delegate already
+    /// over it keeps its data. Default: 64 MiB. Use `0` to disable.
+    #[arg(
+        long = "local-delegate-secret-quota",
+        env = "LOCAL_DELEGATE_SECRET_QUOTA"
+    )]
+    pub local_delegate_secret_quota_bytes: Option<u64>,
 
     /// Seconds of inactivity after which a hosted user's data is reclaimed by a
     /// background sweep. This keeps a public "try Freenet" node's storage
@@ -279,8 +276,10 @@ pub struct ConfigArgs {
     /// cache gets a quarter of this on top, so the combined ceiling is about
     /// 1.25 times the value you set. When a cache would exceed its budget on
     /// insert, least-recently-used modules are dropped until it fits. When
-    /// unset, the default scales with system RAM: total RAM / 8, clamped to
-    /// between 64 MiB and 4 GiB.
+    /// unset, desktop peers (when neither `--is-gateway` nor `--hosted-mode`
+    /// is set) cap effective RAM scaling at 512 MiB (yielding 64 MiB), while
+    /// gateways and hosted-mode nodes scale with full system/cgroup RAM: total
+    /// RAM / 8, clamped to between 64 MiB and 4 GiB.
     // Internal (#4441): the delegate fraction is
     // `DELEGATE_MODULE_CACHE_BUDGET_DIVISOR`, currently 1/4. Bounding by bytes
     // rather than entry count is what stops a node hosting many contracts from
@@ -293,17 +292,23 @@ pub struct ConfigArgs {
     /// run it and to `pulley` elsewhere (iOS, 32-bit ARM and 32-bit x86).
     #[arg(long = "wasm-backend", env = "FREENET_WASM_BACKEND", value_enum)]
     pub wasm_backend: Option<WasmBackend>,
-    /// Bound the CPU time and memory of compiling contract code: `off`
-    /// (default), `dry-run` or `enforce`. In `dry-run` a hard-capped helper
+
+    /// Bound the CPU time and memory of compiling contract code: `off`,
+    /// `dry-run` or `enforce` (default). In `dry-run` a hard-capped helper
     /// process checks a module on a thread of its own while the normal compile
     /// proceeds without waiting for it, and the node logs what it would refuse
     /// (a module is skipped when another dry-run check is running or memory is
     /// short); no outcome changes. `enforce` refuses what the check refuses.
     /// Delegate code is covered in `enforce` only on a node run with
-    /// `--hosted-mode`. `enforce` needs a systemd `MemoryMax` of at least 4 GiB
-    /// (or none): on a smaller limit the node cannot spare a worker beside its
-    /// own memory, the startup check marks isolation degraded, and compiles are
-    /// not checked. Linux only; other platforms ignore it.
+    /// `--hosted-mode`. `enforce` needs a service memory limit of at least about
+    /// 2.35 to 2.78 GiB, depending on active compile threads (~2.49 GiB on
+    /// standard 2-core service units), or none: on a smaller limit the node
+    /// cannot spare a worker beside its own memory, the startup check marks
+    /// isolation degraded, and compiles are not checked. Linux only; other
+    /// platforms ignore it. A value
+    /// set here or through the environment is written to config.toml and counts
+    /// as a choice from then on: the node does not follow a later change of the
+    /// default until the key is removed from the file.
     #[arg(long, env = "FREENET_COMPILE_ISOLATION", value_enum)]
     pub compile_isolation: Option<CompileIsolationMode>,
 
@@ -341,12 +346,21 @@ pub struct ConfigArgs {
     /// security and protocol updates Freenet ships frequently.
     ///
     /// This is for deployments built from source that deliberately run ahead of
-    /// the latest release, such as try.freenet.org. Without it, such a build
+    /// the latest release, such as web.freenet.org. Without it, such a build
     /// spots the newer published release, exits with code 42 to request an
     /// update, and is then either replaced by the stock release or left
     /// restart-looping. Builds from a dirty working tree already skip the check.
+    ///
+    /// It also stops the `freenet update` that a service supervisor runs after
+    /// the node exits from installing anything. Running `freenet update`
+    /// yourself, or `freenet update --force`, still updates the node.
     // Internal (#4690): dirty builds are exempt via `build_info::GIT_DIRTY`;
     // this flag covers the clean-but-unofficial case `GIT_DIRTY` misses.
+    //
+    // A running node records it in the updater state directory
+    // (`auto_update::AUTO_UPDATE_OPT_OUT_FILE`, lifecycle documented there) so
+    // the post-exit `freenet update` can see it (#6664). That record is not
+    // the config file: this stays unpersisted.
     //
     // Deliberately a plain boolean flag with no `env` binding: a truthy env
     // value is easy to leave set by accident, and silently disabling
@@ -396,6 +410,7 @@ impl Default for ConfigArgs {
                 transport_quic: None,      // Default: prefer on every platform
                 quic_max_paths: None,      // Default: the node's connection limit
                 quic_data_percent: None,   // Default: this release's share of pairs
+                quic_floor_gate_percent: None, // Default: floor_gate::DEFAULT_ROLLOUT_PERCENT
                 quic_ignore_crash_breaker: None,
             },
             ws_api: WebsocketApiArgs {
@@ -417,6 +432,10 @@ impl Default for ConfigArgs {
                 per_user_op_rate_limit: None,
                 per_user_op_burst: None,
                 per_user_export_min_interval_secs: None,
+                hosted_max_active_users: None,
+                custom_domain_targets: None,
+                identity_handoff_source: None,
+                identity_handoff_origins: None,
             },
             secrets: Default::default(),
             log_level: Some(tracing::log::LevelFilter::Info),
@@ -429,6 +448,7 @@ impl Default for ConfigArgs {
             max_hosting_disk: None,
             hosting_mem_share: None,
             per_user_secret_quota_bytes: None,
+            local_delegate_secret_quota_bytes: None,
             per_user_inactive_ttl_secs: None,
             inactive_user_sweep_interval_secs: None,
             module_cache_budget_bytes: None,
@@ -663,14 +683,17 @@ impl ConfigArgs {
     }
 
     #[cfg(test)]
-    fn read_config(dir: &PathBuf) -> std::io::Result<Option<Config>> {
-        Self::read_config_with_meta(dir).map(|opt| opt.map(|(cfg, _)| cfg))
+    fn read_config(dir: &Path) -> std::io::Result<Option<Config>> {
+        Self::read_config_with_meta(dir, CliRoles::default()).map(|opt| opt.map(|(cfg, _)| cfg))
     }
 
-    /// Reads the configuration file from `dir`, also reporting whether
-    /// `max-number-of-connections` was explicitly present in the file (as
-    /// opposed to populated by serde's field default).
-    fn read_config_with_meta(dir: &PathBuf) -> std::io::Result<Option<(Config, bool)>> {
+    /// Locate the configuration file in `dir`, preferring exact `config.toml`,
+    /// then exact `config.json`, then a fallback `config*.toml`/`config*.json`
+    /// entry. Exact matches never call `read_dir` (#5038).
+    fn locate_config_file(
+        dir: &Path,
+        emit_warnings: bool,
+    ) -> std::io::Result<Option<(PathBuf, &'static str)>> {
         if !dir.exists() {
             return Ok(None);
         }
@@ -684,11 +707,14 @@ impl ConfigArgs {
         // — which is what `read_config_finds_exact_config_without_listing_the_directory`
         // pins. (#5038)
         const EXACT_NAMES: &[(&str, &str)] = &[("config.toml", "toml"), ("config.json", "json")];
-        let mut config_args: Option<(String, String)> = None;
-        for (filename, ext) in EXACT_NAMES {
-            if dir.join(filename).is_file() {
-                tracing::debug!(filename = %filename, "Found exact configuration file");
-                config_args = Some((filename.to_string(), ext.to_string()));
+        let mut located: Option<(PathBuf, &'static str)> = None;
+        for &(filename, ext) in EXACT_NAMES {
+            let candidate = dir.join(filename);
+            if candidate.is_file() {
+                if emit_warnings {
+                    tracing::debug!(filename = %filename, "Found exact configuration file");
+                }
+                located = Some((candidate, ext));
                 break;
             }
         }
@@ -701,7 +727,8 @@ impl ConfigArgs {
         // never read again. Silently preferring one of two present configs is
         // the same invisible-config failure this fix exists to remove, so say
         // which one won.
-        if matches!(config_args.as_ref(), Some((name, _)) if name == "config.toml")
+        if emit_warnings
+            && matches!(located.as_ref(), Some((p, _)) if p.file_name().is_some_and(|n| n == "config.toml"))
             && dir.join("config.json").is_file()
         {
             tracing::warn!(
@@ -711,57 +738,97 @@ impl ConfigArgs {
             );
         }
 
-        if config_args.is_none() {
+        if located.is_none() {
             let mut read_dir = std::fs::read_dir(dir)?;
-            config_args = read_dir.find_map(|e| {
-                if let Ok(e) = e {
-                    if e.path().is_dir() {
-                        return None;
-                    }
-                    let filename = e.file_name().to_string_lossy().into_owned();
-                    let ext = filename.rsplit('.').next().map(|s| s.to_owned());
-                    if let Some(ext) = ext {
-                        if filename.starts_with("config") {
-                            match ext.as_str() {
-                                "toml" => {
-                                    // `warn`, not `debug`: #5038 is about a
-                                    // config that is invisibly not the one you
-                                    // edited. Loading `config.bak.toml` because
-                                    // no `config.toml` exists is exactly that,
-                                    // and at debug level nobody sees it.
-                                    tracing::warn!(
-                                        filename = %filename,
-                                        "no exact config.toml/config.json found; falling back to this \
-                                         config* file. Rename it to config.toml if it is the one you edit."
-                                    );
-                                    return Some((filename, ext));
-                                }
-                                "json" => {
-                                    // Same reasoning as the `toml` arm above.
-                                    // A fuzzy-matched `config*.json` is just as
-                                    // invisibly-not-the-file-you-edited.
-                                    tracing::warn!(
-                                        filename = %filename,
-                                        "no exact config.toml/config.json found; falling back to this \
-                                         config* file. Rename it to config.json if it is the one you edit."
-                                    );
-                                    return Some((filename, ext));
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
+            located = read_dir.find_map(|e| {
+                let e = e.ok()?;
+                let path = e.path();
+                if path.is_dir() {
+                    return None;
                 }
-
-                None
+                let filename = e.file_name().to_string_lossy().into_owned();
+                if !filename.starts_with("config") {
+                    return None;
+                }
+                let ext = filename.rsplit('.').next()?;
+                match ext {
+                    "toml" => {
+                        if emit_warnings {
+                            // `warn`, not `debug`: #5038 is about a
+                            // config that is invisibly not the one you
+                            // edited. Loading `config.bak.toml` because
+                            // no `config.toml` exists is exactly that,
+                            // and at debug level nobody sees it.
+                            tracing::warn!(
+                                filename = %filename,
+                                "no exact config.toml/config.json found; falling back to this \
+                                 config* file. Rename it to config.toml if it is the one you edit."
+                            );
+                        }
+                        Some((path, "toml"))
+                    }
+                    "json" => {
+                        if emit_warnings {
+                            // Same reasoning as the `toml` arm above.
+                            // A fuzzy-matched `config*.json` is just as
+                            // invisibly-not-the-file-you-edited.
+                            tracing::warn!(
+                                filename = %filename,
+                                "no exact config.toml/config.json found; falling back to this \
+                                 config* file. Rename it to config.json if it is the one you edit."
+                            );
+                        }
+                        Some((path, "json"))
+                    }
+                    _ => None,
+                }
             });
         }
 
-        match config_args {
-            Some((filename, ext)) => {
-                let path = dir.join(filename).with_extension(&ext);
+        Ok(located)
+    }
+
+    /// Read the configuration a node in `mode` starts from (#6779).
+    ///
+    /// `freenet local` keeps its own `config.toml` under
+    /// [`LOCAL_CONFIG_SUBDIR`], because `build()` persists the effective
+    /// config and the installed service (`freenet network`, no flags) reads
+    /// the shared file, so a local run's flags (`--ws-api-port 7510`, say)
+    /// must not land there and move the service. Until the local file exists,
+    /// a local node reads the shared file so choices made there still apply;
+    /// it then writes only its own file. Seeding happens once: a later change
+    /// to the shared file does not reach a local node that already has its
+    /// own file, except `telemetry-enabled = false`, which `build()` applies
+    /// on every local boot.
+    ///
+    /// With no mode on the command line (bare `freenet`), the mode is the
+    /// shared file's, or local when there is no shared file but a local one
+    /// that does not name network mode, so a node that resolves to local mode
+    /// reads the same file it writes.
+    fn read_mode_config(
+        dir: &Path,
+        mode: Option<OperationMode>,
+        cli: CliRoles,
+    ) -> std::io::Result<Option<(Config, ConfigFileMeta)>> {
+        if let Some(local_dir) = local_config_dir_with_file(dir, mode) {
+            if let Some(found) = Self::read_config_with_meta(&local_dir, cli)? {
+                return Ok(Some(found));
+            }
+        }
+        Self::read_config_with_meta(dir, cli)
+    }
+
+    /// Reads the configuration file from `dir`, also reporting whether
+    /// `max-number-of-connections` was explicitly present in the file (as
+    /// opposed to populated by serde's field default).
+    fn read_config_with_meta(
+        dir: &Path,
+        cli: CliRoles,
+    ) -> std::io::Result<Option<(Config, ConfigFileMeta)>> {
+        match Self::locate_config_file(dir, true)? {
+            Some((path, ext)) => {
                 tracing::debug!(path = ?path, "Reading configuration file");
-                match ext.as_str() {
+                match ext {
                     "toml" => {
                         let mut file = File::open(&path)?;
                         let mut content = String::new();
@@ -775,31 +842,103 @@ impl ConfigArgs {
                         // line/column spans that a Value-level parse loses.
                         let mut table =
                             toml::from_str::<toml::Table>(&content).map_err(invalid_data)?;
-                        let max_connections_explicit =
-                            table.contains_key("max-number-of-connections");
                         let redundant = redundant_key_spellings(
                             CONFIG_KEY_SPELLINGS,
                             &path.display().to_string(),
                             |key| table.contains_key(key),
                             |key| table.get(key).map(|v| v.to_string()).unwrap_or_default(),
                         );
-                        let mut config = if redundant.is_empty() {
-                            toml::from_str::<Config>(&content).map_err(invalid_data)?
-                        } else {
-                            for (key, _) in redundant {
-                                table.remove(key);
+                        for (key, _) in &redundant {
+                            table.remove(*key);
+                        }
+                        // #6675: drop the settings that read as unset, so the
+                        // merge in `build` treats them as absent.
+                        let ctx = cli.context_for(&table);
+                        let legacy = ctx.format < PRESENCE_CONFIG_FORMAT;
+                        let unset = config_file_unset_keys(&table, &ctx);
+                        let without = |keys: &[String]| {
+                            let mut stripped = table.clone();
+                            for key in keys {
+                                stripped.remove(key);
                             }
-                            toml::Value::Table(table)
-                                .try_into::<Config>()
-                                .map_err(invalid_data)?
+                            stripped
                         };
+                        let parse_whole = redundant.is_empty() && unset.keys.is_empty();
+                        let mut read_fallback = None;
+                        let (mut config, table, unset) = if parse_whole {
+                            (
+                                toml::from_str::<Config>(&content).map_err(invalid_data)?,
+                                table,
+                                unset,
+                            )
+                        } else {
+                            let stripped = without(&unset.keys);
+                            match toml::Value::Table(stripped.clone()).try_into::<Config>() {
+                                Ok(config) => (config, stripped, unset),
+                                // Each key was checked to be optional on its
+                                // own, so this is not expected. If it happens,
+                                // unset only the stale defaults, which a
+                                // released node must not keep, and read every
+                                // other setting as set. `build` runs before the
+                                // logger exists, so the reason is recorded for
+                                // `Config::log_config_file_notes`.
+                                Err(error) => {
+                                    read_fallback = Some(error.to_string());
+                                    let stale_only = UnsetKeys {
+                                        keys: unset
+                                            .keys
+                                            .iter()
+                                            .filter(|k| {
+                                                unset
+                                                    .stale
+                                                    .iter()
+                                                    .any(|s| s == canonical_config_key(k))
+                                            })
+                                            .cloned()
+                                            .collect(),
+                                        stale: unset.stale.clone(),
+                                    };
+                                    let stripped = without(&stale_only.keys);
+                                    match toml::Value::Table(stripped.clone()).try_into::<Config>()
+                                    {
+                                        Ok(config) => (config, stripped, stale_only),
+                                        Err(_) => match toml::Value::Table(table.clone())
+                                            .try_into::<Config>()
+                                        {
+                                            Ok(config) => (config, table, UnsetKeys::none()),
+                                            // The file does not parse at all.
+                                            // Report the error from the text,
+                                            // which carries its line and
+                                            // column; the table-level parse
+                                            // loses them. Not when the text
+                                            // spells a key twice: parsing it
+                                            // would report that duplicate,
+                                            // which the table already
+                                            // resolved, instead of the error.
+                                            Err(error) => {
+                                                let error = if redundant.is_empty() {
+                                                    toml::from_str::<Config>(&content)
+                                                        .err()
+                                                        .unwrap_or(error)
+                                                } else {
+                                                    error
+                                                };
+                                                return Err(invalid_data(error));
+                                            }
+                                        },
+                                    }
+                                }
+                            }
+                        };
+                        let mut meta = ConfigFileMeta::from_table(&table, legacy, unset);
+                        meta.read_fallback = read_fallback;
                         let secrets = Self::read_secrets(
                             config.secrets.transport_keypair_path.clone(),
                             config.secrets.nonce_path.clone(),
                             config.secrets.cipher_path.clone(),
                         )?;
                         config.secrets = secrets;
-                        Ok(Some((config, max_connections_explicit)))
+                        Ok(Some((config, meta)))
                     }
                     "json" => {
                         let mut file = File::open(&path)?;
@@ -847,10 +986,22 @@ impl ConfigArgs {
                                 rewritten = true;
                             }
                         }
-                        let max_connections_explicit = object.as_object().is_some_and(|map| {
-                            map.get("max-number-of-connections")
-                                .is_some_and(|v| !v.is_null())
-                        });
+                        // The node never writes config.json, so every key in
+                        // it is the operator's.
+                        let meta = ConfigFileMeta {
+                            values: object
+                                .as_object()
+                                .map(|map| {
+                                    map.iter()
+                                        .filter_map(|(k, v)| {
+                                            let v = toml::Value::try_from(v).ok()?;
+                                            Some((canonical_config_key(k).to_string(), v))
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                            ..ConfigFileMeta::default()
+                        };
                         let mut config = if rewritten {
                             serde_json::from_value::<Config>(object)?
                         } else {
@@ -862,7 +1013,7 @@ impl ConfigArgs {
                             config.secrets.cipher_path.clone(),
                         )?;
                         config.secrets = secrets;
-                        Ok(Some((config, max_connections_explicit)))
+                        Ok(Some((config, meta)))
                     }
                     ext => Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
@@ -903,6 +1054,10 @@ impl ConfigArgs {
         gateways_index: &str,
         fallback_gateways: &[(&str, &str)],
     ) -> anyhow::Result<Config> {
+        let cli_roles = CliRoles {
+            is_gateway: self.network_api.is_gateway,
+            hosted_mode: self.ws_api.hosted_mode,
+        };
         let cfg = if let Some(path) = self.config_paths.config_dir.as_ref() {
             if !path.exists() {
                 return Err(anyhow::Error::new(std::io::Error::new(
@@ -911,13 +1066,13 @@ impl ConfigArgs {
                 )));
             }
 
-            Self::read_config_with_meta(path)?
+            Self::read_mode_config(path, self.mode, cli_roles)?
         } else {
             // find default application dir to see if there is a config file
             let (config, data, is_temp_dir) = {
                 match ConfigPathsArgs::default_dirs(self.id.as_deref())? {
                     Either::Left(defaults) => (
-                        defaults.config_local_dir().to_path_buf(),
+                        default_config_dir_for(&defaults),
                         defaults.data_local_dir().to_path_buf(),
                         false,
                     ),
@@ -933,7 +1088,7 @@ impl ConfigArgs {
             if is_temp_dir {
                 None
             } else {
-                Self::read_config_with_meta(&config)?.inspect(|_| {
+                Self::read_mode_config(&config, self.mode, cli_roles)?.inspect(|_| {
                     tracing::debug!("Found configuration file in default directory");
                 })
             }
@@ -948,6 +1103,10 @@ impl ConfigArgs {
         // Local mode may have written (#5798). Carries the address family
         // forward.
         let mut dropped_persisted_network_loopback: Option<IpAddr> = None;
+        // Set when the merge below reads a format-1 `compile-isolation = "off"`
+        // as the old default; reported by `Config::log_config_file_notes`.
+        let mut compile_isolation_legacy_off = false;
+        let mut hosting_disk_legacy_default = false;
 
         // Captured BEFORE the merge below, because the merge folds a PERSISTED
         // `allowed-source-cidrs` back into `self` and `build()` then persists
@@ -959,8 +1118,28 @@ impl ConfigArgs {
         // treatment; the grant that widens it has to match.
         let cidrs_granted_this_boot = self.ws_api.allowed_source_cidrs.clone();
 
+        // The settings config.toml set, so the rewrite below keeps the ones
+        // the node still runs with as choices (#6675).
+        let mut file_values = toml::Table::new();
+        let mut config_read_fallback = None;
+        // Whether this boot started from a config file. If it did, failing to
+        // write this node's file is a failed rewrite, not a failed first
+        // write: a local node that seeded from the shared file (#6779) starts
+        // from that file again next time.
+        let read_a_config_file = cfg.is_some();
+        // The command line's or environment's `telemetry-enabled`, `None` when
+        // neither chose one (#6785).
+        let cli_telemetry_enabled = self.telemetry.enabled;
+        let mut file_telemetry_prompted = false;
+
         // merge the configuration from the file with the command line arguments
-        if let Some((cfg, max_connections_explicit)) = cfg {
+        if let Some((cfg, file_meta)) = cfg {
+            let max_connections_explicit =
+                file_meta.values.contains_key("max-number-of-connections");
+            // The sentinels below re-read a value released nodes wrote as their
+            // default. In a file of `PRESENCE_CONFIG_FORMAT` or later the node
+            // writes no defaults, so the same value there is a choice (#6675).
+            let file_legacy = file_meta.legacy;
             self.secrets.merge(cfg.secrets);
             self.mode.get_or_insert(cfg.mode);
             // GHSA-824h-7x5x-wfmf upgrade migration. `build()` persists the
@@ -1029,6 +1208,22 @@ impl ConfigArgs {
             self.ws_api
                 .per_user_export_min_interval_secs
                 .get_or_insert(cfg.ws_api.per_user_export_min_interval_secs);
+            self.ws_api
+                .hosted_max_active_users
+                .get_or_insert(cfg.ws_api.hosted_max_active_users);
+            if !cfg.ws_api.custom_domain_targets.is_empty() {
+                self.ws_api
+                    .custom_domain_targets
+                    .get_or_insert(cfg.ws_api.custom_domain_targets);
+            }
+            if let Some(source) = cfg.ws_api.identity_handoff_source {
+                self.ws_api.identity_handoff_source.get_or_insert(source);
+            }
+            if !cfg.ws_api.identity_handoff_origins.is_empty() {
+                self.ws_api
+                    .identity_handoff_origins
+                    .get_or_insert(cfg.ws_api.identity_handoff_origins);
+            }
             // #5798: `freenet local` used to persist its loopback default as
             // `network-address`, and local and network mode share this file, so
             // every later `freenet network` boot inherited it and bound the P2P
@@ -1104,10 +1299,12 @@ impl ConfigArgs {
             let skip_persisted_max_connections = if !max_connections_explicit {
                 true
             } else if effective_is_gateway {
-                !cfg.is_gateway && cfg.network_api.max_connections == DEFAULT_MAX_CONNECTIONS
+                file_legacy
+                    && !cfg.is_gateway
+                    && cfg.network_api.max_connections == DEFAULT_MAX_CONNECTIONS
             } else {
-                let migrating_legacy = cfg.network_api.max_connections
-                    == LEGACY_DEFAULT_MAX_CONNECTIONS
+                let migrating_legacy = file_legacy
+                    && cfg.network_api.max_connections == LEGACY_DEFAULT_MAX_CONNECTIONS
                     && effective_min_connections <= DEFAULT_MAX_CONNECTIONS;
                 if migrating_legacy && self.network_api.max_connections.is_none() {
                     tracing::info!(
@@ -1159,6 +1356,11 @@ impl ConfigArgs {
             if let Some(percent) = cfg.network_api.quic_data_percent.clone() {
                 self.network_api.quic_data_percent.get_or_insert(percent);
             }
+            if let Some(percent) = cfg.network_api.quic_floor_gate_percent.clone() {
+                self.network_api
+                    .quic_floor_gate_percent
+                    .get_or_insert(percent);
+            }
             if cfg.network_api.quic_ignore_crash_breaker {
                 self.network_api
                     .quic_ignore_crash_breaker
@@ -1178,7 +1380,7 @@ impl ConfigArgs {
             // `--is-gateway` is a plain on/off flag: when absent we can't tell
             // "not a gateway" from "flag not passed", so only let the file turn
             // it ON. A saved gateway then stays a gateway on a bare restart (the
-            // telemetry flags below have the same limitation).
+            // reference-ping and iface-tx flags below have the same limitation).
             if cfg.is_gateway {
                 self.network_api.is_gateway = true;
             }
@@ -1192,27 +1394,50 @@ impl ConfigArgs {
                 self.network_api.location.get_or_insert(loc);
             }
             self.log_level.get_or_insert(cfg.log_level);
-            // #4565 upgrade migration: a pre-A2 release auto-persisted the OLD
-            // flat 1 GiB default as `max-hosting-storage = 1073741824`. Treat
-            // that exact historical sentinel as auto-derived (NOT an explicit
-            // operator choice) so it RE-DERIVES from live RAM on upgrade —
-            // otherwise a small box that upgraded would keep the 1 GiB budget and
-            // stay on the #4565 OOM path. `skip_serializing_if` alone only stops
-            // NEW configs from pinning; it can't unpin the historical value.
-            // CLI/env explicit values are parsed into `self` BEFORE this file
-            // merge, so `--max-hosting-storage 1073741824` / the env var still
-            // wins; only a FILE value equal to the sentinel is re-derived. On a
-            // >=8 GiB box the re-derivation yields 1 GiB anyway; on a smaller box
-            // reducing it is the whole point.
-            if cfg.max_hosting_storage != crate::ring::LEGACY_FLAT_HOSTING_BUDGET_BYTES {
+            // #4565 / #6636 upgrade migration: skip merging `cfg.max_hosting_storage`
+            // when it matches the legacy 1 GiB flat sentinel or the node's disk
+            // cap, so upgrading or raising `--max-hosting-disk` on an existing node
+            // is never silently pinned to the previous cap. Explicit operator
+            // overrides still persist across flagless restarts.
+            //
+            // An ABSENT key deserializes to 32 GiB, so only a key the file sets
+            // is merged. Releases 0.2.173 and 0.2.174 skipped the key at exactly
+            // 32 GiB, and earlier ones wrote a RAM-scaled value of at most 1 GiB,
+            // so a 32 GiB the file holds was chosen. It matches the disk cap only
+            // when the file chose that too: on a desktop peer the disk key must
+            // be in the file (a legacy file's old 32 GiB disk default was read as
+            // unset, and an absent one deserializes to 32 GiB, not the desktop
+            // default); on a gateway or hosted server an absent disk key is that
+            // profile's own 32 GiB default. From format 3 the key is written only
+            // when it differs from the disk cap, so a key the file sets is a
+            // choice whatever disk cap the node now runs with.
+            let storage_profile = MemoryProfile::from_roles(
+                self.network_api.is_gateway || cfg.is_gateway,
+                self.ws_api.hosted_mode.unwrap_or(cfg.ws_api.hosted_mode),
+            );
+            let storage_is_default = cfg.max_hosting_storage
+                == crate::ring::LEGACY_FLAT_HOSTING_BUDGET_BYTES
+                || !file_meta.values.contains_key("max-hosting-storage")
+                || (file_meta.legacy
+                    && cfg.max_hosting_storage == cfg.max_hosting_disk
+                    && (storage_profile != MemoryProfile::Desktop
+                        || file_meta.values.contains_key("max-hosting-disk")));
+            if !storage_is_default {
                 self.max_hosting_storage
                     .get_or_insert(cfg.max_hosting_storage);
             }
             // #4683 disk-budget sizing knobs — persisted, so merge them back from
-            // the file (the #3890/#4275 silent-revert class). No legacy sentinel:
-            // these are new fields, so a plain get_or_insert is correct.
+            // the file (the #3890/#4275 silent-revert class).
             self.hosting_disk_pct.get_or_insert(cfg.hosting_disk_pct);
-            self.max_hosting_disk.get_or_insert(cfg.max_hosting_disk);
+            // Merged only when the file sets it: an absent key deserializes to
+            // the serde default (the old 32 GiB), which is not this node's
+            // default on a desktop peer (`resolved_defaults`). A legacy file's
+            // old 32 GiB on a desktop peer was already read as unset
+            // (`STALE_DEFAULTS`), as was any value equal to the node's own
+            // default in a file below `PRESENCE_CONFIG_FORMAT`.
+            if file_meta.values.contains_key("max-hosting-disk") {
+                self.max_hosting_disk.get_or_insert(cfg.max_hosting_disk);
+            }
             self.hosting_mem_share.get_or_insert(cfg.hosting_mem_share);
             // #4968. `cfg.enable_event_log` is itself an Option, so an older
             // config.toml with no such key merges as `None` and leaves the
@@ -1222,54 +1447,100 @@ impl ConfigArgs {
             }
             self.per_user_secret_quota_bytes
                 .get_or_insert(cfg.per_user_secret_quota_bytes);
+            self.local_delegate_secret_quota_bytes
+                .get_or_insert(cfg.local_delegate_secret_quota_bytes);
             self.per_user_inactive_ttl_secs
                 .get_or_insert(cfg.per_user_inactive_ttl_secs);
             self.inactive_user_sweep_interval_secs
                 .get_or_insert(cfg.inactive_user_sweep_interval_secs);
-            // #4864 upgrade migration: an existing node whose config.toml was
-            // auto-written on a >12 GiB box carries the OLD auto-derived clamp
-            // `module-cache-budget-bytes = 1610612736` (1.5 GiB, the previous
-            // MAX_DEFAULT_MODULE_CACHE_BUDGET_BYTES, which only ever appeared as
-            // an auto-derived value on boxes with >12 GiB RAM). A plain
-            // get_or_insert would merge that stale 1.5 GiB back and pin the node
-            // to it forever, so the exact large gateways this change targets
-            // would NEVER see the new 4 GiB default. That exact value is the only
-            // distinguishable "this was auto-derived, not operator-chosen" signal
-            // we have, so treat it as auto: skip the merge, leave self None, and
-            // let build() RE-DERIVE it via default_module_cache_budget_bytes()
-            // below (yielding 4 GiB on a large box). CLI/env explicit values are
-            // parsed into `self` BEFORE this file merge, so they still win. Any
-            // OTHER persisted value is an explicit operator choice and is
-            // preserved unchanged. Accepted, release-notes-worthy edge: an
-            // operator who EXPLICITLY set exactly 1.5 GiB is indistinguishable
-            // from the old auto-default and will be re-derived.
+            // #4864 and desktop-memory-profile upgrade migration:
+            // 1. An existing node whose config.toml was auto-written on a >12 GiB
+            //    box carries the old 1.5 GiB clamp (1_610_612_736).
+            // 2. An existing non-gateway, non-hosted desktop peer whose config.toml
+            //    was auto-written before desktop memory profiles carries the old
+            //    full-RAM auto-derived default (`default_module_cache_budget_bytes()`).
+            //    Omitting the key in config.toml also deserializes to that serde
+            //    default before merge.
+            // 3. A desktop peer (or `freenet local` run) promoted to a gateway or
+            //    hosted-mode server carries the persisted Desktop auto-default
+            //    (`64 MiB`) alongside `!cfg.is_gateway && !cfg.ws_api.hosted_mode`.
+            // Treat these auto-derived sentinels as unset during file merge so
+            // build() re-derives them for the node's effective MemoryProfile.
+            // CLI/env explicit values are parsed into `self` BEFORE this file
+            // merge, so they always win. Any other persisted value is an explicit
+            // operator choice and is preserved unchanged. Accepted edge (same
+            // trade-off as #4864): an operator who explicitly persists the exact
+            // old auto-default byte value on a Desktop peer (e.g. 4 GiB on a
+            // >=32 GiB workstation) without passing CLI/env on restart is
+            // indistinguishable from an upgrading pre-profile peer and will be
+            // re-derived.
+            let persisted_profile =
+                MemoryProfile::from_roles(cfg.is_gateway, cfg.ws_api.hosted_mode);
+            let effective_profile = MemoryProfile::from_roles(
+                self.network_api.is_gateway,
+                self.ws_api.hosted_mode.unwrap_or(false),
+            );
             const OLD_AUTO_MODULE_CACHE_BUDGET_SENTINEL: usize = 1_610_612_736;
-            if cfg.module_cache_budget_bytes != OLD_AUTO_MODULE_CACHE_BUDGET_SENTINEL {
+            let desktop_auto_default =
+                crate::wasm_runtime::default_module_cache_budget_bytes_for_profile(
+                    MemoryProfile::Desktop,
+                );
+            // Values 1 and 3 can be written defaults only in a file below
+            // `PRESENCE_CONFIG_FORMAT`; in a later file they are choices
+            // (#6675). Value 2 is also what an ABSENT key deserializes to, so
+            // it is re-derived for any file that does not set it.
+            let module_cache_key_set = file_meta.values.contains_key("module-cache-budget-bytes");
+            let is_old_auto_default = (file_legacy
+                && cfg.module_cache_budget_bytes == OLD_AUTO_MODULE_CACHE_BUDGET_SENTINEL)
+                || ((file_legacy || !module_cache_key_set)
+                    && effective_profile == MemoryProfile::Desktop
+                    && cfg.module_cache_budget_bytes
+                        == crate::wasm_runtime::default_module_cache_budget_bytes())
+                || (file_legacy
+                    && persisted_profile == MemoryProfile::Desktop
+                    && effective_profile == MemoryProfile::Server
+                    && cfg.module_cache_budget_bytes == desktop_auto_default);
+            if !is_old_auto_default {
                 self.module_cache_budget_bytes
                     .get_or_insert(cfg.module_cache_budget_bytes);
             }
             if let Some(backend) = cfg.wasm_backend {
                 self.wasm_backend.get_or_insert(backend);
             }
-            self.compile_isolation.get_or_insert(cfg.compile_isolation);
+            // A legacy `off` was read as unset (`STALE_DEFAULTS`; see
+            // `file_compile_isolation`), so `cfg` no longer holds it. Noted
+            // only when nothing else chose a mode: a CLI flag or environment
+            // value makes the file's value irrelevant.
+            compile_isolation_legacy_off =
+                file_meta.stale.iter().any(|key| key == "compile-isolation")
+                    && self.compile_isolation.is_none();
+            // Likewise the old 32 GiB `max-hosting-disk` on a desktop peer.
+            hosting_disk_legacy_default =
+                file_meta.stale.iter().any(|key| key == "max-hosting-disk")
+                    && self.max_hosting_disk.is_none();
+            if let Some(mode) = cfg.compile_isolation {
+                self.compile_isolation.get_or_insert(mode);
+            }
             self.shutdown_drain_secs
                 .get_or_insert(cfg.shutdown_drain_secs);
             self.max_blocking_threads
                 .get_or_insert(cfg.max_blocking_threads);
             self.config_paths.merge(cfg.config_paths.as_ref().clone());
-            // Merge telemetry config - CLI args override file config
-            // Note: enabled defaults to true via clap, so we only override
-            // if the config file explicitly sets it to false
-            if !cfg.telemetry.enabled {
-                self.telemetry.enabled = false;
-            }
+            // `telemetry-enabled` is resolved from `file_values` below
+            // (`resolve_telemetry_enabled`), where a key the file read as unset
+            // is absent rather than holding the serde default.
+            // Stale pre-format-3 plain-HTTP defaults are stripped from
+            // `file_meta.values` by `STALE_DEFAULTS`, so checking presence here
+            // re-derives legacy defaults to HTTPS while keeping any explicit
+            // format-3+ or custom endpoint (#6516, #6675).
             if self.telemetry.endpoint.is_none()
-                && cfg.telemetry.endpoint != LEGACY_TELEMETRY_ENDPOINT
+                && file_meta.values.contains_key("telemetry-endpoint")
             {
                 self.telemetry
                     .endpoint
                     .get_or_insert(cfg.telemetry.endpoint);
             }
+            file_telemetry_prompted = cfg.telemetry.prompted;
             self.telemetry
                 .transport_snapshot_interval_secs
                 .get_or_insert(cfg.telemetry.transport_snapshot_interval_secs);
@@ -1295,6 +1566,8 @@ impl ConfigArgs {
             // Always emitted (non-Option in OtelConfig), so merge
             // unconditionally; the CLI value still wins via get_or_insert.
             self.otel.auth_mode.get_or_insert(cfg.otel.auth_mode);
+            config_read_fallback = file_meta.read_fallback;
+            file_values = file_meta.values;
         }
 
         // Validate the effective config (CLI + values merged from config.toml).
@@ -1317,7 +1590,18 @@ impl ConfigArgs {
                     (addr, port).into(),
                 )
             });
-        let gateways_file = config_paths.config_dir.join("gateways.toml");
+        let gateways_file = config_paths.config_file_dir(mode).join("gateways.toml");
+
+        // #5552: an explicitly empty list reads like a request for isolation,
+        // but without --skip-load-from-network the network's gateway list
+        // replaces it and the node joins the network. Recorded, NOT logged:
+        // `build()` runs before the tracing subscriber is installed, so
+        // `Config::log_ignored_empty_gateways_file` reports it. Do NOT move
+        // the message back into `build()`.
+        let ignored_empty_gateways_file = (mode == OperationMode::Network
+            && !self.network_api.skip_load_from_network
+            && gateways_file_is_empty_list(&gateways_file))
+        .then(|| gateways_file.clone());
 
         // In Local mode, skip all gateway loading since we don't connect to external peers
         let remotely_loaded_gateways = if mode == OperationMode::Local {
@@ -1661,7 +1945,29 @@ impl ConfigArgs {
             dropped_persisted_address: dropped_persisted_wildcard
                 .filter(|persisted| *persisted != ws_api_address),
         };
-        let this = Config {
+        // Desktop peers default to a 5 GiB aggregate disk cap, gateways and
+        // hosted servers to 32 GiB. An explicit `max-hosting-storage` larger
+        // than the profile default leaves an unset disk cap at the 32 GiB
+        // every profile had before, so the state cap the operator chose runs
+        // exactly as it did on earlier releases: under a disk cap that also
+        // holds code and compile cache, never one cut to it, and bounded at
+        // 32 GiB as it always was. `max_hosting_storage` defaults to the
+        // resolved disk cap so state tracks the disk budget unless the
+        // operator caps it.
+        let resolved_max_hosting_disk = self.max_hosting_disk.unwrap_or_else(|| {
+            let profile_default =
+                crate::ring::default_max_hosting_disk_bytes_for_profile(MemoryProfile::from_roles(
+                    self.network_api.is_gateway,
+                    self.ws_api.hosted_mode.unwrap_or(false),
+                ));
+            if self.max_hosting_storage.unwrap_or(0) > profile_default {
+                profile_default.max(crate::ring::LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES)
+            } else {
+                profile_default
+            }
+        });
+        let pending_telemetry_dir = config_paths.config_dir();
+        let mut this = Config {
             mode,
             peer_id,
             network_api: NetworkApiConfig {
@@ -1734,12 +2040,14 @@ impl ConfigArgs {
                 transport_quic: self.network_api.transport_quic.clone(),
                 quic_max_paths: self.network_api.quic_max_paths.clone(),
                 quic_data_percent: self.network_api.quic_data_percent.clone(),
+                quic_floor_gate_percent: self.network_api.quic_floor_gate_percent.clone(),
                 quic_ignore_crash_breaker: self
                     .network_api
                     .quic_ignore_crash_breaker
                     .unwrap_or(false),
                 skip_load_from_network: self.network_api.skip_load_from_network,
                 dropped_persisted_loopback: dropped_persisted_network_loopback,
+                ignored_empty_gateways_file,
             },
             ws_api: WebsocketApiConfig {
                 address: ws_api_address,
@@ -1788,6 +2096,21 @@ impl ConfigArgs {
                     .ws_api
                     .per_user_export_min_interval_secs
                     .unwrap_or_else(default_per_user_export_min_interval_secs),
+                hosted_max_active_users: self
+                    .ws_api
+                    .hosted_max_active_users
+                    .unwrap_or_else(default_hosted_max_active_users),
+                custom_domain_targets: self
+                    .ws_api
+                    .custom_domain_targets
+                    .clone()
+                    .unwrap_or_default(),
+                identity_handoff_source: self.ws_api.identity_handoff_source.clone(),
+                identity_handoff_origins: self
+                    .ws_api
+                    .identity_handoff_origins
+                    .clone()
+                    .unwrap_or_default(),
                 // Runtime-only: resolve the secrets dir for this mode so the WS
                 // serve layer can stamp per-user activity markers (#4561).
                 secrets_dir: config_paths.secrets_dir(mode),
@@ -1814,19 +2137,20 @@ impl ConfigArgs {
             enable_event_log: self.enable_event_log,
             max_hosting_storage: self
                 .max_hosting_storage
-                .unwrap_or_else(crate::ring::default_hosting_budget_bytes),
+                .unwrap_or(resolved_max_hosting_disk),
             hosting_disk_pct: self
                 .hosting_disk_pct
                 .unwrap_or(crate::ring::DEFAULT_HOSTING_DISK_PCT),
-            max_hosting_disk: self
-                .max_hosting_disk
-                .unwrap_or(crate::ring::DEFAULT_MAX_HOSTING_DISK_BYTES),
+            max_hosting_disk: resolved_max_hosting_disk,
             hosting_mem_share: self
                 .hosting_mem_share
                 .unwrap_or(crate::ring::DEFAULT_RESIDENT_OVERHEAD_MEM_SHARE),
             per_user_secret_quota_bytes: self
                 .per_user_secret_quota_bytes
                 .unwrap_or(crate::wasm_runtime::DEFAULT_PER_USER_SECRET_QUOTA_BYTES as u64),
+            local_delegate_secret_quota_bytes: self
+                .local_delegate_secret_quota_bytes
+                .unwrap_or(crate::wasm_runtime::DEFAULT_LOCAL_DELEGATE_SECRET_QUOTA_BYTES),
             per_user_inactive_ttl_secs: self
                 .per_user_inactive_ttl_secs
                 .unwrap_or(default_per_user_inactive_ttl_secs()),
@@ -1844,31 +2168,83 @@ impl ConfigArgs {
                     v
                 }
             },
-            module_cache_budget_bytes: self
-                .module_cache_budget_bytes
-                .unwrap_or_else(crate::wasm_runtime::default_module_cache_budget_bytes),
+            module_cache_budget_bytes: self.module_cache_budget_bytes.unwrap_or_else(|| {
+                let profile = MemoryProfile::from_roles(
+                    self.network_api.is_gateway,
+                    self.ws_api.hosted_mode.unwrap_or(false),
+                );
+                crate::wasm_runtime::default_module_cache_budget_bytes_for_profile(profile)
+            }),
             wasm_backend: self.wasm_backend,
-            compile_isolation: self.compile_isolation.unwrap_or_default(),
+            compile_isolation: self.compile_isolation,
+            config_format: CONFIG_FORMAT,
             shutdown_drain_secs: self
                 .shutdown_drain_secs
                 .unwrap_or_else(default_shutdown_drain_secs),
             disable_auto_update: self.disable_auto_update,
-            telemetry: TelemetryConfig {
-                enabled: self.telemetry.enabled,
-                endpoint: self
-                    .telemetry
-                    .endpoint
-                    .unwrap_or_else(|| DEFAULT_TELEMETRY_ENDPOINT.to_string()),
-                transport_snapshot_interval_secs: self
-                    .telemetry
-                    .transport_snapshot_interval_secs
-                    .unwrap_or_else(default_transport_snapshot_interval_secs),
-                // Test environments are identified by the --id flag, which is used for
-                // simulated networks and integration tests. We disable telemetry in these
-                // environments to avoid flooding the collector with test data.
-                is_test_environment: self.id.is_some(),
-                reference_ping_enabled: self.telemetry.reference_ping_enabled,
-                iface_tx_enabled: self.telemetry.iface_tx_enabled,
+            compile_isolation_legacy_off,
+            // Noted only when the cap actually fell: an explicit state cap
+            // above the profile default keeps the old 32 GiB.
+            hosting_disk_legacy_default: hosting_disk_legacy_default
+                && resolved_max_hosting_disk < crate::ring::LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES,
+            config_read_fallback,
+            persist_failed: None,
+            telemetry: {
+                // On a fresh install, install.sh / install.ps1 may have recorded
+                // the user's interactive answer in `telemetry-preference.toml`
+                // before `config.toml` existed. Apply it once as the initial
+                // file preference (still overridden by CLI/env).
+                if !read_a_config_file
+                    && mode == OperationMode::Network
+                    && let Some((pref_enabled, pref_prompted)) =
+                        read_pending_telemetry_preference(&pending_telemetry_dir)
+                {
+                    file_values.insert(
+                        TELEMETRY_ENABLED_KEY.to_string(),
+                        toml::Value::Boolean(pref_enabled),
+                    );
+                    if pref_prompted {
+                        file_telemetry_prompted = true;
+                        file_values.insert(
+                            TELEMETRY_PROMPTED_KEY.to_string(),
+                            toml::Value::Boolean(true),
+                        );
+                    }
+                }
+                let file_enabled = file_values
+                    .get(TELEMETRY_ENABLED_KEY)
+                    .and_then(toml::Value::as_bool);
+                let enabled = resolve_telemetry_enabled(
+                    self.telemetry.enabled,
+                    file_enabled,
+                    default_telemetry_enabled(),
+                );
+                let saved_enabled = match (file_enabled, self.telemetry.enabled) {
+                    (Some(stored), Some(cli)) => stored && cli,
+                    (Some(stored), None) => stored,
+                    (None, Some(cli)) => cli,
+                    (None, None) => default_telemetry_enabled(),
+                };
+                TelemetryConfig {
+                    enabled,
+                    endpoint: self
+                        .telemetry
+                        .endpoint
+                        .unwrap_or_else(|| DEFAULT_TELEMETRY_ENDPOINT.to_string()),
+                    transport_snapshot_interval_secs: self
+                        .telemetry
+                        .transport_snapshot_interval_secs
+                        .unwrap_or_else(default_transport_snapshot_interval_secs),
+                    // Test environments are identified by the --id flag, which is used for
+                    // simulated networks and integration tests. We disable telemetry in these
+                    // environments to avoid flooding the collector with test data.
+                    is_test_environment: self.id.is_some(),
+                    reference_ping_enabled: self.telemetry.reference_ping_enabled,
+                    iface_tx_enabled: self.telemetry.iface_tx_enabled,
+                    prompted: file_telemetry_prompted,
+                    saved_enabled,
+                    overridden_by_cli_or_env: self.telemetry.enabled.is_some(),
+                }
             },
             otel: OtelConfig {
                 enabled: self.otel.enabled.unwrap_or(false),
@@ -1880,11 +2256,32 @@ impl ConfigArgs {
             },
         };
 
-        fs::create_dir_all(this.config_dir())?;
+        // A local node's own config dir may not exist yet (#6779), and the
+        // config dir may be read-only.
+        let config_dir_ready = match fs::create_dir_all(this.config_file_dir()) {
+            Ok(()) => Ok(()),
+            Err(e) if read_a_config_file => Err(format!(
+                "could not create {}: {e}",
+                this.config_file_dir().display()
+            )),
+            Err(e) => return Err(e.into()),
+        };
         // Only persist gateways when they were fetched from the remote index.
         // When skip_load_from_network is set (local test networks), the gateways.toml
         // is managed externally and should not be overwritten.
-        if !self.network_api.skip_load_from_network {
+        //
+        // Never write an empty list (#5552). The node would otherwise create
+        // one itself on `freenet local`, or on a first-boot gateway or public
+        // peer with the index unreachable, and, before local mode had its own
+        // directory (#6779), overwrite a network node's list when no
+        // `--gateway` was given. (Local mode with `--gateway X` still writes `[X]`.) An empty
+        // file on disk is therefore normally operator-made, though an older
+        // `freenet local` may have written one. Nothing reads the file
+        // expecting it to exist: a missing file already loads as an empty list.
+        if config_dir_ready.is_ok()
+            && !self.network_api.skip_load_from_network
+            && !gateways.gateways.is_empty()
+        {
             gateways.save_to_file(&gateways_file)?;
         }
 
@@ -1892,12 +2289,35 @@ impl ConfigArgs {
         // changed — e.g. the operator passed a new CLI flag — so config.toml
         // stays the source of truth (#4275). Comparing against the file's
         // current contents (written by the same serializer) keeps an unchanged
-        // restart a no-op, so operator hand-edits survive.
-        let config_path = this.config_dir().join("config.toml");
-        let new_config_toml = toml::to_string(&this)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        // restart a no-op, so operator hand-edits survive. Only chosen
+        // settings are written (#6675, `PRESENCE_CONFIG_FORMAT`), so a later
+        // release can change the defaults of the rest.
+        // A local-mode node writes its own file, never the one the network
+        // service reads (#6779, see `read_mode_config`).
+        let config_path = this.config_file_dir().join("config.toml");
+        // Seeding a local file from the shared one: the shared file's
+        // `telemetry-enabled` is not copied, so lifting an opt-out there lifts
+        // it here too (applied below on every boot). One given on this
+        // command line or in the environment is the local node's own and is
+        // saved as for any other setting.
+        let seeding_local_file = this.mode == OperationMode::Local
+            && read_a_config_file
+            && local_config_dir_with_file(&this.config_dir(), Some(OperationMode::Local)).is_none();
+        let new_config_toml = if seeding_local_file {
+            let mut seed = this.clone();
+            seed.telemetry.enabled =
+                cli_telemetry_enabled.unwrap_or_else(default_telemetry_enabled);
+            let mut seed_values = file_values.clone();
+            seed_values.remove(TELEMETRY_ENABLED_KEY);
+            render_config_toml(&seed, &seed_values)?
+        } else {
+            render_config_toml(&this, &file_values)?
+        };
         let current = std::fs::read_to_string(&config_path).ok();
-        if current.as_deref() != Some(new_config_toml.as_str()) {
+        if let Err(e) = config_dir_ready {
+            // Recorded, not logged: no subscriber exists yet.
+            this.persist_failed = Some(e);
+        } else if current.as_deref() != Some(new_config_toml.as_str()) {
             tracing::info!(path = ?config_path, "Persisting configuration");
             // Write to a per-process temp file and rename into place rather
             // than truncating config.toml directly. `File::create` +
@@ -1923,11 +2343,58 @@ impl ConfigArgs {
             // directory scan from ever picking a leftover up as a candidate
             // config file if a rename is interrupted before cleanup.
             let tmp_path = config_path.with_extension(format!("{}.toml.tmp", std::process::id()));
-            let mut file = File::create(&tmp_path)?;
-            file.write_all(new_config_toml.as_bytes())?;
-            file.sync_all()?;
-            drop(file);
-            std::fs::rename(&tmp_path, &config_path)?;
+            let write = || -> std::io::Result<()> {
+                let mut file = File::create(&tmp_path)?;
+                file.write_all(new_config_toml.as_bytes())?;
+                file.sync_all()?;
+                drop(file);
+                std::fs::rename(&tmp_path, &config_path)
+            };
+            match write() {
+                Ok(()) => {}
+                // A first write still fails the build: with no config file the
+                // node would start from nothing on every boot.
+                Err(e) if current.is_none() && !read_a_config_file => return Err(e.into()),
+                // Rewriting an existing file is not worth refusing to start
+                // over (a read-only config dir or file): the node runs with the
+                // config resolved above, and the file is rewritten on a later
+                // start that can write it.
+                // Recorded, not logged: no subscriber exists yet.
+                Err(e) => {
+                    let _cleanup = std::fs::remove_file(&tmp_path);
+                    this.persist_failed = Some(e.to_string());
+                }
+            }
+        }
+
+        if !read_a_config_file
+            && this.mode == OperationMode::Network
+            && this.persist_failed.is_none()
+        {
+            let pending = this.config_file_dir().join(TELEMETRY_PREFERENCE_FILE);
+            if let Err(err) = std::fs::remove_file(&pending)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::debug!(
+                    path = %pending.display(),
+                    error = %err,
+                    "Failed to remove consumed telemetry preference file"
+                );
+            }
+        }
+
+        // A telemetry opt-out in the shared file applies to a local node on
+        // every boot (#6779), as it did when local mode read that file. It is
+        // never copied into the local file (see the seeding render above, and
+        // this runs after the write), so lifting the opt-out in the shared
+        // file turns telemetry back on here too. As for the node's own file
+        // (#6785), a `telemetry-enabled` given on this command line or in the
+        // environment decides this run instead.
+        if this.mode == OperationMode::Local
+            && cli_telemetry_enabled.is_none()
+            && peek_telemetry_opt_out(&this.config_dir())
+        {
+            this.telemetry.enabled = false;
         }
 
         Ok(this)
@@ -1941,52 +2408,36 @@ static LIVE_CONFIG_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 ///
 /// Refuses to synthesize a new partial `config.toml` if the file does not exist
 /// (a partial file missing required `Config` fields would fail to parse on the
-/// next boot). Removes both `"total_bandwidth_limit"` and its alias
-/// `"total-bandwidth-limit"` so a hand-edited kebab-case key can never collide
-/// with or shadow the updated value on restart. When `limit` is `None` (or
-/// `Some(0)`), both keys are omitted (unlimited). Writes to a PID+sequence
+/// next boot). Removes `"total_bandwidth_limit"`, `"total-bandwidth-limit"`,
+/// `"bandwidth_limit"`, and `"bandwidth-limit"` so a hand-edited kebab-case key
+/// or legacy per-connection cap can never collide with or silently reactivate
+/// behind the updated dashboard setting on restart. When `limit` is `None` (or
+/// `Some(0)`), writes `total_bandwidth_limit = 0` so an explicit "Unlimited"
+/// choice persists across restarts instead of falling back to
+/// [`DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT`] (#6045). Writes to a PID+sequence
 /// temp file (`*.toml.tmp`), fsyncs, and atomically renames into place,
 /// removing the temp file if any step fails.
-pub(crate) fn persist_total_bandwidth_limit(
-    config_path: &std::path::Path,
-    limit: Option<u64>,
-) -> std::io::Result<()> {
-    let content = std::fs::read_to_string(config_path)?;
-    let mut table: toml::Table = toml::from_str(&content)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+/// Process-wide lock serializing read-modify-write updates to `config.toml`
+/// from live dashboard controls (bandwidth cap and telemetry preference) so
+/// concurrent mutations cannot overwrite each other.
+static LIVE_CONFIG_WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
-    table.remove("total_bandwidth_limit");
-    table.remove("total-bandwidth-limit");
-
-    if let Some(bytes) = limit.filter(|&b| b > 0) {
-        let signed = i64::try_from(bytes).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "bandwidth limit exceeds TOML integer range",
-            )
-        })?;
-        table.insert(
-            "total_bandwidth_limit".to_string(),
-            toml::Value::Integer(signed),
-        );
-    }
-
-    let rendered = toml::to_string(&table)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-
-    if let Some(parent) = config_path.parent()
+/// Write a rendered TOML document atomically via a PID+sequence temp file,
+/// fsync, and rename, removing the temp file on failure.
+fn write_toml_atomically(target_path: &std::path::Path, rendered: &str) -> std::io::Result<()> {
+    if let Some(parent) = target_path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
     let seq = LIVE_CONFIG_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_path = config_path.with_extension(format!("{}.{}.toml.tmp", std::process::id(), seq));
+    let tmp_path = target_path.with_extension(format!("{}.{}.toml.tmp", std::process::id(), seq));
     let write_res = (|| -> std::io::Result<()> {
         let mut file = File::create(&tmp_path)?;
         file.write_all(rendered.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&tmp_path, config_path)?;
+        std::fs::rename(&tmp_path, target_path)?;
         Ok(())
     })();
     if write_res.is_err()
@@ -1996,6 +2447,157 @@ pub(crate) fn persist_total_bandwidth_limit(
         tracing::debug!(path = %tmp_path.display(), error = %rm_err, "Failed to clean up temp config file");
     }
     write_res
+}
+
+pub(crate) fn persist_total_bandwidth_limit(
+    config_path: &std::path::Path,
+    limit: Option<u64>,
+) -> std::io::Result<()> {
+    let _guard = LIVE_CONFIG_WRITE_LOCK.lock();
+    let content = std::fs::read_to_string(config_path)?;
+    let mut table: toml::Table = toml::from_str(&content)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+    table.remove("total_bandwidth_limit");
+    table.remove("total-bandwidth-limit");
+    table.remove("bandwidth_limit");
+    table.remove("bandwidth-limit");
+    // The key is now present, which marks it as the operator's choice in a
+    // file of `PRESENCE_CONFIG_FORMAT` or later (#6675).
+
+    let persisted = limit.unwrap_or(0);
+    let signed = i64::try_from(persisted).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "bandwidth limit exceeds TOML integer range",
+        )
+    })?;
+    table.insert(
+        "total_bandwidth_limit".to_string(),
+        toml::Value::Integer(signed),
+    );
+
+    let rendered = toml::to_string(&table)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    write_toml_atomically(config_path, &rendered)
+}
+
+/// Pending preference file written by `install.sh` / `install.ps1` on a fresh
+/// install before `config.toml` exists. Consumed once on the first Network-mode
+/// boot once `config.toml` is persisted (ignored and left intact by Local mode
+/// or when persisting `config.toml` fails).
+const TELEMETRY_PREFERENCE_FILE: &str = "telemetry-preference.toml";
+
+/// Read a pending installer telemetry preference from `telemetry-preference.toml`,
+/// returning `None` if the file is absent, unreadable, malformed, or lacks a
+/// boolean `telemetry-enabled` entry.
+fn read_pending_telemetry_preference(config_dir: &Path) -> Option<(bool, bool)> {
+    let path = config_dir.join(TELEMETRY_PREFERENCE_FILE);
+    let content = std::fs::read_to_string(&path).ok()?;
+    let table: toml::Table = toml::from_str(&content).ok()?;
+    let enabled = table.get(TELEMETRY_ENABLED_KEY)?.as_bool()?;
+    let prompted = table
+        .get(TELEMETRY_PROMPTED_KEY)
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
+    Some((enabled, prompted))
+}
+
+/// Default directory of the node's `config.toml` when no `--config-dir` is
+/// given: `ProjectDirs::config_local_dir`. On Windows that is Local AppData
+/// (`%LOCALAPPDATA%\The Freenet Project Inc\Freenet\config`), not the
+/// Roaming `config_dir`; on Linux and macOS the two are the same directory.
+/// Shared by the node (`ConfigArgs::build`) and `ConfigPathsArgs::build` so
+/// the CLI and the node cannot disagree about where config lives.
+pub fn default_config_dir_for(dirs: &ProjectDirs) -> PathBuf {
+    dirs.config_local_dir().to_path_buf()
+}
+
+/// The Roaming config directory that CLI commands (`service disable`,
+/// `set-telemetry-preference`, ...) wrote to on Windows before they were
+/// aligned with the node, if `config_dir` is the default config directory and
+/// the Roaming one differs from it. Only for clearing a stale disable marker an
+/// older CLI left there; the node never reads it. (A telemetry answer saved
+/// there is deliberately NOT honoured: it never took effect, so the installer
+/// asks again and the new answer lands where the node reads it.)
+pub fn legacy_cli_config_dir(config_dir: &Path) -> Option<PathBuf> {
+    let dirs = ProjectDirs::from(QUALIFIER, ORGANIZATION, APPLICATION)?;
+    legacy_cli_config_dir_from(config_dir, dirs.config_local_dir(), dirs.config_dir())
+}
+
+/// [`legacy_cli_config_dir`] with the two default directories passed in.
+pub fn legacy_cli_config_dir_from(
+    config_dir: &Path,
+    default_local: &Path,
+    legacy_roaming: &Path,
+) -> Option<PathBuf> {
+    (config_dir == default_local && legacy_roaming != default_local)
+        .then(|| legacy_roaming.to_path_buf())
+}
+
+/// Return whether the user has already answered or dismissed the telemetry
+/// prompt (`telemetry-prompted = true` in `config.toml` or
+/// `telemetry-preference.toml`). Used by `install.sh` and `install.ps1` so
+/// reinstalls and upgrades do not re-prompt or overwrite a saved choice.
+pub fn is_telemetry_prompted(config_dir: &std::path::Path) -> bool {
+    for filename in ["config.toml", TELEMETRY_PREFERENCE_FILE] {
+        let path = config_dir.join(filename);
+        if let Ok(content) = std::fs::read_to_string(&path)
+            && let Ok(table) = toml::from_str::<toml::Table>(&content)
+            && table
+                .get(TELEMETRY_PROMPTED_KEY)
+                .and_then(toml::Value::as_bool)
+                == Some(true)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Atomically write `telemetry-enabled` (and optionally `telemetry-prompted`)
+/// to `config.toml` if it already exists, or to `telemetry-preference.toml`
+/// on a fresh install before the node has generated `config.toml` (#6516).
+///
+/// # Errors
+/// Returns an error if an existing `config.toml` cannot be read or parsed as
+/// TOML (`InvalidData`), or if creating, syncing, or renaming the temporary
+/// file fails.
+pub fn persist_telemetry_preference(
+    config_dir: &std::path::Path,
+    enabled: bool,
+    prompted: bool,
+) -> std::io::Result<()> {
+    let _guard = LIVE_CONFIG_WRITE_LOCK.lock();
+    let config_path = config_dir.join("config.toml");
+    let (target_path, mut table) = if config_path.exists() {
+        let content = std::fs::read_to_string(&config_path)?;
+        let table: toml::Table = toml::from_str(&content)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        (config_path, table)
+    } else {
+        (
+            config_dir.join(TELEMETRY_PREFERENCE_FILE),
+            toml::Table::new(),
+        )
+    };
+
+    table.remove("telemetry_enabled");
+    table.insert(
+        TELEMETRY_ENABLED_KEY.to_string(),
+        toml::Value::Boolean(enabled),
+    );
+    if prompted {
+        table.remove("telemetry_prompted");
+        table.insert(
+            TELEMETRY_PROMPTED_KEY.to_string(),
+            toml::Value::Boolean(true),
+        );
+    }
+
+    let rendered = toml::to_string(&table)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    write_toml_atomically(&target_path, &rendered)
 }
 
 mod serde_log_level_filter {
@@ -2068,46 +2670,38 @@ pub struct Config {
         alias = "max-blocking-threads"
     )]
     pub max_blocking_threads: usize,
-    /// Budget in bytes for hosted contract *state*. Once exceeded, contracts
-    /// are evicted (least-valuable-first) and their on-disk state reclaimed.
-    /// This bounds tracked contract state only — WASM code blobs and ReDb/
-    /// SQLite database overhead are additional and not counted against it.
+    /// Optional cap in bytes for hosted contract *state*. Once exceeded, the
+    /// unified hosting solver sheds the lowest-value unsubscribed contracts
+    /// and reclaims their on-disk state. WASM code blobs and database overhead
+    /// are tracked separately.
     ///
-    /// The default is capability-relative (RAM-scaled): `clamp(total_ram / 8,
-    /// 128 MiB, 1 GiB)`, so a memory-constrained host gets a proportionally
-    /// smaller budget instead of the old flat 1 GiB (#4642 A2 / #4565). Set an
-    /// explicit value to override the RAM-scaled default.
-    ///
-    /// `skip_serializing_if` drops this field from `config.toml` when it holds
-    /// the auto-derived default, so the budget RE-DERIVES from live RAM on every
-    /// boot instead of being pinned at first boot. Without this, a node that
-    /// first-booted on a large box would bake the large budget into `config.toml`
-    /// and keep it after moving to a smaller box / tighter cgroup — defeating the
-    /// #4565 OOM protection. An explicit operator value differs from the derived
-    /// default, so it is persisted and survives restarts. See
-    /// [`is_default_hosting_budget`].
+    /// Defaults to `max_hosting_disk` (5 GiB on a desktop peer, 32 GiB on a
+    /// gateway or hosted server, `#6636`), and
+    /// `recompute_effective_budget` tracks `disk_budget - wasm_bytes -
+    /// compile_cache_bytes` up to this cap. It is written to `config.toml`
+    /// only when chosen (config format 3), so restarts follow
+    /// `--max-hosting-disk` unless the operator sets an explicit cap.
     #[serde(
         default = "default_max_hosting_storage",
-        rename = "max-hosting-storage",
-        skip_serializing_if = "is_default_hosting_budget"
+        rename = "max-hosting-storage"
     )]
     pub max_hosting_storage: u64,
-    /// Fraction (0.0–1.0) of the data-dir mount's Freenet-reachable capacity
-    /// (`used + free`) used to size the aggregate disk budget (#4683). The disk
-    /// budget is the second floor on hosting eviction
-    /// (`effective = min(ram_budget, disk_budget)`). Default 0.5. Persisted so an
-    /// operator override survives a flag-less restart.
+    /// Fraction (0.0-1.0) of the data-dir mount's Freenet-reachable capacity
+    /// (`used + free`) used to size the aggregate disk budget (#4683, #6636).
+    /// `recompute_effective_budget` subtracts non-state disk usage
+    /// (`wasm_bytes + compile_cache_bytes`) from this disk budget to set the
+    /// live state eviction ceiling. Default 0.5.
     #[serde(default = "default_hosting_disk_pct", rename = "hosting-disk-pct")]
     pub hosting_disk_pct: f64,
-    /// Hard upper clamp in bytes for the aggregate disk budget (#4683), the disk
-    /// analogue of `max-hosting-storage`. The disk budget never exceeds this even
-    /// on a host with a very large data disk. Default 32 GiB. Persisted so an
-    /// operator override survives a flag-less restart.
+    /// Hard upper clamp in bytes for the aggregate disk budget (#4683, #6636).
+    /// Default 5 GiB on a desktop peer, 32 GiB on a gateway or hosted server.
+    /// Written only when chosen (`PRESENCE_CONFIG_FORMAT`); a released file's
+    /// old 32 GiB default on a desktop peer reads as unset (`STALE_DEFAULTS`).
     #[serde(default = "default_max_hosting_disk", rename = "max-hosting-disk")]
     pub max_hosting_disk: u64,
-    /// Fraction (0.0-1.0) of the node's memory limit (cgroup-aware) that hosted
-    /// contracts may hold in RAM (#5647). Default 0.125 (1/8). Persisted so an
-    /// operator override survives a flag-less restart.
+    /// Deprecated no-op retained for 2 releases while `--hosting-mem-share` is
+    /// retired (#6636). Ignored at runtime; resident hosting memory is sized
+    /// automatically at 1/8 of the host/cgroup memory limit.
     #[serde(default = "default_hosting_mem_share", rename = "hosting-mem-share")]
     pub hosting_mem_share: f64,
     /// Per-user secret-storage quota in bytes for hosted mode (#4561, P5 of
@@ -2122,6 +2716,16 @@ pub struct Config {
         rename = "per-user-secret-quota"
     )]
     pub per_user_secret_quota_bytes: u64,
+    /// Per-delegate quota in bytes for [`crate::wasm_runtime::SecretScope::Local`]
+    /// secret storage: every file under the delegate's secrets directory except
+    /// the hosted `users/` tree (value blobs, `.keys`, `.snapshots/`), each
+    /// charged in 4 KiB units. Only growth past it is rejected; nothing is
+    /// evicted. Default 64 MiB; `0` disables.
+    #[serde(
+        default = "default_local_delegate_secret_quota_bytes",
+        rename = "local-delegate-secret-quota"
+    )]
+    pub local_delegate_secret_quota_bytes: u64,
     /// Inactivity TTL in seconds after which a HOSTED user's entire per-user
     /// data is reclaimed by a background sweep (#4561, P5 of #4381). Durable,
     /// real-calendar time (survives restarts). Default 2_592_000 (30 days);
@@ -2144,9 +2748,10 @@ pub struct Config {
     /// (`DELEGATE_MODULE_CACHE_BUDGET_DIVISOR`), so the combined ceiling is
     /// ~1.25× this value. Bounds the cache by total compiled bytes rather than
     /// entry count, so a node hosting many contracts doesn't thrash (issue
-    /// #4441). When unset, the default scales with system RAM
-    /// (`clamp(total_ram / 8, 64 MiB, 4 GiB)`) so a small VPS doesn't OOM and
-    /// a big gateway still caches a large working set.
+    /// #4441). When unset, desktop peers (`!is_gateway && !hosted_mode`) cap
+    /// effective RAM scaling at 512 MiB (yielding 64 MiB), while gateways and
+    /// hosted-mode servers scale with full system/cgroup RAM
+    /// (`clamp(total_ram / 8, 64 MiB, 4 GiB)`).
     #[serde(
         default = "default_module_cache_budget_bytes",
         rename = "module-cache-budget-bytes"
@@ -2163,10 +2768,33 @@ pub struct Config {
     )]
     pub wasm_backend: Option<WasmBackend>,
     /// How the node bounds the compile of contract code (`off`, `dry-run`,
-    /// `enforce`). See [`CompileIsolationMode`]. A release that does not know
-    /// the key ignores it.
-    #[serde(default, rename = "compile-isolation")]
-    pub compile_isolation: CompileIsolationMode,
+    /// `enforce`), as the operator chose it. `None` means no choice was made:
+    /// the node runs [`CompileIsolationMode::default`] (see
+    /// [`Config::compile_isolation_mode`]) and `config.toml` carries no key, so
+    /// a later release's default applies to it. A release that does not know
+    /// the key ignores it, and one that does but finds it missing uses its own
+    /// default.
+    #[serde(
+        default,
+        rename = "compile-isolation",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub compile_isolation: Option<CompileIsolationMode>,
+
+    /// The `config.toml` layout this file was written in. A file without the
+    /// key was written by a release before it existed and reads as
+    /// [`LEGACY_CONFIG_FORMAT`]; this release writes [`CONFIG_FORMAT`]. It
+    /// tells a value a release wrote on the operator's behalf apart from one
+    /// the operator chose: for every setting from [`PRESENCE_CONFIG_FORMAT`]
+    /// on, and for `compile-isolation` (see [`file_compile_isolation`]) from
+    /// format 2. An older release
+    /// ignores the key and drops it when it rewrites the file, so after a
+    /// rollback to such a release and an upgrade back the file reads as
+    /// format 1 again: an `off` chosen in config.toml is then read as the old
+    /// default (with a warning naming the file), while an `off` from the CLI
+    /// flag or the environment is not affected.
+    #[serde(default = "legacy_config_format", rename = "config-format")]
+    pub config_format: u32,
 
     /// Whether to write the local append-only diagnostic event log
     /// (`_EVENT_LOG`). Resolved in [`ConfigArgs::build`], where the operation
@@ -2242,37 +2870,470 @@ pub struct Config {
     /// `--disable-auto-update` CLI flag in `build()`. Default `false`, so a
     /// release node auto-updates exactly as before. See the flag's rustdoc on
     /// `ConfigArgs::disable_auto_update` for why a from-source deployment
-    /// (try.freenet.org) needs it (#4690).
+    /// (web.freenet.org) needs it (#4690).
     #[serde(skip)]
     pub disable_auto_update: bool,
+
+    /// Set on the boot where a format-1 `compile-isolation = "off"` was read
+    /// as the old default (see [`file_compile_isolation`]). Recorded, NOT
+    /// logged: `build()` runs before the tracing subscriber is installed, so
+    /// [`Config::log_config_file_notes`] reports it.
+    #[serde(skip)]
+    pub compile_isolation_legacy_off: bool,
+
+    /// Set on the boot where a desktop peer's `max-hosting-disk` of 32 GiB,
+    /// in a file below [`PRESENCE_CONFIG_FORMAT`], was read as the old
+    /// default (`STALE_DEFAULTS`) and the cap it resolved to is lower (an
+    /// explicit `max-hosting-storage` above the desktop default keeps the
+    /// 32 GiB, so nothing changed to note). Recorded for
+    /// [`Config::log_config_file_notes`], like the field above.
+    #[serde(skip)]
+    pub hosting_disk_legacy_default: bool,
+
+    /// Set when config.toml did not parse with its default-valued settings
+    /// removed, so they were read as set (#6675): the parse error. Recorded
+    /// for [`Config::log_config_file_notes`], like the field above.
+    #[serde(skip)]
+    pub config_read_fallback: Option<String>,
+
+    /// Why rewriting an existing config.toml failed on this boot, if it did:
+    /// the node runs with the resolved config and the file is left as it was.
+    /// Recorded for [`Config::log_config_file_notes`], like the field above.
+    #[serde(skip)]
+    pub persist_failed: Option<String>,
 }
 
-/// Default graceful-shutdown drain window.
+/// `quic-floor-gate-percent` as set: the value when it is a whole number
+/// from 0 to 100, otherwise 0 (off), with a warning the first time `warned`
+/// is unset.
+fn floor_gate_percent_from(raw: &str, warned: &AtomicBool) -> u8 {
+    match raw.trim().parse::<u8>() {
+        Ok(percent) if percent <= 100 => percent,
+        _ => {
+            if first_warning(warned) {
+                tracing::warn!(
+                    value = raw,
+                    "quic-floor-gate-percent is not a whole number from 0 to 100; FloorGate is off"
+                );
+            }
+            0
+        }
+    }
+}
+
+/// True the first time it is called with `warned`, false after.
+fn first_warning(warned: &AtomicBool) -> bool {
+    !warned.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Default graceful-shutdown drain window, in seconds. Public so the service
+/// wrappers' orphan-reap grace can be tested against it (#5577).
+pub const DEFAULT_SHUTDOWN_DRAIN_SECS: u64 = 30;
+
 fn default_shutdown_drain_secs() -> u64 {
-    30
+    DEFAULT_SHUTDOWN_DRAIN_SECS
 }
 
-/// Number of `Executor<Runtime>` workers the `RuntimePool` runs.
+/// Per-node resident memory profile.
 ///
-/// Reserve one logical core for the Tokio event loop and OS scheduling. WASM
-/// execution is CPU-bound, so the pool naturally can't exceed useful
-/// parallelism. Capped at 16 to stay well within the max_blocking_threads limit
-/// (see [`default_max_blocking_threads`]), preventing the executor pool from
-/// exhausting the blocking pool. `FREENET_RUNTIME_POOL_SIZE` overrides it
-/// (useful for tests).
+/// A background desktop peer (`!is_gateway && !ws_api.hosted_mode`) shares a
+/// workstation with browsers, editors, and other apps, so its resident caches
+/// and executor pool should stay within a tight envelope even on a 32-64 GiB
+/// machine. Gateways and hosted-mode nodes (`Server`) keep the full host/cgroup
+/// RAM scaling.
 ///
-/// This is CPU-derived, and `MemoryMax` does not constrain CPU count — a 20-core
-/// laptop inside a 2 GiB cgroup gets 16 workers. Anything sized PER WORKER must
-/// therefore compose its ceiling against the memory limit rather than assume the
-/// product is affordable (#5268 defect 3), which is why this lives here as one
-/// shared source: `RuntimePool::new` sizes the pool from it and the per-worker
-/// cache budgets divide by it.
+/// Kept per-node on [`Config`] rather than in a process-global static so
+/// multi-node simulations with mixed gateways and desktop peers stay isolated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemoryProfile {
+    /// Background peer on a user's machine: caps resident memory scaling at
+    /// [`DESKTOP_MEMORY_LIMIT_BYTES`], QUIC memory scaling at
+    /// [`DESKTOP_QUIC_MEMORY_LIMIT_BYTES`], and the default WASM executor pool
+    /// at [`DESKTOP_MAX_RUNTIME_POOL_SIZE`].
+    Desktop,
+    /// Dedicated gateway or hosted-mode server: scales resident caches and
+    /// executor pool from full host/cgroup RAM and core count.
+    Server,
+}
+
+/// Resident memory scaling cap for a [`MemoryProfile::Desktop`] peer (512 MiB).
+///
+/// Caps the effective RAM input passed to resident cache budgets (compiled
+/// module caches, redb page cache, Wasmtime store arenas, summary/delta caches,
+/// interest delta cache, delegate park/context caches, and outbound transfer
+/// budget) so a desktop peer on a high-RAM laptop stays polite in the
+/// background. On hosts with less than 512 MiB of usable RAM, the smaller
+/// host/cgroup limit still governs.
+///
+/// The hosting resident-overhead budget is deliberately NOT capped by this: it
+/// bounds how many contracts the peer hosts for the network, not a reloadable
+/// cache. See `ring::hosting::hosting_memory_limit`.
+pub(crate) const DESKTOP_MEMORY_LIMIT_BYTES: usize = 512 * 1024 * 1024;
+
+/// QUIC memory scaling cap for a [`MemoryProfile::Desktop`] peer (2 GiB).
+///
+/// Separate from [`DESKTOP_MEMORY_LIMIT_BYTES`] because `quic_connection_cap`
+/// scales down below `DEFAULT_MAX_CONNECTIONS` (64) at 1 GiB (48) and 512 MiB,
+/// whereas 2 GiB yields `quic_connection_cap = 80 >= 64` (preserving full peer
+/// connectivity) while capping the lazy QUIC growth buffer budget at 128 MiB
+/// instead of scaling unboundedly with host RAM (e.g. 3.75 GiB on a 60 GiB
+/// laptop). On hosts with less than 2 GiB of usable RAM, the smaller
+/// host/cgroup limit still governs.
+pub(crate) const DESKTOP_QUIC_MEMORY_LIMIT_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+/// Default upper bound on the WASM contract executor pool for a
+/// [`MemoryProfile::Desktop`] peer (2 executors, plus the dedicated delegate
+/// executor). Explicit `FREENET_RUNTIME_POOL_SIZE` overrides still apply up to
+/// [`MAX_RUNTIME_POOL_SIZE`].
+pub(crate) const DESKTOP_MAX_RUNTIME_POOL_SIZE: usize = 2;
+
+/// Maximum number of Tokio async worker threads for a
+/// [`MemoryProfile::Desktop`] peer (4 workers).
+///
+/// Desktop peers serve a single user's apps and at most 64 ring peers, so
+/// spawning 16-32 Tokio workers on high-core laptops wastes thread stacks,
+/// epoll wakeups, and cross-core work-stealing contention. Gateways and
+/// hosted-mode servers keep full `available_parallelism()` scaling.
+pub(crate) const DESKTOP_MAX_WORKER_THREADS: usize = 4;
+
+/// Default upper bound on Tokio blocking-pool threads (`(cores * 2).clamp(4, 32)`).
+///
+/// Tokio spawns blocking threads lazily on demand, so retaining 32 slots of
+/// burst headroom costs zero idle threads on quiet desktop peers while
+/// avoiding blocking-pool saturation during concurrent zstd compression, WASM
+/// execution, and disk reads.
+pub(crate) const DEFAULT_MAX_BLOCKING_THREADS_CAP: usize = 32;
+
+/// Fallback `max_blocking_threads` when `std::thread::available_parallelism`
+/// fails.
+const DEFAULT_MAX_BLOCKING_THREADS_FALLBACK: usize = 8;
+
+/// Idle keep-alive for Tokio blocking and `block_in_place` replacement threads
+/// (60 s, up from Tokio's 10 s default).
+///
+/// Prevents blocking and replacement worker threads from exiting and
+/// respawning every 10 seconds across intermittent WASM execution and storage
+/// operations.
+pub(crate) const TOKIO_THREAD_KEEP_ALIVE: Duration = Duration::from_secs(60);
+
+/// Sizing parameters for the node's main Tokio multi-threaded runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokioRuntimeSizing {
+    pub worker_threads: usize,
+    pub max_blocking_threads: usize,
+    pub thread_keep_alive: Duration,
+    pub is_desktop_profile: bool,
+}
+
+impl MemoryProfile {
+    /// Derive the memory profile from the node's role flags.
+    pub(crate) const fn from_roles(is_gateway: bool, hosted_mode: bool) -> Self {
+        if is_gateway || hosted_mode {
+            Self::Server
+        } else {
+            Self::Desktop
+        }
+    }
+
+    /// Cap `host_ram` for resident cache and pool-arena sizing under this
+    /// profile. Never raises a smaller host or cgroup limit.
+    pub(crate) const fn effective_memory_limit(self, host_ram: usize) -> usize {
+        match self {
+            Self::Desktop => {
+                if host_ram < DESKTOP_MEMORY_LIMIT_BYTES {
+                    host_ram
+                } else {
+                    DESKTOP_MEMORY_LIMIT_BYTES
+                }
+            }
+            Self::Server => host_ram,
+        }
+    }
+
+    /// Cap `host_ram` for QUIC endpoint buffer and connection-cap sizing under
+    /// this profile. Never raises a smaller host or cgroup limit.
+    pub(crate) const fn effective_quic_memory_limit(self, host_ram: usize) -> usize {
+        match self {
+            Self::Desktop => {
+                if host_ram < DESKTOP_QUIC_MEMORY_LIMIT_BYTES {
+                    host_ram
+                } else {
+                    DESKTOP_QUIC_MEMORY_LIMIT_BYTES
+                }
+            }
+            Self::Server => host_ram,
+        }
+    }
+
+    /// Default upper bound on the contract executor pool size for this profile.
+    pub(crate) const fn max_runtime_pool_size(self) -> usize {
+        match self {
+            Self::Desktop => DESKTOP_MAX_RUNTIME_POOL_SIZE,
+            Self::Server => MAX_RUNTIME_POOL_SIZE,
+        }
+    }
+
+    /// Compute Tokio runtime thread sizing for this profile given host logical
+    /// core count (or `None` if `available_parallelism()` failed) and an
+    /// optional explicit `max_blocking_threads` override.
+    pub(crate) fn tokio_runtime_sizing(
+        self,
+        available_cores: Option<usize>,
+        explicit_max_blocking_threads: Option<usize>,
+    ) -> TokioRuntimeSizing {
+        let cores = available_cores.unwrap_or(1).max(1);
+        let worker_threads = match self {
+            Self::Desktop => cores.min(DESKTOP_MAX_WORKER_THREADS),
+            Self::Server => cores,
+        };
+        let max_blocking_threads = explicit_max_blocking_threads
+            // Clamp to `1..=(usize::MAX - worker_threads)` so Tokio's
+            // `max_blocking_threads > 0` check and `max_blocking_threads +
+            // worker_threads` blocking-pool sizing can neither panic nor wrap.
+            .map(|n| n.clamp(1, usize::MAX - worker_threads))
+            .unwrap_or_else(|| default_max_blocking_threads_for_cores(available_cores));
+        TokioRuntimeSizing {
+            worker_threads,
+            max_blocking_threads,
+            thread_keep_alive: TOKIO_THREAD_KEEP_ALIVE,
+            is_desktop_profile: matches!(self, Self::Desktop),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct PersistedRuntimeHints {
+    is_gateway: Option<bool>,
+    hosted_mode: Option<bool>,
+    max_blocking_threads: Option<usize>,
+}
+
+/// `dir`'s [`LOCAL_CONFIG_SUBDIR`] when the node runs in local mode and a
+/// config file exists there (#6779), else `None`: the node then reads `dir`
+/// itself. With no `mode` (bare `freenet`), the mode is the shared file's,
+/// or local when only a local file exists and it does not name network mode.
+/// Read-only, so the pre-runtime peek can use it too.
+fn local_config_dir_with_file(dir: &Path, mode: Option<OperationMode>) -> Option<PathBuf> {
+    // A machine that has only run `freenet local` has no shared file, and
+    // only local mode writes under `local/`, so a config file there keeps a
+    // bare `freenet` in local mode; `build()` then reads it and reports it if
+    // it does not parse. A shared file that exists but names no readable mode
+    // is not overridden: the node reads it (and reports a parse failure).
+    let mode_from_files = mode.is_none();
+    let local_dir = dir.join(LOCAL_CONFIG_SUBDIR);
+    let has_local_file = local_dir.is_dir()
+        && matches!(
+            ConfigArgs::locate_config_file(&local_dir, false),
+            Ok(Some(_))
+        );
+    let mode = mode.or_else(|| match ConfigArgs::locate_config_file(dir, false) {
+        Ok(Some(_)) => peek_persisted_mode(dir),
+        Ok(None) => has_local_file.then_some(OperationMode::Local),
+        Err(_) => None,
+    });
+    if mode != Some(OperationMode::Local) || !has_local_file {
+        return None;
+    }
+    // With no mode on the command line, `build()` takes the mode from the
+    // file it reads. A local file hand-edited to `mode = "network"` would
+    // then run network mode and write its settings into the shared file
+    // (#6779), so it is not read, whatever the shared file says.
+    if mode_from_files && peek_persisted_mode(&local_dir) == Some(OperationMode::Network) {
+        return None;
+    }
+    Some(local_dir)
+}
+
+/// Whether `a` was modified after `b`. False when either is missing.
+fn newer_than(a: &Path, b: &Path) -> bool {
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    matches!((modified(a), modified(b)), (Some(a), Some(b)) if a > b)
+}
+
+/// Whether the config file in `dir` sets `telemetry-enabled = false`.
+fn peek_telemetry_opt_out(dir: &Path) -> bool {
+    let Ok(Some((path, ext))) = ConfigArgs::locate_config_file(dir, false) else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    // The only spelling the parser accepts (`TelemetryConfig::enabled`).
+    let key = "telemetry-enabled";
+    match ext {
+        "toml" => toml::from_str::<toml::Table>(&text)
+            .is_ok_and(|t| t.get(key).and_then(|v| v.as_bool()) == Some(false)),
+        "json" => serde_json::from_str::<serde_json::Value>(&text)
+            .is_ok_and(|v| v.get(key).and_then(|v| v.as_bool()) == Some(false)),
+        _ => false,
+    }
+}
+
+/// Read-only peek of the `mode` a config file in `dir` records.
+fn peek_persisted_mode(dir: &Path) -> Option<OperationMode> {
+    let (path, ext) = ConfigArgs::locate_config_file(dir, false).ok()??;
+    let text = std::fs::read_to_string(path).ok()?;
+    match ext {
+        "toml" => toml::from_str::<toml::Table>(&text)
+            .ok()?
+            .get("mode")?
+            .clone()
+            .try_into()
+            .ok(),
+        "json" => serde_json::from_str::<serde_json::Value>(&text)
+            .ok()?
+            .get("mode")
+            .and_then(|v| serde_json::from_value(v.clone()).ok()),
+        _ => None,
+    }
+}
+
+/// Read-only peek of persisted runtime hints (`is_gateway`, `hosted-mode`, and
+/// `max_blocking_threads`) from the config file selected by
+/// [`ConfigArgs::locate_config_file`], using small stack space so it can run on
+/// the process main thread before the Tokio runtime is built (see
+/// `tests/main_thread_stack.rs`). Never creates, modifies, or deletes any file
+/// or directory.
+fn peek_persisted_runtime_hints(dir: &Path) -> PersistedRuntimeHints {
+    fn spellings_for(key: &str) -> &'static [&'static str] {
+        CONFIG_KEY_SPELLINGS
+            .iter()
+            .copied()
+            .find(|group| group.contains(&key))
+            .expect("runtime hint key must be listed in CONFIG_KEY_SPELLINGS")
+    }
+
+    let Ok(Some((path, ext))) = ConfigArgs::locate_config_file(dir, false) else {
+        return PersistedRuntimeHints::default();
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return PersistedRuntimeHints::default();
+    };
+
+    match ext {
+        "toml" => {
+            let Ok(table) = toml::from_str::<toml::Table>(&text) else {
+                return PersistedRuntimeHints::default();
+            };
+            // Follow `CONFIG_KEY_SPELLINGS` winner order so peek matches `read_config_with_meta`.
+            let is_gateway = spellings_for("is_gateway")
+                .iter()
+                .find_map(|k| table.get(*k))
+                .and_then(|v| v.as_bool());
+            let hosted_mode = table.get("hosted-mode").and_then(|v| v.as_bool());
+            let max_blocking_threads = spellings_for("max_blocking_threads")
+                .iter()
+                .find_map(|k| table.get(*k))
+                .and_then(|v| v.as_integer())
+                .and_then(|n| usize::try_from(n).ok());
+            PersistedRuntimeHints {
+                is_gateway,
+                hosted_mode,
+                max_blocking_threads,
+            }
+        }
+        "json" => {
+            let Ok(serde_json::Value::Object(map)) =
+                serde_json::from_str::<serde_json::Value>(&text)
+            else {
+                return PersistedRuntimeHints::default();
+            };
+            // Follow `CONFIG_KEY_SPELLINGS` winner order and match `read_config_with_meta`
+            // JSON null stripping (#5124): a `null` primary spelling must not shadow
+            // a non-null alias.
+            let is_gateway = spellings_for("is_gateway")
+                .iter()
+                .find_map(|k| map.get(*k).filter(|v| !v.is_null()))
+                .and_then(|v| v.as_bool());
+            let hosted_mode = map
+                .get("hosted-mode")
+                .filter(|v| !v.is_null())
+                .and_then(|v| v.as_bool());
+            let max_blocking_threads = spellings_for("max_blocking_threads")
+                .iter()
+                .find_map(|k| map.get(*k).filter(|v| !v.is_null()))
+                .and_then(|v| v.as_u64())
+                .and_then(|n| usize::try_from(n).ok());
+            PersistedRuntimeHints {
+                is_gateway,
+                hosted_mode,
+                max_blocking_threads,
+            }
+        }
+        _ => PersistedRuntimeHints::default(),
+    }
+}
+
+impl ConfigArgs {
+    /// Resolve Tokio runtime thread sizing before building the runtime.
+    ///
+    /// Performs a lightweight, read-only peek of the config file when needed
+    /// so gateways, hosted-mode nodes, and explicit `max_blocking_threads`
+    /// settings configured via file are honored, while desktop peers cap
+    /// async workers at `DESKTOP_MAX_WORKER_THREADS` (4).
+    pub fn tokio_runtime_sizing(&self) -> TokioRuntimeSizing {
+        let cores = std::thread::available_parallelism().map(usize::from).ok();
+        self.tokio_runtime_sizing_for_cores(cores)
+    }
+
+    fn tokio_runtime_sizing_for_cores(&self, available_cores: Option<usize>) -> TokioRuntimeSizing {
+        let mut is_gateway = self.network_api.is_gateway;
+        let mut hosted_mode = self.ws_api.hosted_mode;
+        let mut max_blocking_threads = self.max_blocking_threads;
+
+        let needs_role_peek = !is_gateway && hosted_mode != Some(true);
+        let needs_blocking_peek = max_blocking_threads.is_none();
+        if needs_role_peek || needs_blocking_peek {
+            let peek_dir = if let Some(dir) = self.config_paths.config_dir.as_ref() {
+                Some(dir.clone())
+            } else if !cfg!(any(test, debug_assertions)) && self.id.is_none() {
+                ProjectDirs::from(QUALIFIER, ORGANIZATION, APPLICATION)
+                    .map(|d| d.config_local_dir().to_path_buf())
+            } else {
+                None
+            };
+            if let Some(dir) = peek_dir {
+                // The file `build()` will read for this mode (#6779).
+                let dir = local_config_dir_with_file(&dir, self.mode).unwrap_or(dir);
+                let hints = peek_persisted_runtime_hints(&dir);
+                if hints.is_gateway == Some(true) {
+                    is_gateway = true;
+                }
+                if hosted_mode.is_none() {
+                    hosted_mode = hints.hosted_mode;
+                }
+                if max_blocking_threads.is_none() {
+                    max_blocking_threads = hints.max_blocking_threads;
+                }
+            }
+        }
+
+        let profile = MemoryProfile::from_roles(is_gateway, hosted_mode.unwrap_or(false));
+        profile.tokio_runtime_sizing(available_cores, max_blocking_threads)
+    }
+}
+
+/// Resolve the runtime executor pool size for a [`MemoryProfile::Server`] node
+/// (and fallback callers without a `Config`).
+///
+/// Prefer [`Config::runtime_pool_size`] whenever a `Config` is available so
+/// desktop peers receive the [`DESKTOP_MAX_RUNTIME_POOL_SIZE`] cap.
 pub(crate) fn runtime_pool_size() -> NonZeroUsize {
+    runtime_pool_size_for_profile(MemoryProfile::Server)
+}
+
+/// Resolve the runtime executor pool size for `profile`: reserve one logical
+/// core for the Tokio event loop and OS scheduling (`available_parallelism() - 1`),
+/// clamped to `[1, profile.max_runtime_pool_size()]` (2 on desktop peers, 16 on
+/// gateways/hosted servers to stay well within [`default_max_blocking_threads`]).
+/// `FREENET_RUNTIME_POOL_SIZE` still overrides up to [`MAX_RUNTIME_POOL_SIZE`]
+/// for tests and benchmarks.
+pub(crate) fn runtime_pool_size_for_profile(profile: MemoryProfile) -> NonZeroUsize {
     let cores = std::thread::available_parallelism().map(|n| n.get()).ok();
     let override_value = std::env::var(RUNTIME_POOL_SIZE_ENV)
         .ok()
         .and_then(|s| s.parse::<usize>().ok());
-    resolve_pool_size(cores, override_value)
+    resolve_pool_size_for_profile(cores, override_value, profile)
 }
 
 /// Env var overriding [`runtime_pool_size`] (useful for tests).
@@ -2300,11 +3361,21 @@ const DEFAULT_RUNTIME_POOL_SIZE_CAP: usize = if cfg!(target_os = "ios") {
 ///
 /// `cores` is `None` when the OS cannot report parallelism; `override_value` is
 /// the parsed env var when set.
+#[cfg(test)]
 fn resolve_pool_size(cores: Option<usize>, override_value: Option<usize>) -> NonZeroUsize {
+    resolve_pool_size_for_profile(cores, override_value, MemoryProfile::Server)
+}
+
+/// Profile-aware pure clamp math behind [`runtime_pool_size_for_profile`].
+fn resolve_pool_size_for_profile(
+    cores: Option<usize>,
+    override_value: Option<usize>,
+    profile: MemoryProfile,
+) -> NonZeroUsize {
     let from_cores = cores
         .unwrap_or(4)
         .saturating_sub(1)
-        .clamp(1, MAX_RUNTIME_POOL_SIZE)
+        .clamp(1, profile.max_runtime_pool_size())
         .min(DEFAULT_RUNTIME_POOL_SIZE_CAP);
     let resolved = override_value
         .map(|n| n.clamp(1, MAX_RUNTIME_POOL_SIZE))
@@ -2313,21 +3384,28 @@ fn resolve_pool_size(cores: Option<usize>, override_value: Option<usize>) -> Non
 }
 
 /// Default max blocking threads: 2x CPU cores, clamped to 4-32.
-fn default_max_blocking_threads() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| (n.get() * 2).clamp(4, 32))
-        .unwrap_or(8)
+fn default_max_blocking_threads_for_cores(available_cores: Option<usize>) -> usize {
+    available_cores
+        .map(|n| {
+            n.saturating_mul(2)
+                .clamp(4, DEFAULT_MAX_BLOCKING_THREADS_CAP)
+        })
+        .unwrap_or(DEFAULT_MAX_BLOCKING_THREADS_FALLBACK)
 }
 
-/// Default operator-facing budget for hosted contract state (RAM-scaled).
+/// Default max blocking threads: 2x CPU cores, clamped to 4-32.
+fn default_max_blocking_threads() -> usize {
+    default_max_blocking_threads_for_cores(
+        std::thread::available_parallelism().map(usize::from).ok(),
+    )
+}
+
+/// Serde fallback for a `config.toml` with no `max-hosting-storage` key.
 ///
-/// Resolves to [`crate::ring::default_hosting_budget_bytes`], the single source
-/// of truth for this value — the RAM-scaled in-code default used by the hosting
-/// cache and its tests. This indirection keeps the operator-facing default and
-/// the in-code default from ever drifting apart. The default is capability-
-/// relative (`clamp(total_ram / 8, 128 MiB, 1 GiB)`, #4642 A2) rather than a
-/// flat constant, so a memory-constrained host gets a proportionally smaller
-/// budget (addresses #4565); an explicit value always overrides it.
+/// Resolves to [`crate::ring::default_hosting_budget_bytes`] (32 GiB). The file
+/// merge in `ConfigArgs::build` takes the key only when it is a choice (see
+/// `storage_is_default` there), and with no explicit `--max-hosting-storage`
+/// the state cap defaults to the node's resolved `max_hosting_disk`.
 fn default_max_hosting_storage() -> u64 {
     crate::ring::default_hosting_budget_bytes()
 }
@@ -2339,10 +3417,14 @@ fn default_hosting_disk_pct() -> f64 {
     crate::ring::DEFAULT_HOSTING_DISK_PCT
 }
 
-/// Default hard cap for the aggregate disk budget (#4683): resolves to
-/// [`crate::ring::DEFAULT_MAX_HOSTING_DISK_BYTES`] (32 GiB).
+/// Serde fallback for a `config.toml` with no `max-hosting-disk` key: the
+/// 32 GiB default of every release through 0.2.174
+/// ([`crate::ring::LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES`]). It is not this
+/// node's default on a desktop peer: `ConfigArgs::build` merges the key only
+/// when the file sets it, and [`resolved_defaults`] names the per-profile
+/// default.
 fn default_max_hosting_disk() -> u64 {
-    crate::ring::DEFAULT_MAX_HOSTING_DISK_BYTES
+    crate::ring::LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES
 }
 
 /// Default fraction of the node's memory limit that hosted contracts may hold
@@ -2353,26 +3435,18 @@ fn default_hosting_mem_share() -> f64 {
     crate::ring::DEFAULT_RESIDENT_OVERHEAD_MEM_SHARE
 }
 
-/// `skip_serializing_if` predicate for [`Config::max_hosting_storage`]: true
-/// when the resolved value equals the auto-derived RAM-scaled default, so it is
-/// omitted from `config.toml` and re-derived from live RAM on the next boot
-/// (#4565 first-boot-pinning fix — see the field docs).
-///
-/// Because the derived default is always clamped to `[128 MiB, 1 GiB]`, an
-/// explicit operator value OUTSIDE that range can never match and is always
-/// persisted. The one ambiguous case — an explicit value that happens to equal
-/// the current derived default — re-derives on a RAM change, which is the safe
-/// direction (toward the smaller, capability-relative budget) anyway.
-fn is_default_hosting_budget(v: &u64) -> bool {
-    *v == default_max_hosting_storage()
-}
-
 /// Default per-user secret-storage quota (4 MiB). Resolves to
 /// [`crate::wasm_runtime::DEFAULT_PER_USER_SECRET_QUOTA_BYTES`], the single
 /// source of truth for the in-code default, so the operator-facing default and
 /// the store's fallback never drift apart.
 fn default_per_user_secret_quota_bytes() -> u64 {
     crate::wasm_runtime::DEFAULT_PER_USER_SECRET_QUOTA_BYTES as u64
+}
+
+/// Default per-delegate Local secret quota (64 MiB), from
+/// [`crate::wasm_runtime::DEFAULT_LOCAL_DELEGATE_SECRET_QUOTA_BYTES`].
+fn default_local_delegate_secret_quota_bytes() -> u64 {
+    crate::wasm_runtime::DEFAULT_LOCAL_DELEGATE_SECRET_QUOTA_BYTES
 }
 
 /// Default inactive-user TTL (30 days). Resolves to
@@ -2400,13 +3474,580 @@ fn default_module_cache_budget_bytes() -> usize {
     crate::wasm_runtime::default_module_cache_budget_bytes()
 }
 
+/// The `config.toml` layout a file without a `config-format` key was written
+/// in: every release before the key existed.
+pub const LEGACY_CONFIG_FORMAT: u32 = 1;
+
+/// The `config.toml` layout this release writes.
+///
+/// - Format 2 (never released): `compile-isolation` is written only when the
+///   operator chose a mode.
+/// - Format 3 ([`PRESENCE_CONFIG_FORMAT`]): every setting is written only when
+///   it was chosen (#6675).
+///
+/// Bump it when a release stops writing a key whose value was only the
+/// default, and key the migration for that key on the exact format that wrote
+/// it (as [`file_compile_isolation`] does for format 1), never on "older than
+/// `CONFIG_FORMAT`", so a later bump does not reinterpret files that already
+/// distinguish a choice from a default.
+pub const CONFIG_FORMAT: u32 = 3;
+
+const fn legacy_config_format() -> u32 {
+    LEGACY_CONFIG_FORMAT
+}
+
+/// The `compile-isolation` mode a config.toml of format `file_format`
+/// contributes to a release writing `current_format`, and whether a saved
+/// `off` was read as unset.
+///
+/// Every release before config format 2 wrote `compile-isolation` whether or
+/// not the operator chose it, and its default was `off`. An `off` in a format-1
+/// file is therefore the old default rather than a choice, and reads as unset,
+/// so the node takes today's default. `ConfigArgs::build` then rewrites the file
+/// in the current format without the key, so an `off` set after that is kept.
+/// `dry-run` and `enforce` were never defaults and are kept from any format.
+///
+/// The rule matches format 1 exactly, never "older than the current format":
+/// a later format bump must not turn a format-2 `off`, which was a choice,
+/// back into the default.
+///
+/// Known gap: a release from before format 2 ignores `config-format` and drops
+/// it when it rewrites the file, and writes `compile-isolation = "off"` itself.
+/// After a rollback to such a release and an upgrade back, an `off` chosen in
+/// config.toml reads as the old default again (with the note
+/// [`Config::log_config_file_notes`] logs). An `off` from the CLI flag or the
+/// environment is not affected.
+fn file_compile_isolation(
+    saved: Option<CompileIsolationMode>,
+    file_format: u32,
+    current_format: u32,
+) -> (Option<CompileIsolationMode>, bool) {
+    match saved {
+        Some(CompileIsolationMode::Off)
+            if file_format == LEGACY_CONFIG_FORMAT && file_format < current_format =>
+        {
+            (None, true)
+        }
+        other => (other, false),
+    }
+}
+
+/// The first `config.toml` format in which a setting's presence means the
+/// operator chose it (#6675).
+///
+/// Before it, `ConfigArgs::build` wrote every setting, defaults included, and
+/// a written default read back as a choice on every later start, so a release
+/// that changed the default never reached the node. From this format the node
+/// writes a setting only when it was chosen (set in the file, or from the
+/// command line or the environment with a value other than the default) or
+/// when the file does not parse without it. A missing setting takes the
+/// default of whichever release reads the file, so a crash-loop rollback to an
+/// older release runs that release's defaults, not this one's.
+///
+/// The node also writes what it derived for itself and must keep: the data
+/// and secrets paths, and the network port it picked at random on the first
+/// start (`config::tests::WRITTEN_WITHOUT_A_CHOICE` lists them).
+///
+/// A file below this format, which includes one an older release rewrote after
+/// a rollback (it drops `config-format`), is read by the rules in
+/// [`config_file_unset_keys`] and rewritten in this format. Those rules cannot
+/// tell a choice equal to today's default from a written default, so such a
+/// choice is dropped: on the upgrade from a released file, and again after
+/// each rollback to a release before this format and upgrade back.
+pub const PRESENCE_CONFIG_FORMAT: u32 = 3;
+
+/// The roles and file format the rules in [`config_file_unset_keys`] depend
+/// on.
+#[derive(Clone, Copy, Debug)]
+struct ConfigFileContext {
+    /// The `config-format` of the file being read, or [`CONFIG_FORMAT`] when
+    /// classifying what this release writes.
+    format: u32,
+    /// The profile the node runs under now: the file's roles, overridden by
+    /// the command line.
+    effective_profile: MemoryProfile,
+    /// Whether the node runs as a gateway now.
+    effective_is_gateway: bool,
+}
+
+/// A value earlier releases wrote into `config.toml` as their default, which
+/// is no longer the default and so must read as unset rather than as a choice.
+///
+/// Key each entry on the exact file format (and role, if the old default
+/// depended on it) that wrote it: an entry that also matched files written
+/// after the default changed would discard a choice.
+struct StaleDefault {
+    /// The key as this release writes it.
+    key: &'static str,
+    /// Whether `value`, read from the file `table` with context `ctx`, is that
+    /// old default. `table` is there for a default that depended on another
+    /// setting.
+    matches: fn(value: &toml::Value, table: &toml::Table, ctx: &ConfigFileContext) -> bool,
+}
+
+/// Every [`StaleDefault`]. A release that changes a default which a release
+/// before [`PRESENCE_CONFIG_FORMAT`] wrote adds an entry here, keyed on
+/// `ctx.format < PRESENCE_CONFIG_FORMAT`; a default changed later needs none,
+/// because no file of a later format holds it unless someone chose it.
+const STALE_DEFAULTS: &[StaleDefault] = &[
+    StaleDefault {
+        // Every release before `PRESENCE_CONFIG_FORMAT` wrote
+        // `telemetry-enabled = true`, chosen or not. Keep those files from
+        // reading as an opt-in now that the default is off (#6516), unless
+        // `telemetry-prompted = true` proves the user explicitly opted in
+        // (e.g. via the installer during an upgrade from <=0.2.174).
+        key: TELEMETRY_ENABLED_KEY,
+        matches: |value, table, ctx| {
+            ctx.format < PRESENCE_CONFIG_FORMAT
+                && value.as_bool() == Some(true)
+                && table
+                    .get(TELEMETRY_PROMPTED_KEY)
+                    .and_then(toml::Value::as_bool)
+                    != Some(true)
+        },
+    },
+    StaleDefault {
+        // Releases before `PRESENCE_CONFIG_FORMAT` wrote the plain-HTTP
+        // telemetry endpoint (`http://telemetry.freenet.org:4318`, or earlier
+        // `http://nova.locut.us:4318`) into every file. Treat both as unset
+        // so upgrades straight from <=0.2.174 move to HTTPS, while an explicit
+        // plain-HTTP endpoint in a format-3+ file is kept (#6516).
+        key: "telemetry-endpoint",
+        matches: |value, _table, ctx| {
+            ctx.format < PRESENCE_CONFIG_FORMAT
+                && matches!(
+                    value.as_str(),
+                    Some(LEGACY_HTTP_TELEMETRY_ENDPOINT | LEGACY_TELEMETRY_ENDPOINT)
+                )
+        },
+    },
+    StaleDefault {
+        // See `file_compile_isolation`.
+        key: "compile-isolation",
+        matches: |value, _table, ctx| {
+            value.as_str() == Some("off")
+                && file_compile_isolation(
+                    Some(CompileIsolationMode::Off),
+                    ctx.format,
+                    CONFIG_FORMAT,
+                )
+                .1
+        },
+    },
+    StaleDefault {
+        // Every release before `PRESENCE_CONFIG_FORMAT` wrote the 32 GiB
+        // default into every file; a desktop peer's default is now 5 GiB.
+        // Gateways and hosted servers keep 32 GiB, which `resolved_defaults`
+        // already reads as their default.
+        key: "max-hosting-disk",
+        matches: |value, _table, ctx| {
+            ctx.format < PRESENCE_CONFIG_FORMAT
+                && ctx.effective_profile == MemoryProfile::Desktop
+                && value.as_integer()
+                    == i64::try_from(crate::ring::LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES).ok()
+        },
+    },
+];
+
+/// The keys a `config.toml` table reads as unset, so the node takes the
+/// current default for them (#6675).
+pub(crate) struct UnsetKeys {
+    /// Every such key, spelled as in the file.
+    keys: Vec<String>,
+    /// The subset matched by a [`StaleDefault`] entry: the value the node now
+    /// runs with differs from the one in the file.
+    stale: Vec<String>,
+}
+
+impl UnsetKeys {
+    fn none() -> Self {
+        Self {
+            keys: Vec::new(),
+            stale: Vec::new(),
+        }
+    }
+}
+
+/// What reading `config.toml` learned beyond the values it holds.
+#[derive(Debug, Default)]
+struct ConfigFileMeta {
+    /// The settings the file sets, keyed in the spelling the node writes,
+    /// leaving out the ones read as unset. A setting is written back as the
+    /// operator's choice only while the node still runs with this value
+    /// ([`render_config_toml`]).
+    values: toml::Table,
+    /// Whether the file is below [`PRESENCE_CONFIG_FORMAT`], so it holds
+    /// defaults written by a release, not only choices.
+    legacy: bool,
+    /// The keys read as unset because they held a [`StaleDefault`], in the
+    /// spelling the node writes.
+    stale: Vec<String>,
+    /// Why the file was read with fewer settings unset than the rules ask
+    /// (see `read_config_with_meta`), if it was.
+    read_fallback: Option<String>,
+}
+
+impl ConfigFileMeta {
+    fn from_table(table: &toml::Table, legacy: bool, unset: UnsetKeys) -> Self {
+        Self {
+            values: table
+                .iter()
+                .filter(|(k, _)| *k != CONFIG_FORMAT_KEY)
+                .map(|(k, v)| (canonical_config_key(k).to_string(), v.clone()))
+                .collect(),
+            legacy,
+            stale: unset.stale,
+            read_fallback: None,
+        }
+    }
+}
+
+/// The node roles the command line sets, which decide some defaults
+/// ([`resolved_defaults`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct CliRoles {
+    is_gateway: bool,
+    hosted_mode: Option<bool>,
+}
+
+impl CliRoles {
+    /// The context for reading `table`, with the roles resolved the way the
+    /// merge in `ConfigArgs::build` resolves them: the file can turn the
+    /// gateway role on but not off, and a `hosted-mode` from the command line
+    /// wins.
+    fn context_for(self, table: &toml::Table) -> ConfigFileContext {
+        let format = table
+            .get(CONFIG_FORMAT_KEY)
+            .and_then(toml::Value::as_integer)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(LEGACY_CONFIG_FORMAT);
+        let file_gateway = config_key_spellings("is_gateway")
+            .iter()
+            .any(|k| table.get(*k).and_then(toml::Value::as_bool) == Some(true));
+        let file_hosted = table
+            .get("hosted-mode")
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false);
+        let is_gateway = self.is_gateway || file_gateway;
+        let hosted_mode = self.hosted_mode.unwrap_or(file_hosted);
+        ConfigFileContext {
+            format,
+            effective_profile: MemoryProfile::from_roles(is_gateway, hosted_mode),
+            effective_is_gateway: is_gateway,
+        }
+    }
+}
+
+/// Which keys of `table` read as unset.
+///
+/// - A key matching a [`StaleDefault`] entry: an old default.
+/// - In a file below [`PRESENCE_CONFIG_FORMAT`], which holds every setting
+///   whether chosen or not: a key whose value is the default this release
+///   would choose, as [`value_is_default`] decides. Its value is unchanged by
+///   reading it as unset, so this changes nothing on the start that does it;
+///   it keeps the key out of the rewritten file, so a later default change
+///   reaches it. A value an operator set to exactly today's default is read
+///   the same way: the node keeps running with it until the default changes.
+/// - From [`PRESENCE_CONFIG_FORMAT`] on, no other key: presence is a choice.
+///
+/// A key without which the file does not parse (a required field) is never
+/// unset.
+fn config_file_unset_keys(table: &toml::Table, ctx: &ConfigFileContext) -> UnsetKeys {
+    let mut unset = UnsetKeys {
+        keys: Vec::new(),
+        stale: Vec::new(),
+    };
+    for (key, value) in table {
+        if key == CONFIG_FORMAT_KEY {
+            continue;
+        }
+        let canonical = canonical_config_key(key);
+        if STALE_DEFAULTS
+            .iter()
+            .any(|stale| stale.key == canonical && (stale.matches)(value, table, ctx))
+        {
+            unset.keys.push(key.clone());
+            unset.stale.push(canonical.to_string());
+            continue;
+        }
+        if ctx.format >= PRESENCE_CONFIG_FORMAT {
+            continue;
+        }
+        let default = serde_default(table, key);
+        if default.is_some() && value_is_default(table, key, value, ctx, &default) {
+            unset.keys.push(key.clone());
+        }
+    }
+    unset
+}
+
+/// Whether `value`, held by `key` in the config table `table`, is the default
+/// this release would resolve for it.
+///
+/// For most keys that is the serde default (what [`Config`] deserializes when
+/// the key is absent). For a key whose default depends on the node's role or
+/// on another setting, [`resolved_defaults`] lists the values instead.
+fn value_is_default(
+    table: &toml::Table,
+    key: &str,
+    value: &toml::Value,
+    ctx: &ConfigFileContext,
+    serde_default: &Option<Option<toml::Value>>,
+) -> bool {
+    match resolved_defaults(canonical_config_key(key), table, ctx) {
+        Some(defaults) => defaults.contains(value),
+        None => serde_default.as_ref() == Some(&Some(value.clone())),
+    }
+}
+
+/// The defaults `ConfigArgs::build` resolves for a key whose default is not
+/// its serde default, or `None` for every other key.
+///
+/// Each entry must agree with what `build` does when the key is absent from
+/// `config.toml`. `config::tests::a_fresh_node_writes_only_required_and_derived_settings`
+/// fails for a key whose default is neither its serde default nor listed
+/// here, because the node then writes it.
+fn resolved_defaults(
+    key: &str,
+    table: &toml::Table,
+    ctx: &ConfigFileContext,
+) -> Option<Vec<toml::Value>> {
+    let int = |v: u64| toml::Value::Integer(i64::try_from(v).unwrap_or(i64::MAX));
+    match key {
+        // Its serde default is a free port picked at random, so comparing a
+        // saved port against it is a lottery: a match would drop the port and
+        // the node would come back on another one. A saved port is always kept.
+        "network-port" => Some(Vec::new()),
+        "max-number-of-connections" => {
+            let min_connections = table
+                .get("min-number-of-connections")
+                .and_then(toml::Value::as_integer)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(DEFAULT_MIN_CONNECTIONS);
+            let role_default = if ctx.effective_is_gateway {
+                DEFAULT_GATEWAY_MAX_CONNECTIONS
+            } else {
+                DEFAULT_MAX_CONNECTIONS
+            };
+            Some(vec![int(role_default.max(min_connections) as u64)])
+        }
+        "module-cache-budget-bytes" => Some(vec![int(
+            crate::wasm_runtime::default_module_cache_budget_bytes_for_profile(
+                ctx.effective_profile,
+            ) as u64,
+        )]),
+        // In a file below `PRESENCE_CONFIG_FORMAT` on a desktop peer, no
+        // value is a default: those releases wrote only the old 32 GiB
+        // (`STALE_DEFAULTS`), so any other value, the 5 GiB desktop default
+        // included, was chosen. Reading a chosen 5 GiB as unset would drop it
+        // from the rewrite, and a rollback would then run 32 GiB.
+        "max-hosting-disk"
+            if ctx.format < PRESENCE_CONFIG_FORMAT
+                && ctx.effective_profile == MemoryProfile::Desktop =>
+        {
+            Some(Vec::new())
+        }
+        // In a file below `PRESENCE_CONFIG_FORMAT`, `true` is the written
+        // default (`STALE_DEFAULTS`) and `false` was always chosen, so no
+        // value is a default. Without this a legacy `false` would read as
+        // unset once the default is off, and a rollback to a release whose
+        // default is on would then turn telemetry back on.
+        "telemetry-enabled" if ctx.format < PRESENCE_CONFIG_FORMAT => Some(Vec::new()),
+        "max-hosting-disk" => Some(vec![int(
+            crate::ring::default_max_hosting_disk_bytes_for_profile(ctx.effective_profile),
+        )]),
+        // `build` defaults `max-hosting-storage` to `max-hosting-disk`, so the
+        // disk cap is the state cap's only default. Releases before this one
+        // wrote this key at 32 GiB only when chosen (see the merge in `build`),
+        // so 32 GiB is not a default in itself. On a desktop peer a legacy
+        // file's 32 GiB disk cap is read as unset, so a state cap matching it
+        // is a choice too. On a gateway or hosted server an absent disk key is
+        // that profile's own 32 GiB default.
+        "max-hosting-storage" => {
+            let desktop = ctx.effective_profile == MemoryProfile::Desktop;
+            let mut defaults = Vec::new();
+            match table.get("max-hosting-disk") {
+                Some(disk) => {
+                    let stale_disk = desktop
+                        && ctx.format < PRESENCE_CONFIG_FORMAT
+                        && *disk == int(crate::ring::LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES);
+                    if !stale_disk {
+                        defaults.push(disk.clone());
+                    }
+                }
+                None if !desktop => defaults.push(int(
+                    crate::ring::default_max_hosting_disk_bytes_for_profile(ctx.effective_profile),
+                )),
+                None => {}
+            }
+            Some(defaults)
+        }
+        _ => None,
+    }
+}
+
+/// The value [`Config`] deserializes for `key` when `table` does not hold it:
+/// `Some(Some(value))`, `Some(None)` when that default is not written
+/// (`skip_serializing_if`), or `None` when the table does not parse without
+/// the key (a required field).
+fn serde_default(table: &toml::Table, key: &str) -> Option<Option<toml::Value>> {
+    let canonical = canonical_config_key(key);
+    let mut without = table.clone();
+    for spelling in config_key_spellings(canonical) {
+        without.remove(spelling);
+    }
+    let config: Config = toml::Value::Table(without).try_into().ok()?;
+    let written = toml::Value::try_from(&config).ok()?;
+    Some(written.get(canonical).cloned())
+}
+
+/// The spelling the node writes for `key`, per [`CONFIG_KEY_SPELLINGS`].
+fn canonical_config_key(key: &str) -> &str {
+    CONFIG_KEY_SPELLINGS
+        .iter()
+        .find(|group| group.contains(&key))
+        .map_or(key, |group| group[0])
+}
+
+/// Every spelling accepted for the key the node writes as `canonical`.
+fn config_key_spellings(canonical: &str) -> Vec<&str> {
+    CONFIG_KEY_SPELLINGS
+        .iter()
+        .find(|group| group[0] == canonical)
+        .map_or_else(|| vec![canonical], |group| group.to_vec())
+}
+
+/// The `config-format` key.
+const CONFIG_FORMAT_KEY: &str = "config-format";
+
+/// `config.toml` as `ConfigArgs::build` writes it (format
+/// [`PRESENCE_CONFIG_FORMAT`]): the settings of `config` that were chosen, and
+/// the ones without which the file does not parse.
+///
+/// `file_values` holds the settings the file set (keyed in the spelling the
+/// node writes), leaving out the ones it read as unset. One the node still
+/// runs with is kept whatever its value. One the merge in `build` replaced (a
+/// flag, or a migration re-deriving an old default) is judged like any other
+/// setting: written only when its value is not the default. That keeps a
+/// value from the command line or the environment on later starts without the
+/// flag, as before (#4275), keeps derived values such as the data paths and
+/// the network port, and never writes back a default a migration resolved.
+fn render_config_toml(config: &Config, file_values: &toml::Table) -> std::io::Result<String> {
+    let invalid = |e: &dyn std::fmt::Display| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
+    };
+    let full: toml::Table = match toml::Table::try_from(config) {
+        Ok(full) => full,
+        // A value TOML's integers cannot hold (above `i64::MAX`, such as the
+        // `usize::MAX` streaming threshold simulations set) has no table form.
+        // Write the whole config as releases before format 3 did; no file
+        // holding such a value can be read back anyway.
+        // It is labelled as a file below `PRESENCE_CONFIG_FORMAT`, which is
+        // what it is: every setting, defaults included. Format 2, not 1: from
+        // format 2 `compile-isolation` is written only when chosen, as here,
+        // so a chosen `off` is not read as the format-1 default. Every hosting
+        // cap is written here too, so on reload a `max-hosting-storage` equal to
+        // the disk cap reads as the default, except on a desktop peer whose disk
+        // cap is the old 32 GiB, which a file below format 3 reads as unset.
+        Err(_) => {
+            let mut legacy = config.clone();
+            legacy.config_format = PRESENCE_CONFIG_FORMAT - 1;
+            return toml::to_string(&legacy).map_err(|e| invalid(&e));
+        }
+    };
+    let ctx = ConfigFileContext {
+        format: CONFIG_FORMAT,
+        effective_profile: config.memory_profile(),
+        effective_is_gateway: config.is_gateway,
+    };
+    let mut written = toml::Table::new();
+    for (key, value) in &full {
+        if key == CONFIG_FORMAT_KEY || file_values.get(key) == Some(value) {
+            written.insert(key.clone(), value.clone());
+            continue;
+        }
+        // Always write `telemetry-enabled` in the opt-in flip release (#6516).
+        // If this release crash-loops and rolls back to a prior binary whose
+        // default is `true`, an omitted key would silently re-enable telemetry.
+        // Safe to revert to presence-only once the previous release that
+        // rollback can restore also defaults `telemetry-enabled` to `false`
+        // (i.e. one release after 0.2.178).
+        // When a value was already stored, a one-off `--telemetry-enabled`
+        // must never erase a saved opt-out, whereas `--telemetry-enabled=false`
+        // saves off over a saved on.
+        if key == TELEMETRY_ENABLED_KEY {
+            let to_write = match (
+                file_values.get(key).and_then(toml::Value::as_bool),
+                value.as_bool(),
+            ) {
+                (Some(stored), Some(running)) => toml::Value::Boolean(stored && running),
+                _ => value.clone(),
+            };
+            written.insert(key.clone(), to_write);
+            continue;
+        }
+        let default = serde_default(&full, key);
+        let keep = default.is_none() || !value_is_default(&full, key, value, &ctx, &default);
+        if keep {
+            written.insert(key.clone(), value.clone());
+        }
+    }
+    toml::to_string(&written).map_err(|e| invalid(&e))
+}
+
 impl Config {
+    /// The compile isolation mode the node runs: the operator's choice, else
+    /// the default ([`CompileIsolationMode::Enforce`]).
+    pub fn compile_isolation_mode(&self) -> CompileIsolationMode {
+        self.compile_isolation.unwrap_or_default()
+    }
+
     pub fn transport_keypair(&self) -> &TransportKeypair {
         self.secrets.transport_keypair()
     }
 
     pub fn paths(&self) -> Arc<ConfigPaths> {
         self.config_paths.clone()
+    }
+
+    /// Resident memory profile for this node: [`MemoryProfile::Server`] for
+    /// gateways and hosted-mode nodes, [`MemoryProfile::Desktop`] for
+    /// background peers.
+    pub(crate) fn memory_profile(&self) -> MemoryProfile {
+        MemoryProfile::from_roles(self.is_gateway, self.ws_api.hosted_mode)
+    }
+
+    /// Effective memory limit in bytes for resident cache and pool-arena
+    /// sizing, capped by [`Self::memory_profile`].
+    pub(crate) fn effective_memory_limit_bytes(&self, fallback: usize) -> usize {
+        let host_ram = crate::wasm_runtime::read_total_ram_bytes().unwrap_or(fallback);
+        self.memory_profile().effective_memory_limit(host_ram)
+    }
+
+    /// Effective memory limit in bytes for QUIC endpoint buffer and
+    /// connection-cap sizing, capped by [`Self::memory_profile`].
+    pub(crate) fn effective_quic_memory_limit_bytes(&self) -> usize {
+        let host_ram =
+            crate::wasm_runtime::read_total_ram_bytes().unwrap_or(QUIC_FALLBACK_TOTAL_RAM);
+        self.memory_profile().effective_quic_memory_limit(host_ram)
+    }
+
+    /// Executor pool size for this node, honoring [`Self::memory_profile`].
+    pub(crate) fn runtime_pool_size(&self) -> NonZeroUsize {
+        runtime_pool_size_for_profile(self.memory_profile())
+    }
+
+    /// QUIC endpoint settings sized against [`Self::effective_quic_memory_limit_bytes`].
+    #[cfg(test)]
+    pub(crate) fn quic_settings(&self) -> Option<crate::transport::quic::QuicSettings> {
+        self.network_api
+            .quic_settings_with_memory(self.effective_quic_memory_limit_bytes())
+    }
+
+    /// Connection limit sized against [`Self::effective_quic_memory_limit_bytes`].
+    pub(crate) fn connection_limit(&self) -> ConnectionLimit {
+        self.network_api
+            .connection_limit_with_memory(self.effective_quic_memory_limit_bytes())
     }
 
     /// Report a loopback `network-address` that `build()` discarded from
@@ -2422,7 +4063,7 @@ impl Config {
             tracing::warn!(
                 %ignored,
                 network_address = %self.network_api.address,
-                config_file = %self.config_dir().join("config.toml").display(),
+                config_file = %self.config_file_dir().join("config.toml").display(),
                 "Ignoring network-address {ignored} from config.toml: a network listener \
                  bound to loopback cannot reach the public gateways (#5798). The value may \
                  have been written by an older `freenet local` run, a hand edit or an \
@@ -2431,6 +4072,112 @@ impl Config {
                  set NETWORK_ADDRESS) together with --skip-load-from-network, both after \
                  the subcommand. --skip-load-from-network is remembered once set.",
                 self.network_api.address
+            );
+        }
+    }
+
+    /// Warn that an empty `gateways.toml` does not isolate the node (#5552).
+    ///
+    /// **Call this AFTER [`set_logger`]**, like the other `log_*` replays here:
+    /// `build()` runs with no subscriber, and the same boot then overwrites the
+    /// file, so a warning lost here is lost for good.
+    pub fn log_ignored_empty_gateways_file(&self) {
+        if let Some(file) = &self.network_api.ignored_empty_gateways_file {
+            tracing::warn!(
+                file = %file.display(),
+                "gateways.toml is an empty list, which does not isolate a node: it is \
+                 ignored and will be overwritten with the network's gateway list (the \
+                 remote index, or the built-in list if that is unreachable), and this \
+                 node will join the network. To isolate a node, run with \
+                 --skip-load-from-network (the network's gateway list is not fetched and \
+                 gateways.toml is not rewritten) or use `freenet local` (a single node \
+                 with no network)"
+            );
+        }
+    }
+
+    /// Report what `build()` decided about config.toml on this boot: a
+    /// format-1 `compile-isolation = "off"` read as the old default, and a
+    /// rewrite of the file that failed.
+    ///
+    /// **Call this AFTER [`set_logger`]**, for the same reason as
+    /// [`Config::log_client_api_exposure`]: `build()` runs with no subscriber,
+    /// so it records these on the config and this replays them. The legacy-off
+    /// note normally fires on one boot (the file is rewritten without the key),
+    /// so it is the operator's only notice that the mode changed. When the
+    /// rewrite fails, the file stays format 1 and both notes repeat on every
+    /// boot, which is accurate: the mode is re-derived from that file each time.
+    ///
+    /// The legacy-off note is INFO, not WARN: every release since `off` was
+    /// first written wrote it whether or not the operator chose it, so it fires
+    /// on nearly every upgraded node and is not a sign of a problem.
+    pub fn log_config_file_notes(&self) {
+        let config_file = self.config_file_dir().join("config.toml");
+        let shared_file = self.config_dir().join("config.toml");
+        if self.mode == OperationMode::Local && newer_than(&shared_file, &config_file) {
+            // #6779: the shared file (the installed service's) changed after
+            // this node's own file was written, and that change does not
+            // reach local mode.
+            tracing::info!(
+                config_file = %config_file.display(),
+                shared_config_file = %shared_file.display(),
+                "the shared config file changed after freenet local's own file was \
+                 written; freenet local reads only its own file (seeded once from the \
+                 shared one), so that change does not apply here except \
+                 telemetry-enabled = false"
+            );
+        }
+        if self.compile_isolation_legacy_off {
+            let now = if cfg!(target_os = "linux") {
+                "This node now follows the default (enforce), which bounds contract \
+                 compiles when the host has room for the worker."
+            } else {
+                "The default is enforce, which has no effect on this platform (Linux \
+                 only)."
+            };
+            tracing::info!(
+                config_file = %config_file.display(),
+                "config.toml holds compile-isolation = \"off\" written automatically by a \
+                 release before config format 2, when off was the default, so it is read \
+                 as unset. {now} To keep off, pass --compile-isolation off, set \
+                 FREENET_COMPILE_ISOLATION=off, or put config-format = {CONFIG_FORMAT} and \
+                 compile-isolation = \"off\" in the file"
+            );
+        }
+        if self.hosting_disk_legacy_default {
+            tracing::info!(
+                config_file = %config_file.display(),
+                max_hosting_disk_bytes = self.max_hosting_disk,
+                "config.toml holds max-hosting-disk = {} (32 GiB), written \
+                 automatically by a release before config format {PRESENCE_CONFIG_FORMAT}, \
+                 when 32 GiB was every node's default, so it is read as unset. This node \
+                 now budgets at most {} bytes of disk for hosting (contract state, code and \
+                 compile cache; the desktop default is {} bytes), and sheds any excess \
+                 gradually. Space freed inside the contract database is reused before \
+                 the file grows again. To host more, pass \
+                 --max-hosting-disk <bytes>, set MAX_HOSTING_DISK, or set \
+                 max-hosting-disk in the file",
+                crate::ring::LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES,
+                self.max_hosting_disk,
+                crate::ring::default_max_hosting_disk_bytes_for_profile(MemoryProfile::Desktop)
+            );
+        }
+        if let Some(error) = &self.config_read_fallback {
+            tracing::warn!(
+                config_file = %config_file.display(),
+                %error,
+                "config.toml did not parse with its default-valued settings removed, so \
+                 they were read as set and the rewritten file keeps them; a later \
+                 release's new default does not reach them until they are deleted"
+            );
+        }
+        if let Some(error) = &self.persist_failed {
+            tracing::warn!(
+                config_file = %config_file.display(),
+                %error,
+                "could not rewrite config.toml; running with the resolved configuration \
+                 and leaving the file as it is, so a setting given only on this start is \
+                 not kept for the next one"
             );
         }
     }
@@ -2581,6 +4328,32 @@ impl Config {
     }
 }
 
+/// `-h` text for `--max-number-of-connections`.
+fn max_connections_help_summary() -> String {
+    format!(
+        "Maximum allowed connections for the ring topology. \
+         Default: {DEFAULT_MAX_CONNECTIONS} for regular peers, \
+         {DEFAULT_GATEWAY_MAX_CONNECTIONS} for gateways"
+    )
+}
+
+/// `--help` text for `--max-number-of-connections`.
+fn max_connections_long_help() -> String {
+    format!(
+        "{summary}.\n\n\
+         While this node carries data on QUIC (`transport-quic` prefer with a \
+         data share above 0), it is lowered to what QUIC's per-connection memory \
+         fits in an eighth of the node's effective QUIC memory limit (about 48 at \
+         1 GiB, 80 at 2 GiB, 161 at 4 GiB; desktop peers cap effective QUIC \
+         memory at 2 GiB so {DEFAULT_MAX_CONNECTIONS} is kept on >=2 GiB machines \
+         while explicit values above 80 are capped at 80; gateways and hosted-mode \
+         servers scale with full RAM, so {DEFAULT_GATEWAY_MAX_CONNECTIONS} fits \
+         from about 5 GiB up), with a line in the log, but never below \
+         min-number-of-connections. The configured value is kept.",
+        summary = max_connections_help_summary()
+    )
+}
+
 #[derive(clap::Parser, Debug, Default, Clone, Serialize, Deserialize)]
 pub struct NetworkArgs {
     /// Address to bind to for the network event listener, default is :: (dual-stack)
@@ -2620,6 +4393,12 @@ pub struct NetworkArgs {
 
     /// Skip fetching the remote gateway index.
     ///
+    /// This is how to run an isolated node on a custom gateway set: an empty
+    /// gateways.toml does not isolate a node, because without this flag the
+    /// network's gateway list (remote index, or the built-in list) replaces the
+    /// local one and the file is overwritten. For a single node with no network
+    /// at all, use `freenet local`.
+    ///
     /// The on-disk gateways.toml cache is also skipped in two cases: when the
     /// node is a gateway (`--is-gateway`), which always runs isolated under this
     /// flag, and when an explicit `--gateway` entry is supplied, in which case
@@ -2636,8 +4415,9 @@ pub struct NetworkArgs {
     #[arg(long, hide = true)]
     pub gateways: Option<Vec<String>>,
 
-    /// Gateway peers to connect to, specified as "ip:port,hex-pubkey".
-    /// The hex-pubkey is a 64-character hex-encoded X25519 public key (32 bytes).
+    /// Gateway peers to connect to, specified as "ip:port,pubkey".
+    /// The pubkey is the gateway's 32-byte X25519 public key, as 64 hex
+    /// characters or in base58.
     /// Can be repeated: --gateway "1.2.3.4:31337,abcd..." --gateway "5.6.7.8:31337,ef01..."
     #[arg(long)]
     #[serde(rename = "gateway", skip_serializing_if = "Option::is_none")]
@@ -2662,19 +4442,26 @@ pub struct NetworkArgs {
     /// 0 means unset; a value below 64 KiB/s (65,536 bytes/second) is raised to
     /// it with a warning. Low limits slow large transfers in proportion, and
     /// very large ones (multi-MB contract states) can miss their deadlines.
-    /// Default: unset, so each connection is paced at the congestion
-    /// controller's rate, 1.25 MB/s (1,250,000 bytes/second) for the default
-    /// `fixedrate` controller.
+    /// Default: unset. Regular peers without `--bandwidth-limit` use the 1 MB/s
+    /// default `--total-bandwidth-limit`; on gateways, `--hosted-mode` servers,
+    /// or nodes with `--total-bandwidth-limit 0`, each connection is paced at
+    /// the congestion controller's rate (1.25 MB/s for `fixedrate`).
     #[arg(long)]
     pub bandwidth_limit: Option<usize>,
 
     /// Cap on everything this node sends over UDP, in bytes per second,
     /// across all connections: data, handshakes, ACKs, keepalives and
     /// retransmissions. Each connection is also paced at
-    /// total / active_connections (at least --min-bandwidth-per-connection).
-    /// Overrides the per-connection `--bandwidth-limit`. 0 means unset: no cap
+    /// max(total / active_connections, min_per_connection).min(total)
+    /// (at the 1 MB/s default, `DEFAULT_MIN_PER_CONNECTION` is also 1 MB/s, so
+    /// the node-wide egress cap enforces multi-connection sharing).
+    /// Overrides the per-connection `--bandwidth-limit` when explicitly set
+    /// to a non-zero value. Set to 0 to disable the node-wide cap (no cap
     /// and no per-connection share on UDP or QUIC, and `--bandwidth-limit`, if
-    /// set, then applies to both transports.
+    /// set, then applies to both transports).
+    /// Default: 1 MB/s (1,000,000 bytes/second) for regular peers unless
+    /// `--bandwidth-limit` is set; uncapped for gateways (`--is-gateway`) and
+    /// `--hosted-mode` servers.
     #[arg(long)]
     #[serde(
         rename = "total-bandwidth-limit",
@@ -2719,24 +4506,34 @@ pub struct NetworkArgs {
     #[serde(rename = "transient-ttl-secs", skip_serializing_if = "Option::is_none")]
     pub transient_ttl_secs: Option<u64>,
 
-    /// Minimum desired connections for the ring topology. Defaults to 10.
-    #[arg(long = "min-number-of-connections", env = "MIN_NUMBER_OF_CONNECTIONS")]
+    /// Minimum desired connections for the ring topology. Defaults to
+    /// [`DEFAULT_MIN_CONNECTIONS`].
+    // The help text is built from the constant so it cannot drift from it (#6133).
+    #[arg(
+        long = "min-number-of-connections",
+        env = "MIN_NUMBER_OF_CONNECTIONS",
+        help = format!(
+            "Minimum desired connections for the ring topology. \
+             Defaults to {DEFAULT_MIN_CONNECTIONS}"
+        )
+    )]
     #[serde(
         rename = "min-number-of-connections",
         skip_serializing_if = "Option::is_none"
     )]
     pub min_connections: Option<usize>,
 
-    /// Maximum allowed connections for the ring topology.
-    /// Default: 64 for regular peers, 200 for gateways.
-    ///
-    /// While this node carries data on QUIC (`transport-quic` prefer with a
-    /// data share above 0), it is lowered to what QUIC's per-connection memory
-    /// fits in an eighth of the host's memory (about 48 at 1 GiB, 80 at 2 GiB,
-    /// 161 at 4 GiB; 64 is kept from 2 GiB up and 200 from about 5 GiB up),
-    /// with a line in the log, but never below min-number-of-connections. The
-    /// configured value is kept.
-    #[arg(long = "max-number-of-connections", env = "MAX_NUMBER_OF_CONNECTIONS")]
+    /// Maximum allowed connections for the ring topology. Defaults to
+    /// [`DEFAULT_MAX_CONNECTIONS`] for regular peers and
+    /// [`DEFAULT_GATEWAY_MAX_CONNECTIONS`] for gateways, and may be lowered
+    /// while QUIC carries data.
+    // The help text is built from the constants so it cannot drift from them.
+    #[arg(
+        long = "max-number-of-connections",
+        env = "MAX_NUMBER_OF_CONNECTIONS",
+        help = max_connections_help_summary(),
+        long_help = max_connections_long_help()
+    )]
     #[serde(
         rename = "max-number-of-connections",
         skip_serializing_if = "Option::is_none"
@@ -2852,6 +4649,28 @@ pub struct NetworkArgs {
     )]
     pub quic_data_percent: Option<String>,
 
+    /// The share of QUIC connections, from 0 to 100, whose congestion control
+    /// does not take the path's measured random-loss floor as congestion
+    /// (FloorGate, #6641). The rest use the loss gate. Chosen per connection
+    /// from this node's key and the peer's address. Applies only while the
+    /// node may carry data on QUIC (`transport-quic` prefer with a data share
+    /// above 0). Unset means the default (10). 0 turns FloorGate off, and so
+    /// does a value that cannot be read (`off`, `false`, `-1`, `100%`, or an
+    /// empty string), with a warning in the log.
+    #[arg(
+        long = "quic-floor-gate-percent",
+        env = "FREENET_QUIC_FLOOR_GATE_PERCENT",
+        value_name = "PERCENT"
+    )]
+    #[serde(
+        default,
+        rename = "quic-floor-gate-percent",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_count::deserialize",
+        serialize_with = "lenient_count::serialize"
+    )]
+    pub quic_floor_gate_percent: Option<String>,
+
     /// Run QUIC even when the crash-loop breaker would keep it off.
     ///
     /// After two short runs in a row that each panicked in QUIC code, a
@@ -2890,7 +4709,8 @@ pub struct InlineGwConfig {
     /// Address of the gateway.
     pub address: SocketAddr,
 
-    /// Path to the public key of the gateway (hex-encoded X25519 key).
+    /// Path to the public key of the gateway (an X25519 key as 64 hex
+    /// characters or base58, see [`TransportPublicKey::from_text`]).
     ///
     /// Deliberately NO `public-key` alias, unlike [`GatewayConfig`]: this is
     /// the hidden `--gateways` JSON flag, emitted only by test harnesses, so a
@@ -2904,9 +4724,10 @@ pub struct InlineGwConfig {
     pub location: Option<f64>,
 }
 
-/// Turn `("host:port", hex key)` entries (see [`FALLBACK_GATEWAYS`]) into
-/// gateway configs, writing each key to `secrets_dir` where `NodeConfig` reads
-/// gateway keys from.
+/// Turn `("host:port", key)` entries (see [`FALLBACK_GATEWAYS`]; the key is hex
+/// or base58, see [`TransportPublicKey::from_text`]) into gateway configs,
+/// writing each key, as hex, to `secrets_dir` where `NodeConfig` reads gateway
+/// keys from.
 ///
 /// Never fails: this is a last resort, so it must not turn a startup that
 /// worked without it into one that does not. An entry with a malformed key (a
@@ -2916,18 +4737,22 @@ pub struct InlineGwConfig {
 /// bootstrap the node.
 fn compiled_fallback_gateways(entries: &[(&str, &str)], secrets_dir: &Path) -> Gateways {
     let mut gateways = Vec::with_capacity(entries.len());
-    for &(hostname, key_hex) in entries {
-        if !matches!(hex::decode(key_hex), Ok(bytes) if bytes.len() == 32) {
-            tracing::error!(
-                hostname,
-                "Compiled-in fallback gateway has an invalid public key; skipping it"
-            );
-            continue;
-        }
+    for &(hostname, key_text) in entries {
+        let key = match TransportPublicKey::from_text(key_text) {
+            Ok(key) => key,
+            Err(error) => {
+                tracing::error!(
+                    hostname,
+                    error = %error,
+                    "Compiled-in fallback gateway has an invalid public key; skipping it"
+                );
+                continue;
+            }
+        };
         // Hex-encode the address so the filename is safe on every platform.
         let key_path = secrets_dir.join(format!("fallback_gw_{}.pub", hex::encode(hostname)));
-        if let Err(error) =
-            fs::create_dir_all(secrets_dir).and_then(|()| fs::write(&key_path, key_hex))
+        if let Err(error) = fs::create_dir_all(secrets_dir)
+            .and_then(|()| fs::write(&key_path, hex::encode(key.as_bytes())))
         {
             tracing::warn!(
                 hostname,
@@ -2947,15 +4772,14 @@ fn compiled_fallback_gateways(entries: &[(&str, &str)], secrets_dir: &Path) -> G
     Gateways { gateways }
 }
 
-/// Parse a `--gateway` value in the format "ip:port,hex-pubkey".
+/// Parse a `--gateway` value in the format "ip:port,pubkey".
 ///
-/// Validates the socket address and the 32-byte X25519 public key (64 hex chars),
-/// writes the key to a file in `secrets_dir`, and returns a `GatewayConfig`.
+/// Validates the socket address and the 32-byte X25519 public key (64 hex
+/// characters or base58, see [`TransportPublicKey::from_text`]), writes the key
+/// as hex to a file in `secrets_dir`, and returns a `GatewayConfig`.
 fn parse_gateway(input: &str, secrets_dir: &Path) -> anyhow::Result<GatewayConfig> {
-    let (addr_str, key_hex) = input.split_once(',').ok_or_else(|| {
-        anyhow::anyhow!(
-            "Invalid --gateway format: expected \"ip:port,hex-pubkey\", got \"{input}\""
-        )
+    let (addr_str, key_text) = input.split_once(',').ok_or_else(|| {
+        anyhow::anyhow!("Invalid --gateway format: expected \"ip:port,pubkey\", got \"{input}\"")
     })?;
 
     let addr: SocketAddr = addr_str
@@ -2963,18 +4787,14 @@ fn parse_gateway(input: &str, secrets_dir: &Path) -> anyhow::Result<GatewayConfi
         .parse()
         .map_err(|e| anyhow::anyhow!("Invalid socket address \"{addr_str}\" in --gateway: {e}"))?;
 
-    let key_bytes = hex::decode(key_hex.trim())
-        .map_err(|e| anyhow::anyhow!("Invalid hex public key in --gateway: {e}"))?;
+    let key = TransportPublicKey::from_text(key_text).map_err(|e| {
+        anyhow::anyhow!("Invalid public key in --gateway (64 hex characters or base58): {e}")
+    })?;
+    // Written as hex, whatever the operator typed: a release before base58
+    // support (crash-loop rollback can reinstall one) reads only hex.
+    let key_hex = hex::encode(key.as_bytes());
 
-    if key_bytes.len() != 32 {
-        anyhow::bail!(
-            "Invalid public key length {} in --gateway (expected 32 bytes / 64 hex chars)",
-            key_bytes.len()
-        );
-    }
-
-    // Write the hex-encoded key to secrets_dir so NodeConfig::new can load it
-    // (NodeConfig reads the file and calls hex::decode on the contents).
+    // Write the key to secrets_dir so NodeConfig::new can load it.
     fs::create_dir_all(secrets_dir)?;
     // Use hex-encoded address for the filename to avoid IPv6 bracket/colon issues
     let key_filename = format!("cli_gw_{}.pub", hex::encode(addr.to_string()));
@@ -2991,11 +4811,11 @@ fn parse_gateway(input: &str, secrets_dir: &Path) -> anyhow::Result<GatewayConfi
             .truncate(true)
             .mode(0o600)
             .open(&key_path)?;
-        file.write_all(key_hex.trim().as_bytes())?;
+        file.write_all(key_hex.as_bytes())?;
     }
     #[cfg(not(unix))]
     {
-        fs::write(&key_path, key_hex.trim())?;
+        fs::write(&key_path, &key_hex)?;
     }
 
     Ok(GatewayConfig {
@@ -3069,12 +4889,13 @@ pub struct NetworkApiConfig {
     /// can lower a connection's rate but never raise it. A value of 0 is treated as unset,
     /// and one below `MIN_BANDWIDTH_LIMIT` (64 KiB/s) is raised to it
     /// (`NetworkApiConfig::transport_bandwidth_limit`).
-    /// Default: None, so each connection is paced at the congestion controller's
-    /// rate: 1.25 MB/s (`fixed_rate::DEFAULT_RATE_BYTES_PER_SEC`) for the default
-    /// `fixedrate` controller, which does not adapt to queuing delay or other traffic.
+    /// Default: None. Regular peers without `bandwidth_limit` use the 1 MB/s
+    /// default `total_bandwidth_limit`; on gateways, hosted nodes, or nodes
+    /// with `total_bandwidth_limit = 0`, each connection is paced at the
+    /// congestion controller's rate (`1.25 MB/s` for `fixedrate`).
     ///
-    /// If `total_bandwidth_limit` is set and not 0, this field is ignored and per-connection rates
-    /// are derived from: `total_bandwidth_limit / active_connections`.
+    /// If `total_bandwidth_limit` is explicitly set and non-zero, this field
+    /// is ignored and per-connection rates come from the global bandwidth pool.
     #[serde(alias = "bandwidth-limit", skip_serializing_if = "Option::is_none")]
     pub bandwidth_limit: Option<usize>,
 
@@ -3085,13 +4906,16 @@ pub struct NetworkApiConfig {
     /// stream fragments wait for it, and the rest is sent at once and paid
     /// back by later waits, so the cap holds on average. A cap too low for
     /// the number of concurrent streams fails streams (see the bandwidth
-    /// configuration guide). When set, individual connection rates are also
-    /// computed as: `total / active_connections`. This overrides the
+    /// configuration guide). When active, individual connection rates are
+    /// derived from `max(total / active_connections, min_per_connection).min(total)`.
+    /// When explicitly set to a non-zero value, this overrides the
     /// per-connection `bandwidth_limit`.
     ///
     /// Example: With 50 MB/s total and 5 connections, each gets 10 MB/s.
-    /// A value of 0 is ignored (with a warning) rather than taken as a cap.
-    /// Default: None (use per-connection `bandwidth_limit` instead; no cap)
+    /// A value of 0 explicitly disables the node-wide cap.
+    /// Default when omitted: `DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT` (1 MB/s) for
+    /// regular peers (unless `bandwidth_limit` is explicitly set); uncapped
+    /// (`None`) for gateways and `--hosted-mode` servers (#6045).
     #[serde(
         alias = "total-bandwidth-limit",
         skip_serializing_if = "Option::is_none"
@@ -3193,7 +5017,7 @@ pub struct NetworkApiConfig {
 
     /// QUIC transport (#5940): `off`, `shadow` or `prefer`; unset reads as
     /// `QuicMode::default_mode` (prefer on every platform). Kept as written, so a value from a later release
-    /// round-trips; see [`Self::quic_settings`] for how it is read.
+    /// round-trips; see `NodeConfig::quic_settings` for how it is read.
     #[serde(
         default,
         rename = "transport-quic",
@@ -3206,7 +5030,7 @@ pub struct NetworkApiConfig {
     /// with `transport-quic`). An integer or string is kept as written; a
     /// bool or float is kept as its text, and an array, table or datetime as
     /// a placeholder ([`lenient_count`]). Read through
-    /// [`Self::quic_max_paths`].
+    /// `NetworkApiConfig::quic_max_paths_with_memory`.
     #[serde(
         default,
         rename = "quic-max-paths",
@@ -3217,8 +5041,8 @@ pub struct NetworkApiConfig {
     pub quic_max_paths: Option<String>,
 
     /// This node's share of pairs for carrying data on QUIC (#5940), stored as
-    /// text like [`Self::quic_max_paths`]. Read through
-    /// [`Self::quic_data_percent`].
+    /// text like `quic_max_paths`. Read through
+    /// `NetworkApiConfig::quic_data_percent`.
     #[serde(
         default,
         rename = "quic-data-percent",
@@ -3227,6 +5051,18 @@ pub struct NetworkApiConfig {
         serialize_with = "lenient_count::serialize"
     )]
     pub quic_data_percent: Option<String>,
+
+    /// The share of QUIC connections that run FloorGate (#6641), stored as
+    /// text like `quic_max_paths`. Read through
+    /// `NetworkApiConfig::quic_floor_gate_percent`.
+    #[serde(
+        default,
+        rename = "quic-floor-gate-percent",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_count::deserialize",
+        serialize_with = "lenient_count::serialize"
+    )]
+    pub quic_floor_gate_percent: Option<String>,
 
     /// Run QUIC even when the crash-loop breaker would keep it off
     /// (`transport::quic::breaker`). Default false.
@@ -3258,62 +5094,104 @@ pub struct NetworkApiConfig {
     /// the re-derived value.
     #[serde(skip)]
     pub dropped_persisted_loopback: Option<IpAddr>,
+
+    /// The `gateways.toml` that held an explicitly empty list on a
+    /// network-mode boot without `--skip-load-from-network` (#5552). The node
+    /// replaces that list, so the file does not isolate it.
+    ///
+    /// Recorded, NOT logged: `build()` runs before the tracing subscriber is
+    /// installed, so [`Config::log_ignored_empty_gateways_file`] reports it.
+    #[serde(skip)]
+    pub ignored_empty_gateways_file: Option<PathBuf>,
 }
 
 impl NetworkApiConfig {
-    /// The `total-bandwidth-limit` the node applies: the configured value, with
-    /// 0 read as unset. A total of 0 is no cap, so it builds no egress cap, no
-    /// global pool and no per-connection share, for UDP and QUIC alike, and a
-    /// `bandwidth-limit` beside it applies.
-    pub(crate) fn effective_total_bandwidth_limit(&self) -> Option<usize> {
-        self.total_bandwidth_limit.filter(|total| *total > 0)
+    /// The `total-bandwidth-limit` the node applies (#6045):
+    /// - `Some(0)` -> `None` (explicitly unlimited: builds no egress cap, no
+    ///   global pool, and no per-connection share, and `bandwidth-limit`
+    ///   applies if set).
+    /// - `Some(total)` (`total > 0`) -> `Some(total)`.
+    /// - `None` (omitted in CLI and `config.toml`):
+    ///   - `None` for gateways (`is_gateway == true`) and hosted-mode servers
+    ///     (`hosted_mode == true`, e.g. `web.freenet.org`), which serve many
+    ///     users and remain uncapped unless configured.
+    ///   - `None` when a non-zero per-connection `bandwidth-limit` is
+    ///     explicitly configured, so the default total cap does not silently
+    ///     override it.
+    ///   - `Some(DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT)` (1 MB/s) for regular peers.
+    pub(crate) fn effective_total_bandwidth_limit(
+        &self,
+        is_gateway: bool,
+        hosted_mode: bool,
+    ) -> Option<usize> {
+        match self.total_bandwidth_limit {
+            Some(0) => None,
+            Some(total) => Some(total),
+            None => {
+                if is_gateway || hosted_mode || self.bandwidth_limit.is_some_and(|limit| limit > 0)
+                {
+                    None
+                } else {
+                    Some(DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT)
+                }
+            }
+        }
     }
 
-    /// Warn that a `total-bandwidth-limit` of 0 is no limit
-    /// ([`Self::effective_total_bandwidth_limit`]), so an operator who set it
-    /// expecting a cap sees why none applies. Call it once per node.
-    pub(crate) fn warn_if_total_bandwidth_limit_is_zero(&self) {
+    /// Log at startup when `total-bandwidth-limit` is explicitly set to 0
+    /// (unlimited, disabling [`DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT`] on peers).
+    /// Call once per node.
+    pub(crate) fn log_if_total_bandwidth_limit_is_zero(&self) {
         if self.total_bandwidth_limit == Some(0) {
-            tracing::warn!(
-                "total-bandwidth-limit is 0, which is no limit: no node-wide egress cap \
+            tracing::info!(
+                "total-bandwidth-limit is 0 (unlimited): no node-wide egress cap \
                  and no per-connection share is applied, and bandwidth-limit applies \
                  if set"
             );
         }
     }
 
-    /// The node's global bandwidth pool, when `total-bandwidth-limit` is set
+    /// The node's global bandwidth pool, when a node-wide cap applies
     /// ([`Self::effective_total_bandwidth_limit`]). Its per-connection share
     /// paces UDP (`peer_connection::paced_rate`) and QUIC
     /// (`quic::config::QuicRateLimit`) alike.
     ///
-    /// Returns `None` when `total-bandwidth-limit` is unset or 0; for live
+    /// Returns `None` when uncapped (gateways and hosted nodes by default,
+    /// explicit `0`, or explicit per-connection `bandwidth-limit`); for live
     /// dashboard reconfiguration (#6375), `P2pConnManager::build` falls back to
     /// a dormant `GlobalBandwidthManager::new(0, ...)` whose
     /// `effective_per_connection_rate()` returns `None` while total is 0.
     pub(crate) fn global_bandwidth_manager(
         &self,
+        is_gateway: bool,
+        hosted_mode: bool,
     ) -> Option<std::sync::Arc<crate::transport::global_bandwidth::GlobalBandwidthManager>> {
-        self.effective_total_bandwidth_limit().map(|total| {
-            std::sync::Arc::new(
-                crate::transport::global_bandwidth::GlobalBandwidthManager::new(
-                    total,
-                    self.min_bandwidth_per_connection,
-                ),
-            )
-        })
+        self.effective_total_bandwidth_limit(is_gateway, hosted_mode)
+            .map(|total| {
+                std::sync::Arc::new(
+                    crate::transport::global_bandwidth::GlobalBandwidthManager::new(
+                        total,
+                        self.min_bandwidth_per_connection,
+                    ),
+                )
+            })
     }
 
     /// The per-connection `bandwidth-limit` the node hands its transport
     /// (#6047): the configured value after
     /// [`effective_bandwidth_limit`](crate::transport::peer_connection::effective_bandwidth_limit),
-    /// which ignores it whenever `total-bandwidth-limit` is set
-    /// ([`Self::effective_total_bandwidth_limit`]: a total of 0 is unset, so
-    /// the limit then applies). Logs what it decided, so call it once per node.
-    pub(crate) fn transport_bandwidth_limit(&self) -> Option<usize> {
+    /// which ignores it whenever a node-wide `total-bandwidth-limit` applies
+    /// ([`Self::effective_total_bandwidth_limit`]). Logs what it decided, so
+    /// call it once per node.
+    pub(crate) fn transport_bandwidth_limit(
+        &self,
+        is_gateway: bool,
+        hosted_mode: bool,
+    ) -> Option<usize> {
         crate::transport::peer_connection::effective_bandwidth_limit(
             self.bandwidth_limit,
-            self.effective_total_bandwidth_limit().is_some(),
+            self.effective_total_bandwidth_limit(is_gateway, hosted_mode)
+                .is_some(),
         )
     }
 
@@ -3322,18 +5200,41 @@ impl NetworkApiConfig {
     /// default is off, or a value this binary does not know (which logs a
     /// warning). Reads the node's memory limit, since the
     /// endpoint's flow-control windows are sized from it.
+    #[cfg(test)]
     pub(crate) fn quic_settings(&self) -> Option<crate::transport::quic::QuicSettings> {
+        self.quic_settings_with_memory(
+            crate::wasm_runtime::read_total_ram_bytes().unwrap_or(QUIC_FALLBACK_TOTAL_RAM),
+        )
+    }
+
+    /// QUIC endpoint settings sized against an explicit `memory_limit` in
+    /// bytes (used by [`crate::node::NodeConfig::quic_settings`] so desktop
+    /// peers cap their QUIC memory envelope without changing server behavior).
+    pub(crate) fn quic_settings_with_memory(
+        &self,
+        memory_limit: usize,
+    ) -> Option<crate::transport::quic::QuicSettings> {
         use crate::transport::quic::QuicMode;
         if !QuicMode::from_config_value(self.transport_quic.as_deref()).builds_endpoint() {
             return None;
         }
         Some(crate::transport::quic::QuicSettings {
-            memory_limit: crate::wasm_runtime::read_total_ram_bytes()
-                .unwrap_or(QUIC_FALLBACK_TOTAL_RAM),
+            memory_limit,
             idle_timeout: None,
             initial_window: None,
             // The transport sets it from its bandwidth settings when it binds.
             rate_limit: Default::default(),
+            hello_version: None,
+            link_quality: None,
+            // FloorGate's slot pool is paid for out of the QUIC buffer
+            // budget (`quic::config::quic_window_budget_for`), which is in
+            // the data-carrying memory bound only; the shadow bound has no
+            // budget. So it runs only while the node may carry QUIC data.
+            floor_gate_percent: if crate::transport::quic::upgrade::policy::may_carry_data(self) {
+                self.quic_floor_gate_percent()
+            } else {
+                0
+            },
         })
     }
 
@@ -3351,8 +5252,16 @@ impl NetworkApiConfig {
     /// default the limit rarely binds: a connection has at most one path, but
     /// a permit is held from the offer, so a path still closing can briefly
     /// hold a slot.
+    #[cfg(test)]
     pub(crate) fn quic_max_paths(&self) -> usize {
-        let max_connections = self.connection_limit().max;
+        self.quic_max_paths_with_memory(
+            crate::wasm_runtime::read_total_ram_bytes().unwrap_or(QUIC_FALLBACK_TOTAL_RAM),
+        )
+    }
+
+    /// Maximum QUIC paths sized against an explicit `memory` limit in bytes.
+    pub(crate) fn quic_max_paths_with_memory(&self, memory: usize) -> usize {
+        let max_connections = self.connection_limit_with_memory(memory).max;
         match self.quic_max_paths_setting() {
             QuicMaxPathsSetting::Set(limit) => limit.min(max_connections),
             QuicMaxPathsSetting::Unset | QuicMaxPathsSetting::Invalid(_) => max_connections,
@@ -3364,20 +5273,21 @@ impl NetworkApiConfig {
     /// ([`connection_limit_for`]). The host's memory is read as for the QUIC
     /// endpoint ([`Self::quic_settings`]). The configured value is not
     /// changed, so config.toml keeps it.
+    #[cfg(test)]
     pub(crate) fn connection_limit(&self) -> ConnectionLimit {
         self.connection_limit_with_memory(
             crate::wasm_runtime::read_total_ram_bytes().unwrap_or(QUIC_FALLBACK_TOTAL_RAM),
         )
     }
 
-    /// [`Self::connection_limit`] on a host with `memory` bytes.
+    /// Connection limit on a host or profile with `memory` bytes.
     pub(crate) fn connection_limit_with_memory(&self, memory: usize) -> ConnectionLimit {
         // `quic-max-paths` 0 turns QUIC paths off, so no connection holds QUIC
         // memory. Whether QUIC actually runs (the crash-loop breaker, a failed
         // bind) is not known here; a node that turns out to run without QUIC
         // keeps the lower limit, the conservative side.
         let carries_data = crate::transport::quic::upgrade::policy::may_carry_data(self)
-            && self.quic_settings().is_some()
+            && self.quic_settings_with_memory(memory).is_some()
             && !matches!(self.quic_max_paths_setting(), QuicMaxPathsSetting::Set(0));
         connection_limit_for(
             self.max_connections,
@@ -3394,6 +5304,23 @@ impl NetworkApiConfig {
             .as_deref()
             .and_then(|raw| raw.trim().parse::<u8>().ok())
             .filter(|percent| *percent <= 100)
+    }
+
+    /// The share of QUIC connections, in percent, that run FloorGate
+    /// (`quic::recycle::floor_gate`): `floor_gate::DEFAULT_ROLLOUT_PERCENT`
+    /// when `quic-floor-gate-percent` is unset, the value when it reads as a
+    /// whole number from 0 to 100, and 0 (off) when it is set to anything
+    /// else. Someone writing `off` or `false` is turning the feature off, so
+    /// an unreadable value fails toward the loss gate, never toward the
+    /// experiment. The warning for it is logged once per process: this is
+    /// read from several places at startup.
+    pub(crate) fn quic_floor_gate_percent(&self) -> u8 {
+        use crate::transport::quic::recycle::floor_gate::DEFAULT_ROLLOUT_PERCENT;
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        match self.quic_floor_gate_percent.as_deref() {
+            None => DEFAULT_ROLLOUT_PERCENT,
+            Some(raw) => floor_gate_percent_from(raw, &WARNED),
+        }
     }
 
     /// How `quic-max-paths` reads.
@@ -3604,11 +5531,18 @@ impl ConnectionLimit {
     /// ([`DEFAULT_GATEWAY_MAX_CONNECTIONS`] for gateways,
     /// [`DEFAULT_MAX_CONNECTIONS`] for regular peers), which is logged at
     /// INFO; any other value was set by the operator and is a WARN.
-    pub(crate) fn log(&self, is_gateway: bool) {
+    pub(crate) fn log(&self, is_gateway: bool, profile: MemoryProfile) {
         let Some(cap) = self.cap else {
             return;
         };
         let memory_mib = self.memory / (1024 * 1024);
+        let scope = if profile == MemoryProfile::Desktop
+            && self.memory == DESKTOP_QUIC_MEMORY_LIMIT_BYTES
+        {
+            "under the desktop memory profile"
+        } else {
+            "on this host"
+        };
         let role_default = if is_gateway {
             DEFAULT_GATEWAY_MAX_CONNECTIONS
         } else {
@@ -3618,8 +5552,9 @@ impl ConnectionLimit {
             Some(configured) if configured == role_default => tracing::info!(
                 max_connections = self.max,
                 memory_mib,
+                memory_profile = ?profile,
                 "Connection limit lowered from {configured} (the default value) to {} for \
-                 QUIC memory on this host",
+                 QUIC memory {scope}",
                 self.max
             ),
             Some(configured) => tracing::warn!(
@@ -3627,8 +5562,9 @@ impl ConnectionLimit {
                 configured,
                 quic_connection_cap = cap,
                 memory_mib,
+                memory_profile = ?profile,
                 "max-number-of-connections {configured} is more than QUIC's memory fits \
-                 on this host ({memory_mib} MiB); running with {}",
+                 {scope} ({memory_mib} MiB); running with {}",
                 self.max
             ),
             None => {}
@@ -3639,8 +5575,10 @@ impl ConnectionLimit {
             tracing::warn!(
                 max_connections = self.max,
                 quic_connection_cap = cap,
+                memory_mib,
+                memory_profile = ?profile,
                 "min-number-of-connections keeps the limit above what QUIC's memory fits \
-                 on this host; QUIC may use more than an eighth of its memory"
+                 {scope}; QUIC may use more than an eighth of that limit ({memory_mib} MiB)"
             );
         }
     }
@@ -3895,6 +5833,69 @@ pub struct WebsocketApiArgs {
         env = "PER_USER_EXPORT_MIN_INTERVAL_SECS"
     )]
     pub per_user_export_min_interval_secs: Option<u64>,
+
+    /// Maximum number of hosted users active at once (distinct users with an
+    /// open client-API connection). Past it, new visitors get a small "busy"
+    /// page (HTTP 503 with Retry-After) that links to installing Freenet and
+    /// to the same app on the visitor's own peer, while users already
+    /// connected keep working, and connections are admitted up to a quarter
+    /// more (at least one) so visitors already shown the app can connect.
+    /// One client address may hold at most a twentieth of it (at least 4);
+    /// behind a reverse proxy the address comes from the X-Freenet-Client-IP
+    /// header, which the proxy must set.
+    /// Default: 0 (no limit). Hosted mode only.
+    // Internal: #5773.
+    #[arg(long = "hosted-max-active-users", env = "HOSTED_MAX_ACTIVE_USERS")]
+    pub hosted_max_active_users: Option<u64>,
+
+    /// Serve custom domains: hostnames whose `_freenet.<host>` TXT record
+    /// names a web contract (`contract=<id>`) and whose addresses overlap a
+    /// target's. The first target is also the public origin used for links
+    /// to other contracts (`https://<first target>`). Repeatable. Empty (the
+    /// default) turns the feature off entirely.
+    #[arg(long = "custom-domain-target", env = "FREENET_CUSTOM_DOMAIN_TARGET")]
+    #[serde(
+        rename = "custom-domain-targets",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub custom_domain_targets: Option<Vec<String>>,
+
+    /// Hosted mode only: the origin (`https://host[:port]`) whose browser
+    /// storage holds the access keys of existing users, such as
+    /// `https://try.freenet.org`. It serves `/v1/hosted/handoff`, which hands
+    /// a user's key to a page on one of `identity-handoff-origins` so the
+    /// user keeps their data when the service moves to another hostname of
+    /// this node. Several origins may be given, separated by commas, in order
+    /// of preference: a visitor with a different key on each gets the first
+    /// one's. A source may also be listed in `identity-handoff-origins`; it
+    /// then asks the other sources. Must be set together with
+    /// `identity-handoff-origins`; unset (the default) turns the handoff off.
+    #[arg(
+        long = "identity-handoff-source",
+        env = "FREENET_IDENTITY_HANDOFF_SOURCE"
+    )]
+    #[serde(
+        rename = "identity-handoff-source",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub identity_handoff_source: Option<String>,
+
+    /// Hosted mode only: origins (`https://host[:port]`) allowed to receive a
+    /// user's access key from `identity-handoff-source`. Each must be a
+    /// hostname this node serves under the operator's control. Never list a
+    /// custom domain someone else owns: the key unlocks every app's data for
+    /// that user. Repeatable. The environment variable takes one origin; list
+    /// several with the flag or the config file. Empty (the default) turns
+    /// the handoff off.
+    #[arg(
+        long = "identity-handoff-origin",
+        env = "FREENET_IDENTITY_HANDOFF_ORIGIN"
+    )]
+    #[serde(
+        rename = "identity-handoff-origins",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub identity_handoff_origins: Option<Vec<String>>,
 }
 
 /// Default telemetry endpoint (telemetry.freenet.org OTLP collector).
@@ -3903,12 +5904,15 @@ pub struct WebsocketApiArgs {
 /// this to a gateway's name would drag the telemetry default along with any
 /// future gateway host move.
 ///
-/// NOTE: every binary released before this change has the OLD default
-/// (`nova.locut.us:4318`) baked in and will keep sending telemetry there for
-/// as long as it runs. That DNS record must stay resolving to the collector
-/// indefinitely — changing this default does not retroactively update
-/// already-deployed peers, only builds made after this merges.
-pub const DEFAULT_TELEMETRY_ENDPOINT: &str = "http://telemetry.freenet.org:4318";
+/// NOTE: binaries released before this change have plain-HTTP `:4318` defaults
+/// (`http://telemetry.freenet.org:4318` and earlier `http://nova.locut.us:4318`)
+/// baked in and will keep sending there as long as they run. Both DNS and
+/// plain-HTTP `:4318` ingest must stay open indefinitely.
+pub const DEFAULT_TELEMETRY_ENDPOINT: &str = "https://telemetry.freenet.org";
+
+/// The plain-HTTP endpoint `DEFAULT_TELEMETRY_ENDPOINT` used before the HTTPS
+/// switch (#6516). Treated as stale in pre-`PRESENCE_CONFIG_FORMAT` files.
+pub const LEGACY_HTTP_TELEMETRY_ENDPOINT: &str = "http://telemetry.freenet.org:4318";
 
 /// The endpoint `DEFAULT_TELEMETRY_ENDPOINT` used before 2026-09.
 ///
@@ -3925,18 +5929,45 @@ pub const DEFAULT_TELEMETRY_ENDPOINT: &str = "http://telemetry.freenet.org:4318"
 /// value.
 pub const LEGACY_TELEMETRY_ENDPOINT: &str = "http://nova.locut.us:4318";
 
-#[derive(clap::Parser, Debug, Clone, Serialize, Deserialize)]
+#[derive(clap::Parser, Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TelemetryArgs {
-    /// Send telemetry to help improve Freenet. On by default during alpha.
-    /// It covers operation timing and network topology. Contract content is
-    /// never included.
+    /// Send node telemetry to Freenet's public dashboard (https://telemetry.freenet.org).
+    /// Off by default.
+    ///
+    /// When enabled, this node sends its public IP address and port, public key,
+    /// peer connections, contract keys, OS/architecture, version, and operation
+    /// timings over HTTPS. Contract content is never sent.
+    ///
+    /// `--telemetry-enabled` alone turns it on; `--telemetry-enabled=false`
+    /// turns it off. Leaving it out keeps what `FREENET_TELEMETRY_ENABLED` or
+    /// `config.toml` set. Turning it off here or in the environment is saved to
+    /// `config.toml`. Turning it on here or in the environment never replaces
+    /// `telemetry-enabled = false` saved in `config.toml`, which applies again
+    /// on the next start without it.
+    // `Option` with no `default_value`, like `otel-telemetry-enabled`: with a
+    // default, "not given" and "given as the default" are indistinguishable
+    // after parsing, so the file could only ever move the value AWAY from the
+    // default and an explicit CLI/env choice of the default lost to the file.
+    // `None` resolves to `default_telemetry_enabled()` in `build()`.
+    //
+    // `require_equals` (unlike the otel flag): the flag took no value before,
+    // so `--telemetry-enabled local` must keep reading `local` as the mode
+    // rather than failing to parse it as this flag's value.
     #[arg(
+        id = "telemetry_enabled",
         long = "telemetry-enabled",
         env = "FREENET_TELEMETRY_ENABLED",
-        default_value = "true"
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set
     )]
-    #[serde(rename = "telemetry-enabled", default = "default_telemetry_enabled")]
-    pub enabled: bool,
+    #[serde(
+        rename = "telemetry-enabled",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub enabled: Option<bool>,
 
     /// Telemetry endpoint URL (OTLP/HTTP format)
     #[arg(long = "telemetry-endpoint", env = "FREENET_TELEMETRY_ENDPOINT")]
@@ -3945,6 +5976,7 @@ pub struct TelemetryArgs {
 
     /// Interval in seconds for emitting transport layer metric snapshots.
     /// Set to 0 to disable transport snapshots. Default: 30 seconds.
+    /// Other values are clamped to 10 seconds .. 1 day (86400).
     #[arg(
         long = "transport-snapshot-interval-secs",
         env = "FREENET_TRANSPORT_SNAPSHOT_INTERVAL_SECS"
@@ -3989,20 +6021,26 @@ pub struct TelemetryArgs {
     pub iface_tx_enabled: bool,
 }
 
-impl Default for TelemetryArgs {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            endpoint: None,
-            transport_snapshot_interval_secs: None,
-            reference_ping_enabled: false,
-            iface_tx_enabled: false,
-        }
-    }
+/// The `telemetry-enabled` config.toml key.
+const TELEMETRY_ENABLED_KEY: &str = "telemetry-enabled";
+/// The `telemetry-prompted` config.toml key (records that the user answered or
+/// dismissed the one-time telemetry opt-in prompt).
+const TELEMETRY_PROMPTED_KEY: &str = "telemetry-prompted";
+
+/// Whether central telemetry is on when nothing chose. Also the serde default
+/// of [`TelemetryConfig::enabled`]. Opt-in (off by default, #6516).
+fn default_telemetry_enabled() -> bool {
+    false
 }
 
-fn default_telemetry_enabled() -> bool {
-    true
+/// The `telemetry-enabled` a node runs with: the CLI or environment value
+/// (`chosen`, already ordered by clap), then the file's (`file`, `None` when
+/// the file does not set it or it read as unset), then `default`.
+///
+/// Takes the default as an argument so the precedence can be tested under a
+/// default other than today's.
+fn resolve_telemetry_enabled(chosen: Option<bool>, file: Option<bool>, default: bool) -> bool {
+    chosen.or(file).unwrap_or(default)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4017,7 +6055,8 @@ pub struct TelemetryConfig {
 
     /// Interval in seconds for emitting transport layer metric snapshots.
     /// Set to 0 to disable transport snapshots.
-    /// Default: 30 seconds.
+    /// Default: 30 seconds. Other values are clamped to 10 seconds .. 1 day
+    /// (86400).
     #[serde(
         default = "default_transport_snapshot_interval_secs",
         rename = "transport-snapshot-interval-secs"
@@ -4043,6 +6082,22 @@ pub struct TelemetryConfig {
     /// true. See `TelemetryArgs::iface_tx_enabled`.
     #[serde(default = "default_iface_tx_enabled", rename = "iface-tx-enabled")]
     pub iface_tx_enabled: bool,
+
+    /// Whether the user has already answered or dismissed the one-time
+    /// telemetry prompt (in the installer or node dashboard).
+    #[serde(default, rename = "telemetry-prompted")]
+    pub prompted: bool,
+
+    /// Persisted `telemetry-enabled` value written to `config.toml` (may
+    /// differ from `enabled` when a one-off CLI flag or env var overrides
+    /// a saved opt-out).
+    #[serde(skip)]
+    pub saved_enabled: bool,
+
+    /// Whether a CLI flag or `FREENET_TELEMETRY_ENABLED` env var was
+    /// supplied for this run.
+    #[serde(skip)]
+    pub overridden_by_cli_or_env: bool,
 }
 
 fn default_transport_snapshot_interval_secs() -> u64 {
@@ -4085,17 +6140,24 @@ pub enum OtelAuthMode {
 
 /// How a node bounds the CPU time and memory of compiling contract code.
 ///
-/// `off` is the DEFAULT: compiles behave as before this option existed.
-/// `dry-run` runs the bounded compile check beside every compile and records
-/// what it would have decided, without changing any outcome. `enforce` refuses
-/// code the check refuses. Linux only; other platforms behave as `off`.
+/// `enforce` is the DEFAULT: contract code is compiled in a bounded worker
+/// process first, and code the check refuses is refused. `dry-run` runs the
+/// bounded compile check beside every compile and records what it would have
+/// decided, without changing any outcome. `off` compiles without the check.
+/// Linux only; other platforms behave as `off`.
+///
+/// `enforce` needs a service memory limit of at least about 2.35 to 2.78 GiB,
+/// depending on active compile threads (~2.49 GiB on standard 2-core service
+/// units), or none.
+/// Under a smaller limit the startup probe marks isolation degraded and the
+/// node compiles without the check (see `wasm_runtime::engine::compile_worker`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 #[clap(rename_all = "kebab-case")]
 pub enum CompileIsolationMode {
-    #[default]
     Off,
     DryRun,
+    #[default]
     Enforce,
 }
 
@@ -4109,11 +6171,11 @@ pub struct OtelArgs {
     /// `telemetry-enabled`; enabling or disabling one has no effect on the
     /// other.
     ///
-    /// `num_args`/`default_missing_value` rather than a bare flag: with an
-    /// `env` binding, clap's `SetTrue` action treats ANY value of the variable
-    /// as true, so `FREENET_OTEL_TELEMETRY_ENABLED=false` would silently turn
-    /// the exporter ON. This form accepts `--otel-telemetry-enabled`,
-    /// `--otel-telemetry-enabled=false`, and a properly parsed env value.
+    /// `num_args`/`default_missing_value` rather than a bare flag: a bare
+    /// (`SetTrue`) flag takes no value on the command line, so
+    /// `--otel-telemetry-enabled=false` would be a parse error. This form
+    /// accepts `--otel-telemetry-enabled`, `--otel-telemetry-enabled=false`,
+    /// and `FREENET_OTEL_TELEMETRY_ENABLED=true|false`.
     ///
     /// `Option` and NO `default_value`, unlike the sibling telemetry flags:
     /// with a default, "unset" and "explicitly false" are indistinguishable
@@ -4184,12 +6246,15 @@ pub struct OtelConfig {
 impl Default for TelemetryConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: default_telemetry_enabled(),
             endpoint: DEFAULT_TELEMETRY_ENDPOINT.to_string(),
             transport_snapshot_interval_secs: default_transport_snapshot_interval_secs(),
             is_test_environment: false,
             reference_ping_enabled: false,
             iface_tx_enabled: false,
+            prompted: false,
+            saved_enabled: default_telemetry_enabled(),
+            overridden_by_cli_or_env: false,
         }
     }
 }
@@ -4276,6 +6341,37 @@ pub struct WebsocketApiConfig {
         rename = "per-user-export-min-interval-secs"
     )]
     pub per_user_export_min_interval_secs: u64,
+
+    /// Maximum concurrently active hosted users (#5773). Past it, new visitors
+    /// are served the busy page instead of the shell. `0` disables the cap.
+    /// No effect outside hosted mode. Default 0.
+    #[serde(
+        default = "default_hosted_max_active_users",
+        rename = "hosted-max-active-users"
+    )]
+    pub hosted_max_active_users: u64,
+
+    /// Hostnames that custom domains must point at (see
+    /// `server::custom_domains`). Empty means custom domains are off.
+    #[serde(default, rename = "custom-domain-targets")]
+    pub custom_domain_targets: Vec<String>,
+
+    /// The origin whose stored access keys may be handed to
+    /// `identity_handoff_origins` (see `server::identity_handoff`), or several
+    /// separated by commas. `None` means the handoff is off. Kept a string
+    /// rather than a list so that an older build can still read a config file
+    /// this one wrote.
+    #[serde(
+        default,
+        rename = "identity-handoff-source",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub identity_handoff_source: Option<String>,
+
+    /// Origins allowed to receive an access key from
+    /// `identity_handoff_source`. Empty means the handoff is off.
+    #[serde(default, rename = "identity-handoff-origins")]
+    pub identity_handoff_origins: Vec<String>,
 
     /// Resolved secrets directory for this node. RUNTIME-ONLY, NOT persisted
     /// (`#[serde(skip)]`, like `TelemetryConfig::is_test_environment`): it is
@@ -4437,6 +6533,12 @@ const fn default_per_user_export_min_interval_secs() -> u64 {
     crate::client_events::user_op_rate_limit::DEFAULT_PER_USER_EXPORT_MIN_INTERVAL_SECS
 }
 
+/// Default cap on concurrently active hosted users.
+#[inline]
+const fn default_hosted_max_active_users() -> u64 {
+    crate::server::client_api::hosted_admission::DEFAULT_HOSTED_MAX_ACTIVE_USERS
+}
+
 impl From<SocketAddr> for WebsocketApiConfig {
     fn from(addr: SocketAddr) -> Self {
         Self {
@@ -4450,6 +6552,10 @@ impl From<SocketAddr> for WebsocketApiConfig {
             per_user_op_rate_limit: default_per_user_op_rate_limit(),
             per_user_op_burst: default_per_user_op_burst(),
             per_user_export_min_interval_secs: default_per_user_export_min_interval_secs(),
+            hosted_max_active_users: default_hosted_max_active_users(),
+            custom_domain_targets: Vec::new(),
+            identity_handoff_source: None,
+            identity_handoff_origins: Vec::new(),
             secrets_dir: std::path::PathBuf::new(),
             webapp_cache_dir: default_webapp_cache_dir(),
             exposure: WsApiExposure::default(),
@@ -4475,6 +6581,10 @@ impl Default for WebsocketApiConfig {
             per_user_op_rate_limit: default_per_user_op_rate_limit(),
             per_user_op_burst: default_per_user_op_burst(),
             per_user_export_min_interval_secs: default_per_user_export_min_interval_secs(),
+            hosted_max_active_users: default_hosted_max_active_users(),
+            custom_domain_targets: Vec::new(),
+            identity_handoff_source: None,
+            identity_handoff_origins: Vec::new(),
             secrets_dir: std::path::PathBuf::new(),
             webapp_cache_dir: default_webapp_cache_dir(),
             exposure: WsApiExposure::default(),
@@ -4488,8 +6598,10 @@ const fn default_listening_address() -> IpAddr {
     IpAddr::V6(Ipv6Addr::UNSPECIFIED)
 }
 
+/// Default client-API address. `freenet open` probes this when the config sets
+/// none, so the two must not drift.
 #[inline]
-const fn default_local_address() -> IpAddr {
+pub const fn default_local_address() -> IpAddr {
     IpAddr::V6(Ipv6Addr::LOCALHOST)
 }
 
@@ -4546,7 +6658,8 @@ pub struct WsApiExposure {
 /// True for any address [`resolve_ws_api_address`] could itself have produced,
 /// in this release or an earlier one: the two wildcards and the two loopbacks.
 ///
-/// This is the migration sentinel. `build()` persists the RESOLVED config, so a
+/// This is the migration sentinel. Releases before config format 3 persisted
+/// the RESOLVED config (#6675), so a
 /// `ws-api-address` in `config.toml` is just as likely to be this code's own
 /// past output as an operator's choice — and the two are indistinguishable by
 /// value. Treating the auto-derivable values as "not an operator choice" is
@@ -5135,6 +7248,21 @@ impl ConfigPathsArgs {
     }
 
     pub fn build(self, id: Option<&str>) -> std::io::Result<ConfigPaths> {
+        self.build_with_default_dirs(id, || Self::default_dirs(id))
+    }
+
+    /// [`Self::build`] with the platform default directories injected, so the
+    /// defaults chosen for unset paths are testable without a release build
+    /// (test and debug builds resolve `default_dirs` to a temp dir). The
+    /// closure is called lazily, at most once per unset path, as `build`
+    /// always did.
+    #[doc(hidden)]
+    pub fn build_with_default_dirs(
+        self,
+        // Only the Windows Roaming->Local data migration reads `id`.
+        #[allow(unused_variables)] id: Option<&str>,
+        default_dirs: impl Fn() -> std::io::Result<Either<ProjectDirs, PathBuf>>,
+    ) -> std::io::Result<ConfigPaths> {
         // Used by the Windows migration block below; suppress warning on other platforms.
         #[allow(unused_variables)]
         let has_custom_data_dir = self.data_dir.is_some();
@@ -5142,7 +7270,7 @@ impl ConfigPathsArgs {
             .data_dir
             .map(Ok::<_, std::io::Error>)
             .unwrap_or_else(|| {
-                let default_dirs = Self::default_dirs(id)?;
+                let default_dirs = default_dirs()?;
                 let Either::Left(defaults) = default_dirs else {
                     unreachable!("default_dirs should return Left if data_dir is None and id is not set for temp dir")
                 };
@@ -5233,11 +7361,18 @@ impl ConfigPathsArgs {
             .config_dir
             .map(Ok::<_, std::io::Error>)
             .unwrap_or_else(|| {
-                let default_dirs = Self::default_dirs(id)?;
+                let default_dirs = default_dirs()?;
                 let Either::Left(defaults) = default_dirs else {
                     unreachable!("default_dirs should return Left if config_dir is None and id is not set for temp dir")
                 };
-                Ok(defaults.config_dir().to_path_buf())
+                // The directory the node itself reads and writes config.toml
+                // in (`ConfigArgs::build`). This path is taken by CLI commands
+                // with no `--config-dir`: `service status/disable/enable`,
+                // `service report` and `set-telemetry-preference`. They used
+                // `config_dir()`, which on Windows is Roaming AppData, so a
+                // disable marker or telemetry choice landed where the node
+                // never looks. Identical on Linux and macOS.
+                Ok(default_config_dir_for(&defaults))
             })?;
 
         let log_dir = self.log_dir.or_else(get_log_dir);
@@ -5321,6 +7456,18 @@ impl ConfigPaths {
 
     pub fn config_dir(&self) -> PathBuf {
         self.config_dir.clone()
+    }
+
+    /// Directory holding `config.toml` and `gateways.toml` for `mode`.
+    ///
+    /// `local` mode uses [`LOCAL_CONFIG_SUBDIR`] under the config dir, like
+    /// the per-mode data, secrets and event-log paths, so a `freenet local`
+    /// run never rewrites the file the network service reads (#6779).
+    pub fn config_file_dir(&self, mode: OperationMode) -> PathBuf {
+        match mode {
+            OperationMode::Local => self.config_dir.join(LOCAL_CONFIG_SUBDIR),
+            OperationMode::Network => self.config_dir.clone(),
+        }
     }
 
     pub fn data_dir(&self) -> PathBuf {
@@ -5468,6 +7615,12 @@ impl Config {
         self.config_paths.config_dir()
     }
 
+    /// Directory holding this node's `config.toml` and `gateways.toml`:
+    /// [`ConfigPaths::config_file_dir`] for the node's mode (#6779).
+    pub fn config_file_dir(&self) -> PathBuf {
+        self.config_paths.config_file_dir(self.mode)
+    }
+
     pub fn data_dir(&self) -> PathBuf {
         self.config_paths.data_dir()
     }
@@ -5503,6 +7656,15 @@ impl Gateways {
     }
 }
 
+/// True when `path` exists and parses as a gateways file holding no entries.
+/// An absent, unreadable or malformed file is not an explicit empty list.
+fn gateways_file_is_empty_list(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|content| parse_gateways_toml(&content, "gateways.toml").ok())
+        .is_some_and(|g| g.gateways.is_empty())
+}
+
 /// Gateway addresses in `local` (the on-disk `gateways.toml` cache) absent
 /// from `remote` (the freshly fetched index) — the entries the remote-index
 /// replacement is about to drop. Surfaced as a warning so an operator-pinned
@@ -5524,7 +7686,10 @@ pub struct GatewayConfig {
     /// Address of the gateway. It can be either a hostname or an IP address and port.
     pub address: Address,
 
-    /// Path to the public key of the gateway (hex-encoded X25519 key).
+    /// Path to the public key of the gateway: an X25519 key as 64 hex
+    /// characters or base58 (see [`TransportPublicKey::from_text`]). Files the
+    /// node writes, and the published index key files, are hex, which every
+    /// release reads.
     #[serde(rename = "public_key", alias = "public-key")]
     pub public_key_path: PathBuf,
 
@@ -6345,11 +8510,16 @@ std::thread_local! {
     static GLOBAL_CLIENT_PUT_FAILURES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static GLOBAL_PUT_UNDELIVERED_ATTEMPTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static GLOBAL_PUT_RETRY_ADVANCES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static GLOBAL_PUT_LIVE_HOP_REASKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static GLOBAL_PUT_PROBE_NEW_CONTRACT_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     // Count + bytes for the existing-mesh case (holder found; only a
     // `StateDelta` ships via `ProbeReconcile`).
     static GLOBAL_PUT_PROBE_EXISTING_MESH_DELTA_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static GLOBAL_PUT_PROBE_EXISTING_MESH_DELTA_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    // Count + bytes for a holder found whose delta was about as large as the
+    // state, so the full state shipped through the full-state driver (#6675).
+    static GLOBAL_PUT_PROBE_LARGE_DELTA_FULL_STATE_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static GLOBAL_PUT_PROBE_LARGE_DELTA_FULL_STATE_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     // UPDATE broadcast merges skipped by the per-contract merge-failure backoff
     // (poison-contract quarantine, #4861).
     static GLOBAL_MERGES_SUPPRESSED_BY_BACKOFF: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -6456,9 +8626,12 @@ impl GlobalTestMetrics {
         GLOBAL_CLIENT_PUT_FAILURES.with(|c| c.set(0));
         GLOBAL_PUT_UNDELIVERED_ATTEMPTS.with(|c| c.set(0));
         GLOBAL_PUT_RETRY_ADVANCES.with(|c| c.set(0));
+        GLOBAL_PUT_LIVE_HOP_REASKS.with(|c| c.set(0));
         GLOBAL_PUT_PROBE_NEW_CONTRACT_BYTES.with(|c| c.set(0));
         GLOBAL_PUT_PROBE_EXISTING_MESH_DELTA_COUNT.with(|c| c.set(0));
         GLOBAL_PUT_PROBE_EXISTING_MESH_DELTA_BYTES.with(|c| c.set(0));
+        GLOBAL_PUT_PROBE_LARGE_DELTA_FULL_STATE_COUNT.with(|c| c.set(0));
+        GLOBAL_PUT_PROBE_LARGE_DELTA_FULL_STATE_BYTES.with(|c| c.set(0));
         GLOBAL_MERGES_SUPPRESSED_BY_BACKOFF.with(|c| c.set(0));
         GLOBAL_RESYNC_REQUESTS_SUPPRESSED.with(|c| c.set(0));
         GLOBAL_RESYNC_RESPONSES_SUPPRESSED_PER_PEER.with(|c| c.set(0));
@@ -6927,6 +9100,17 @@ impl GlobalTestMetrics {
         GLOBAL_PUT_RETRY_ADVANCES.with(|c| c.set(c.get() + 1));
     }
 
+    /// Record a client PUT asking the still-connected hop of its failed
+    /// attempt once more, because no untried peer was left (#6592).
+    pub fn record_put_live_hop_reask() {
+        GLOBAL_PUT_LIVE_HOP_REASKS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Times a client PUT re-asked a still-connected hop since the last reset.
+    pub fn put_live_hop_reasks() -> u64 {
+        GLOBAL_PUT_LIVE_HOP_REASKS.with(|c| c.get())
+    }
+
     /// Times a client PUT moved on to another candidate since the last reset.
     pub fn put_retry_advances() -> u64 {
         GLOBAL_PUT_RETRY_ADVANCES.with(|c| c.get())
@@ -6978,6 +9162,24 @@ impl GlobalTestMetrics {
 
     pub fn put_probe_existing_mesh_delta_bytes() -> u64 {
         GLOBAL_PUT_PROBE_EXISTING_MESH_DELTA_BYTES.with(|c| c.get())
+    }
+
+    /// Record a summary-first PUT that found a holder but shipped full state
+    /// instead of a `ProbeReconcile`, because the delta was about as large
+    /// as the state (#6675). The dashboard counts it in its new-contract
+    /// bucket (full state shipped after the probe); these test counters keep
+    /// it separate.
+    pub fn record_put_probe_large_delta_full_state(bytes: u64) {
+        GLOBAL_PUT_PROBE_LARGE_DELTA_FULL_STATE_COUNT.with(|c| c.set(c.get() + 1));
+        GLOBAL_PUT_PROBE_LARGE_DELTA_FULL_STATE_BYTES.with(|c| c.set(c.get() + bytes));
+    }
+
+    pub fn put_probe_large_delta_full_state_sends() -> u64 {
+        GLOBAL_PUT_PROBE_LARGE_DELTA_FULL_STATE_COUNT.with(|c| c.get())
+    }
+
+    pub fn put_probe_large_delta_full_state_bytes() -> u64 {
+        GLOBAL_PUT_PROBE_LARGE_DELTA_FULL_STATE_BYTES.with(|c| c.get())
     }
 
     // === Hash-first summary exchange falsifiers (#4965) ===
@@ -7228,7 +9430,9 @@ enum IndexKeyError {
 fn cached_gateway_key(gateway: &GatewayConfig, pub_keys_dir: &Path) -> Option<PathBuf> {
     let path = pub_keys_dir.join(gateway.public_key_path.file_name()?);
     let content = fs::read_to_string(&path).ok()?;
-    matches!(hex::decode(content.trim()), Ok(bytes) if bytes.len() == 32).then_some(path)
+    TransportPublicKey::from_text(&content)
+        .is_ok()
+        .then_some(path)
 }
 
 /// Fetch one index gateway's public key into `pub_keys_dir` and return the
@@ -7260,7 +9464,7 @@ async fn fetch_index_gateway_key(
         .file_name()
         .ok_or_else(|| Unusable(anyhow::anyhow!("Invalid public key path")))?;
 
-    // Validate the public key (hex-encoded X25519 public key, 32 bytes = 64 hex chars)
+    // Validate the public key (X25519, 32 bytes, hex or base58)
     let text = std::str::from_utf8(&content)
         .map_err(|_| Unusable(anyhow::anyhow!("public key is not valid UTF-8")))?
         .trim();
@@ -7270,17 +9474,13 @@ async fn fetch_index_gateway_key(
             "legacy RSA PEM public key format; gateway needs to be updated to X25519"
         )));
     }
-    let key_bytes = hex::decode(text)
-        .map_err(|e| Unusable(anyhow::anyhow!("invalid public key hex encoding: {e}")))?;
-    if key_bytes.len() != 32 {
-        return Err(Unusable(anyhow::anyhow!(
-            "invalid public key length {} (expected 32)",
-            key_bytes.len()
-        )));
-    }
+    let key = TransportPublicKey::from_text(text).map_err(|e| Unusable(e.into()))?;
 
+    // Cached as hex whatever the index served: a release before base58
+    // support (crash-loop rollback can reinstall one) reads this cache and
+    // understands only hex.
     let local_path = pub_keys_dir.join(file_name);
-    fs::write(&local_path, &content).map_err(|e| {
+    fs::write(&local_path, hex::encode(key.as_bytes())).map_err(|e| {
         LocalWrite(
             anyhow::Error::new(e)
                 .context(format!("failed writing gateway pubkey to {local_path:?}")),
@@ -7470,6 +9670,196 @@ pub(crate) fn event_log_test_args(dir: &std::path::Path, mode: OperationMode) ->
 #[cfg(test)]
 mod tests {
     use httptest::{Expectation, Server, matchers::*, responders::*};
+
+    /// #6823: a global tracing subscriber writes to stdout or stderr directly,
+    /// which libtest's output capture does not intercept. Installed from a lib
+    /// test, it turns on DEBUG output for every test that runs after it in the
+    /// same process: one `set_logger(None, None, None)` in a #6721 simulation
+    /// test made `cargo test -p freenet --lib` write about 12 GB. CI's nextest
+    /// runs each test in its own process, so it never sees this. A test that
+    /// needs log output uses `test_utils::TestLogger`, which is scoped to the
+    /// test.
+    ///
+    /// Every way into a global install is checked: the two public entry points
+    /// (callable only from `src/bin/`), the tracer functions behind them
+    /// (callable only from those entry points in this file), and the
+    /// `set_global_default` calls inside the tracer. Definitions, comments and
+    /// string literals (this module's source-scrape tests name the functions)
+    /// do not count.
+    #[test]
+    fn global_logger_is_installed_only_by_binary_entry_points() {
+        use std::path::{Path, PathBuf};
+
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read src dir") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+
+        /// The source with comments removed and string and char literal
+        /// contents blanked, keeping line breaks so line numbers still match.
+        fn code_only(src: &str) -> String {
+            let c: Vec<char> = src.chars().collect();
+            let mut out = String::with_capacity(src.len());
+            let mut i = 0;
+            while i < c.len() {
+                let ch = c[i];
+                let next = c.get(i + 1).copied();
+                if ch == '/' && next == Some('/') {
+                    while i < c.len() && c[i] != '\n' {
+                        i += 1;
+                    }
+                } else if ch == '/' && next == Some('*') {
+                    // Rust block comments nest.
+                    i += 2;
+                    let mut depth = 1;
+                    while i < c.len() && depth > 0 {
+                        if c[i] == '/' && c.get(i + 1) == Some(&'*') {
+                            depth += 1;
+                            i += 2;
+                        } else if c[i] == '*' && c.get(i + 1) == Some(&'/') {
+                            depth -= 1;
+                            i += 2;
+                        } else {
+                            if c[i] == '\n' {
+                                out.push('\n');
+                            }
+                            i += 1;
+                        }
+                    }
+                } else if ch == 'r' && matches!(next, Some('"') | Some('#')) {
+                    let mut j = i + 1;
+                    let mut hashes = 0;
+                    while c.get(j) == Some(&'#') {
+                        hashes += 1;
+                        j += 1;
+                    }
+                    if c.get(j) != Some(&'"') {
+                        out.push(ch);
+                        i += 1;
+                        continue;
+                    }
+                    i = j + 1;
+                    out.push('"');
+                    while i < c.len() {
+                        if c[i] == '"' && (1..=hashes).all(|k| c.get(i + k) == Some(&'#')) {
+                            i += 1 + hashes;
+                            break;
+                        }
+                        if c[i] == '\n' {
+                            out.push('\n');
+                        }
+                        i += 1;
+                    }
+                    out.push('"');
+                } else if ch == '"' {
+                    i += 1;
+                    out.push('"');
+                    while i < c.len() && c[i] != '"' {
+                        if c[i] == '\\' {
+                            // Skip the escaped character, but keep a line
+                            // break (a `\` line continuation) so line
+                            // numbers stay right.
+                            i += 1;
+                        }
+                        if c.get(i) == Some(&'\n') {
+                            out.push('\n');
+                        }
+                        i += 1;
+                    }
+                    i += 1;
+                    out.push('"');
+                } else if ch == '\'' && next == Some('\\') {
+                    // An escaped char literal such as '\'' or '\n': skip the
+                    // quote, the backslash and the escaped character, then
+                    // scan to the closing quote.
+                    i += 3;
+                    while i < c.len() && c[i] != '\'' {
+                        i += 1;
+                    }
+                    i += 1;
+                    out.push_str("' '");
+                } else if ch == '\'' && c.get(i + 2) == Some(&'\'') {
+                    // A plain char literal such as '"'; a lifetime has no
+                    // closing quote two characters on.
+                    i += 3;
+                    out.push_str("' '");
+                } else {
+                    out.push(ch);
+                    i += 1;
+                }
+            }
+            out
+        }
+
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let bin = src.join("bin");
+        let config = src.join("config.rs");
+        let tracer = src.join("tracing").join("tracer.rs");
+        // (call, the one file outside src/bin/ allowed to make it)
+        let checked: [(&str, Option<&Path>); 5] = [
+            ("set_logger(", None),
+            ("set_cli_logger(", None),
+            ("init_tracer(", Some(&config)),
+            ("init_cli_stderr_tracer(", Some(&config)),
+            ("set_global_default(", Some(&tracer)),
+        ];
+        let mut files = Vec::new();
+        walk(&src, &mut files);
+        assert!(
+            files.len() > 100,
+            "walked only {} files under {}; the scan is not seeing the crate",
+            files.len(),
+            src.display()
+        );
+        let mut offenders = Vec::new();
+        for file in files.iter().filter(|f| !f.starts_with(&bin)) {
+            let text = std::fs::read_to_string(file).expect("read source file");
+            for (i, line) in code_only(&text).lines().enumerate() {
+                for (call, allowed_in) in checked {
+                    let Some(at) = line.find(call) else { continue };
+                    let before = line[..at].trim_end();
+                    let is_definition = before.ends_with("fn");
+                    if is_definition || allowed_in.is_some_and(|f| f == file.as_path()) {
+                        continue;
+                    }
+                    offenders.push(format!("{}:{}: {}", file.display(), i + 1, line.trim()));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "a global tracing subscriber may only be installed from src/bin/ (through \
+             config::set_logger / set_cli_logger); use test_utils::TestLogger in tests \
+             (#6823):\n{}",
+            offenders.join("\n")
+        );
+
+        // The scrubber must not hide a real call: a negative control.
+        let control = "let u = \"http://x\"; set_logger(None, None, None); // set_logger(\n\
+                       /* set_logger( */ let s = \"set_logger(\"; let q = '\"'; let e = '\\''; set_logger(\n\
+                       let r = r#\"set_logger(\"#; /* a /* set_logger( */ set_logger( */ fn x<'a>() {}\n";
+        let scrubbed = code_only(control);
+        assert_eq!(
+            scrubbed.match_indices("set_logger(").count(),
+            2,
+            "code_only should keep exactly the two real calls in: {scrubbed}"
+        );
+        // Offender line numbers come from the scrubbed text, so it must keep
+        // every line break, including one inside a string that ends a line
+        // with a `\` continuation and one inside a block comment.
+        let multiline = "let a = \"one \\\n two\";\n/* x\n y */\nset_logger(\n";
+        assert_eq!(
+            code_only(multiline).lines().count(),
+            multiline.lines().count(),
+            "code_only dropped a line break, so reported line numbers would be wrong"
+        );
+    }
 
     use std::collections::BTreeSet;
 
@@ -7886,6 +10276,7 @@ congestion-control = "bbr"
 bbr-startup-rate = 12345678
 quic-max-paths = 7
 quic-data-percent = 7
+quic-floor-gate-percent = 7
 skip_load_from_network = true
 ws-api-address = "127.0.0.1"
 ws-api-port = 7510
@@ -7897,6 +10288,7 @@ hosted-mode = true
 per-user-op-rate-limit = 11
 per-user-op-burst = 101
 per-user-export-min-interval-secs = 12
+hosted-max-active-users = 13
 transport_keypair = "/tmp/freenet-5124/secrets/transport_keypair"
 nonce = "/tmp/freenet-5124/secrets/nonce"
 cipher = "/tmp/freenet-5124/secrets/delegate_cipher"
@@ -8047,6 +10439,7 @@ shutdown-drain-secs = 42
         // exercised beyond the renamed set.
         assert_eq!(cfg.network_api.congestion_control, "bbr");
         assert_eq!(cfg.ws_api.per_user_op_burst, 101);
+        assert_eq!(cfg.ws_api.hosted_max_active_users, 13);
         assert_eq!(cfg.shutdown_drain_secs, 42);
         assert_eq!(cfg.network_api.quic_max_paths.as_deref(), Some("7"));
         assert_eq!(cfg.network_api.quic_max_paths(), 7);
@@ -8427,12 +10820,12 @@ shutdown-drain-secs = 42
             .map(|line| line.replace("/tmp/freenet-5124", &dir.display().to_string()))
             .collect::<Vec<_>>()
             .join("\n");
-        std::fs::write(dir.join("config.toml"), kebab).unwrap();
+        std::fs::write(local_config_toml(dir), kebab).unwrap();
 
         clap_bare_args(dir).build().await.unwrap();
 
         let rewritten: toml::Table =
-            toml::from_str(&std::fs::read_to_string(dir.join("config.toml")).unwrap()).unwrap();
+            toml::from_str(&std::fs::read_to_string(local_config_toml(dir)).unwrap()).unwrap();
         for group in CONFIG_KEY_SPELLINGS {
             let emitted = group[0];
             // Every alias, not just the first: `public_port` has two, and the
@@ -8536,7 +10929,7 @@ shutdown-drain-secs = 42
             fs::write(dir.join(decoy), &decoy_toml).unwrap();
         }
 
-        let cfg = ConfigArgs::read_config(&dir.to_path_buf())
+        let cfg = ConfigArgs::read_config(dir)
             .expect("read_config should succeed")
             .expect("a config file should be found");
 
@@ -8662,7 +11055,7 @@ shutdown-drain-secs = 42
         // about precedence and not about the json being unreadable.
         let json_only = tempfile::tempdir().unwrap();
         fs::write(json_only.path().join("config.json"), &json_src).unwrap();
-        let decoy = ConfigArgs::read_config(&json_only.path().to_path_buf())
+        let decoy = ConfigArgs::read_config(json_only.path())
             .expect("the json decoy must itself be readable")
             .expect("config.json is present");
         assert_eq!(
@@ -8676,7 +11069,7 @@ shutdown-drain-secs = 42
         fs::write(dir.join("config.toml"), &toml_src).unwrap();
         fs::write(dir.join("config.json"), &json_src).unwrap();
 
-        let cfg = ConfigArgs::read_config(&dir.to_path_buf())
+        let cfg = ConfigArgs::read_config(dir)
             .expect("read_config should succeed")
             .expect("a config file should be found");
         assert_eq!(
@@ -8699,7 +11092,7 @@ shutdown-drain-secs = 42
             .replace("log_level = \"debug\"", "log_level = \"warn\"");
         fs::write(dir.join("config.bak.toml"), &backup_toml).unwrap();
 
-        let cfg = ConfigArgs::read_config(&dir.to_path_buf())
+        let cfg = ConfigArgs::read_config(dir)
             .expect("read_config should succeed")
             .expect("a config file should be found");
 
@@ -8731,7 +11124,7 @@ shutdown-drain-secs = 42
         );
         std::fs::write(temp_dir.path().join("config.toml"), doc).unwrap();
 
-        let cfg = ConfigArgs::read_config(&temp_dir.path().to_path_buf())
+        let cfg = ConfigArgs::read_config(temp_dir.path())
             .expect("a config spelling one key two ways must still load")
             .expect("config.toml is present");
         assert_eq!(
@@ -8769,7 +11162,7 @@ shutdown-drain-secs = 42
         );
         std::fs::write(temp_dir.path().join("config.toml"), doc).unwrap();
 
-        let cfg = ConfigArgs::read_config(&temp_dir.path().to_path_buf())
+        let cfg = ConfigArgs::read_config(temp_dir.path())
             .expect("two aliases of one key must not stop the node booting")
             .expect("config.toml is present");
         assert_eq!(cfg.network_api.public_port, Some(31339));
@@ -8898,7 +11291,7 @@ shutdown-drain-secs = 42
             serde_json::to_string_pretty(&doc).unwrap(),
         )
         .unwrap();
-        let cfg = ConfigArgs::read_config(&temp_dir.path().to_path_buf())
+        let cfg = ConfigArgs::read_config(temp_dir.path())
             .expect("a config.json using the hyphenated key must load")
             .expect("config.json is present");
         assert_eq!(cfg.network_api.bandwidth_limit, Some(3_000_001));
@@ -8914,7 +11307,7 @@ shutdown-drain-secs = 42
             serde_json::to_string_pretty(&doc).unwrap(),
         )
         .unwrap();
-        let cfg = ConfigArgs::read_config(&temp_dir.path().to_path_buf())
+        let cfg = ConfigArgs::read_config(temp_dir.path())
             .expect("a config.json naming one key twice must still load")
             .expect("config.json is present");
         assert_eq!(
@@ -8954,7 +11347,7 @@ shutdown-drain-secs = 42
             )
             .unwrap();
 
-            let cfg = ConfigArgs::read_config(&temp_dir.path().to_path_buf())
+            let cfg = ConfigArgs::read_config(temp_dir.path())
                 .unwrap_or_else(|e| panic!("{name}: the node must still start: {e}"))
                 .unwrap_or_else(|| panic!("{name}: config.json is present"));
             assert_eq!(
@@ -8980,7 +11373,7 @@ shutdown-drain-secs = 42
             serde_json::to_string(&doc).unwrap(),
         )
         .unwrap();
-        let cfg = ConfigArgs::read_config(&temp_dir.path().to_path_buf())
+        let cfg = ConfigArgs::read_config(temp_dir.path())
             .expect("a lone null must not be an error")
             .expect("config.json is present");
         assert_eq!(cfg.network_api.bandwidth_limit, None);
@@ -9016,7 +11409,7 @@ shutdown-drain-secs = 42
         write(temp_dir.path(), &|object| {
             object.insert("max_blocking_threads".to_string(), serde_json::Value::Null);
         });
-        ConfigArgs::read_config(&temp_dir.path().to_path_buf())
+        ConfigArgs::read_config(temp_dir.path())
             .expect_err("a lone null on a non-Option key must stay an error");
 
         // And an unrelated type error in a document containing a lone null
@@ -9026,7 +11419,7 @@ shutdown-drain-secs = 42
             object.insert("bandwidth_limit".to_string(), serde_json::Value::Null);
             object.insert("ws-api-port".to_string(), "not a port".into());
         });
-        let err = ConfigArgs::read_config(&temp_dir.path().to_path_buf())
+        let err = ConfigArgs::read_config(temp_dir.path())
             .expect_err("a type error must still be an error")
             .to_string();
         assert!(
@@ -9258,12 +11651,80 @@ shutdown-drain-secs = 42
             "max_blocking_threads = \"not a number\"",
         );
         std::fs::write(temp_dir.path().join("config.toml"), doc).unwrap();
-        let err = ConfigArgs::read_config(&temp_dir.path().to_path_buf())
+        let err = ConfigArgs::read_config(temp_dir.path())
             .expect_err("a type error must still be an error")
             .to_string();
         assert!(
             err.contains("line") && err.contains("column"),
             "an unambiguous file must take the span-preserving parse; got: {err}"
+        );
+    }
+
+    /// A broken file written by a release before `PRESENCE_CONFIG_FORMAT`
+    /// holds keys that read as unset (its `telemetry-enabled = true` among
+    /// them), so it is not read by the plain text parse that keeps error
+    /// positions. When nothing parses, `build()` must still report where the
+    /// error is: the line and column of the bad value.
+    #[tokio::test]
+    async fn a_broken_released_config_reports_the_line_and_column_from_build() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let doc = released_config_toml_without_secret_paths().replace(
+            "max_blocking_threads = 17",
+            "max_blocking_threads = \"not a number\"",
+        );
+        assert!(
+            doc.lines().any(|l| l == "telemetry-enabled = true"),
+            "the fixture must hold a key that reads as unset, or this does not \
+             reach the fallback parse"
+        );
+        let line = doc
+            .lines()
+            .position(|l| l.starts_with("max_blocking_threads = "))
+            .unwrap()
+            + 1;
+        let column = "max_blocking_threads = ".len() + 1;
+        std::fs::write(temp_dir.path().join("config.toml"), &doc).unwrap();
+        let err = clap_bare_args(temp_dir.path())
+            .build()
+            .await
+            .expect_err("a type error must fail the build");
+        let err = format!("{err:#}");
+        assert!(
+            err.contains(&format!("line {line}, column {column}")),
+            "the error must point at line {line}, column {column}; got: {err}"
+        );
+        assert!(err.contains("max_blocking_threads"), "{err}");
+    }
+
+    /// The same broken file, also spelling a key two ways. Parsing the text
+    /// would report the duplicate spelling, which the reader resolves on its
+    /// own (`redundant_key_spellings`), instead of the real error, so the
+    /// reader reports the table-level error and its field.
+    #[tokio::test]
+    async fn a_broken_config_with_a_duplicate_spelling_reports_the_real_error() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        // The bad value is in the same flattened section as the duplicate:
+        // serde buffers that section, so a text parse meets the duplicate
+        // before the bad value.
+        let doc = released_config_toml_without_secret_paths()
+            .replace(
+                "total_bandwidth_limit = 2000002",
+                "total_bandwidth_limit = \"not a number\"",
+            )
+            .replace(
+                "bandwidth_limit = 3000001",
+                "bandwidth_limit = 3000001\nbandwidth-limit = 5000000",
+            );
+        assert!(doc.contains("total_bandwidth_limit = \"not a number\""));
+        std::fs::write(temp_dir.path().join("config.toml"), &doc).unwrap();
+        let err = clap_bare_args(temp_dir.path())
+            .build()
+            .await
+            .expect_err("a type error must fail the build");
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("not a number") && !err.contains("duplicate"),
+            "the error must name the bad value, not the duplicate spelling; got: {err}"
         );
     }
 
@@ -9565,7 +12026,7 @@ shutdown-drain-secs = 42
         // every OTHER field (all of them are `#[serde(flatten)]`d scalars, so
         // this baseline has no `[table]` headers at all).
         clap_bare_args(temp_dir.path()).build().await.unwrap();
-        let base = tokio::fs::read_to_string(temp_dir.path().join("config.toml"))
+        let base = tokio::fs::read_to_string(local_config_toml(temp_dir.path()))
             .await
             .unwrap();
 
@@ -9587,7 +12048,7 @@ shutdown-drain-secs = 42
         let literal = format!(
             "{base}otel-telemetry-enabled = true\notel-endpoint = \"http://collector.example:4318\"\n"
         );
-        std::fs::write(temp_dir.path().join("config.toml"), literal).unwrap();
+        std::fs::write(local_config_toml(temp_dir.path()), literal).unwrap();
 
         let rebuilt = clap_bare_args(temp_dir.path()).build().await.unwrap();
         assert!(
@@ -9609,7 +12070,7 @@ shutdown-drain-secs = 42
         // the file; `None` (flag absent) lets the file's `true` through.
         let temp_dir = tempfile::tempdir().unwrap();
         clap_bare_args(temp_dir.path()).build().await.unwrap();
-        let path = temp_dir.path().join("config.toml");
+        let path = local_config_toml(temp_dir.path());
         let base = tokio::fs::read_to_string(&path).await.unwrap();
         let base: String = base
             .lines()
@@ -9632,6 +12093,285 @@ shutdown-drain-secs = 42
             !args.build().await.unwrap().otel.enabled,
             "--otel-telemetry-enabled=false must override config.toml"
         );
+    }
+
+    /// `--telemetry-enabled` takes an optional value given with `=`: bare means
+    /// on, `=true`/`=false` say which. `require_equals` keeps the bare form
+    /// from swallowing the token after it, so `--telemetry-enabled local`
+    /// still reads `local` as the mode, as it did when the flag took no value.
+    #[test]
+    fn telemetry_flag_accepts_a_value_and_stays_usable_bare() {
+        use clap::Parser;
+        for (argv, want) in [
+            (&["freenet", "--telemetry-enabled"][..], true),
+            (&["freenet", "--telemetry-enabled=true"][..], true),
+            (&["freenet", "--telemetry-enabled=false"][..], false),
+        ] {
+            let parsed = ConfigArgs::try_parse_from(argv)
+                .unwrap_or_else(|e| panic!("{argv:?} must parse: {e}"));
+            assert_eq!(parsed.telemetry.enabled, Some(want), "{argv:?}");
+        }
+        let followed = ConfigArgs::try_parse_from(["freenet", "--telemetry-enabled", "local"])
+            .expect("a bare flag followed by the mode must parse");
+        assert_eq!(followed.telemetry.enabled, Some(true));
+        assert!(
+            matches!(followed.mode, Some(OperationMode::Local)),
+            "the token after a bare --telemetry-enabled is the mode, not its value"
+        );
+        let then_flag = ConfigArgs::try_parse_from([
+            "freenet",
+            "--telemetry-enabled",
+            "--telemetry-endpoint",
+            "http://collector.example:4318",
+        ])
+        .expect("a bare flag followed by another flag must parse");
+        assert_eq!(then_flag.telemetry.enabled, Some(true));
+        assert_eq!(
+            then_flag.telemetry.endpoint.as_deref(),
+            Some("http://collector.example:4318")
+        );
+        // The value must be attached with `=`. A space-separated `false` is
+        // not this flag's value (here it is rejected as the mode), so it can
+        // never be read as an opt-out the operator did not get.
+        let spaced = ConfigArgs::try_parse_from(["freenet", "--telemetry-enabled", "false"]);
+        assert!(
+            !matches!(&spaced, Ok(args) if args.telemetry.enabled == Some(false)),
+            "`--telemetry-enabled false` must not parse as false: {spaced:?}"
+        );
+        // Unset stays `None`, so the file or the default decides. Checked on
+        // the type: an unset flag on the command line is checked in the
+        // child processes of the test below, where the env var is controlled.
+        assert_eq!(TelemetryArgs::default().enabled, None);
+    }
+
+    /// The precedence with the default injected, so it is pinned under a
+    /// default other than today's: with the default true, a file `true` and
+    /// no file at all resolve alike, which hides a merge that only ever
+    /// copies `false` from the file.
+    #[test]
+    fn telemetry_enabled_precedence_holds_under_either_default() {
+        for default in [true, false] {
+            for file in [None, Some(true), Some(false)] {
+                for chosen in [None, Some(true), Some(false)] {
+                    let want = chosen.or(file).unwrap_or(default);
+                    assert_eq!(
+                        resolve_telemetry_enabled(chosen, file, default),
+                        want,
+                        "chosen {chosen:?}, file {file:?}, default {default}"
+                    );
+                }
+            }
+            assert!(
+                resolve_telemetry_enabled(None, Some(true), false),
+                "a file `true` must turn telemetry on when the default is off"
+            );
+            assert!(
+                !resolve_telemetry_enabled(None, Some(false), true),
+                "a file `false` must turn telemetry off when the default is on"
+            );
+        }
+    }
+
+    /// Releases before `PRESENCE_CONFIG_FORMAT` wrote `telemetry-enabled =
+    /// true` unconditionally, so in such a file `true` reads as unset whatever
+    /// today's default is, and `false` is a choice. In a current file both are
+    /// choices.
+    #[test]
+    fn a_legacy_telemetry_true_is_unset_and_false_is_a_choice() {
+        for (format, value, unset) in [
+            (LEGACY_CONFIG_FORMAT, true, true),
+            (PRESENCE_CONFIG_FORMAT - 1, true, true),
+            (LEGACY_CONFIG_FORMAT, false, false),
+            (PRESENCE_CONFIG_FORMAT - 1, false, false),
+            (PRESENCE_CONFIG_FORMAT, true, false),
+            (PRESENCE_CONFIG_FORMAT, false, false),
+        ] {
+            let mut table = toml::Table::new();
+            table.insert(TELEMETRY_ENABLED_KEY.into(), toml::Value::Boolean(value));
+            let ctx = ConfigFileContext {
+                format,
+                effective_profile: MemoryProfile::Desktop,
+                effective_is_gateway: false,
+            };
+            let keys = config_file_unset_keys(&table, &ctx);
+            assert_eq!(
+                keys.keys.iter().any(|k| k == TELEMETRY_ENABLED_KEY),
+                unset,
+                "format {format}, telemetry-enabled = {value}"
+            );
+            // Read as unset by the old-default rule itself, not because it
+            // happens to equal today's default.
+            assert_eq!(
+                keys.stale.iter().any(|k| k == TELEMETRY_ENABLED_KEY),
+                unset,
+                "format {format}, telemetry-enabled = {value}: stale"
+            );
+        }
+    }
+
+    const TELEMETRY_CHILD_ENV: &str = "FREENET_TEST_TELEMETRY_ENABLED_CASE";
+    const TELEMETRY_CHILD_TEST: &str =
+        "config::tests::telemetry_enabled_precedence_is_cli_then_env_then_file_then_default";
+
+    /// `telemetry-enabled` resolves CLI, then `FREENET_TELEMETRY_ENABLED`, then
+    /// config.toml, then the default (true), in BOTH directions. An override
+    /// toward off is saved over a stored `true`; one toward on never replaces
+    /// a stored `false`. With nothing stored, the override is written only
+    /// when it is not the default. While the default
+    /// is true the file-`true` rows cannot tell the merge from the default;
+    /// `telemetry_enabled_precedence_holds_under_either_default` covers that.
+    ///
+    /// Each case runs in a child process (a re-exec of the test binary filtered
+    /// to this test) so `FREENET_TELEMETRY_ENABLED` is set or cleared there and
+    /// no other test in this process sees it.
+    ///
+    /// Case fields: `file` (`none`, `true`, `false`, or `legacy-true` /
+    /// `legacy-false`: a file below `PRESENCE_CONFIG_FORMAT`, whose `true` is
+    /// the default every such release wrote), `env` (`unset`, `true`, `false`), `cli` (`absent`, `bare`,
+    /// `=true`, `=false`), the resolved value, and the `telemetry-enabled` the
+    /// node writes back (`-` for no key).
+    #[tokio::test]
+    async fn telemetry_enabled_precedence_is_cli_then_env_then_file_then_default() {
+        if let Some(case) = std::env::var_os(TELEMETRY_CHILD_ENV) {
+            let case = case.into_string().unwrap();
+            let fields: Vec<&str> = case.split(',').collect();
+            let [file, env, cli, expect, written] = fields[..] else {
+                panic!("bad case {case:?}");
+            };
+            assert_eq!(
+                std::env::var("FREENET_TELEMETRY_ENABLED").ok().as_deref(),
+                (env != "unset").then_some(env),
+                "{case}: the parent must set the environment of this child"
+            );
+            let temp_dir = tempfile::tempdir().unwrap();
+            let dir = temp_dir.path().to_str().unwrap().to_string();
+            let argv = |cli: &str| {
+                let mut argv = vec![
+                    "freenet".to_string(),
+                    "local".to_string(),
+                    format!("--config-dir={dir}"),
+                    format!("--data-dir={dir}"),
+                    format!("--log-dir={dir}"),
+                ];
+                match cli {
+                    "absent" => {}
+                    "bare" => argv.push("--telemetry-enabled".into()),
+                    "=true" | "=false" => argv.push(format!("--telemetry-enabled{cli}")),
+                    other => panic!("bad cli {other:?}"),
+                }
+                argv
+            };
+            let parse = |argv: Vec<String>| {
+                <ConfigArgs as clap::Parser>::try_parse_from(argv)
+                    .unwrap_or_else(|e| panic!("{case}: parse failed: {e}"))
+            };
+            // `freenet local` reads and writes its own file (#6779).
+            let config_path = local_config_toml(temp_dir.path());
+            if file != "none" {
+                // A real file for every other setting, written by this build
+                // with the CLI and environment ignored, then edited.
+                let mut seed_args = parse(argv("absent"));
+                seed_args.telemetry = Default::default();
+                seed_args.build().await.unwrap();
+                let mut table: toml::Table =
+                    toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+                let value = match file {
+                    "true" => true,
+                    "false" => false,
+                    "legacy-true" | "legacy-false" => {
+                        table.remove(CONFIG_FORMAT_KEY);
+                        file == "legacy-true"
+                    }
+                    other => panic!("bad file {other:?}"),
+                };
+                table.insert("telemetry-enabled".into(), toml::Value::Boolean(value));
+                std::fs::write(&config_path, toml::to_string(&table).unwrap()).unwrap();
+            }
+            let parsed = parse(argv(cli));
+            if cli == "absent" && env == "unset" {
+                assert_eq!(parsed.telemetry.enabled, None, "{case}: nothing chose");
+            }
+            let built = parsed.build().await.unwrap();
+            assert_eq!(
+                built.telemetry.enabled.to_string(),
+                expect,
+                "{case}: resolved telemetry.enabled"
+            );
+            let table: toml::Table =
+                toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+            assert_eq!(
+                table
+                    .get("telemetry-enabled")
+                    .map_or("-".to_string(), ToString::to_string),
+                written,
+                "{case}: telemetry-enabled written to config.toml"
+            );
+            return;
+        }
+        let exe = if cfg!(target_os = "linux") {
+            std::path::PathBuf::from("/proc/self/exe")
+        } else {
+            std::env::current_exe().expect("test binary path")
+        };
+        // file, env, cli, resolved, written
+        let cases = [
+            // Default: off, and the flip release always writes `telemetry-enabled`
+            // for rollback safety (#6516).
+            "none,unset,absent,false,false",
+            // The file alone, both ways.
+            "true,unset,absent,true,true",
+            "false,unset,absent,false,false",
+            // A pre-format-3 file's `true` is the default those releases
+            // wrote, not a choice: it resolves to the new default (off) and
+            // writes `false`. Its `false` was always chosen and is kept.
+            "legacy-true,unset,absent,false,false",
+            "legacy-false,unset,absent,false,false",
+            // Explicit CLI off on a legacy file.
+            "legacy-true,unset,=false,false,false",
+            // The CLI beats the file both ways. Toward on it is for this run
+            // only: a stored opt-out is written back. Toward off it is saved.
+            "false,unset,bare,true,false",
+            "false,unset,=true,true,false",
+            "true,unset,=false,false,false",
+            "true,unset,bare,true,true",
+            // The environment beats the file both ways, saved only toward off.
+            "true,false,absent,false,false",
+            "false,true,absent,true,false",
+            // The environment and the file agree.
+            "true,true,absent,true,true",
+            "false,false,absent,false,false",
+            // The environment alone: always written.
+            "none,false,absent,false,false",
+            "none,true,absent,true,true",
+            // The CLI beats the environment.
+            "none,false,=true,true,true",
+            "none,false,bare,true,true",
+            "none,true,=false,false,false",
+        ];
+        for case in cases {
+            let env = case.split(',').nth(1).unwrap();
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", "--test-threads=1", TELEMETRY_CHILD_TEST])
+                .env(TELEMETRY_CHILD_ENV, case);
+            if env == "unset" {
+                cmd.env_remove("FREENET_TELEMETRY_ENABLED");
+            } else {
+                cmd.env("FREENET_TELEMETRY_ENABLED", env);
+            }
+            let output = cmd.output().expect("re-exec the test binary");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "{case}: child failed.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            // libtest exits 0 when its filter matches nothing: fail closed on a
+            // rename.
+            assert!(
+                stdout.contains("1 passed"),
+                "the child must have run {TELEMETRY_CHILD_TEST}.\nstdout:\n{stdout}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -9671,16 +12411,16 @@ shutdown-drain-secs = 42
         // Reference the constants rather than hardcoded byte values so this test
         // never drifts from the clamp.
         let min = crate::ring::MIN_DEFAULT_HOSTING_BUDGET_BYTES;
-        let max = crate::ring::MAX_DEFAULT_HOSTING_BUDGET_BYTES;
+        let max = crate::ring::DEFAULT_MAX_HOSTING_DISK_BYTES;
         assert_eq!(
             cfg.max_hosting_storage,
-            crate::ring::default_hosting_budget_bytes(),
+            crate::ring::DESKTOP_DEFAULT_MAX_HOSTING_DISK_BYTES,
             "default max_hosting_storage should resolve to the hosting cache's \
-             single-source-of-truth RAM-scaled default budget"
+             single-source-of-truth disk-sized default budget"
         );
         assert!(
             (min..=max).contains(&cfg.max_hosting_storage),
-            "default budget {} must be within the [{min}, {max}] clamp",
+            "default budget {} must be within the [{min}, {max}] range",
             cfg.max_hosting_storage
         );
     }
@@ -9784,7 +12524,7 @@ shutdown-drain-secs = 42
             .unwrap();
         assert!(first.event_log_enabled(), "precondition: first build is ON");
 
-        let persisted = tokio::fs::read_to_string(temp_dir.path().join("config.toml"))
+        let persisted = tokio::fs::read_to_string(local_config_toml(temp_dir.path()))
             .await
             .expect("first build must persist a config.toml");
         assert!(
@@ -9895,6 +12635,432 @@ shutdown-drain-secs = 42
             if let Some(v) = saved {
                 std::env::set_var("FREENET_ENABLE_EVENT_LOG", v);
             }
+        }
+    }
+
+    /// `compile-isolation` defaults to `enforce`, and a mode counts as chosen
+    /// only when it was set: unset everywhere, the setting is `None` and the
+    /// built config runs `enforce`. `off`, `dry-run` and `enforce` stay
+    /// selectable from config.toml, the CLI flag and the environment.
+    #[tokio::test]
+    async fn compile_isolation_defaults_to_enforce_and_every_mode_stays_selectable() {
+        assert_eq!(
+            CompileIsolationMode::default(),
+            CompileIsolationMode::Enforce
+        );
+
+        // A config.toml without the key.
+        let without_key = || {
+            let mut table: toml::Table = toml::from_str(RELEASED_CONFIG_TOML).unwrap();
+            table.remove("compile-isolation");
+            table.remove("compile_isolation");
+            table
+        };
+        let unset: Config = toml::from_str(&toml::to_string(&without_key()).unwrap()).unwrap();
+        assert_eq!(unset.compile_isolation, None);
+        assert_eq!(
+            unset.compile_isolation_mode(),
+            CompileIsolationMode::Enforce
+        );
+        assert_eq!(unset.config_format, LEGACY_CONFIG_FORMAT);
+
+        let modes = [
+            ("off", CompileIsolationMode::Off),
+            ("dry-run", CompileIsolationMode::DryRun),
+            ("enforce", CompileIsolationMode::Enforce),
+        ];
+        for (text, want) in modes {
+            let mut table = without_key();
+            table.insert("compile-isolation".into(), toml::Value::String(text.into()));
+            let cfg: Config = toml::from_str(&toml::to_string(&table).unwrap()).unwrap();
+            assert_eq!(cfg.compile_isolation, Some(want), "config.toml `{text}`");
+
+            let args = <ConfigArgs as clap::Parser>::try_parse_from([
+                "freenet",
+                "--compile-isolation",
+                text,
+            ])
+            .unwrap_or_else(|e| panic!("--compile-isolation {text}: {e}"));
+            assert_eq!(
+                args.compile_isolation,
+                Some(want),
+                "--compile-isolation {text}"
+            );
+        }
+
+        // The environment: `compile_isolation_env_var_selects_each_mode`.
+
+        // Built with nothing set: enforce, not recorded as a choice, and not
+        // written to config.toml. Built with a mode: that mode, written.
+        for mode in [
+            None,
+            Some(CompileIsolationMode::Off),
+            Some(CompileIsolationMode::DryRun),
+            Some(CompileIsolationMode::Enforce),
+        ] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let mut args = clap_bare_args(temp_dir.path());
+            args.compile_isolation = mode;
+            let built = args.build().await.unwrap();
+            assert_eq!(built.compile_isolation, mode);
+            assert_eq!(built.compile_isolation_mode(), mode.unwrap_or_default());
+            assert_eq!(built.config_format, CONFIG_FORMAT);
+            let file: toml::Table = toml::from_str(
+                &std::fs::read_to_string(local_config_toml(temp_dir.path())).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                file.contains_key("compile-isolation"),
+                mode.is_some(),
+                "{mode:?}: the key is written only for a chosen mode"
+            );
+        }
+    }
+
+    const COMPILE_ISOLATION_CHILD_ENV: &str = "FREENET_TEST_COMPILE_ISOLATION_EXPECT";
+    const COMPILE_ISOLATION_CHILD_TEST: &str =
+        "config::tests::compile_isolation_env_var_selects_each_mode";
+
+    /// FREENET_COMPILE_ISOLATION selects each mode, and an unset variable is
+    /// no choice. The variable is set only in a child process (a re-exec of
+    /// the test binary filtered to this test), so no test in this process sees
+    /// it. The child also builds the config and checks what is written back.
+    #[tokio::test]
+    async fn compile_isolation_env_var_selects_each_mode() {
+        if let Some(expect) = std::env::var_os(COMPILE_ISOLATION_CHILD_ENV) {
+            let want = match expect.to_str() {
+                Some("unset") => None,
+                Some("off") => Some(CompileIsolationMode::Off),
+                Some("dry-run") => Some(CompileIsolationMode::DryRun),
+                Some("enforce") => Some(CompileIsolationMode::Enforce),
+                other => panic!("unexpected {other:?}"),
+            };
+            let parsed = <ConfigArgs as clap::Parser>::try_parse_from(["freenet"]).unwrap();
+            assert_eq!(parsed.compile_isolation, want);
+            let temp_dir = tempfile::tempdir().unwrap();
+            let mut args = clap_bare_args(temp_dir.path());
+            args.compile_isolation = parsed.compile_isolation;
+            let built = args.build().await.unwrap();
+            assert_eq!(built.compile_isolation, want);
+            let file = std::fs::read_to_string(local_config_toml(temp_dir.path())).unwrap();
+            let file: toml::Table = toml::from_str(&file).unwrap();
+            assert_eq!(
+                file.get("compile-isolation").and_then(|v| v.as_str()),
+                want.map(|_| expect.to_str().unwrap())
+            );
+            return;
+        }
+        let exe = if cfg!(target_os = "linux") {
+            std::path::PathBuf::from("/proc/self/exe")
+        } else {
+            std::env::current_exe().expect("test binary path")
+        };
+        for value in ["unset", "off", "dry-run", "enforce"] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", "--test-threads=1", COMPILE_ISOLATION_CHILD_TEST])
+                .env(COMPILE_ISOLATION_CHILD_ENV, value);
+            if value == "unset" {
+                cmd.env_remove("FREENET_COMPILE_ISOLATION");
+            } else {
+                cmd.env("FREENET_COMPILE_ISOLATION", value);
+            }
+            let output = cmd.output().expect("re-exec the test binary");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "FREENET_COMPILE_ISOLATION={value}: child failed.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            // libtest exits 0 when its filter matches nothing: fail closed on a
+            // rename.
+            assert!(
+                stdout.contains("1 passed"),
+                "the child must have run {COMPILE_ISOLATION_CHILD_TEST}.\nstdout:\n{stdout}"
+            );
+        }
+    }
+
+    /// Only an `off` from a format-1 file reads as unset. A later format bump
+    /// must not reach back: a format-2 (or format-3) `off` was written only
+    /// because the operator chose it.
+    #[test]
+    fn only_a_format_1_off_reads_as_the_old_default() {
+        use CompileIsolationMode::{DryRun, Enforce, Off};
+        // Today, and under hypothetical later formats.
+        for current in [CONFIG_FORMAT, CONFIG_FORMAT + 1, CONFIG_FORMAT + 2] {
+            assert_eq!(
+                file_compile_isolation(Some(Off), LEGACY_CONFIG_FORMAT, current),
+                (None, true),
+                "format-1 off, current {current}"
+            );
+            // Format 2 is the first that wrote `compile-isolation` only when
+            // chosen.
+            for file in 2..=current {
+                assert_eq!(
+                    file_compile_isolation(Some(Off), file, current),
+                    (Some(Off), false),
+                    "format-{file} off is a choice, current {current}"
+                );
+            }
+            for file in LEGACY_CONFIG_FORMAT..=current {
+                for mode in [DryRun, Enforce] {
+                    assert_eq!(
+                        file_compile_isolation(Some(mode), file, current),
+                        (Some(mode), false)
+                    );
+                }
+                assert_eq!(file_compile_isolation(None, file, current), (None, false));
+            }
+        }
+    }
+
+    /// Reading a format-1 `off` as the default logs one info line naming the
+    /// file and how to keep `off`. A mode from the CLI makes the file value
+    /// irrelevant, so there is nothing to report.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_legacy_off_read_as_the_default_is_logged_once_with_how_to_keep_off() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = local_config_toml(temp_dir.path());
+        clap_bare_args(temp_dir.path()).build().await.unwrap();
+        let write_legacy_off = || {
+            let mut file: toml::Table =
+                toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            file.remove("config-format");
+            file.insert("compile-isolation".into(), "off".into());
+            std::fs::write(&path, toml::to_string(&file).unwrap()).unwrap();
+        };
+        let notes = |logs: &[String]| {
+            logs.iter()
+                .filter(|l| l.starts_with("INFO") && l.contains("before config format 2"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+
+        // `build()` itself logs nothing (it runs before the logger exists in
+        // the binary) and records the decision instead.
+        write_legacy_off();
+        let (logs, guard) = crate::util::test_log_capture::install();
+        let migrated = clap_bare_args(temp_dir.path()).build().await.unwrap();
+        drop(guard);
+        assert!(
+            notes(&logs.lock().unwrap()).is_empty(),
+            "build() must not log this: production has no subscriber yet"
+        );
+        assert!(migrated.compile_isolation_legacy_off);
+
+        // The replay after the logger reports it once, naming the file and how to
+        // keep `off`.
+        let (logs, guard) = crate::util::test_log_capture::install();
+        migrated.log_config_file_notes();
+        drop(guard);
+        let logs = logs.lock().unwrap().clone();
+        let noted = notes(&logs);
+        assert_eq!(noted.len(), 1, "{logs:?}");
+        for needle in [
+            "config.toml",
+            "--compile-isolation off",
+            "FREENET_COMPILE_ISOLATION=off",
+            &format!("config-format = {CONFIG_FORMAT}"),
+            "enforce",
+            if cfg!(target_os = "linux") {
+                "now follows the default"
+            } else {
+                "no effect on this platform"
+            },
+        ] {
+            assert!(noted[0].contains(needle), "`{needle}` in {:?}", noted[0]);
+        }
+
+        // Migrated: the next start has nothing to report.
+        let steady = clap_bare_args(temp_dir.path()).build().await.unwrap();
+        assert!(!steady.compile_isolation_legacy_off);
+        let (logs, guard) = crate::util::test_log_capture::install();
+        steady.log_config_file_notes();
+        drop(guard);
+        let steady_logs = logs.lock().unwrap().clone();
+        assert!(steady_logs.is_empty(), "{steady_logs:?}");
+
+        // A chosen mode on the command line wins over the file: nothing to say.
+        write_legacy_off();
+        let mut args = clap_bare_args(temp_dir.path());
+        args.compile_isolation = Some(CompileIsolationMode::DryRun);
+        assert!(!args.build().await.unwrap().compile_isolation_legacy_off);
+    }
+
+    /// A failed rewrite is reported after the logger, and only then.
+    #[test]
+    fn a_failed_config_rewrite_is_reported_by_the_post_logger_notes() {
+        let mut cfg: Config = toml::from_str(RELEASED_CONFIG_TOML).unwrap();
+        cfg.persist_failed = Some("read-only file system".into());
+        let (logs, guard) = crate::util::test_log_capture::install();
+        cfg.log_config_file_notes();
+        drop(guard);
+        let logs = logs.lock().unwrap().clone();
+        assert!(
+            logs.iter().any(|l| l.starts_with("WARN")
+                && l.contains("could not rewrite config.toml")
+                && l.contains("read-only file system")),
+            "{logs:?}"
+        );
+    }
+
+    /// The config.toml notes must be CALLED from `run_node`, at statement
+    /// position, after `set_logger`: `build()` only records them, and the
+    /// legacy-off note fires on one boot.
+    #[test]
+    fn config_file_notes_are_reported_after_the_logger_in_run_node() {
+        let main_src = include_str!("bin/freenet.rs");
+        let run_node = extract_fn_body(
+            main_src,
+            "fn run_node(config_args: ConfigArgs) -> anyhow::Result<()>",
+        );
+        let at_statement = |needle: &str| {
+            run_node
+                .match_indices(needle)
+                .find(|(i, _)| {
+                    let line_start = run_node[..*i].rfind('\n').map_or(0, |n| n + 1);
+                    run_node[line_start..*i].trim().is_empty()
+                })
+                .map(|(i, _)| i)
+                .unwrap_or_else(|| {
+                    panic!("run_node does not call `{needle}` at statement position")
+                })
+        };
+        let logger = at_statement("freenet::config::set_logger(");
+        let report = at_statement("config.log_config_file_notes();");
+        let node = at_statement("run(config).await");
+        assert!(
+            logger < report && report < node,
+            "log_config_file_notes must run after set_logger (or its warnings have no \
+             subscriber) and before the node starts"
+        );
+    }
+
+    /// In local mode (no gateways.toml save), a config.toml rewrite that fails
+    /// because the dir and file are read-only must not stop the node starting:
+    /// the legacy `off` is still read as the default, the node runs with the
+    /// resolved config, the failure is recorded, and the file is left as it
+    /// was. Covers the config.toml rewrite only.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_mode_tolerates_a_config_toml_rewrite_failure_in_a_read_only_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = local_config_toml(temp_dir.path());
+        clap_bare_args(temp_dir.path()).build().await.unwrap();
+        let mut file: toml::Table =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        file.remove("config-format");
+        file.insert("compile-isolation".into(), "off".into());
+        let legacy = toml::to_string(&file).unwrap();
+        std::fs::write(&path, &legacy).unwrap();
+        let set_mode = |p: &std::path::Path, mode: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        // The directory the local-mode node writes its config to (#6779).
+        let config_dir = path.parent().unwrap().to_path_buf();
+        set_mode(&path, 0o444);
+        set_mode(&config_dir, 0o555);
+        // Root ignores the modes, and then there is nothing to test.
+        let writable = std::fs::File::create(config_dir.join("probe")).is_ok();
+        let built = clap_bare_args(temp_dir.path()).build().await;
+        let after = std::fs::read_to_string(&path).unwrap();
+        set_mode(&config_dir, 0o755);
+        set_mode(&path, 0o644);
+        if writable {
+            return;
+        }
+        let built = built.expect("a read-only config dir must not fail the build");
+        assert!(
+            built.persist_failed.is_some(),
+            "the failed rewrite is recorded for the post-logger report"
+        );
+        assert_eq!(built.compile_isolation, None);
+        assert_eq!(
+            built.compile_isolation_mode(),
+            CompileIsolationMode::Enforce
+        );
+        assert_eq!(after, legacy, "the file is left as it was");
+    }
+
+    /// Every release before config format 2 wrote `compile-isolation = "off"`
+    /// (the old default) whether or not the operator chose it. Such a file is
+    /// read as unset, so the node takes today's default, and is rewritten
+    /// without the key. An `off` chosen after that is kept across restarts, and
+    /// a legacy `dry-run` or `enforce` (never a default) is kept.
+    #[tokio::test]
+    async fn a_legacy_saved_off_is_the_old_default_and_a_new_off_sticks() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = local_config_toml(temp_dir.path());
+        let read =
+            || -> toml::Table { toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap() };
+        // Write the file as an older release left it: the key set, no format.
+        let write_legacy = |mode: &str| {
+            let mut file = read();
+            file.remove("config-format");
+            file.insert("compile-isolation".into(), toml::Value::String(mode.into()));
+            std::fs::write(&path, toml::to_string(&file).unwrap()).unwrap();
+        };
+        clap_bare_args(temp_dir.path()).build().await.unwrap();
+
+        write_legacy("off");
+        let built = clap_bare_args(temp_dir.path()).build().await.unwrap();
+        assert_eq!(built.compile_isolation, None);
+        assert_eq!(
+            built.compile_isolation_mode(),
+            CompileIsolationMode::Enforce
+        );
+        let file = read();
+        assert!(!file.contains_key("compile-isolation"), "{file:?}");
+        assert_eq!(
+            file.get("config-format").and_then(|v| v.as_integer()),
+            Some(i64::from(CONFIG_FORMAT))
+        );
+        // Restarting changes nothing.
+        let again = clap_bare_args(temp_dir.path()).build().await.unwrap();
+        assert_eq!(again.compile_isolation, None);
+
+        // The operator now chooses `off` (here on the command line); it is
+        // written in format 2 and kept by a bare restart.
+        let mut args = clap_bare_args(temp_dir.path());
+        args.compile_isolation = Some(CompileIsolationMode::Off);
+        args.build().await.unwrap();
+        assert_eq!(
+            read().get("compile-isolation").and_then(|v| v.as_str()),
+            Some("off")
+        );
+        let restarted = clap_bare_args(temp_dir.path()).build().await.unwrap();
+        assert_eq!(restarted.compile_isolation, Some(CompileIsolationMode::Off));
+        assert_eq!(
+            restarted.compile_isolation_mode(),
+            CompileIsolationMode::Off
+        );
+
+        // A legacy `dry-run` or `enforce` was a choice and is kept.
+        for (text, want) in [
+            ("dry-run", CompileIsolationMode::DryRun),
+            ("enforce", CompileIsolationMode::Enforce),
+        ] {
+            write_legacy(text);
+            let built = clap_bare_args(temp_dir.path()).build().await.unwrap();
+            assert_eq!(built.compile_isolation, Some(want), "legacy `{text}`");
+            let file = read();
+            assert_eq!(
+                file.get("compile-isolation").and_then(|v| v.as_str()),
+                Some(text)
+            );
+            assert_eq!(
+                file.get("config-format").and_then(|v| v.as_integer()),
+                Some(i64::from(CONFIG_FORMAT)),
+                "legacy `{text}` is rewritten in the current format"
+            );
+            let migrated = std::fs::read(&path).unwrap();
+            clap_bare_args(temp_dir.path()).build().await.unwrap();
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                migrated,
+                "legacy `{text}`: a second start leaves the file byte-identical"
+            );
         }
     }
 
@@ -10089,13 +13255,13 @@ shutdown-drain-secs = 42
         let cfg = args.build().await.unwrap();
         assert_eq!(
             cfg.max_hosting_storage,
-            crate::ring::default_hosting_budget_bytes(),
+            crate::ring::DESKTOP_DEFAULT_MAX_HOSTING_DISK_BYTES,
             "with no operator value, the budget must be the auto-derived default"
         );
 
-        // (1) The auto-derived value must be OMITTED from config.toml, so nothing
-        // is pinned for the next boot to inherit.
-        let serialized = toml::to_string(&cfg).unwrap();
+        // (1) The auto-derived value must be OMITTED from the config.toml the
+        // node writes, so nothing is pinned for the next boot to inherit.
+        let serialized = std::fs::read_to_string(local_config_toml(temp_dir.path())).unwrap();
         assert!(
             !serialized.contains("max-hosting-storage"),
             "the auto-derived budget must not be pinned into config.toml, got:\n{serialized}"
@@ -10110,8 +13276,92 @@ shutdown-drain-secs = 42
         assert_eq!(
             rebuilt.max_hosting_storage,
             crate::ring::default_hosting_budget_bytes(),
-            "a config.toml without the key must re-derive the budget from live RAM"
+            "a config.toml without the key must re-derive the budget from live disk default"
         );
+    }
+
+    /// `#6636`: raising `--max-hosting-disk` on an existing node with a persisted
+    /// `config.toml` (both default 32 GiB and previously raised 64 GiB -> 100 GiB)
+    /// must raise `max_hosting_storage` automatically, while an explicit smaller
+    /// `--max-hosting-storage` still persists across restarts.
+    #[tokio::test]
+    async fn raising_max_hosting_disk_is_not_pinned_by_persisted_config() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let paths = || ConfigPathsArgs {
+            config_dir: Some(temp_dir.path().to_path_buf()),
+            data_dir: Some(temp_dir.path().to_path_buf()),
+            log_dir: Some(temp_dir.path().to_path_buf()),
+        };
+
+        // Boot 0: default config writes config.toml without max-hosting-storage.
+        let boot0 = ConfigArgs {
+            mode: Some(OperationMode::Local),
+            config_paths: paths(),
+            ..Default::default()
+        }
+        .build()
+        .await
+        .unwrap();
+        assert_eq!(
+            boot0.max_hosting_storage,
+            crate::ring::DESKTOP_DEFAULT_MAX_HOSTING_DISK_BYTES
+        );
+
+        // Boot 1: raise --max-hosting-disk to 64 GiB on the existing config.toml.
+        let boot1 = ConfigArgs {
+            mode: Some(OperationMode::Local),
+            config_paths: paths(),
+            max_hosting_disk: Some(64 * GIB),
+            ..Default::default()
+        }
+        .build()
+        .await
+        .unwrap();
+        assert_eq!(boot1.max_hosting_disk, 64 * GIB);
+        assert_eq!(
+            boot1.max_hosting_storage,
+            64 * GIB,
+            "raising --max-hosting-disk on an existing config.toml must not pin state storage at 32 GiB"
+        );
+
+        // Boot 2: raise --max-hosting-disk again to 100 GiB -> must not stay pinned at 64 GiB.
+        let boot2 = ConfigArgs {
+            mode: Some(OperationMode::Local),
+            config_paths: paths(),
+            max_hosting_disk: Some(100 * GIB),
+            ..Default::default()
+        }
+        .build()
+        .await
+        .unwrap();
+        assert_eq!(boot2.max_hosting_disk, 100 * GIB);
+        assert_eq!(
+            boot2.max_hosting_storage,
+            100 * GIB,
+            "raising --max-hosting-disk a second time must not stay pinned at 64 GiB"
+        );
+
+        // Boot 3: explicit smaller --max-hosting-storage (20 GiB) persists on Boot 4.
+        let boot3 = ConfigArgs {
+            mode: Some(OperationMode::Local),
+            config_paths: paths(),
+            max_hosting_storage: Some(20 * GIB),
+            ..Default::default()
+        }
+        .build()
+        .await
+        .unwrap();
+        assert_eq!(boot3.max_hosting_storage, 20 * GIB);
+        let boot4 = ConfigArgs {
+            mode: Some(OperationMode::Local),
+            config_paths: paths(),
+            ..Default::default()
+        }
+        .build()
+        .await
+        .unwrap();
+        assert_eq!(boot4.max_hosting_storage, 20 * GIB);
     }
     /// The telemetry endpoint is PERSISTED into config.toml by `build()`, so
     /// changing `DEFAULT_TELEMETRY_ENDPOINT` alone reaches FRESH INSTALLS ONLY —
@@ -10125,9 +13375,10 @@ shutdown-drain-secs = 42
     async fn legacy_telemetry_endpoint_re_derives_but_explicit_survives() {
         // (a) upgrade boot with the legacy endpoint persisted.
         let legacy_dir = tempfile::tempdir().unwrap();
-        clap_bare_args(legacy_dir.path()).build().await.unwrap();
-        let cfg_path = legacy_dir.path().join("config.toml");
-        let existing = std::fs::read_to_string(&cfg_path).unwrap();
+        let built = clap_bare_args(legacy_dir.path()).build().await.unwrap();
+        let cfg_path = local_config_toml(legacy_dir.path());
+        // A released node's file, which held the endpoint (#6675).
+        let existing = toml::to_string(&released_file(&built)).unwrap();
         let legacy = existing.replace(DEFAULT_TELEMETRY_ENDPOINT, LEGACY_TELEMETRY_ENDPOINT);
         assert!(
             legacy.contains(LEGACY_TELEMETRY_ENDPOINT),
@@ -10140,12 +13391,17 @@ shutdown-drain-secs = 42
             "a persisted LEGACY telemetry endpoint must re-derive on upgrade, \
              otherwise this change reaches fresh installs only"
         );
+        let rewritten = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(
+            !rewritten.contains("telemetry-endpoint"),
+            "the re-derived default must not be written back as a choice (#6675):\n{rewritten}"
+        );
 
         // (b) an operator's own endpoint must not be clobbered by the sentinel.
         let custom_dir = tempfile::tempdir().unwrap();
-        clap_bare_args(custom_dir.path()).build().await.unwrap();
-        let custom_path = custom_dir.path().join("config.toml");
-        let base = std::fs::read_to_string(&custom_path).unwrap();
+        let built = clap_bare_args(custom_dir.path()).build().await.unwrap();
+        let custom_path = local_config_toml(custom_dir.path());
+        let base = toml::to_string(&released_file(&built)).unwrap();
         let chosen = "http://otel.example.invalid:4318";
         std::fs::write(
             &custom_path,
@@ -10179,7 +13435,7 @@ shutdown-drain-secs = 42
         // "upgrade boot".
         let legacy_dir = tempfile::tempdir().unwrap();
         clap_bare_args(legacy_dir.path()).build().await.unwrap();
-        let cfg_path = legacy_dir.path().join("config.toml");
+        let cfg_path = local_config_toml(legacy_dir.path());
         let existing = std::fs::read_to_string(&cfg_path).unwrap();
         assert!(
             !existing.contains("max-hosting-storage"),
@@ -10194,7 +13450,7 @@ shutdown-drain-secs = 42
         let upgraded = clap_bare_args(legacy_dir.path()).build().await.unwrap();
         assert_eq!(
             upgraded.max_hosting_storage,
-            crate::ring::default_hosting_budget_bytes(),
+            crate::ring::DESKTOP_DEFAULT_MAX_HOSTING_DISK_BYTES,
             "a legacy auto-persisted 1 GiB default must re-derive from live RAM \
              on upgrade, not stay pinned"
         );
@@ -10205,7 +13461,7 @@ shutdown-drain-secs = 42
         // default sentinel), not a blanket re-derivation — meaningful on any RAM.
         let explicit_dir = tempfile::tempdir().unwrap();
         clap_bare_args(explicit_dir.path()).build().await.unwrap();
-        let cfg_path = explicit_dir.path().join("config.toml");
+        let cfg_path = local_config_toml(explicit_dir.path());
         let existing = std::fs::read_to_string(&cfg_path).unwrap();
         std::fs::write(
             &cfg_path,
@@ -10220,35 +13476,599 @@ shutdown-drain-secs = 42
         );
     }
 
+    /// Desktop peers default to a 5 GiB aggregate disk cap, gateways and hosted
+    /// servers keep 32 GiB. Every release through 0.2.174 wrote
+    /// `max-hosting-disk = 34359738368` into every `config.toml`, so a desktop
+    /// peer upgrading from one must read it as unset, or the new default would
+    /// only reach fresh installs. From `PRESENCE_CONFIG_FORMAT` on the key is
+    /// written only when chosen, so a chosen 32 GiB (or any value) survives,
+    /// and a rollback to a release that rewrites the old default migrates
+    /// again on the way back. Runs `build()` twice per case, as a restart
+    /// does, the second build reading the file the test wrote.
+    #[tokio::test]
+    async fn max_hosting_disk_default_is_per_profile_and_upgrades_from_the_old_default() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let desktop_default = crate::ring::DESKTOP_DEFAULT_MAX_HOSTING_DISK_BYTES;
+        let server_default = crate::ring::DEFAULT_MAX_HOSTING_DISK_BYTES;
+        let old_default = crate::ring::LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES;
+        assert_eq!(desktop_default, 5 * GIB);
+        assert_eq!(server_default, 32 * GIB);
+        assert_eq!(old_default, 32 * GIB);
+        let legacy_format = PRESENCE_CONFIG_FORMAT - 1;
+
+        fn gateway(args: &mut ConfigArgs) {
+            args.network_api.is_gateway = true;
+            args.network_api.public_address = Some("1.2.3.4".parse().unwrap());
+            args.network_api.public_port = Some(31337);
+            args.network_api.location = Some(0.5);
+        }
+
+        struct Restart {
+            /// `max-hosting-disk` in the file; `None` leaves the key out.
+            persisted: Option<u64>,
+            /// The file's `config-format`; `None` leaves the key out, as every
+            /// release before #6681 (and a rollback rewrite) does.
+            format: Option<u32>,
+            written_as_gateway: bool,
+            now_gateway: bool,
+            cli: Option<u64>,
+            /// `max-hosting-storage` in the file; `None` leaves the key out.
+            storage: Option<u64>,
+            /// Whether the first build ran in hosted mode (so the file says
+            /// `hosted-mode = true`), and the second build's `--hosted-mode`.
+            written_hosted: bool,
+            now_hosted: Option<bool>,
+        }
+
+        /// Write a `config.toml` shaped like the given format's (see below),
+        /// then rebuild. Returns the rebuilt `(max_hosting_disk,
+        /// max_hosting_storage)`, the file the rebuild wrote, and the
+        /// old-default note the rebuild logs, if any.
+        async fn restart_noted(r: Restart) -> (u64, u64, String, Option<String>) {
+            let dir = tempfile::tempdir().unwrap();
+            let mut first = clap_bare_args(dir.path());
+            if r.written_as_gateway {
+                gateway(&mut first);
+            }
+            if r.written_hosted {
+                first.ws_api.hosted_mode = Some(true);
+            }
+            let base = first.build().await.unwrap();
+            // A file below `PRESENCE_CONFIG_FORMAT` holds every setting, minus
+            // `max-hosting-storage`, which those releases left out at its
+            // 32 GiB default. A later file holds what the node wrote: only
+            // choices and required settings.
+            let mut table = if matches!(r.format, Some(f) if f >= PRESENCE_CONFIG_FORMAT) {
+                let written = std::fs::read_to_string(local_config_toml(dir.path())).unwrap();
+                toml::from_str::<toml::Table>(&written).unwrap()
+            } else {
+                let mut full = toml::Table::try_from(&base).unwrap();
+                full.remove("max-hosting-storage");
+                full
+            };
+            match r.persisted {
+                Some(v) => {
+                    table.insert(
+                        "max-hosting-disk".into(),
+                        toml::Value::Integer(i64::try_from(v).unwrap()),
+                    );
+                }
+                None => {
+                    table.remove("max-hosting-disk");
+                }
+            }
+            if let Some(v) = r.storage {
+                table.insert(
+                    "max-hosting-storage".into(),
+                    toml::Value::Integer(i64::try_from(v).unwrap()),
+                );
+            }
+            match r.format {
+                Some(f) => {
+                    table.insert(CONFIG_FORMAT_KEY.into(), toml::Value::Integer(i64::from(f)));
+                }
+                None => {
+                    table.remove(CONFIG_FORMAT_KEY);
+                }
+            }
+            std::fs::write(
+                local_config_toml(dir.path()),
+                toml::to_string(&table).unwrap(),
+            )
+            .unwrap();
+            let mut second = clap_bare_args(dir.path());
+            if r.now_gateway {
+                gateway(&mut second);
+            }
+            second.ws_api.hosted_mode = r.now_hosted;
+            second.max_hosting_disk = r.cli;
+            let cfg = second.build().await.unwrap();
+            let written = std::fs::read_to_string(local_config_toml(dir.path())).unwrap();
+            // The note is logged by the replay after the logger exists, as
+            // the binary does, never by build() itself.
+            let (logs, guard) = crate::util::test_log_capture::install();
+            cfg.log_config_file_notes();
+            drop(guard);
+            let note = logs
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|l| l.starts_with("INFO") && l.contains("max-hosting-disk = 34359738368"))
+                .cloned();
+            assert_eq!(note.is_some(), cfg.hosting_disk_legacy_default);
+            // A third boot reads back what the second wrote and must land
+            // on the same caps and the same file: nothing re-derives.
+            let mut third = clap_bare_args(dir.path());
+            if r.now_gateway {
+                gateway(&mut third);
+            }
+            third.ws_api.hosted_mode = r.now_hosted;
+            third.max_hosting_disk = r.cli;
+            let again = third.build().await.unwrap();
+            assert_eq!(
+                (again.max_hosting_disk, again.max_hosting_storage),
+                (cfg.max_hosting_disk, cfg.max_hosting_storage),
+                "a third boot must keep the caps the second resolved"
+            );
+            assert_eq!(
+                std::fs::read_to_string(local_config_toml(dir.path())).unwrap(),
+                written,
+                "a third boot must write the same file"
+            );
+            (cfg.max_hosting_disk, cfg.max_hosting_storage, written, note)
+        }
+        async fn restart(r: Restart) -> (u64, u64, String) {
+            let (disk, storage, written, _) = restart_noted(r).await;
+            (disk, storage, written)
+        }
+        let r = |persisted, format, written_as_gateway, now_gateway| Restart {
+            persisted,
+            format,
+            written_as_gateway,
+            now_gateway,
+            cli: None,
+            storage: None,
+            written_hosted: false,
+            now_hosted: None,
+        };
+        let writes_disk = |written: &str| {
+            written
+                .lines()
+                .any(|l| l.trim_start().starts_with("max-hosting-disk"))
+        };
+
+        // Fresh installs: the per-profile default, written nowhere.
+        let (disk, storage, written) = restart(r(None, Some(CONFIG_FORMAT), false, false)).await;
+        assert_eq!(disk, desktop_default, "fresh desktop peer");
+        assert_eq!(storage, desktop_default, "state cap follows the disk cap");
+        assert!(
+            !writes_disk(&written) && !written.contains("max-hosting-storage"),
+            "a default is not a choice and must not be written, got:\n{written}"
+        );
+        let (disk, storage, written) = restart(r(None, Some(CONFIG_FORMAT), true, true)).await;
+        assert_eq!(disk, server_default, "fresh gateway keeps 32 GiB");
+        assert_eq!(storage, server_default);
+        assert!(!writes_disk(&written), "got:\n{written}");
+
+        // The upgrade: a desktop peer whose released file carries the old
+        // 32 GiB, with and without a `config-format` key.
+        for format in [None, Some(legacy_format)] {
+            let (disk, storage, written, noted) =
+                restart_noted(r(Some(old_default), format, false, false)).await;
+            let note =
+                noted.unwrap_or_else(|| panic!("the migration must be noted (format {format:?})"));
+            for needle in [
+                "config.toml",
+                "34359738368",
+                &crate::ring::DESKTOP_DEFAULT_MAX_HOSTING_DISK_BYTES.to_string(),
+                "--max-hosting-disk",
+                "MAX_HOSTING_DISK",
+            ] {
+                assert!(
+                    note.contains(needle),
+                    "`{needle}` in {note:?} (format {format:?})"
+                );
+            }
+            assert_eq!(
+                disk, desktop_default,
+                "an upgrading desktop peer (format {format:?}) must adopt 5 GiB"
+            );
+            assert_eq!(storage, desktop_default);
+            assert!(
+                !writes_disk(&written),
+                "the migrated default must not be written back as a choice, got:\n{written}"
+            );
+        }
+        // A gateway with the same file keeps 32 GiB, its default anyway.
+        let (disk, _, written, noted) = restart_noted(r(Some(old_default), None, true, true)).await;
+        assert_eq!(disk, server_default, "an upgrading gateway keeps 32 GiB");
+        assert!(!writes_disk(&written), "got:\n{written}");
+        assert!(
+            noted.is_none(),
+            "nothing changed for a gateway, so nothing is noted"
+        );
+        // A desktop operator who chose 5 GiB on a release that wrote every
+        // key: it is a choice there (those releases wrote only 32 GiB as the
+        // default), so it is written back and survives a rollback.
+        for format in [None, Some(legacy_format)] {
+            let (disk, _, written, noted) =
+                restart_noted(r(Some(desktop_default), format, false, false)).await;
+            assert_eq!(disk, desktop_default);
+            assert!(
+                writes_disk(&written),
+                "a 5 GiB chosen in a legacy file must be written back (format \
+                 {format:?}), or a rollback would run 32 GiB, got:\n{written}"
+            );
+            assert!(noted.is_none());
+        }
+        // An explicit state cap above the desktop default raises an unset disk
+        // cap to fit it instead of being cut to 5 GiB, in either format and
+        // whether or not the legacy file carried the old disk default.
+        for (persisted, format) in [
+            (None, Some(CONFIG_FORMAT)),
+            (Some(old_default), None),
+            (None, None),
+        ] {
+            let (disk, storage, written, noted) = restart_noted(Restart {
+                storage: Some(20 * GIB),
+                ..r(persisted, format, false, false)
+            })
+            .await;
+            assert_eq!(
+                storage,
+                20 * GIB,
+                "an explicit 20 GiB state cap must survive ({persisted:?}, {format:?})"
+            );
+            assert_eq!(
+                disk, old_default,
+                "an explicit state cap keeps the 32 GiB disk cap it ran under \
+                 before ({persisted:?}, {format:?})"
+            );
+            assert!(
+                written.contains("max-hosting-disk"),
+                "the raised disk cap is written, so dropping the state cap later \
+                 keeps it ({persisted:?}, {format:?}):\n{written}"
+            );
+            assert!(
+                noted.is_none(),
+                "the cap stayed at 32 GiB, so there is nothing to note \
+                 ({persisted:?}, {format:?})"
+            );
+        }
+        // A legacy desktop file with the stale 32 GiB disk key and a chosen
+        // state cap under the desktop default: the stale key migrates, the
+        // state cap is kept, and the drop is noted.
+        let (disk, storage, _, noted) = restart_noted(Restart {
+            storage: Some(2 * GIB),
+            ..r(Some(old_default), None, false, false)
+        })
+        .await;
+        assert_eq!((disk, storage), (desktop_default, 2 * GIB));
+        assert!(
+            noted.is_some(),
+            "the disk cap fell from 32 GiB, so it is noted"
+        );
+        // A state cap below the desktop default leaves the disk cap alone.
+        let (disk, storage, _) = restart(Restart {
+            storage: Some(2 * GIB),
+            ..r(None, Some(CONFIG_FORMAT), false, false)
+        })
+        .await;
+        assert_eq!((disk, storage), (desktop_default, 2 * GIB));
+        // The raise stops at the 32 GiB every profile had before, so a state
+        // cap above it is bounded exactly as on earlier releases, on a desktop
+        // peer and on a gateway alike.
+        for gw in [false, true] {
+            let (disk, _, _) = restart(Restart {
+                storage: Some(100 * GIB),
+                ..r(None, Some(CONFIG_FORMAT), gw, gw)
+            })
+            .await;
+            assert_eq!(disk, old_default, "gateway={gw}: raise bounded at 32 GiB");
+        }
+        // An explicit 32 GiB state cap on a desktop peer. Releases wrote
+        // `max-hosting-storage` at 32 GiB only when chosen, so it is a choice and raises
+        // the disk cap, in a format-3 file and beside a legacy file's old
+        // disk default alike.
+        for (persisted, format) in [(None, Some(CONFIG_FORMAT)), (Some(old_default), None)] {
+            let (disk, storage, _) = restart(Restart {
+                storage: Some(old_default),
+                ..r(persisted, format, false, false)
+            })
+            .await;
+            assert_eq!(
+                (disk, storage),
+                (old_default, old_default),
+                "an explicit 32 GiB state cap on a desktop peer ({persisted:?}, {format:?})"
+            );
+        }
+        // Hosted-mode servers keep 32 GiB, by flag or from the file, and a
+        // legacy hosted file's 32 GiB is not migrated or noted.
+        for (written_hosted, now_hosted, persisted, format) in [
+            (true, Some(true), Some(old_default), None),
+            (true, None, Some(old_default), None),
+            (true, None, None, Some(CONFIG_FORMAT)),
+            (false, Some(true), None, Some(CONFIG_FORMAT)),
+        ] {
+            let (disk, _, written, noted) = restart_noted(Restart {
+                written_hosted,
+                now_hosted,
+                ..r(persisted, format, false, false)
+            })
+            .await;
+            assert_eq!(
+                disk, server_default,
+                "hosted ({written_hosted}, {now_hosted:?}, {format:?}) keeps 32 GiB"
+            );
+            assert!(noted.is_none());
+            assert!(!writes_disk(&written), "got:\n{written}");
+        }
+        // A legacy desktop file on a node promoted to gateway: 32 GiB.
+        let (disk, _, _) = restart(r(Some(old_default), None, false, true)).await;
+        assert_eq!(disk, server_default);
+
+        // Explicit values survive, on either profile, in either format.
+        for format in [None, Some(CONFIG_FORMAT)] {
+            let (disk, storage, written) = restart(r(Some(20 * GIB), format, false, false)).await;
+            assert_eq!(disk, 20 * GIB, "an explicit desktop value must survive");
+            assert_eq!(storage, 20 * GIB);
+            assert!(
+                writes_disk(&written),
+                "a choice is written, got:\n{written}"
+            );
+            let (disk, _, _) = restart(r(Some(2 * GIB), format, true, true)).await;
+            assert_eq!(disk, 2 * GIB, "an explicit gateway value must survive");
+        }
+        // The review's blocking case: a desktop operator who chose the old
+        // 32 GiB on this release keeps it across restarts.
+        let (disk, _, written) =
+            restart(r(Some(old_default), Some(CONFIG_FORMAT), false, false)).await;
+        assert_eq!(
+            disk, old_default,
+            "a 32 GiB chosen in a format-3 file is a choice, not the old default"
+        );
+        assert!(
+            writes_disk(&written),
+            "and it is written back, got:\n{written}"
+        );
+
+        // A CLI value wins over the file, including over the old default.
+        let (disk, _, _, noted) = restart_noted(Restart {
+            cli: Some(40 * GIB),
+            ..r(Some(old_default), None, false, false)
+        })
+        .await;
+        assert_eq!(disk, 40 * GIB, "a CLI value must win");
+        assert!(
+            noted.is_none(),
+            "the old default did not apply, so nothing is noted"
+        );
+
+        // A persisted `is-gateway = true` keeps the node a gateway even without
+        // the flag, so it keeps the server default.
+        let (disk, _, _) = restart(r(Some(server_default), None, true, false)).await;
+        assert_eq!(disk, server_default);
+    }
+
+    /// An explicit `max-hosting-storage` survives a flagless restart on either
+    /// profile, including one equal to the desktop disk default (5 GiB) under
+    /// a larger disk cap: the value is only a default when it equals the
+    /// node's own `max-hosting-disk`.
+    #[tokio::test]
+    async fn an_explicit_max_hosting_storage_equal_to_the_desktop_default_survives() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let five = crate::ring::DESKTOP_DEFAULT_MAX_HOSTING_DISK_BYTES;
+        for is_gateway in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut first = clap_bare_args(dir.path());
+            if is_gateway {
+                first.network_api.is_gateway = true;
+                first.network_api.public_address = Some("1.2.3.4".parse().unwrap());
+                first.network_api.public_port = Some(31337);
+                first.network_api.location = Some(0.5);
+            } else {
+                first.max_hosting_disk = Some(20 * GIB);
+            }
+            first.max_hosting_storage = Some(five);
+            let built = first.build().await.unwrap();
+            assert_eq!(built.max_hosting_storage, five);
+            let mut second = clap_bare_args(dir.path());
+            if is_gateway {
+                second.network_api.is_gateway = true;
+                second.network_api.public_address = Some("1.2.3.4".parse().unwrap());
+                second.network_api.public_port = Some(31337);
+                second.network_api.location = Some(0.5);
+            }
+            let rebuilt = second.build().await.unwrap();
+            assert_eq!(
+                rebuilt.max_hosting_storage, five,
+                "gateway={is_gateway}: an explicit 5 GiB state cap must survive a restart"
+            );
+        }
+    }
+
+    /// A chosen 32 GiB `max-hosting-storage` under a different disk cap is
+    /// written by the real file writer and survives a flagless restart. The
+    /// field used to be skipped at exactly 32 GiB when serialized, so the
+    /// choice was lost and the state cap followed the disk cap.
+    #[tokio::test]
+    async fn a_chosen_32_gib_state_cap_is_written_and_survives_a_restart() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        #[derive(Clone, Copy, Debug)]
+        enum Role {
+            Desktop,
+            Gateway,
+            Hosted,
+        }
+        fn args(dir: &std::path::Path, role: Role) -> ConfigArgs {
+            let mut a = clap_bare_args(dir);
+            match role {
+                Role::Desktop => {}
+                Role::Gateway => {
+                    a.network_api.is_gateway = true;
+                    a.network_api.public_address = Some("1.2.3.4".parse().unwrap());
+                    a.network_api.public_port = Some(31337);
+                    a.network_api.location = Some(0.5);
+                }
+                Role::Hosted => a.ws_api.hosted_mode = Some(true),
+            }
+            a
+        }
+        for role in [Role::Desktop, Role::Gateway, Role::Hosted] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut first = args(dir.path(), role);
+            first.max_hosting_storage = Some(32 * GIB);
+            first.max_hosting_disk = Some(64 * GIB);
+            let built = first.build().await.unwrap();
+            assert_eq!(
+                (built.max_hosting_disk, built.max_hosting_storage),
+                (64 * GIB, 32 * GIB),
+                "{role:?}"
+            );
+            let written = std::fs::read_to_string(local_config_toml(dir.path())).unwrap();
+            assert!(
+                written.contains("max-hosting-storage"),
+                "{role:?}: a chosen state cap must be written:\n{written}"
+            );
+            let rebuilt = args(dir.path(), role).build().await.unwrap();
+            assert_eq!(
+                (rebuilt.max_hosting_disk, rebuilt.max_hosting_storage),
+                (64 * GIB, 32 * GIB),
+                "{role:?}: a chosen 32 GiB state cap must survive a flagless restart"
+            );
+        }
+    }
+
+    /// A gateway's 32 GiB state cap is kept when the file sets the key without
+    /// a disk key and the disk cap comes from the CLI, and when a legacy file
+    /// (no `config-format`) holds it under a larger disk cap. A missing disk
+    /// key deserializes to 32 GiB, which made the first read as "equal to the
+    /// disk cap", and the second was read as a server default.
+    #[tokio::test]
+    async fn a_gateway_keeps_a_32_gib_state_cap_from_a_trimmed_or_legacy_file() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        fn gateway(dir: &std::path::Path) -> ConfigArgs {
+            let mut a = clap_bare_args(dir);
+            a.network_api.is_gateway = true;
+            a.network_api.public_address = Some("1.2.3.4".parse().unwrap());
+            a.network_api.public_port = Some(31337);
+            a.network_api.location = Some(0.5);
+            a
+        }
+        // Format 3, the file sets only the state cap, the disk cap is a flag.
+        let dir = tempfile::tempdir().unwrap();
+        gateway(dir.path()).build().await.unwrap();
+        let path = local_config_toml(dir.path());
+        let mut table: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert!(!table.contains_key("max-hosting-disk"));
+        table.insert(
+            "max-hosting-storage".into(),
+            toml::Value::Integer((32 * GIB) as i64),
+        );
+        std::fs::write(&path, toml::to_string(&table).unwrap()).unwrap();
+        let mut second = gateway(dir.path());
+        second.max_hosting_disk = Some(64 * GIB);
+        let rebuilt = second.build().await.unwrap();
+        assert_eq!(
+            (rebuilt.max_hosting_disk, rebuilt.max_hosting_storage),
+            (64 * GIB, 32 * GIB),
+            "format 3: a state cap the file sets is a choice"
+        );
+
+        // Legacy: no config-format, storage 32 GiB under a 64 GiB disk cap.
+        let dir = tempfile::tempdir().unwrap();
+        gateway(dir.path()).build().await.unwrap();
+        let path = local_config_toml(dir.path());
+        let mut table: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        table.remove(CONFIG_FORMAT_KEY);
+        table.insert(
+            "max-hosting-storage".into(),
+            toml::Value::Integer((32 * GIB) as i64),
+        );
+        table.insert(
+            "max-hosting-disk".into(),
+            toml::Value::Integer((64 * GIB) as i64),
+        );
+        std::fs::write(&path, toml::to_string(&table).unwrap()).unwrap();
+        let rebuilt = gateway(dir.path()).build().await.unwrap();
+        assert_eq!(
+            (rebuilt.max_hosting_disk, rebuilt.max_hosting_storage),
+            (64 * GIB, 32 * GIB),
+            "legacy: 32 GiB under a larger disk cap was chosen"
+        );
+    }
+
     #[tokio::test]
     async fn module_cache_budget_defaults_to_ram_scaled_clamped() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let args = ConfigArgs {
+        let min = crate::wasm_runtime::MIN_DEFAULT_MODULE_CACHE_BUDGET_BYTES;
+        let max = crate::wasm_runtime::MAX_DEFAULT_MODULE_CACHE_BUDGET_BYTES;
+
+        // Default non-gateway, non-hosted peer uses the Desktop memory profile.
+        let desktop_dir = tempfile::tempdir().unwrap();
+        let desktop_args = ConfigArgs {
             mode: Some(OperationMode::Local),
             config_paths: ConfigPathsArgs {
-                config_dir: Some(temp_dir.path().to_path_buf()),
-                data_dir: Some(temp_dir.path().to_path_buf()),
-                log_dir: Some(temp_dir.path().to_path_buf()),
+                config_dir: Some(desktop_dir.path().to_path_buf()),
+                data_dir: Some(desktop_dir.path().to_path_buf()),
+                log_dir: Some(desktop_dir.path().to_path_buf()),
             },
             ..Default::default()
         };
-        let cfg = args.build().await.unwrap();
-        // The default is RAM-scaled and clamped to [MIN, MAX]. It must resolve to
-        // the wasm_runtime single-source-of-truth default and land within the
-        // documented clamp range on any host. Reference the constants rather than
-        // hardcoded byte values so this test never drifts from the clamp.
-        let min = crate::wasm_runtime::MIN_DEFAULT_MODULE_CACHE_BUDGET_BYTES;
-        let max = crate::wasm_runtime::MAX_DEFAULT_MODULE_CACHE_BUDGET_BYTES;
+        let desktop_cfg = desktop_args.build().await.unwrap();
+        assert_eq!(desktop_cfg.memory_profile(), MemoryProfile::Desktop);
         assert_eq!(
-            cfg.module_cache_budget_bytes,
-            crate::wasm_runtime::default_module_cache_budget_bytes(),
-            "default module cache budget should resolve to the wasm_runtime \
-             single-source-of-truth default"
+            desktop_cfg.module_cache_budget_bytes,
+            crate::wasm_runtime::default_module_cache_budget_bytes_for_profile(
+                MemoryProfile::Desktop
+            ),
+            "desktop default module cache budget should resolve through the Desktop profile"
         );
         assert!(
-            (min..=max).contains(&cfg.module_cache_budget_bytes),
-            "default budget {} must be within the [{min}, {max}] clamp",
-            cfg.module_cache_budget_bytes
+            (min..=max).contains(&desktop_cfg.module_cache_budget_bytes),
+            "desktop budget {} must be within the [{min}, {max}] clamp",
+            desktop_cfg.module_cache_budget_bytes
+        );
+
+        // Gateways and hosted-mode nodes use the Server memory profile (full RAM scaling).
+        let gw_dir = tempfile::tempdir().unwrap();
+        let mut gw_args = ConfigArgs {
+            mode: Some(OperationMode::Local),
+            config_paths: ConfigPathsArgs {
+                config_dir: Some(gw_dir.path().to_path_buf()),
+                data_dir: Some(gw_dir.path().to_path_buf()),
+                log_dir: Some(gw_dir.path().to_path_buf()),
+            },
+            ..Default::default()
+        };
+        gw_args.network_api.is_gateway = true;
+        gw_args.network_api.public_address = Some("1.2.3.4".parse().unwrap());
+        gw_args.network_api.public_port = Some(31337);
+        gw_args.network_api.location = Some(0.5);
+        let gw_cfg = gw_args.build().await.unwrap();
+        assert_eq!(gw_cfg.memory_profile(), MemoryProfile::Server);
+        assert_eq!(
+            gw_cfg.module_cache_budget_bytes,
+            crate::wasm_runtime::default_module_cache_budget_bytes(),
+            "gateway default module cache budget should use full RAM scaling"
+        );
+
+        let hosted_dir = tempfile::tempdir().unwrap();
+        let mut hosted_args = ConfigArgs {
+            mode: Some(OperationMode::Local),
+            config_paths: ConfigPathsArgs {
+                config_dir: Some(hosted_dir.path().to_path_buf()),
+                data_dir: Some(hosted_dir.path().to_path_buf()),
+                log_dir: Some(hosted_dir.path().to_path_buf()),
+            },
+            ..Default::default()
+        };
+        hosted_args.ws_api.hosted_mode = Some(true);
+        let hosted_cfg = hosted_args.build().await.unwrap();
+        assert_eq!(hosted_cfg.memory_profile(), MemoryProfile::Server);
+        assert_eq!(
+            hosted_cfg.module_cache_budget_bytes,
+            crate::wasm_runtime::default_module_cache_budget_bytes(),
+            "hosted-mode default module cache budget should use full RAM scaling"
         );
     }
 
@@ -10377,7 +14197,7 @@ shutdown-drain-secs = 42
         let mut base_cfg = base_args.build().await.unwrap();
         base_cfg.ws_api = ws_api_patch.clone();
         let toml_str = toml::to_string(&base_cfg).unwrap();
-        std::fs::write(dir.join("config.toml"), toml_str).unwrap();
+        std::fs::write(base_cfg.config_file_dir().join("config.toml"), toml_str).unwrap();
     }
 
     #[tokio::test]
@@ -10464,7 +14284,7 @@ shutdown-drain-secs = 42
         first.network_api.max_connections = Some(2000);
         first.build().await.unwrap();
         assert!(
-            temp_dir.path().join("config.toml").exists(),
+            local_config_toml(temp_dir.path()).exists(),
             "first build with flags must persist config.toml"
         );
 
@@ -10507,7 +14327,7 @@ shutdown-drain-secs = 42
         seeded.network_api.public_address = None;
         seeded.network_api.public_port = None;
         std::fs::write(
-            temp_dir.path().join("config.toml"),
+            local_config_toml(temp_dir.path()),
             toml::to_string(&seeded).unwrap(),
         )
         .unwrap();
@@ -10585,6 +14405,95 @@ shutdown-drain-secs = 42
             );
             assert_eq!(cfg.network_api.quic_data_percent(), percent, "{value:?}");
         }
+    }
+
+    /// FloorGate runs only on a node that may carry QUIC data: its slot pool
+    /// is paid for out of the QUIC buffer budget, which only data paths
+    /// draw on.
+    #[tokio::test]
+    async fn quic_floor_gate_runs_only_while_the_node_may_carry_data() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut cfg = local_args(temp_dir.path())
+            .build()
+            .await
+            .unwrap()
+            .network_api;
+        cfg.transport_quic = Some("prefer".to_string());
+        cfg.quic_data_percent = Some("100".to_string());
+        cfg.quic_floor_gate_percent = Some("45".to_string());
+        let percent = |cfg: &NetworkApiConfig| {
+            cfg.quic_settings_with_memory(1 << 30)
+                .expect("an endpoint")
+                .floor_gate_percent
+        };
+        assert_eq!(percent(&cfg), 45);
+        cfg.quic_data_percent = Some("0".to_string());
+        assert_eq!(percent(&cfg), 0, "no data share");
+        cfg.quic_data_percent = Some("100".to_string());
+        cfg.transport_quic = Some("shadow".to_string());
+        assert_eq!(percent(&cfg), 0, "shadow carries no data");
+    }
+
+    /// `quic-floor-gate-percent` (#6641) survives a bare restart as written;
+    /// unset reads as the default share, 0 turns FloorGate off, and so does
+    /// anything but a whole number from 0 to 100 (someone writing `off` means
+    /// off).
+    #[tokio::test]
+    async fn quic_floor_gate_percent_survives_a_bare_build_and_bad_values_read_as_off() {
+        use crate::transport::quic::recycle::floor_gate::DEFAULT_ROLLOUT_PERCENT;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let cfg = local_args(temp_dir.path()).build().await.unwrap();
+        assert_eq!(cfg.network_api.quic_floor_gate_percent, None);
+        assert_eq!(
+            cfg.network_api.quic_floor_gate_percent(),
+            DEFAULT_ROLLOUT_PERCENT
+        );
+        for (value, percent) in [
+            ("0", 0),
+            (" 25 ", 25),
+            ("100", 100),
+            ("101", 0),
+            ("off", 0),
+            ("false", 0),
+            ("-1", 0),
+            ("100%", 0),
+            ("", 0),
+        ] {
+            let mut first = local_args(temp_dir.path());
+            first.network_api.quic_floor_gate_percent = Some(value.to_string());
+            first.build().await.unwrap();
+            let cfg = local_args(temp_dir.path()).build().await.unwrap();
+            assert_eq!(
+                cfg.network_api
+                    .quic_floor_gate_percent
+                    .as_deref()
+                    .map(str::trim),
+                Some(value.trim()),
+                "bare build"
+            );
+            assert_eq!(
+                cfg.network_api.quic_floor_gate_percent(),
+                percent,
+                "{value:?}"
+            );
+        }
+    }
+
+    /// An unreadable `quic-floor-gate-percent` is warned about once, not on
+    /// every read (it is read from several places at startup), and reads as
+    /// 0 every time.
+    #[test]
+    fn an_unreadable_floor_gate_percent_warns_once_and_reads_as_off() {
+        let warned = AtomicBool::new(false);
+        assert!(!warned.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(super::floor_gate_percent_from("off", &warned), 0);
+        assert!(warned.load(std::sync::atomic::Ordering::Relaxed), "warned");
+        assert!(!super::first_warning(&warned), "only the first time");
+        assert_eq!(super::floor_gate_percent_from("off", &warned), 0);
+        // A readable value never warns.
+        let quiet = AtomicBool::new(false);
+        assert_eq!(super::floor_gate_percent_from(" 30 ", &quiet), 30);
+        assert!(super::first_warning(&quiet), "nothing warned before");
     }
 
     /// The connection limit while the node may carry QUIC data: the default
@@ -10718,16 +14627,23 @@ shutdown-drain-secs = 42
         args.network_api.transport_quic = Some("prefer".to_string());
         args.network_api.quic_data_percent = Some("5".to_string());
         let cfg = args.build().await.unwrap();
-        let limit = cfg.network_api.connection_limit();
+        let quic_mem = cfg.effective_quic_memory_limit_bytes();
+        let limit = cfg.connection_limit();
         assert!(limit.max < 1_000_000, "{limit:?}");
-        assert_eq!(cfg.network_api.quic_max_paths(), limit.max);
+        assert_eq!(
+            cfg.network_api.quic_max_paths_with_memory(quic_mem),
+            limit.max
+        );
         let node = NodeConfig::new(cfg.clone()).await.unwrap();
         assert_eq!(node.max_number_conn, Some(limit.max));
         // Without data the configured value stands.
         let mut off = cfg;
         off.network_api.quic_data_percent = Some("0".to_string());
-        assert_eq!(off.network_api.connection_limit().max, 1_000_000);
-        assert_eq!(off.network_api.quic_max_paths(), 1_000_000);
+        assert_eq!(off.connection_limit().max, 1_000_000);
+        assert_eq!(
+            off.network_api.quic_max_paths_with_memory(quic_mem),
+            1_000_000
+        );
     }
 
     /// Upgrading non-gateway peers whose `config.toml` saved the legacy `200`
@@ -10753,6 +14669,23 @@ shutdown-drain-secs = 42
             built_legacy.network_api.max_connections, LEGACY_DEFAULT_MAX_CONNECTIONS,
             "explicit CLI/env override of 200 must be honored"
         );
+        // The flag's 200 is written as a choice and survives a bare restart.
+        let kept = local_args(peer_dir.path()).build().await.unwrap();
+        assert_eq!(
+            kept.network_api.max_connections,
+            LEGACY_DEFAULT_MAX_CONNECTIONS
+        );
+        // A released node wrote 200 as its default, in a file without
+        // `config-format` (#6675): that 200 migrates.
+        let cfg_path = local_config_toml(peer_dir.path());
+        let current = std::fs::read_to_string(&cfg_path).unwrap();
+        let released: String = current
+            .lines()
+            .filter(|line| !line.starts_with(CONFIG_FORMAT_KEY))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert_ne!(released, current, "premise: the file carried config-format");
+        std::fs::write(&cfg_path, released).unwrap();
         let migrated = local_args(peer_dir.path()).build().await.unwrap();
         assert_eq!(
             migrated.network_api.max_connections, DEFAULT_MAX_CONNECTIONS,
@@ -10788,17 +14721,17 @@ shutdown-drain-secs = 42
         // 5. Gateway config.toml omitting `max-number-of-connections` gets 200
         //    (even though serde's field default is 64).
         let min_gw_dir = tempfile::tempdir().unwrap();
-        let saved_gw_toml = std::fs::read_to_string(gw_dir.path().join("config.toml")).unwrap();
+        let saved_gw_toml = std::fs::read_to_string(local_config_toml(gw_dir.path())).unwrap();
         let stripped_toml: String = saved_gw_toml
             .lines()
             .filter(|line| !line.trim_start().starts_with("max-number-of-connections"))
             .map(|line| format!("{line}\n"))
             .collect();
-        assert_ne!(
+        assert_eq!(
             stripped_toml, saved_gw_toml,
-            "saved gateway config.toml must contain max-number-of-connections"
+            "a gateway does not write its default max-number-of-connections (#6675)"
         );
-        std::fs::write(min_gw_dir.path().join("config.toml"), stripped_toml).unwrap();
+        std::fs::write(local_config_toml(min_gw_dir.path()), stripped_toml).unwrap();
         let min_gw = local_args(min_gw_dir.path()).build().await.unwrap();
         assert!(min_gw.is_gateway);
         assert_eq!(
@@ -10852,14 +14785,14 @@ shutdown-drain-secs = 42
         //    with `min-number-of-connections = 80` must clamp up to 80 (never 64).
         let omitted_high_min_dir = tempfile::tempdir().unwrap();
         let saved_high_min =
-            std::fs::read_to_string(fresh_high_min_dir.path().join("config.toml")).unwrap();
+            std::fs::read_to_string(local_config_toml(fresh_high_min_dir.path())).unwrap();
         let stripped_high_min: String = saved_high_min
             .lines()
             .filter(|line| !line.trim_start().starts_with("max-number-of-connections"))
             .map(|line| format!("{line}\n"))
             .collect();
         std::fs::write(
-            omitted_high_min_dir.path().join("config.toml"),
+            local_config_toml(omitted_high_min_dir.path()),
             stripped_high_min,
         )
         .unwrap();
@@ -10979,6 +14912,41 @@ shutdown-drain-secs = 42
             Some(50_000_000),
             "CLI --total-bandwidth-limit must override the config.toml value"
         );
+
+        // CLI --total-bandwidth-limit 0 overrides a non-zero config.toml value.
+        let mut third = local_args(temp_dir.path());
+        third.network_api.total_bandwidth_limit = Some(0);
+        let cfg_zero = third.build().await.unwrap();
+        assert_eq!(
+            cfg_zero.network_api.total_bandwidth_limit,
+            Some(0),
+            "CLI --total-bandwidth-limit 0 must override non-zero config.toml"
+        );
+        assert_eq!(
+            cfg_zero
+                .network_api
+                .effective_total_bandwidth_limit(false, false),
+            None
+        );
+        // Verify `third.build()` persisted `total_bandwidth_limit = 0` to disk.
+        let disk_zero =
+            std::fs::read_to_string(cfg_zero.config_file_dir().join("config.toml")).unwrap();
+        let table_zero: toml::Table = toml::from_str(&disk_zero).unwrap();
+        assert_eq!(
+            table_zero["total_bandwidth_limit"].as_integer(),
+            Some(0),
+            "CLI --total-bandwidth-limit 0 must persist as 0 in config.toml"
+        );
+
+        // CLI --total-bandwidth-limit <N> overrides a persisted 0 in config.toml.
+        let mut fourth = local_args(temp_dir.path());
+        fourth.network_api.total_bandwidth_limit = Some(2_000_000);
+        let cfg_cap = fourth.build().await.unwrap();
+        assert_eq!(
+            cfg_cap.network_api.total_bandwidth_limit,
+            Some(2_000_000),
+            "CLI --total-bandwidth-limit must override persisted 0 in config.toml"
+        );
     }
 
     #[tokio::test]
@@ -11015,7 +14983,7 @@ shutdown-drain-secs = 42
         let temp_dir = tempfile::tempdir().unwrap();
         clap_bare_args(temp_dir.path()).build().await.unwrap();
 
-        let path = temp_dir.path().join("config.toml");
+        let path = local_config_toml(temp_dir.path());
         let before = std::fs::read_to_string(&path).unwrap();
         clap_bare_args(temp_dir.path()).build().await.unwrap();
         let after = std::fs::read_to_string(&path).unwrap();
@@ -11024,6 +14992,18 @@ shutdown-drain-secs = 42
             before, after,
             "a no-op restart must not rewrite config.toml"
         );
+    }
+
+    /// With no config.toml yet, a failed write still fails the build: a node
+    /// that cannot keep its config would start from nothing on every boot.
+    #[tokio::test]
+    async fn a_failed_first_write_of_config_toml_fails_the_build() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config_path = local_config_toml(temp_dir.path());
+        std::fs::create_dir(config_path.with_extension(format!("{}.toml.tmp", std::process::id())))
+            .unwrap();
+        assert!(clap_bare_args(temp_dir.path()).build().await.is_err());
+        assert!(!config_path.exists());
     }
 
     #[tokio::test]
@@ -11038,7 +15018,7 @@ shutdown-drain-secs = 42
 
         // First run creates a real config.toml.
         clap_bare_args(temp_dir.path()).build().await.unwrap();
-        let config_path = temp_dir.path().join("config.toml");
+        let config_path = local_config_toml(temp_dir.path());
         let original = std::fs::read_to_string(&config_path).unwrap();
         assert!(!original.is_empty());
 
@@ -11054,9 +15034,20 @@ shutdown-drain-secs = 42
         args.network_api.total_bandwidth_limit = Some(123_456_789);
         let result = args.build().await;
 
+        // A failed REWRITE of an existing file does not fail the build: the
+        // node runs with the resolved config and logs a warning (a read-only
+        // config dir must not stop a node from starting). A failed first write
+        // still fails the build.
+        let built =
+            result.expect("a failed rewrite of an existing config.toml must not fail build()");
         assert!(
-            result.is_err(),
-            "build() must surface the forced temp-file write failure, not silently succeed"
+            built.persist_failed.is_some(),
+            "the failure must be recorded for `log_config_file_notes`, or it is silent"
+        );
+        assert_eq!(
+            built.network_api.total_bandwidth_limit,
+            Some(123_456_789),
+            "the node runs with the resolved config"
         );
 
         let after = std::fs::read_to_string(&config_path).unwrap();
@@ -11101,9 +15092,10 @@ shutdown-drain-secs = 42
         assert!(gateways_dropped_by_remote_replace(&[], &remote).is_empty());
     }
 
-    /// `transport_bandwidth_limit` is what a node hands its transport (#6047):
-    /// ignored under a non-zero `total-bandwidth-limit` (a total of 0 is unset
-    /// and builds no global pool), 0 means unset, and a value below the floor
+    /// `transport_bandwidth_limit` is what a node hands its transport (#6047, #6045):
+    /// ignored whenever an effective node-wide `total-bandwidth-limit` applies
+    /// (explicit non-zero total, or the 1 MB/s default on regular peers when
+    /// `bandwidth-limit` is unset), 0 means unset, and a value below the floor
     /// is raised to it.
     #[tokio::test]
     async fn transport_bandwidth_limit_sanitizes_the_configured_limit() {
@@ -11117,31 +15109,103 @@ shutdown-drain-secs = 42
             .await
             .unwrap()
             .network_api;
+        // (bandwidth_limit, total_bandwidth_limit, is_gateway, hosted_mode, expected_effective_total, expected_per_conn)
         let cases = [
-            (None, None, None),
-            (Some(500_000), None, Some(500_000)),
-            (Some(0), None, None),
-            (Some(1_000), None, Some(MIN_BANDWIDTH_LIMIT)),
-            (Some(500_000), Some(10_000_000), None),
-            // A total of 0 is unset, so the per-connection limit applies.
-            (Some(500_000), Some(0), Some(500_000)),
+            // Regular peer with both omitted gets the 1 MB/s default total cap (#6045).
+            (
+                None,
+                None,
+                false,
+                false,
+                Some(DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT),
+                None,
+            ),
+            // Gateway and hosted-mode server with both omitted stay uncapped.
+            (None, None, true, false, None, None),
+            (None, None, false, true, None, None),
+            // Explicit per-connection bandwidth-limit with omitted total is respected (not overridden by default).
+            (Some(500_000), None, false, false, None, Some(500_000)),
+            (Some(500_000), None, true, false, None, Some(500_000)),
+            (Some(500_000), None, false, true, None, Some(500_000)),
+            // bandwidth-limit = 0 means unset, so regular peer still gets default 1 MB/s total cap.
+            (
+                Some(0),
+                None,
+                false,
+                false,
+                Some(DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT),
+                None,
+            ),
+            (Some(0), None, true, false, None, None),
+            (Some(0), None, false, true, None, None),
+            // Low explicit per-connection limit is raised to MIN_BANDWIDTH_LIMIT.
+            (
+                Some(1_000),
+                None,
+                false,
+                false,
+                None,
+                Some(MIN_BANDWIDTH_LIMIT),
+            ),
+            // Explicit non-zero total overrides per-connection limit on peers, gateways, and hosted nodes alike.
+            (
+                Some(500_000),
+                Some(10_000_000),
+                false,
+                false,
+                Some(10_000_000),
+                None,
+            ),
+            (
+                Some(500_000),
+                Some(10_000_000),
+                true,
+                false,
+                Some(10_000_000),
+                None,
+            ),
+            (
+                Some(500_000),
+                Some(10_000_000),
+                false,
+                true,
+                Some(10_000_000),
+                None,
+            ),
+            // Explicit total of 0 disables the node-wide cap; per-connection limit applies if set.
+            (None, Some(0), false, false, None, None),
+            (Some(500_000), Some(0), false, false, None, Some(500_000)),
+            (Some(500_000), Some(0), true, false, None, Some(500_000)),
+            (Some(500_000), Some(0), false, true, None, Some(500_000)),
         ];
-        for (bandwidth_limit, total_bandwidth_limit, expected) in cases {
+        for (
+            bandwidth_limit,
+            total_bandwidth_limit,
+            is_gateway,
+            hosted_mode,
+            expected_total,
+            expected_per_conn,
+        ) in cases
+        {
             api.bandwidth_limit = bandwidth_limit;
             api.total_bandwidth_limit = total_bandwidth_limit;
             assert_eq!(
-                api.transport_bandwidth_limit(),
-                expected,
-                "bandwidth_limit {bandwidth_limit:?}, total {total_bandwidth_limit:?}"
+                api.effective_total_bandwidth_limit(is_gateway, hosted_mode),
+                expected_total,
+                "effective total: bandwidth_limit {bandwidth_limit:?}, total {total_bandwidth_limit:?}, gw {is_gateway}, hosted {hosted_mode}"
+            );
+            assert_eq!(
+                api.transport_bandwidth_limit(is_gateway, hosted_mode),
+                expected_per_conn,
+                "per-conn: bandwidth_limit {bandwidth_limit:?}, total {total_bandwidth_limit:?}, gw {is_gateway}, hosted {hosted_mode}"
             );
         }
     }
 
-    /// `total-bandwidth-limit = 0` is no cap, on the path the node builds its
-    /// transport from: no global pool, so UDP paces at the controller's rate
-    /// and QUIC gets no pacer and no window cap, and a `bandwidth-limit` beside
-    /// it paces both transports alike. A non-zero total paces both at the
-    /// connection's share. Both transports read the same two values
+    /// `total-bandwidth-limit = 0` is no cap, and omitted `total-bandwidth-limit`
+    /// defaults to `DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT` (1 MB/s) on regular peers
+    /// while leaving gateways and hosted nodes uncapped (#6045), on the path the
+    /// node builds its transport from. Both transports read the same two values
     /// (`global_bandwidth_manager`, `transport_bandwidth_limit`), so they
     /// cannot differ.
     #[tokio::test]
@@ -11155,53 +15219,85 @@ shutdown-drain-secs = 42
             .await
             .unwrap()
             .network_api;
-        // (bandwidth-limit, total, a pool, the rate both transports pace at)
+        // (bandwidth-limit, total, is_gateway, hosted_mode, a pool, the rate both transports pace at)
         let cases = [
-            (None, Some(0), false, None),
-            (Some(500_000), Some(0), false, Some(500_000)),
-            (None, Some(800_000), true, Some(800_000)),
-            (Some(500_000), Some(800_000), true, Some(800_000)),
+            (
+                None,
+                None,
+                false,
+                false,
+                true,
+                Some(DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT),
+            ),
+            (None, None, true, false, false, None),
+            (None, None, false, true, false, None),
+            (None, Some(0), false, false, false, None),
+            (Some(500_000), Some(0), false, false, false, Some(500_000)),
+            (Some(500_000), None, false, false, false, Some(500_000)),
+            (None, Some(800_000), false, false, true, Some(800_000)),
+            (None, Some(800_000), true, false, true, Some(800_000)),
+            (None, Some(800_000), false, true, true, Some(800_000)),
+            (
+                Some(500_000),
+                Some(800_000),
+                false,
+                false,
+                true,
+                Some(800_000),
+            ),
         ];
-        for (bandwidth_limit, total, pool, expected) in cases {
+        for (bandwidth_limit, total, is_gateway, hosted_mode, pool, expected) in cases {
             api.bandwidth_limit = bandwidth_limit;
             api.total_bandwidth_limit = total;
             api.min_bandwidth_per_connection = Some(1_000);
-            let manager = api.global_bandwidth_manager();
-            let limit = api.transport_bandwidth_limit();
+            let manager = api.global_bandwidth_manager(is_gateway, hosted_mode);
+            let limit = api.transport_bandwidth_limit(is_gateway, hosted_mode);
             let udp = paced_rate(
                 CC,
                 manager.as_ref().map(|m| m.current_per_connection_rate()),
                 limit,
             );
             let quic = QuicRateLimit::new(limit, manager.clone()).rate();
-            let case = format!("bandwidth-limit {bandwidth_limit:?}, total {total:?}");
+            let case = format!(
+                "bandwidth-limit {bandwidth_limit:?}, total {total:?}, gw {is_gateway}, hosted {hosted_mode}"
+            );
             assert_eq!(manager.is_some(), pool, "{case}");
             assert_eq!(udp, expected.unwrap_or(CC), "UDP: {case}");
             assert_eq!(quic, expected.map(|rate| rate as u64), "QUIC: {case}");
         }
+
+        // Clearing per_connection_limit via GlobalBandwidthManager (dashboard live
+        // Unlimited) immediately clears QuicRateLimit even when bandwidth_limit was set.
+        let dormant = std::sync::Arc::new(
+            crate::transport::global_bandwidth::GlobalBandwidthManager::new(0, None),
+        );
+        let qr = QuicRateLimit::new(Some(500_000), Some(dormant.clone()));
+        assert_eq!(qr.rate(), Some(500_000));
+        dormant.clear_per_connection_limit();
+        assert_eq!(qr.rate(), None);
     }
 
-    /// A total of 0 warns that it is no limit, and nothing else does: an unset
-    /// total and a non-zero one say nothing. The node calls the warning where
-    /// it builds its transport (pinned below).
+    /// A total of 0 logs at INFO that the node-wide cap is disabled, and
+    /// nothing else does: an unset total and a non-zero one say nothing. The
+    /// node calls the helper where it builds its transport (pinned below).
     #[tokio::test]
-    async fn a_total_of_zero_warns_that_it_is_no_limit() {
+    async fn a_total_of_zero_logs_that_it_is_no_limit() {
         let temp_dir = tempfile::tempdir().unwrap();
         let mut api = clap_bare_args(temp_dir.path())
             .build()
             .await
             .unwrap()
             .network_api;
-        for (total, warns) in [(Some(0), true), (None, false), (Some(800_000), false)] {
+        for (total, logs_zero) in [(Some(0), true), (None, false), (Some(800_000), false)] {
             api.total_bandwidth_limit = total;
             let (logs, guard) = crate::util::test_log_capture::install();
-            api.warn_if_total_bandwidth_limit_is_zero();
+            api.log_if_total_bandwidth_limit_is_zero();
             drop(guard);
             let captured = logs.lock().unwrap().clone();
-            let warned = captured
+            let logged = captured
                 .iter()
-                .any(|l| l.starts_with("WARN") && l.contains("total-bandwidth-limit is 0"));
-            assert_eq!(warned, warns, "total {total:?}; captured: {captured:?}");
+                .any(|l| l.starts_with("INFO") && l.contains("total-bandwidth-limit is 0"));
+            assert_eq!(logged, logs_zero, "total {total:?}; captured: {captured:?}");
         }
         let source = include_str!("node/network_bridge/p2p_protoc.rs");
         let at = source
@@ -11215,14 +15311,17 @@ shutdown-drain-secs = 42
         // Whitespace stripped, so a rustfmt reflow cannot disarm it.
         let compact: String = build.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
-            compact.contains("config.config.network_api.warn_if_total_bandwidth_limit_is_zero();"),
-            "P2pConnManager::build must call the warning"
+            compact.contains("config.config.network_api.log_if_total_bandwidth_limit_is_zero();"),
+            "P2pConnManager::build must log explicit total-bandwidth-limit = 0"
         );
     }
 
-    /// The node builds its global pool from `global_bandwidth_manager`, which
-    /// reads a total of 0 as unset. A cross-file scrape of the field in
-    /// `P2pConnManager::build`, as the `bandwidth_limit` pin below.
+    /// The node builds its global pool from
+    /// `global_bandwidth_manager(config.is_gateway, config.config.ws_api.hosted_mode)`,
+    /// which applies the 1 MB/s default on regular peers, leaves gateways and
+    /// hosted nodes uncapped, and reads a total of 0 as unlimited. A cross-file
+    /// scrape of the field in `P2pConnManager::build`, as the `bandwidth_limit`
+    /// pin below.
     #[test]
     fn p2p_conn_manager_builds_the_pool_from_the_effective_total() {
         let source = include_str!("node/network_bridge/p2p_protoc.rs");
@@ -11237,16 +15336,18 @@ shutdown-drain-secs = 42
             .expect("the manager's global_bandwidth field");
         let compact: String = field.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
-            compact.starts_with(".config.network_api.global_bandwidth_manager()"),
-            "the pool must come from global_bandwidth_manager: {}",
-            &compact[..compact.len().min(80)]
+            compact.starts_with(
+                ".config.network_api.global_bandwidth_manager(config.is_gateway,config.config.ws_api.hosted_mode)"
+            ),
+            "the pool must come from global_bandwidth_manager(config.is_gateway, config.config.ws_api.hosted_mode): {}",
+            &compact[..compact.len().min(100)]
         );
     }
 
     /// The node hands its transport the sanitised limit, not the raw config
-    /// value (#6047). A cross-file scrape scoped to the `bandwidth_limit` field
-    /// of the `P2pConnManager` built in `P2pConnManager::build`, so it cannot
-    /// be satisfied by this test's own text or by another use of the name.
+    /// value (#6047, #6045). A cross-file scrape scoped to the `bandwidth_limit`
+    /// field of the `P2pConnManager` built in `P2pConnManager::build`, so it
+    /// cannot be satisfied by this test's own text or by another use of the name.
     #[test]
     fn p2p_conn_manager_takes_the_sanitised_bandwidth_limit() {
         let source = include_str!("node/network_bridge/p2p_protoc.rs");
@@ -11256,13 +15357,16 @@ shutdown-drain-secs = 42
         let literal = &source[at..];
         let literal = &literal[..literal.find("\n        })").expect("end of the literal")];
         let field = literal
-            .lines()
-            .map(str::trim)
-            .find(|line| line.starts_with("bandwidth_limit:"))
+            .split("bandwidth_limit: config")
+            .nth(1)
             .expect("the manager's bandwidth_limit field");
-        assert_eq!(
-            field, "bandwidth_limit: config.config.network_api.transport_bandwidth_limit(),",
-            "the transport must get the sanitised per-connection limit"
+        let compact: String = field.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            compact.starts_with(
+                ".config.network_api.transport_bandwidth_limit(config.is_gateway,config.config.ws_api.hosted_mode),"
+            ),
+            "the transport must get the sanitised per-connection limit: {}",
+            &compact[..compact.len().min(100)]
         );
     }
 
@@ -11290,6 +15394,7 @@ shutdown-drain-secs = 42
             max_hosting_disk: None,
             hosting_mem_share: None,
             per_user_secret_quota_bytes: None,
+            local_delegate_secret_quota_bytes: None,
             per_user_inactive_ttl_secs: None,
             inactive_user_sweep_interval_secs: None,
             module_cache_budget_bytes: None,
@@ -11401,10 +15506,12 @@ shutdown-drain-secs = 42
                 transport_quic: Some("prefer".to_string()),
                 quic_max_paths: Some("17".to_string()),
                 quic_data_percent: Some("35".to_string()),
+                quic_floor_gate_percent: Some("45".to_string()),
                 quic_ignore_crash_breaker: true,
                 skip_load_from_network: true,
                 // serde-skip: a per-boot migration record, never persisted.
                 dropped_persisted_loopback: None,
+                ignored_empty_gateways_file: None,
             },
             ws_api: WebsocketApiConfig {
                 // Deliberately NOT an auto-derivable address: this guard is
@@ -11423,6 +15530,12 @@ shutdown-drain-secs = 42
                 per_user_op_rate_limit: 33,
                 per_user_op_burst: 77,
                 per_user_export_min_interval_secs: 17,
+                hosted_max_active_users: 19,
+                custom_domain_targets: vec!["try.example.org".to_string()],
+                identity_handoff_source: Some(
+                    "https://web.example.org,https://try.example.org".to_string(),
+                ),
+                identity_handoff_origins: vec!["https://web.example.org".to_string()],
                 // serde-skip runtime field; repopulated by build() and not
                 // asserted in the round-trip (bound to `_` in the destructure).
                 secrets_dir: std::path::PathBuf::new(),
@@ -11449,24 +15562,31 @@ shutdown-drain-secs = 42
             max_hosting_disk: 9_876_543_210,
             hosting_mem_share: 0.21,
             per_user_secret_quota_bytes: 7_654_321,
+            local_delegate_secret_quota_bytes: 5_432_109,
             per_user_inactive_ttl_secs: 1_234_567,
             inactive_user_sweep_interval_secs: 7_200,
             module_cache_budget_bytes: 987_654_321,
             // Explicit on purpose: `None` never reaches config.toml, so only a
             // chosen backend proves the merge keeps it.
             wasm_backend: Some(WasmBackend::Pulley),
-            compile_isolation: CompileIsolationMode::DryRun,
+            // `off` written in the current format: the one value that must
+            // survive here and is dropped from a legacy file.
+            compile_isolation: Some(CompileIsolationMode::Off),
+            config_format: CONFIG_FORMAT,
             // Non-default on purpose: the seed is Local mode, where the #4968
             // default is ON, so `Some(false)` fails this test if the merge
             // drops the field (it would come back as `None`).
             enable_event_log: Some(false),
             telemetry: TelemetryConfig {
-                enabled: false,
+                enabled: true,
                 endpoint: "http://example.invalid:4318".to_string(),
                 transport_snapshot_interval_secs: 45,
                 is_test_environment: false, // #[serde(skip)] — derived from --id
                 reference_ping_enabled: true,
                 iface_tx_enabled: true,
+                prompted: true,
+                saved_enabled: true,
+                overridden_by_cli_or_env: false,
             },
             otel: OtelConfig {
                 enabled: true,
@@ -11476,6 +15596,121 @@ shutdown-drain-secs = 42
             },
             shutdown_drain_secs: 77,
             disable_auto_update: true, // #[serde(skip)] — see destructure below
+            compile_isolation_legacy_off: false, // #[serde(skip)] per-boot record
+            hosting_disk_legacy_default: false, // #[serde(skip)] per-boot record
+            config_read_fallback: None, // #[serde(skip)] per-boot record
+            persist_failed: None,      // #[serde(skip)] per-boot record
+        }
+    }
+
+    /// `freenet service report` redaction (#6516), against every key the node
+    /// writes: each is classified on purpose (allowlisted, or listed as
+    /// redacted with a reason), no seeded identifying value survives, and
+    /// every allowlist entry is a key the node really writes, so a renamed
+    /// field cannot leave a dead entry behind while its new name goes
+    /// unreviewed.
+    #[tokio::test]
+    async fn report_redaction_classifies_every_emitted_key() {
+        use report_redaction::{
+            KNOWN_REDACTED_CONFIG_KEYS, LOCAL_ONLY_ADDRESS_KEYS, REDACTED, SAFE_CONFIG_KEYS,
+            normalize_config_key, redact_config,
+        };
+        let temp_dir = tempfile::tempdir().unwrap();
+        let base = clap_bare_args(temp_dir.path()).build().await.unwrap();
+        let seeded = config_with_every_field_seeded(&base);
+        let emitted = toml::to_string(&seeded).unwrap();
+        let emitted_keys: Vec<String> = toml::from_str::<toml::Table>(&emitted)
+            .unwrap()
+            .keys()
+            .map(|k| normalize_config_key(k))
+            .collect();
+        let known_redacted: Vec<&str> =
+            KNOWN_REDACTED_CONFIG_KEYS.iter().map(|(k, _)| *k).collect();
+
+        for key in &emitted_keys {
+            let classes = [
+                SAFE_CONFIG_KEYS.contains(&key.as_str()),
+                LOCAL_ONLY_ADDRESS_KEYS.contains(&key.as_str()),
+                known_redacted.contains(&key.as_str()),
+            ];
+            assert_eq!(
+                classes.iter().filter(|c| **c).count(),
+                1,
+                "`{key}` must be in exactly one of SAFE_CONFIG_KEYS, \
+                 LOCAL_ONLY_ADDRESS_KEYS and KNOWN_REDACTED_CONFIG_KEYS \
+                 (in: {classes:?})"
+            );
+        }
+        for key in SAFE_CONFIG_KEYS.iter().chain(LOCAL_ONLY_ADDRESS_KEYS) {
+            assert!(
+                emitted_keys.iter().any(|k| k == key),
+                "allowlisted `{key}` is not a key the node writes"
+            );
+        }
+
+        let out = redact_config(&emitted);
+        let table: toml::Table = toml::from_str(&out).unwrap();
+        for (key, value) in &table {
+            let key = normalize_config_key(key);
+            if known_redacted.contains(&key.as_str()) {
+                assert_eq!(value.as_str(), Some(REDACTED), "`{key}`:\n{out}");
+            }
+        }
+        let temp_path = temp_dir.path().to_string_lossy().to_string();
+        for seeded_value in [
+            "10.1.2.3",
+            "10.1.2.4",
+            "40001",
+            "40002",
+            "1.2.3.4",
+            "9.9.9.9",
+            "my-host",
+            "10.0.0.0/8",
+            "example.org",
+            "example.invalid",
+            temp_path.as_str(),
+        ] {
+            assert!(
+                !out.contains(seeded_value),
+                "`{seeded_value}` survived:\n{out}"
+            );
+        }
+    }
+
+    /// The connection-count help must state the defaults the node runs with
+    /// (#6133: `--min-number-of-connections` said 10 while the node used 25).
+    #[test]
+    fn connection_count_help_states_the_default_constants() {
+        use clap::CommandFactory;
+
+        let command = NetworkArgs::command();
+        for (flag, default_sentence) in [
+            (
+                "min-number-of-connections",
+                format!("Defaults to {DEFAULT_MIN_CONNECTIONS}"),
+            ),
+            (
+                "max-number-of-connections",
+                format!(
+                    "Default: {DEFAULT_MAX_CONNECTIONS} for regular peers, \
+                     {DEFAULT_GATEWAY_MAX_CONNECTIONS} for gateways"
+                ),
+            ),
+        ] {
+            let arg = command
+                .get_arguments()
+                .find(|arg| arg.get_long() == Some(flag))
+                .expect("flag exists");
+            let short = arg.get_help().expect("-h text").to_string();
+            let long = arg
+                .get_long_help()
+                .map_or_else(|| short.clone(), ToString::to_string);
+            for help in [short, long] {
+                assert!(
+                    help.contains(&default_sentence),
+                    "--{flag} help must say {default_sentence:?}: {help}"
+                );
+            }
         }
     }
 
@@ -11498,7 +15733,7 @@ shutdown-drain-secs = 42
         let seed = config_with_every_field_seeded(&base);
 
         std::fs::write(
-            temp_dir.path().join("config.toml"),
+            local_config_toml(temp_dir.path()),
             toml::to_string(&seed).unwrap(),
         )
         .unwrap();
@@ -11523,11 +15758,13 @@ shutdown-drain-secs = 42
             max_hosting_disk,
             hosting_mem_share,
             per_user_secret_quota_bytes,
+            local_delegate_secret_quota_bytes,
             per_user_inactive_ttl_secs,
             inactive_user_sweep_interval_secs,
             module_cache_budget_bytes,
             wasm_backend,
             compile_isolation,
+            config_format,
             enable_event_log,
             telemetry,
             otel,
@@ -11536,6 +15773,12 @@ shutdown-drain-secs = 42
             // at build() time, intentionally not persisted, so it does not
             // round-trip through config.toml (#4690).
             disable_auto_update: _,
+            // #[serde(skip)] per-boot records of what build() did with the file,
+            // replayed by `log_config_file_notes`; not config.
+            compile_isolation_legacy_off: _,
+            hosting_disk_legacy_default: _,
+            config_read_fallback: _,
+            persist_failed: _,
         } = rebuilt;
 
         assert_eq!(mode, seed.mode, "mode");
@@ -11561,6 +15804,10 @@ shutdown-drain-secs = 42
             "per_user_secret_quota_bytes"
         );
         assert_eq!(
+            local_delegate_secret_quota_bytes, seed.local_delegate_secret_quota_bytes,
+            "local_delegate_secret_quota_bytes"
+        );
+        assert_eq!(
             per_user_inactive_ttl_secs, seed.per_user_inactive_ttl_secs,
             "per_user_inactive_ttl_secs"
         );
@@ -11577,6 +15824,7 @@ shutdown-drain-secs = 42
             compile_isolation, seed.compile_isolation,
             "compile_isolation"
         );
+        assert_eq!(config_format, CONFIG_FORMAT, "config_format");
         assert_eq!(
             enable_event_log, seed.enable_event_log,
             "enable_event_log (#4968) — an explicit setting must survive the \
@@ -11626,9 +15874,11 @@ shutdown-drain-secs = 42
             transport_quic,
             quic_max_paths,
             quic_data_percent,
+            quic_floor_gate_percent,
             quic_ignore_crash_breaker,
             skip_load_from_network,
             dropped_persisted_loopback: _, // serde-skip: per-boot migration record
+            ignored_empty_gateways_file: _, // serde-skip: per-boot warning record
         } = network_api;
         assert_eq!(address, seed.network_api.address, "network_api.address");
         assert_eq!(port, seed.network_api.port, "network_api.port");
@@ -11706,6 +15956,10 @@ shutdown-drain-secs = 42
             "quic_data_percent"
         );
         assert_eq!(
+            quic_floor_gate_percent, seed.network_api.quic_floor_gate_percent,
+            "quic_floor_gate_percent"
+        );
+        assert_eq!(
             skip_load_from_network, seed.network_api.skip_load_from_network,
             "skip_load_from_network"
         );
@@ -11721,6 +15975,10 @@ shutdown-drain-secs = 42
             per_user_op_rate_limit,
             per_user_op_burst,
             per_user_export_min_interval_secs,
+            hosted_max_active_users,
+            custom_domain_targets,
+            identity_handoff_source,
+            identity_handoff_origins,
             secrets_dir: _, // serde-skip runtime field, repopulated by build()
             // serde-skip runtime field, repopulated by build() from
             // `default_webapp_cache_dir()` (env-overridable).
@@ -11759,6 +16017,22 @@ shutdown-drain-secs = 42
             per_user_export_min_interval_secs, seed.ws_api.per_user_export_min_interval_secs,
             "ws_api.per_user_export_min_interval_secs"
         );
+        assert_eq!(
+            hosted_max_active_users, seed.ws_api.hosted_max_active_users,
+            "ws_api.hosted_max_active_users"
+        );
+        assert_eq!(
+            custom_domain_targets, seed.ws_api.custom_domain_targets,
+            "ws_api.custom_domain_targets"
+        );
+        assert_eq!(
+            identity_handoff_source, seed.ws_api.identity_handoff_source,
+            "ws_api.identity_handoff_source"
+        );
+        assert_eq!(
+            identity_handoff_origins, seed.ws_api.identity_handoff_origins,
+            "ws_api.identity_handoff_origins"
+        );
 
         let TelemetryConfig {
             enabled,
@@ -11767,6 +16041,9 @@ shutdown-drain-secs = 42
             is_test_environment: _, // serde-skip, derived from --id
             reference_ping_enabled,
             iface_tx_enabled,
+            prompted,
+            saved_enabled: _,            // serde-skip, derived at build time
+            overridden_by_cli_or_env: _, // serde-skip, derived at build time
         } = telemetry;
         assert_eq!(enabled, seed.telemetry.enabled, "telemetry.enabled");
         assert_eq!(endpoint, seed.telemetry.endpoint, "telemetry.endpoint");
@@ -11782,80 +16059,352 @@ shutdown-drain-secs = 42
             iface_tx_enabled, seed.telemetry.iface_tx_enabled,
             "iface_tx_enabled"
         );
+        assert_eq!(prompted, seed.telemetry.prompted, "telemetry.prompted");
     }
 
     #[tokio::test]
     async fn module_cache_budget_old_auto_sentinel_re_derives_but_explicit_values_persist() {
-        // #4864: an existing node whose config.toml was auto-written on a >12 GiB
-        // box carries the OLD auto-derived 1.5 GiB clamp
-        // (module-cache-budget-bytes = 1_610_612_736, the previous
-        // MAX_DEFAULT_MODULE_CACHE_BUDGET_BYTES). build()'s merge must treat that
-        // exact sentinel as "auto" and RE-DERIVE the current default (so large
-        // gateways pick up the new 4 GiB clamp instead of staying pinned to
-        // 1.5 GiB forever), while PRESERVING any other persisted value (a genuine
-        // operator choice) and DERIVING when the field is absent.
+        // #4864 and desktop-memory-profile upgrade migration:
+        // - The historical 1.5 GiB clamp (1_610_612_736) re-derives for both
+        //   Desktop and Server profiles.
+        // - On Desktop peers, the pre-profile full-RAM auto-derived default
+        //   (`default_module_cache_budget_bytes()`) also re-derives to the
+        //   Desktop profile default so upgrading desktop nodes shed their old
+        //   multi-GiB budget automatically.
+        // - Any other persisted value (an explicit operator choice) persists
+        //   unchanged, and an explicit CLI override always wins.
+        let desktop_default = crate::wasm_runtime::default_module_cache_budget_bytes_for_profile(
+            MemoryProfile::Desktop,
+        );
+        let server_default = crate::wasm_runtime::default_module_cache_budget_bytes();
 
-        // Resolve the freshly-derived default the SAME way the production default
-        // fn does, so the assertions are host-independent (no hard-coded number).
-        // On a box where the derived default happens to equal the sentinel (exactly
-        // 12 GiB RAM) case 1 still holds: re-derivation is a no-op there.
-        let derived_default = crate::wasm_runtime::default_module_cache_budget_bytes();
-
-        // Seed config.toml with `module-cache-budget-bytes = seed` (or omit the key
-        // when `seed` is None), rebuild from clap-bare args, and return the resolved
-        // value. Mirrors all_persisted_config_fields_round_trip_through_build: a base
-        // build creates the on-disk secret files + a valid full Config to serialize.
-        async fn rebuilt_budget(seed: Option<usize>) -> usize {
+        async fn rebuilt_budget(
+            seed: Option<usize>,
+            is_gateway: bool,
+            cli_override: Option<usize>,
+        ) -> usize {
             let temp_dir = tempfile::tempdir().unwrap();
-            let mut base = clap_bare_args(temp_dir.path()).build().await.unwrap();
+            let mut base_args = clap_bare_args(temp_dir.path());
+            if is_gateway {
+                base_args.network_api.is_gateway = true;
+                base_args.network_api.public_address = Some("1.2.3.4".parse().unwrap());
+                base_args.network_api.public_port = Some(31337);
+                base_args.network_api.location = Some(0.5);
+            }
+            let mut base = base_args.build().await.unwrap();
+            // A file a released node wrote: these sentinels are its old
+            // defaults only below `PRESENCE_CONFIG_FORMAT` (#6675).
+            base.config_format = LEGACY_CONFIG_FORMAT;
             let toml_str = match seed {
                 Some(v) => {
                     base.module_cache_budget_bytes = v;
                     toml::to_string(&base).unwrap()
                 }
-                None => {
-                    // Drop the field so build() sees it as absent and the serde
-                    // default fills it — exercises the "absent -> derive" path.
-                    // The key is a top-level scalar, so removing its single line
-                    // keeps the TOML valid.
-                    toml::to_string(&base)
-                        .unwrap()
-                        .lines()
-                        .filter(|l| !l.trim_start().starts_with("module-cache-budget-bytes"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                }
+                None => toml::to_string(&base)
+                    .unwrap()
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with("module-cache-budget-bytes"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
             };
-            std::fs::write(temp_dir.path().join("config.toml"), toml_str).unwrap();
-            clap_bare_args(temp_dir.path())
+            std::fs::write(local_config_toml(temp_dir.path()), toml_str).unwrap();
+            let mut rebuild_args = clap_bare_args(temp_dir.path());
+            rebuild_args.network_api.is_gateway = is_gateway;
+            rebuild_args.module_cache_budget_bytes = cli_override;
+            rebuild_args
                 .build()
                 .await
                 .unwrap()
                 .module_cache_budget_bytes
         }
 
-        // 1. Exact old-auto sentinel -> RE-DERIVED to the fresh default (NOT the
-        //    stale 1.5 GiB value).
-        let from_sentinel = rebuilt_budget(Some(1_610_612_736)).await;
+        // 1. Desktop: old 1.5 GiB sentinel re-derives to the Desktop default.
+        let desktop_from_sentinel = rebuilt_budget(Some(1_610_612_736), false, None).await;
         assert_eq!(
-            from_sentinel, derived_default,
-            "the old auto-derived 1.5 GiB sentinel must re-derive to the fresh \
-             default, not stay pinned at 1_610_612_736"
+            desktop_from_sentinel, desktop_default,
+            "desktop peer with old 1.5 GiB sentinel must re-derive to the Desktop default"
         );
 
-        // 2. Some other explicit persisted value -> preserved exactly.
-        let explicit = 777_000_000usize;
-        let from_explicit = rebuilt_budget(Some(explicit)).await;
+        // 2. Desktop: pre-profile full-RAM auto default re-derives to Desktop default.
+        let desktop_from_old_auto = rebuilt_budget(Some(server_default), false, None).await;
         assert_eq!(
-            from_explicit, explicit,
+            desktop_from_old_auto, desktop_default,
+            "desktop peer upgrading from pre-profile auto default must migrate to Desktop default"
+        );
+
+        // 3. Desktop: explicit non-sentinel persisted value survives unchanged.
+        let explicit = 777_000_000usize;
+        let desktop_from_explicit = rebuilt_budget(Some(explicit), false, None).await;
+        assert_eq!(
+            desktop_from_explicit, explicit,
             "an explicit non-sentinel operator value must round-trip unchanged"
         );
 
-        // 3. Field absent from config.toml -> resolves to the derived default.
-        let from_absent = rebuilt_budget(None).await;
+        // 4. Desktop: explicit CLI override wins even if it equals the old server default.
+        let desktop_from_cli =
+            rebuilt_budget(Some(desktop_default), false, Some(server_default)).await;
         assert_eq!(
-            from_absent, derived_default,
-            "an absent field must resolve to the derived default"
+            desktop_from_cli, server_default,
+            "an explicit CLI override must win over file config and profile defaults"
+        );
+
+        // 5. Desktop: absent key derives to the Desktop default.
+        let desktop_from_absent = rebuilt_budget(None, false, None).await;
+        assert_eq!(
+            desktop_from_absent, desktop_default,
+            "an absent field on a desktop peer must resolve to the Desktop default"
+        );
+
+        // 6. Server (gateway): old 1.5 GiB sentinel re-derives to the full Server default
+        //    even on a bare restart where `is_gateway = true` comes only from config.toml.
+        {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let mut gw_args = clap_bare_args(temp_dir.path());
+            gw_args.network_api.is_gateway = true;
+            gw_args.network_api.public_address = Some("1.2.3.4".parse().unwrap());
+            gw_args.network_api.public_port = Some(31337);
+            gw_args.network_api.location = Some(0.5);
+            let mut base = gw_args.build().await.unwrap();
+            base.config_format = LEGACY_CONFIG_FORMAT;
+            base.module_cache_budget_bytes = 1_610_612_736;
+            std::fs::write(
+                local_config_toml(temp_dir.path()),
+                toml::to_string(&base).unwrap(),
+            )
+            .unwrap();
+            let bare_rebuilt = clap_bare_args(temp_dir.path()).build().await.unwrap();
+            assert_eq!(bare_rebuilt.memory_profile(), MemoryProfile::Server);
+            assert_eq!(
+                bare_rebuilt.module_cache_budget_bytes, server_default,
+                "bare restart of a persisted gateway must re-derive the Server default"
+            );
+        }
+
+        // 7. Bare restart of a persisted hosted-mode node keeps the Server default.
+        {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let mut hosted_args = clap_bare_args(temp_dir.path());
+            hosted_args.ws_api.hosted_mode = Some(true);
+            let built = hosted_args.build().await.unwrap();
+            assert_eq!(built.module_cache_budget_bytes, server_default);
+            let bare_rebuilt = clap_bare_args(temp_dir.path()).build().await.unwrap();
+            assert_eq!(bare_rebuilt.memory_profile(), MemoryProfile::Server);
+            assert_eq!(
+                bare_rebuilt.module_cache_budget_bytes, server_default,
+                "bare restart of a persisted hosted-mode server must keep the Server default"
+            );
+        }
+
+        // 8. Promoting a Desktop peer to Gateway or Hosted mode must re-derive the
+        //    Server budget instead of staying pinned at the 64 MiB Desktop auto-default.
+        {
+            let gw_dir = tempfile::tempdir().unwrap();
+            let desktop = clap_bare_args(gw_dir.path()).build().await.unwrap();
+            assert_eq!(desktop.module_cache_budget_bytes, desktop_default);
+
+            let mut promote_gw = clap_bare_args(gw_dir.path());
+            promote_gw.network_api.is_gateway = true;
+            promote_gw.network_api.public_address = Some("1.2.3.4".parse().unwrap());
+            promote_gw.network_api.public_port = Some(31337);
+            promote_gw.network_api.location = Some(0.5);
+            let promoted_gw = promote_gw.build().await.unwrap();
+            assert_eq!(promoted_gw.memory_profile(), MemoryProfile::Server);
+            assert_eq!(
+                promoted_gw.module_cache_budget_bytes, server_default,
+                "promoting a Desktop peer to Gateway must re-derive the Server budget"
+            );
+
+            let hosted_dir = tempfile::tempdir().unwrap();
+            let desktop = clap_bare_args(hosted_dir.path()).build().await.unwrap();
+            assert_eq!(desktop.module_cache_budget_bytes, desktop_default);
+
+            let mut promote_hosted = clap_bare_args(hosted_dir.path());
+            promote_hosted.ws_api.hosted_mode = Some(true);
+            let promoted_hosted = promote_hosted.build().await.unwrap();
+            assert_eq!(promoted_hosted.memory_profile(), MemoryProfile::Server);
+            assert_eq!(
+                promoted_hosted.module_cache_budget_bytes, server_default,
+                "promoting a Desktop peer to hosted mode must re-derive the Server budget"
+            );
+        }
+    }
+
+    #[test]
+    fn memory_profile_from_roles_and_effective_limits() {
+        const MIB: usize = 1024 * 1024;
+        const GIB: usize = 1024 * MIB;
+
+        assert_eq!(
+            MemoryProfile::from_roles(false, false),
+            MemoryProfile::Desktop
+        );
+        assert_eq!(
+            MemoryProfile::from_roles(true, false),
+            MemoryProfile::Server
+        );
+        assert_eq!(
+            MemoryProfile::from_roles(false, true),
+            MemoryProfile::Server
+        );
+        assert_eq!(MemoryProfile::from_roles(true, true), MemoryProfile::Server);
+
+        // Desktop caps large hosts at 512 MiB resident / 2 GiB QUIC, and never
+        // raises a smaller host or cgroup limit (including exact boundaries and 0).
+        assert_eq!(MemoryProfile::Desktop.effective_memory_limit(0), 0);
+        assert_eq!(
+            MemoryProfile::Desktop.effective_memory_limit(DESKTOP_MEMORY_LIMIT_BYTES),
+            DESKTOP_MEMORY_LIMIT_BYTES
+        );
+        assert_eq!(
+            MemoryProfile::Desktop.effective_memory_limit(64 * GIB),
+            512 * MIB
+        );
+        assert_eq!(
+            MemoryProfile::Desktop.effective_memory_limit(256 * MIB),
+            256 * MIB
+        );
+        assert_eq!(MemoryProfile::Desktop.effective_quic_memory_limit(0), 0);
+        assert_eq!(
+            MemoryProfile::Desktop.effective_quic_memory_limit(DESKTOP_QUIC_MEMORY_LIMIT_BYTES),
+            DESKTOP_QUIC_MEMORY_LIMIT_BYTES
+        );
+        assert_eq!(
+            MemoryProfile::Desktop.effective_quic_memory_limit(64 * GIB),
+            2 * GIB
+        );
+        assert_eq!(MemoryProfile::Desktop.effective_quic_memory_limit(GIB), GIB);
+
+        // Server leaves host/cgroup RAM uncapped.
+        assert_eq!(
+            MemoryProfile::Server.effective_memory_limit(64 * GIB),
+            64 * GIB
+        );
+        assert_eq!(
+            MemoryProfile::Server.effective_quic_memory_limit(64 * GIB),
+            64 * GIB
+        );
+    }
+
+    #[test]
+    fn resolve_pool_size_for_profile_caps_desktop_but_honors_override() {
+        // Desktop clamps core-derived pool size to DESKTOP_MAX_RUNTIME_POOL_SIZE (2).
+        assert_eq!(
+            resolve_pool_size_for_profile(Some(20), None, MemoryProfile::Desktop).get(),
+            DESKTOP_MAX_RUNTIME_POOL_SIZE
+        );
+        assert_eq!(
+            resolve_pool_size_for_profile(Some(2), None, MemoryProfile::Desktop).get(),
+            1
+        );
+        assert_eq!(
+            resolve_pool_size_for_profile(Some(1), None, MemoryProfile::Desktop).get(),
+            1
+        );
+        assert_eq!(
+            resolve_pool_size_for_profile(None, None, MemoryProfile::Desktop).get(),
+            DESKTOP_MAX_RUNTIME_POOL_SIZE
+        );
+        // Explicit env override still works on Desktop up to MAX_RUNTIME_POOL_SIZE.
+        assert_eq!(
+            resolve_pool_size_for_profile(Some(20), Some(8), MemoryProfile::Desktop).get(),
+            8
+        );
+        // Server keeps full parallelism up to MAX_RUNTIME_POOL_SIZE (16).
+        assert_eq!(
+            resolve_pool_size_for_profile(Some(20), None, MemoryProfile::Server).get(),
+            MAX_RUNTIME_POOL_SIZE
+        );
+    }
+
+    #[tokio::test]
+    async fn desktop_quic_profile_preserves_default_connections_while_capping_memory() {
+        // 2 GiB QUIC cap preserves full default peer connectivity (>= 64).
+        let cap_at_desktop =
+            crate::transport::quic::config::quic_connection_cap(DESKTOP_QUIC_MEMORY_LIMIT_BYTES);
+        assert!(
+            cap_at_desktop >= DEFAULT_MAX_CONNECTIONS,
+            "DESKTOP_QUIC_MEMORY_LIMIT_BYTES must support at least DEFAULT_MAX_CONNECTIONS \
+             ({DEFAULT_MAX_CONNECTIONS}), got {cap_at_desktop}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = clap_bare_args(dir.path());
+        args.network_api.transport_quic = Some("prefer".to_string());
+        let desktop_cfg = args.build().await.unwrap();
+        let quic = desktop_cfg.quic_settings().expect("QUIC enabled");
+        assert!(
+            quic.memory_limit <= DESKTOP_QUIC_MEMORY_LIMIT_BYTES,
+            "desktop QUIC memory_limit {} must not exceed DESKTOP_QUIC_MEMORY_LIMIT_BYTES ({})",
+            quic.memory_limit,
+            DESKTOP_QUIC_MEMORY_LIMIT_BYTES
+        );
+        // Host-independent check: at the 2 GiB desktop cap, DEFAULT_MAX_CONNECTIONS
+        // (64) is preserved, and on the live host `connection_limit()` matches
+        // `connection_limit_with_memory(quic.memory_limit)`.
+        assert_eq!(
+            desktop_cfg
+                .network_api
+                .connection_limit_with_memory(DESKTOP_QUIC_MEMORY_LIMIT_BYTES)
+                .max,
+            DEFAULT_MAX_CONNECTIONS,
+            "desktop 2 GiB QUIC cap must not lower DEFAULT_MAX_CONNECTIONS"
+        );
+        assert_eq!(
+            desktop_cfg.connection_limit().max,
+            desktop_cfg
+                .network_api
+                .connection_limit_with_memory(quic.memory_limit)
+                .max
+        );
+
+        // Verify NodeConfig::quic_settings() threads the capped desktop limit,
+        // direct `node.is_gateway = true` stays consistent across NodeConfig
+        // helpers, and NodeConfig::is_gateway() flips Config + module budget
+        // + max_number_conn to Server.
+        let mut node = NodeConfig::new(desktop_cfg).await.unwrap();
+        assert_eq!(node.memory_profile(), MemoryProfile::Desktop);
+        let node_quic = node.quic_settings().expect("NodeConfig QUIC enabled");
+        assert!(node_quic.memory_limit <= DESKTOP_QUIC_MEMORY_LIMIT_BYTES);
+
+        node.is_gateway = true;
+        assert_eq!(node.memory_profile(), MemoryProfile::Server);
+        assert_eq!(
+            node.effective_quic_memory_limit_bytes(),
+            MemoryProfile::Server.effective_quic_memory_limit(
+                crate::wasm_runtime::read_total_ram_bytes().unwrap_or(QUIC_FALLBACK_TOTAL_RAM)
+            )
+        );
+        assert_eq!(
+            node.quic_settings().expect("QUIC enabled").memory_limit,
+            node.effective_quic_memory_limit_bytes()
+        );
+
+        // Calling `node.is_gateway()` even after `node.is_gateway = true`
+        // still upgrades the embedded Config and module cache budget to Server.
+        node.is_gateway();
+        assert_eq!(node.memory_profile(), MemoryProfile::Server);
+        assert_eq!(node.config().memory_profile(), MemoryProfile::Server);
+        assert_eq!(
+            node.config().module_cache_budget_bytes,
+            crate::wasm_runtime::default_module_cache_budget_bytes()
+        );
+
+        // Verify `NodeConfig::is_gateway()` also refreshes `max_number_conn`
+        // when the initial Desktop build clamped an explicit >80 connection
+        // count down to the 2 GiB desktop QUIC cap.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut high_conn_args = clap_bare_args(dir2.path());
+        high_conn_args.network_api.transport_quic = Some("prefer".to_string());
+        high_conn_args.network_api.quic_data_percent = Some("100".to_string());
+        high_conn_args.network_api.max_connections = Some(200);
+        let high_conn_cfg = high_conn_args.build().await.unwrap();
+        let desktop_conn_limit = high_conn_cfg.connection_limit().max;
+        let mut high_node = NodeConfig::new(high_conn_cfg).await.unwrap();
+        assert_eq!(high_node.max_number_conn, Some(desktop_conn_limit));
+        high_node.is_gateway();
+        assert_eq!(
+            high_node.max_number_conn,
+            Some(high_node.config().connection_limit().max)
         );
     }
 
@@ -12847,6 +17396,130 @@ shutdown-drain-secs = 42
         assert!(parse_gateway(&format!("not_an_addr,{key_hex}"), tmp_dir.path()).is_err());
     }
 
+    /// A `--gateway` key may be given in base58 as well as hex. The key file
+    /// the node writes stays hex, so the immediately-previous release (which
+    /// crash-loop rollback can reinstall, and which only reads hex) can still
+    /// load it.
+    #[test]
+    fn parse_gateway_accepts_base58_key_and_writes_hex() {
+        let keypair = TransportKeypair::new();
+        let key_b58 = bs58::encode(keypair.public().as_bytes()).into_string();
+        let tmp_dir = tempfile::tempdir().unwrap();
+
+        let gw = parse_gateway(&format!("192.168.1.1:31337,{key_b58}"), tmp_dir.path())
+            .expect("a base58 gateway key must be accepted");
+
+        let saved_key = std::fs::read_to_string(&gw.public_key_path).unwrap();
+        assert_eq!(saved_key, hex::encode(keypair.public().as_bytes()));
+    }
+
+    /// Base58 that decodes to anything but 32 bytes is refused with the
+    /// decoded length, on both sides of 32.
+    #[test]
+    fn parse_gateway_rejects_base58_key_of_wrong_length() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        // 32 zero bytes then 0xff is 34 base58 characters, inside the
+        // 44-character bound that a plain 33-byte value would exceed.
+        let thirty_three = [[0u8; 32].as_slice(), &[0xff]].concat();
+        for (len, bytes) in [(31usize, vec![7u8; 31]), (33, thirty_three)] {
+            let key_b58 = bs58::encode(bytes).into_string();
+            let err = parse_gateway(&format!("192.168.1.1:31337,{key_b58}"), tmp_dir.path())
+                .expect_err("a key that is not 32 bytes must be refused");
+            assert!(
+                format!("{err}").contains(&format!("length {len}")),
+                "{len} bytes: {err}"
+            );
+        }
+        assert!(parse_gateway("192.168.1.1:31337,", tmp_dir.path()).is_err());
+    }
+
+    /// The cached index key check accepts a base58 file as well as a hex one
+    /// an older release wrote (trailing newline, uppercase), and still refuses
+    /// a key of the wrong length in either encoding.
+    #[test]
+    fn cached_gateway_key_accepts_base58_and_legacy_hex() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = TransportKeypair::new();
+        let key_bytes = key.public().as_bytes();
+        let files = [
+            ("hex.pub", format!("{}\n", hex::encode(key_bytes)), true),
+            ("upper.pub", hex::encode_upper(key_bytes), true),
+            ("b58.pub", bs58::encode(key_bytes).into_string(), true),
+            (
+                "short_b58.pub",
+                bs58::encode([7u8; 31]).into_string(),
+                false,
+            ),
+            ("short_hex.pub", hex::encode([7u8; 31]), false),
+            ("garbage.pub", "zz-not-a-key".to_string(), false),
+        ];
+        for (name, content, usable) in files {
+            std::fs::write(dir.path().join(name), content).unwrap();
+            let gateway = GatewayConfig {
+                address: Address::Hostname("gw.example.com".to_string()),
+                public_key_path: PathBuf::from(format!("/keys/{name}")),
+                location: None,
+                native: false,
+            };
+            assert_eq!(
+                cached_gateway_key(&gateway, dir.path()),
+                usable.then(|| dir.path().join(name)),
+                "{name}"
+            );
+        }
+    }
+
+    /// An index that serves a base58 key is usable, and the copy cached
+    /// locally is hex so a rolled-back release can still read the cache.
+    #[tokio::test]
+    async fn load_gateways_from_index_accepts_base58_key_and_caches_hex() {
+        let server = Server::run();
+        server.expect(
+            Expectation::matching(all_of!(request::method("GET"), request::path("/gateways")))
+                .respond_with(status_code(200).body(
+                    r#"
+                    [[gateways]]
+                    address = { hostname = "example.com" }
+                    public_key = "/keys/gw.pub"
+                    "#,
+                )),
+        );
+        let keypair = TransportKeypair::new();
+        let key_b58 = bs58::encode(keypair.public().as_bytes()).into_string();
+        server.expect(
+            Expectation::matching(request::path("/keys/gw.pub"))
+                .respond_with(status_code(200).body(format!("{key_b58}\n"))),
+        );
+
+        let pub_keys_dir = tempfile::tempdir().unwrap();
+        let gateways = load_gateways_from_index(&server.url_str("/gateways"), pub_keys_dir.path())
+            .await
+            .unwrap()
+            .gateways;
+
+        assert_eq!(gateways.gateways.len(), 1, "the base58 key must be usable");
+        let cached = std::fs::read_to_string(pub_keys_dir.path().join("gw.pub")).unwrap();
+        assert_eq!(cached, hex::encode(keypair.public().as_bytes()));
+    }
+
+    /// A compiled-in fallback entry may carry a base58 key; the key file it
+    /// produces is hex for the same rollback reason as above.
+    #[test]
+    fn compiled_fallback_gateway_accepts_base58_key_and_writes_hex() {
+        let keypair = TransportKeypair::new();
+        let key_b58 = bs58::encode(keypair.public().as_bytes()).into_string();
+        let dir = tempfile::tempdir().unwrap();
+
+        let gateways =
+            compiled_fallback_gateways(&[("gw9.example.org:31337", key_b58.as_str())], dir.path());
+
+        assert_eq!(gateways.gateways.len(), 1, "the base58 entry must be kept");
+        assert_eq!(
+            std::fs::read_to_string(&gateways.gateways[0].public_key_path).unwrap(),
+            hex::encode(keypair.public().as_bytes())
+        );
+    }
+
     /// Tests `merge_and_deduplicate` using the production call order from `build()`:
     /// CLI gateways are `self`, file-loaded are `other`. On address collision, CLI wins.
     #[test]
@@ -13222,6 +17895,317 @@ shutdown-drain-secs = 42
         );
     }
 
+    // ---- #5552: an empty gateways.toml does not isolate a node ----
+
+    /// Build `args` with the index unreachable and `fallback` as the compiled-in
+    /// list, capturing everything logged while it builds.
+    async fn build_capturing(args: ConfigArgs, fallback: &[(&str, &str)]) -> (Config, Vec<String>) {
+        let (logs, guard) = crate::util::test_log_capture::install();
+        let cfg = args
+            .build_with_gateway_sources("http://127.0.0.1:9/unused", fallback)
+            .await
+            .unwrap();
+        drop(guard);
+        let captured = logs.lock().unwrap().clone();
+        (cfg, captured)
+    }
+
+    /// Everything `Config::log_ignored_empty_gateways_file` logs.
+    fn replay_ignored_empty_gateways_file(cfg: &Config) -> Vec<String> {
+        let (logs, guard) = crate::util::test_log_capture::install();
+        cfg.log_ignored_empty_gateways_file();
+        drop(guard);
+        logs.lock().unwrap().clone()
+    }
+
+    /// The replayed warning: a WARN that says the file is overwritten and names
+    /// both supported ways to isolate a node.
+    fn is_empty_list_warning(line: &str) -> bool {
+        line.starts_with("WARN")
+            && line.contains("empty list")
+            && line.contains("overwritten")
+            && line.contains("--skip-load-from-network")
+            && line.contains("freenet local")
+    }
+
+    /// A known event `build()` always emits, so a dead capture cannot make a
+    /// "nothing was recorded" test pass.
+    fn build_capture_is_live(logs: &[String]) -> bool {
+        logs.iter().any(|l| l.contains("Persisting configuration"))
+    }
+
+    fn one_fallback(key: &str) -> [(&str, &str); 1] {
+        [("gw-b.example:31338", key)]
+    }
+
+    /// The #5552 trap: `gateways = []` without `--skip-load-from-network` looks
+    /// like isolation but the node still joins the network. `build()` runs
+    /// before the logger exists, so it records the fact; the replay method
+    /// reports it. The node keeps using the same gateways.
+    #[tokio::test]
+    async fn empty_gateways_file_is_recorded_and_replayed_as_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gateways.toml");
+        fs::write(&file, "gateways = []\n").unwrap();
+        let key = random_key_hex();
+
+        let (cfg, build_logs) =
+            build_capturing(plain_peer_args(dir.path()), &one_fallback(&key)).await;
+
+        assert_eq!(
+            cfg.network_api.ignored_empty_gateways_file,
+            Some(file.clone())
+        );
+        // `build()` itself stays silent about it: its logger is not installed
+        // in production, so the replay is the only report.
+        assert!(
+            !build_logs.iter().any(|l| is_empty_list_warning(l)),
+            "build() must record, not log: {build_logs:?}"
+        );
+        let replay = replay_ignored_empty_gateways_file(&cfg);
+        assert!(
+            replay.iter().any(|l| is_empty_list_warning(l)),
+            "captured: {replay:?}"
+        );
+        // Which gateways the node uses is unchanged: the fallback still applies
+        // and, being non-empty, overwrites the file as before.
+        assert_eq!(cfg.gateways.len(), 1);
+        let written = fs::read_to_string(&file).unwrap();
+        assert!(written.contains("gw-b.example:31338"), "{written}");
+    }
+
+    /// With the index reachable, `gateways = []` is replaced by the index's
+    /// list, the file is overwritten, and the warning is recorded.
+    #[tokio::test]
+    async fn empty_gateways_file_is_replaced_by_a_reachable_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gateways.toml");
+        fs::write(&file, "gateways = []\n").unwrap();
+
+        let server = Server::run();
+        server.expect(
+            Expectation::matching(all_of!(request::method("GET"), request::path("/gateways")))
+                .respond_with(status_code(200).body(
+                    r#"
+                    [[gateways]]
+                    address = { hostname = "example.com" }
+                    public_key = "/path/to/public_key.pem"
+                    "#,
+                )),
+        );
+        server.expect(
+            Expectation::matching(request::path("/path/to/public_key.pem"))
+                .respond_with(status_code(200).body(random_key_hex())),
+        );
+        let url = server.url_str("/gateways");
+
+        let cfg = plain_peer_args(dir.path())
+            .build_with_gateway_sources(&url, &[])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            cfg.gateways.iter().map(|g| &g.address).collect::<Vec<_>>(),
+            vec![&Address::Hostname("example.com".to_string())]
+        );
+        assert!(fs::read_to_string(&file).unwrap().contains("example.com"));
+        assert_eq!(cfg.network_api.ignored_empty_gateways_file, Some(file));
+        let replay = replay_ignored_empty_gateways_file(&cfg);
+        assert!(
+            replay.iter().any(|l| is_empty_list_warning(l)),
+            "captured: {replay:?}"
+        );
+    }
+
+    /// Nothing is recorded, and the replay is silent, for an absent file.
+    #[tokio::test]
+    async fn absent_gateways_file_records_no_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = random_key_hex();
+        let (cfg, logs) = build_capturing(plain_peer_args(dir.path()), &one_fallback(&key)).await;
+        assert!(build_capture_is_live(&logs), "dead capture: {logs:?}");
+        assert_eq!(cfg.network_api.ignored_empty_gateways_file, None);
+        assert!(replay_ignored_empty_gateways_file(&cfg).is_empty());
+    }
+
+    #[tokio::test]
+    async fn non_empty_gateways_file_records_no_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        write_cached_gateways(dir.path(), &[("gw-a.example:31337", "cached_a.pub")]);
+        let key = random_key_hex();
+        let (cfg, logs) = build_capturing(plain_peer_args(dir.path()), &one_fallback(&key)).await;
+        assert!(build_capture_is_live(&logs), "dead capture: {logs:?}");
+        assert_eq!(cfg.network_api.ignored_empty_gateways_file, None);
+        assert!(replay_ignored_empty_gateways_file(&cfg).is_empty());
+    }
+
+    /// `--skip-load-from-network` is the supported isolation: an empty file is
+    /// honoured there, so nothing is ignored.
+    #[tokio::test]
+    async fn empty_gateways_file_with_skip_flag_records_no_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("gateways.toml"), "gateways = []\n").unwrap();
+        let mut args = plain_peer_args(dir.path());
+        args.network_api.skip_load_from_network = true;
+        let key = random_key_hex();
+        let (cfg, logs) = build_capturing(args, &one_fallback(&key)).await;
+        assert!(build_capture_is_live(&logs), "dead capture: {logs:?}");
+        assert!(cfg.gateways.is_empty());
+        assert_eq!(cfg.network_api.ignored_empty_gateways_file, None);
+        assert!(replay_ignored_empty_gateways_file(&cfg).is_empty());
+    }
+
+    #[tokio::test]
+    async fn empty_gateways_file_in_local_mode_records_no_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("gateways.toml"), "gateways = []\n").unwrap();
+        let mut args = plain_peer_args(dir.path());
+        args.mode = Some(OperationMode::Local);
+        let (cfg, logs) = build_capturing(args, &[]).await;
+        assert!(build_capture_is_live(&logs), "dead capture: {logs:?}");
+        assert_eq!(cfg.network_api.ignored_empty_gateways_file, None);
+        assert!(replay_ignored_empty_gateways_file(&cfg).is_empty());
+    }
+
+    /// `freenet local` on a fresh config dir creates no gateways.toml.
+    #[tokio::test]
+    async fn local_mode_does_not_create_an_empty_gateways_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = plain_peer_args(dir.path());
+        args.mode = Some(OperationMode::Local);
+        let cfg = args
+            .build_with_gateway_sources("http://127.0.0.1:9/unused", &[])
+            .await
+            .unwrap();
+        assert!(cfg.gateways.is_empty());
+        assert!(!dir.path().join("gateways.toml").exists());
+    }
+
+    /// `freenet local` with no `--gateway`, sharing a config dir with a network
+    /// node, leaves that node's list alone instead of overwriting it with an
+    /// empty one. (With `--gateway X`, local mode still writes `[X]`.)
+    #[tokio::test]
+    async fn local_mode_without_gateway_flag_leaves_an_existing_list_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        write_cached_gateways(dir.path(), &[("gw-a.example:31337", "cached_a.pub")]);
+        let before = fs::read_to_string(dir.path().join("gateways.toml")).unwrap();
+        let mut args = plain_peer_args(dir.path());
+        args.mode = Some(OperationMode::Local);
+        args.build_with_gateway_sources("http://127.0.0.1:9/unused", &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("gateways.toml")).unwrap(),
+            before
+        );
+    }
+
+    /// A first-boot gateway with the index unreachable and nothing to fall back
+    /// on still starts (disjoint) and writes no file.
+    #[tokio::test]
+    async fn first_boot_gateway_without_gateways_writes_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = plain_peer_args(dir.path());
+        args.network_api.is_gateway = true;
+        args.network_api.public_address = Some("198.51.100.7".parse().unwrap());
+        args.network_api.public_port = Some(31337);
+        let (_server, index_url) = failing_gateways_index_server();
+        let cfg = args
+            .build_with_gateway_sources(&index_url, &[])
+            .await
+            .unwrap();
+        assert!(cfg.is_gateway);
+        assert!(cfg.gateways.is_empty());
+        assert!(!dir.path().join("gateways.toml").exists());
+    }
+
+    /// A first-boot non-gateway peer with a public identity (`peer_id` is
+    /// `Some`), the index unreachable and nothing to fall back on, starts
+    /// disjoint and writes no file.
+    #[tokio::test]
+    async fn first_boot_public_peer_without_gateways_writes_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = plain_peer_args(dir.path());
+        args.network_api.public_address = Some("198.51.100.7".parse().unwrap());
+        args.network_api.public_port = Some(31337);
+        let (_server, index_url) = failing_gateways_index_server();
+        let cfg = args
+            .build_with_gateway_sources(&index_url, &[])
+            .await
+            .unwrap();
+        assert!(!cfg.is_gateway);
+        assert!(cfg.gateways.is_empty());
+        assert!(!dir.path().join("gateways.toml").exists());
+    }
+
+    /// A file that already holds an empty list is not rewritten when the build
+    /// ends with an empty list.
+    #[tokio::test]
+    async fn existing_empty_gateways_file_is_not_rewritten_by_an_empty_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let hand_written = "# keep me\ngateways = []\n";
+        fs::write(dir.path().join("gateways.toml"), hand_written).unwrap();
+        let mut args = plain_peer_args(dir.path());
+        args.network_api.is_gateway = true;
+        args.network_api.public_address = Some("198.51.100.7".parse().unwrap());
+        args.network_api.public_port = Some(31337);
+        let (_server, index_url) = failing_gateways_index_server();
+        args.build_with_gateway_sources(&index_url, &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("gateways.toml")).unwrap(),
+            hand_written
+        );
+    }
+
+    /// A non-empty result is still persisted when no file exists.
+    #[tokio::test]
+    async fn build_still_persists_a_non_empty_gateways_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = random_key_hex();
+        let cfg = plain_peer_args(dir.path())
+            .build_with_gateway_sources("http://127.0.0.1:9/unused", &one_fallback(&key))
+            .await
+            .unwrap();
+        assert_eq!(cfg.gateways.len(), 1);
+        let written = fs::read_to_string(dir.path().join("gateways.toml")).unwrap();
+        assert!(written.contains("gw-b.example:31338"), "{written}");
+    }
+
+    /// The replay must be CALLED from `run_node`, at statement position, after
+    /// `set_logger`: `build()` runs before any subscriber exists and the same
+    /// boot overwrites the file, so a call that moves before the logger, into
+    /// another function, or into a comment loses the only notice (#5552).
+    #[test]
+    fn ignored_empty_gateways_file_is_reported_after_the_logger_in_run_node() {
+        let main_src = include_str!("bin/freenet.rs");
+        let run_node = extract_fn_body(
+            main_src,
+            "fn run_node(config_args: ConfigArgs) -> anyhow::Result<()>",
+        );
+        let at_statement = |needle: &str| {
+            run_node
+                .match_indices(needle)
+                .find(|(i, _)| {
+                    let line_start = run_node[..*i].rfind('\n').map_or(0, |n| n + 1);
+                    run_node[line_start..*i].trim().is_empty()
+                })
+                .map(|(i, _)| i)
+                .unwrap_or_else(|| {
+                    panic!("run_node does not call `{needle}` at statement position")
+                })
+        };
+        let logger = at_statement("freenet::config::set_logger(");
+        let report = at_statement("config.log_ignored_empty_gateways_file();");
+        let node = at_statement("run(config).await");
+        assert!(
+            logger < report && report < node,
+            "log_ignored_empty_gateways_file must run after set_logger (or its warning \
+             has no subscriber) and before the node starts"
+        );
+    }
+
     /// A gateway index server that answers every request with HTTP 500: the
     /// shape of the index host being down, as opposed to serving an empty file.
     fn failing_gateways_index_server() -> (Server, String) {
@@ -13496,9 +18480,8 @@ shutdown-drain-secs = 42
     fn fallback_gateways_are_well_formed() {
         assert!(!FALLBACK_GATEWAYS.is_empty());
         let mut seen = HashSet::new();
-        for (hostname, key_hex) in FALLBACK_GATEWAYS {
-            let bytes = hex::decode(key_hex).unwrap_or_else(|e| panic!("{hostname}: {e}"));
-            assert_eq!(bytes.len(), 32, "{hostname}: key must be 32 bytes");
+        for (hostname, key_text) in FALLBACK_GATEWAYS {
+            TransportPublicKey::from_text(key_text).unwrap_or_else(|e| panic!("{hostname}: {e}"));
             let (host, port) = hostname
                 .rsplit_once(':')
                 .unwrap_or_else(|| panic!("{hostname}: expected host:port"));
@@ -14064,6 +19047,14 @@ shutdown-drain-secs = 42
     // it no longer governs who may drive the client API.
     // ------------------------------------------------------------------
 
+    /// Path of the `config.toml` a local-mode node in `dir` reads and writes
+    /// (#6779), creating its directory so a test can write the file first.
+    fn local_config_toml(dir: &std::path::Path) -> std::path::PathBuf {
+        let local = dir.join(LOCAL_CONFIG_SUBDIR);
+        std::fs::create_dir_all(&local).unwrap();
+        local.join("config.toml")
+    }
+
     /// Build a `ConfigArgs` in `mode` with everything unrelated to the client
     /// API pinned to something inert, so a test can vary only the ws-api knobs.
     fn ws_api_test_args(mode: OperationMode, config_dir: &std::path::Path) -> ConfigArgs {
@@ -14084,6 +19075,601 @@ shutdown-drain-secs = 42
             },
             ..Default::default()
         }
+    }
+
+    /// #6779: `freenet local --ws-api-port 7510` must not move the network
+    /// service (`freenet network`, no flags) off 7509. Both read the same
+    /// config dir, and `build()` persists the effective config.
+    #[tokio::test]
+    async fn local_mode_port_does_not_persist_into_network_config() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+
+        let mut local = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        local.ws_api.ws_api_port = Some(7510);
+        let local_cfg = local.build().await.expect("local build");
+        assert_eq!(local_cfg.ws_api.port, 7510);
+
+        let shared = temp_dir.path().join("config.toml");
+        if let Ok(text) = std::fs::read_to_string(&shared) {
+            assert!(
+                !text.contains("7510"),
+                "a local run rewrote the shared config.toml:\n{text}"
+            );
+        }
+
+        // Flagless, like the installed service: `ConfigArgs::default()` seeds
+        // the port, which a parsed command line without the flag does not.
+        let mut network = ws_api_test_args(OperationMode::Network, temp_dir.path());
+        network.ws_api.ws_api_port = None;
+        let network_cfg = network
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("network build");
+        assert_eq!(
+            network_cfg.ws_api.port,
+            default_ws_api_port(),
+            "the network service must keep its own port after a local run chose another"
+        );
+    }
+
+    /// #6779: a local node keeps its own choices across restarts in
+    /// `local/config.toml`, and a network node's later rewrite of the shared
+    /// file does not reach it.
+    #[tokio::test]
+    async fn local_mode_remembers_its_own_port_in_its_own_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+
+        let mut local = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        local.ws_api.ws_api_port = Some(7510);
+        local.build().await.expect("first local build");
+
+        let local_file = temp_dir
+            .path()
+            .join(LOCAL_CONFIG_SUBDIR)
+            .join("config.toml");
+        let text = std::fs::read_to_string(&local_file).expect("local config.toml written");
+        assert!(
+            text.contains("7510"),
+            "local file must hold the choice:\n{text}"
+        );
+
+        let mut network = ws_api_test_args(OperationMode::Network, temp_dir.path());
+        network.ws_api.ws_api_port = Some(7600);
+        network
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("network build");
+
+        let mut flagless = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        flagless.ws_api.ws_api_port = None;
+        let again = flagless.build().await.expect("second local build");
+        assert_eq!(
+            again.ws_api.port, 7510,
+            "a flagless local restart must read its own file, not the network one"
+        );
+    }
+
+    /// #6779: until it has its own file, a local node starts from the shared
+    /// one, so an operator's choices there (here a port) still apply. Seeding
+    /// writes the local file and leaves the shared one byte-for-byte alone.
+    #[tokio::test]
+    async fn local_mode_seeds_from_shared_config_without_rewriting_it() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+
+        let mut network = ws_api_test_args(OperationMode::Network, temp_dir.path());
+        network.ws_api.ws_api_port = Some(7600);
+        network
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("network build");
+        let shared = temp_dir.path().join("config.toml");
+        let before = std::fs::read(&shared).expect("shared config.toml written");
+
+        let mut flagless = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        flagless.ws_api.ws_api_port = None;
+        let local = flagless.build().await.expect("local build");
+        assert_eq!(
+            local.ws_api.port, 7600,
+            "local must seed from the shared file"
+        );
+        assert_eq!(
+            std::fs::read(&shared).unwrap(),
+            before,
+            "a local run must not rewrite the shared config.toml"
+        );
+        assert!(
+            temp_dir
+                .path()
+                .join(LOCAL_CONFIG_SUBDIR)
+                .join("config.toml")
+                .is_file(),
+            "the local run must write its own file"
+        );
+    }
+
+    /// #6779: a telemetry opt-out written to the shared file after a local
+    /// node already has its own file still turns telemetry off for it.
+    #[tokio::test]
+    async fn shared_telemetry_opt_out_reaches_a_local_node_with_its_own_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let mut local_args = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        local_args.telemetry.enabled = Some(true);
+        let local = local_args.build().await.expect("first local build");
+        assert!(local.telemetry.enabled, "premise: local node opted in");
+
+        let mut network = ws_api_test_args(OperationMode::Network, temp_dir.path());
+        network.telemetry.enabled = Some(false);
+        network
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("network build with opt-out");
+
+        let again = ws_api_test_args(OperationMode::Local, temp_dir.path())
+            .build()
+            .await
+            .expect("second local build");
+        assert!(
+            !again.telemetry.enabled,
+            "the shared opt-out must reach a local node that has its own file"
+        );
+        let local_table: toml::Table =
+            toml::from_str(&std::fs::read_to_string(local_config_toml(temp_dir.path())).unwrap())
+                .unwrap();
+        assert_eq!(
+            local_table.get("telemetry-enabled"),
+            Some(&toml::Value::Boolean(true)),
+            "the shared opt-out must not overwrite the local file's own choice"
+        );
+
+        // Lifting the opt-out in the shared file restores the local node's opt-in.
+        let shared = temp_dir.path().join("config.toml");
+        let lifted: String = std::fs::read_to_string(&shared)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with("telemetry-enabled"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        std::fs::write(&shared, lifted).unwrap();
+        let lifted = ws_api_test_args(OperationMode::Local, temp_dir.path())
+            .build()
+            .await
+            .expect("third local build");
+        assert!(lifted.telemetry.enabled, "a lifted opt-out must not stick");
+    }
+
+    /// #6779: a local node notes, after the logger starts, that the shared
+    /// file changed after its own was written, and stays quiet otherwise.
+    #[tokio::test]
+    async fn local_mode_notes_a_shared_file_edited_after_its_own() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let note = |cfg: &Config| {
+            let (logs, guard) = crate::util::test_log_capture::install();
+            cfg.log_config_file_notes();
+            drop(guard);
+            let logs = logs.lock().unwrap().clone();
+            logs.iter()
+                .any(|l| l.contains("freenet local reads only its own file"))
+        };
+        let first = ws_api_test_args(OperationMode::Local, temp_dir.path())
+            .build()
+            .await
+            .expect("local build");
+        assert!(!note(&first), "no shared file: nothing to say");
+
+        // A real seeding run: the local file is written after the shared one.
+        let seeded_dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        ws_api_test_args(OperationMode::Network, seeded_dir.path())
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("network build");
+        let seeded = ws_api_test_args(OperationMode::Local, seeded_dir.path())
+            .build()
+            .await
+            .expect("seeding local build");
+        assert!(
+            !note(&seeded),
+            "right after seeding there is nothing to say"
+        );
+
+        let shared = temp_dir.path().join("config.toml");
+        std::fs::copy(local_config_toml(temp_dir.path()), &shared).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&shared)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        let after_edit = ws_api_test_args(OperationMode::Local, temp_dir.path())
+            .build()
+            .await
+            .expect("local build after shared edit");
+        assert!(note(&after_edit), "a newer shared file must be noted");
+
+        // A shared file older than the local one (the state right after
+        // seeding) is not noted.
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&shared)
+            .unwrap()
+            .set_modified(earlier)
+            .unwrap();
+        let steady = ws_api_test_args(OperationMode::Local, temp_dir.path())
+            .build()
+            .await
+            .expect("local build with an older shared file");
+        assert!(!note(&steady), "an older shared file must not be noted");
+    }
+
+    /// #6779: a telemetry opt-out already in the shared file when a local
+    /// node first runs turns telemetry off from that first boot, is not
+    /// copied into the local file, and is lifted with the shared file.
+    #[tokio::test]
+    async fn shared_telemetry_opt_out_applies_from_the_seeding_boot() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let mut network = ws_api_test_args(OperationMode::Network, temp_dir.path());
+        network.telemetry.enabled = Some(false);
+        network
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("network build with opt-out");
+        let seeded = ws_api_test_args(OperationMode::Local, temp_dir.path())
+            .build()
+            .await
+            .expect("seeding local build");
+        assert!(!seeded.telemetry.enabled);
+        let local_table: toml::Table =
+            toml::from_str(&std::fs::read_to_string(local_config_toml(temp_dir.path())).unwrap())
+                .unwrap();
+        assert_eq!(
+            local_table.get("telemetry-enabled"),
+            Some(&toml::Value::Boolean(false)),
+            "the flip release always writes telemetry-enabled = false for rollback safety"
+        );
+    }
+
+    /// #6779 with #6785: an explicit `--telemetry-enabled` on a local node
+    /// decides that run over a shared opt-out, as it does over the node's own
+    /// file, and is not saved over it.
+    #[tokio::test]
+    async fn an_explicit_local_telemetry_flag_beats_a_shared_opt_out_for_that_run() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let mut network = ws_api_test_args(OperationMode::Network, temp_dir.path());
+        network.telemetry.enabled = Some(false);
+        network
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("network build with opt-out");
+
+        let mut flagged = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        flagged.telemetry.enabled = Some(true);
+        let flagged = flagged.build().await.expect("flagged local build");
+        assert!(
+            flagged.telemetry.enabled,
+            "the explicit flag decides this run"
+        );
+        let local_table: toml::Table =
+            toml::from_str(&std::fs::read_to_string(local_config_toml(temp_dir.path())).unwrap())
+                .unwrap();
+        assert_eq!(
+            local_table.get("telemetry-enabled"),
+            Some(&toml::Value::Boolean(true)),
+            "the explicit local opt-in is saved in the local file"
+        );
+
+        let again = ws_api_test_args(OperationMode::Local, temp_dir.path())
+            .build()
+            .await
+            .expect("flagless local build");
+        assert!(!again.telemetry.enabled, "the shared opt-out applies again");
+
+        let shared = temp_dir.path().join("config.toml");
+        let lifted: String = std::fs::read_to_string(&shared)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with("telemetry-enabled"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        std::fs::write(&shared, lifted).unwrap();
+        let lifted = ws_api_test_args(OperationMode::Local, temp_dir.path())
+            .build()
+            .await
+            .expect("local build after lifting");
+        assert!(
+            lifted.telemetry.enabled,
+            "lifting the shared opt-out restores the local opt-in"
+        );
+    }
+
+    /// #6779: `freenet local --telemetry-enabled false` is the local node's
+    /// own opt-out, kept in its file even while seeding.
+    #[tokio::test]
+    async fn a_local_command_line_opt_out_is_kept_in_the_local_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        ws_api_test_args(OperationMode::Network, temp_dir.path())
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("network build");
+        let mut local = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        local.telemetry.enabled = Some(false);
+        local
+            .build()
+            .await
+            .expect("seeding local build with opt-out");
+        let again = ws_api_test_args(OperationMode::Local, temp_dir.path())
+            .build()
+            .await
+            .expect("flagless local build");
+        assert!(!again.telemetry.enabled, "the local opt-out must persist");
+    }
+
+    /// #6779: a shared file that exists but does not parse is reported to a
+    /// bare `freenet`; the local file's mode does not quietly take over.
+    #[tokio::test]
+    async fn modeless_boot_reports_a_broken_shared_file_instead_of_going_local() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        ws_api_test_args(OperationMode::Local, temp_dir.path())
+            .build()
+            .await
+            .expect("local build");
+        std::fs::write(temp_dir.path().join("config.toml"), "not toml [\n").unwrap();
+
+        let mut bare = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        bare.mode = None;
+        bare.ws_api.ws_api_port = None;
+        let built = bare.build().await;
+        let err = match built {
+            Ok(cfg) => panic!(
+                "expected the broken shared file to be reported, got {:?}",
+                cfg.mode
+            ),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("TOML parse error"), "unexpected error: {err}");
+    }
+
+    /// #6779: with no shared file, a local file that does not parse is
+    /// reported to a bare `freenet`, which does not start a network node.
+    #[tokio::test]
+    async fn modeless_boot_reports_a_broken_local_only_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        std::fs::write(local_config_toml(temp_dir.path()), "not toml [\n").unwrap();
+        let mut bare = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        bare.mode = None;
+        bare.ws_api.ws_api_port = None;
+        let err = match bare.build().await {
+            Ok(cfg) => panic!(
+                "expected the broken local file to be reported, got {:?}",
+                cfg.mode
+            ),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("TOML parse error"), "unexpected error: {err}");
+        assert!(!temp_dir.path().join("config.toml").exists());
+    }
+
+    /// #6779: with no shared file, a local file hand-edited to say
+    /// `mode = "network"` is not read by a bare `freenet`, so its settings
+    /// are not written into the shared file.
+    #[tokio::test]
+    async fn modeless_boot_does_not_copy_a_network_mode_local_file_into_the_shared_one() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        ws_api_test_args(OperationMode::Local, temp_dir.path())
+            .build()
+            .await
+            .expect("local build");
+        let local = local_config_toml(temp_dir.path());
+        let edited: String = std::fs::read_to_string(&local)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with("ws-api-port"))
+            .map(|l| format!("{l}\n"))
+            .collect::<String>()
+            .replace("mode = \"local\"", "mode = \"network\"")
+            + "ws-api-port = 7510\n";
+        assert!(edited.contains("mode = \"network\""), "{edited}");
+        std::fs::write(&local, edited).unwrap();
+
+        let (_server, index_url) = empty_gateways_index_server();
+        let mut bare = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        bare.mode = None;
+        bare.ws_api.ws_api_port = None;
+        let built = bare
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("modeless build");
+        assert_eq!(built.mode, OperationMode::Network);
+        let shared = std::fs::read_to_string(temp_dir.path().join("config.toml")).unwrap();
+        assert!(
+            !shared.contains("ws-api-port = 7510"),
+            "the local file's port leaked into the shared file: {shared}"
+        );
+
+        // Same edit while the shared file is a `mode = "local"` leftover from
+        // an older `freenet local`.
+        let shared_path = temp_dir.path().join("config.toml");
+        let leftover = shared.replace("mode = \"network\"", "mode = \"local\"");
+        assert!(leftover.contains("mode = \"local\""), "{leftover}");
+        std::fs::write(&shared_path, &leftover).unwrap();
+        let edited = std::fs::read_to_string(&local).unwrap();
+        assert!(edited.contains("mode = \"network\""), "{edited}");
+        let mut bare = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        bare.mode = None;
+        bare.ws_api.ws_api_port = None;
+        bare.build_with_gateways_index(&index_url)
+            .await
+            .expect("modeless build with a leftover shared file");
+        let shared = std::fs::read_to_string(&shared_path).unwrap();
+        assert!(
+            !shared.contains("ws-api-port = 7510"),
+            "with a leftover shared file, the local port leaked into it: {shared}"
+        );
+    }
+
+    /// #6779: bare `freenet` on a machine that has only run `freenet local`
+    /// (no shared file) stays in local mode and reads the local file.
+    #[tokio::test]
+    async fn modeless_boot_with_only_a_local_file_stays_local() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut local = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        local.ws_api.ws_api_port = Some(7510);
+        local.build().await.expect("local build");
+        assert!(
+            !temp_dir.path().join("config.toml").exists(),
+            "premise: no shared file"
+        );
+
+        let mut bare = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        bare.mode = None;
+        bare.ws_api.ws_api_port = None;
+        let cfg = bare.build().await.expect("modeless build");
+        assert_eq!(cfg.mode, OperationMode::Local);
+        assert_eq!(cfg.ws_api.port, 7510);
+        assert!(!temp_dir.path().join("config.toml").exists());
+    }
+
+    /// #6779: with both files present, a flagless network build reads the
+    /// shared file and never the local one.
+    #[tokio::test]
+    async fn network_mode_ignores_the_local_config_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let mut network = ws_api_test_args(OperationMode::Network, temp_dir.path());
+        network.ws_api.ws_api_port = Some(7600);
+        network
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("network build");
+        let mut local = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        local.ws_api.ws_api_port = Some(7510);
+        local.build().await.expect("local build");
+        let local_text = std::fs::read_to_string(local_config_toml(temp_dir.path())).unwrap();
+        assert!(
+            local_text.contains("7510"),
+            "premise: the local file holds 7510"
+        );
+
+        let mut flagless = ws_api_test_args(OperationMode::Network, temp_dir.path());
+        flagless.ws_api.ws_api_port = None;
+        let cfg = flagless
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("flagless network build");
+        assert_eq!(cfg.ws_api.port, 7600);
+    }
+
+    /// #6779: bare `freenet` (no mode on the command line) whose shared file
+    /// says `mode = "local"` resolves to local mode, writes `local/`, and
+    /// must read that same file on its next boot.
+    #[tokio::test]
+    async fn modeless_boot_resolving_to_local_reads_the_file_it_wrote() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        // The shared file an older `freenet local` left behind.
+        let mut old_local = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        old_local.ws_api.ws_api_port = None;
+        old_local.build().await.expect("seed build");
+        std::fs::copy(
+            local_config_toml(temp_dir.path()),
+            temp_dir.path().join("config.toml"),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(temp_dir.path().join(LOCAL_CONFIG_SUBDIR)).unwrap();
+
+        let mut first = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        first.mode = None;
+        first.ws_api.ws_api_port = Some(7510);
+        let cfg = first.build().await.expect("first modeless build");
+        assert_eq!(
+            cfg.mode,
+            OperationMode::Local,
+            "premise: the file chose local"
+        );
+
+        let mut second = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        second.mode = None;
+        second.ws_api.ws_api_port = None;
+        let cfg = second.build().await.expect("second modeless build");
+        assert_eq!(
+            cfg.ws_api.port, 7510,
+            "a modeless boot that writes local/ must read it back"
+        );
+    }
+
+    /// #6779 upgrade case: a local node on a read-only config dir that has
+    /// only the shared file must still start. It cannot create `local/`, so
+    /// it runs from the shared file and records the failed write.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_mode_starts_from_a_read_only_shared_config_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let mut network = ws_api_test_args(OperationMode::Network, temp_dir.path());
+        network.ws_api.ws_api_port = Some(7600);
+        network
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("network build");
+        let shared = temp_dir.path().join("config.toml");
+        let before = std::fs::read(&shared).unwrap();
+
+        // Separate data dir so only the config dir is read-only.
+        let data_dir = tempfile::tempdir().unwrap();
+        let set_mode = |p: &std::path::Path, mode: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        set_mode(temp_dir.path(), 0o555);
+        // Root ignores the modes, and then there is nothing to test.
+        let writable = std::fs::File::create(temp_dir.path().join("probe")).is_ok();
+        let mut local = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        local.config_paths.data_dir = Some(data_dir.path().to_path_buf());
+        local.config_paths.log_dir = Some(data_dir.path().to_path_buf());
+        local.ws_api.ws_api_port = None;
+        let built = local.build().await;
+        set_mode(temp_dir.path(), 0o755);
+        if writable {
+            return;
+        }
+        let built = built.expect("a read-only config dir must not stop a local node");
+        assert_eq!(built.ws_api.port, 7600, "runs from the shared file");
+        assert!(
+            built.persist_failed.is_some(),
+            "the failed write is recorded"
+        );
+        assert_eq!(std::fs::read(&shared).unwrap(), before);
+    }
+
+    /// #6779 sibling: `freenet local --gateway X` writes `[X]` as its
+    /// gateways.toml, which must not replace the network node's list.
+    #[tokio::test]
+    async fn local_mode_gateway_list_does_not_replace_network_gateways_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let shared = temp_dir.path().join("gateways.toml");
+        let mut local = ws_api_test_args(OperationMode::Local, temp_dir.path());
+        let key_hex = hex::encode(TransportKeypair::new().public().as_bytes());
+        local.network_api.gateway = Some(vec![format!("192.168.1.1:31337,{key_hex}")]);
+        local.build().await.expect("local build");
+        assert!(
+            !shared.exists(),
+            "a local run wrote the network node's gateways.toml"
+        );
+        assert!(
+            temp_dir
+                .path()
+                .join(LOCAL_CONFIG_SUBDIR)
+                .join("gateways.toml")
+                .is_file(),
+            "the local run's gateway list belongs in its own dir"
+        );
     }
 
     #[tokio::test]
@@ -14637,8 +20223,9 @@ shutdown-drain-secs = 42
         let persisted =
             std::fs::read_to_string(temp_dir.path().join("config.toml")).expect("config persisted");
         assert!(
-            persisted.contains(r#"ws-api-address = "::1""#),
-            "test premise: the loopback address must be persisted, got:\n{persisted}"
+            !persisted.contains("ws-api-address"),
+            "test premise: the re-derived loopback is the default, so it is not \
+             written and the old wildcard is gone (#6675), got:\n{persisted}"
         );
 
         // Boot 3: the operator applies the documented remedy.
@@ -14872,8 +20459,9 @@ shutdown-drain-secs = 42
         // how a log line gets tuned out.
         let rewritten = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
         assert!(
-            !rewritten.contains("dropped") && rewritten.contains(r#"network-address = "::""#),
-            "the migration boot must persist the re-derived address and nothing else: the \
+            !rewritten.contains("dropped") && !rewritten.contains("network-address"),
+            "the migration boot must drop the loopback, write no default in its place \
+             (#6675), and write nothing else: the \
              record is per-boot (`#[serde(skip)]`), and an older binary restored by \
              rollback must not meet a key it does not know:\n{rewritten}"
         );
@@ -14967,16 +20555,18 @@ shutdown-drain-secs = 42
     #[tokio::test]
     async fn network_boot_migrates_a_file_written_by_old_local_mode() {
         let dir = tempfile::tempdir().unwrap();
+        // Local mode now writes its own file (#6779); the old writer wrote
+        // this one to the shared path the network node reads.
         boot_network_address(dir.path(), OperationMode::Local, None, false).await;
         let path = dir.path().join("config.toml");
-        let written = std::fs::read_to_string(&path).unwrap();
+        let written = std::fs::read_to_string(local_config_toml(dir.path())).unwrap();
         assert!(written.contains(r#"mode = "local""#), "premise:\n{written}");
-        let legacy = written.replace(r#"network-address = "::""#, r#"network-address = "::1""#);
-        assert_ne!(
-            legacy, written,
-            "premise: network-address was not persisted"
-        );
-        std::fs::write(&path, legacy).unwrap();
+        // The old Local-mode writer persisted every setting (#6675), including
+        // the loopback address.
+        let mut legacy: toml::Table = toml::from_str(&written).unwrap();
+        legacy.remove(CONFIG_FORMAT_KEY);
+        legacy.insert("network-address".into(), toml::Value::String("::1".into()));
+        std::fs::write(&path, toml::to_string(&legacy).unwrap()).unwrap();
 
         let cfg = boot_network_address(dir.path(), OperationMode::Network, None, false).await;
         assert_eq!(cfg.network_api.address, default_listening_address());
@@ -15227,14 +20817,65 @@ shutdown-drain-secs = 42
         assert_eq!(reboot1.network_api.total_bandwidth_limit, Some(500_000));
         assert_eq!(reboot1.ws_api.port, initial.ws_api.port);
 
-        // Patch to Unlimited (None) and verify a fresh boot reads None.
+        // Patch to Unlimited (None) -> writes total_bandwidth_limit = 0 and
+        // strips any legacy bandwidth_limit so a fresh peer boot stays
+        // Unlimited instead of falling back to the 1 MB/s peer default or
+        // reactivating a legacy per-connection cap (#6045).
+        let mut with_bw = std::fs::read_to_string(&config_path).unwrap();
+        with_bw.push_str("\nbandwidth_limit = 500000\n");
+        std::fs::write(&config_path, with_bw).unwrap();
         persist_total_bandwidth_limit(&config_path, None).unwrap();
         let reboot2 = ws_api_test_args(OperationMode::Network, dir.path())
             .build_with_gateways_index(&index_url)
             .await
             .expect("reboot after removing cap");
-        assert_eq!(reboot2.network_api.total_bandwidth_limit, None);
+        assert_eq!(reboot2.network_api.total_bandwidth_limit, Some(0));
+        assert_eq!(reboot2.network_api.bandwidth_limit, None);
+        assert_eq!(
+            reboot2
+                .network_api
+                .effective_total_bandwidth_limit(false, false),
+            None,
+            "persisted Unlimited must remain uncapped across restarts"
+        );
+        assert_eq!(
+            reboot2.network_api.transport_bandwidth_limit(false, false),
+            None,
+            "legacy bandwidth_limit must not reactivate after clicking Unlimited"
+        );
         assert_eq!(reboot2.ws_api.port, initial.ws_api.port);
+
+        // Fresh bare peer with no total_bandwidth_limit in config.toml omits the
+        // key on disk (never freezing the default), gets the 1 MB/s default for
+        // regular peers, and stays uncapped for gateways and hosted nodes.
+        let bare_dir = tempfile::tempdir().unwrap();
+        let bare = ws_api_test_args(OperationMode::Network, bare_dir.path())
+            .build_with_gateways_index(&index_url)
+            .await
+            .expect("bare peer build");
+        assert_eq!(bare.network_api.total_bandwidth_limit, None);
+        let bare_toml = std::fs::read_to_string(bare.config_dir().join("config.toml")).unwrap();
+        let bare_table: toml::Table = toml::from_str(&bare_toml).unwrap();
+        assert!(
+            !bare_table.contains_key("total_bandwidth_limit")
+                && !bare_table.contains_key("total-bandwidth-limit"),
+            "default peer cap must not be frozen into config.toml on first boot"
+        );
+        assert_eq!(
+            bare.network_api
+                .effective_total_bandwidth_limit(false, false),
+            Some(DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT)
+        );
+        assert_eq!(
+            bare.network_api
+                .effective_total_bandwidth_limit(true, false),
+            None
+        );
+        assert_eq!(
+            bare.network_api
+                .effective_total_bandwidth_limit(false, true),
+            None
+        );
 
         // Missing config.toml must error without synthesizing a partial file.
         let missing = dir.path().join("nonexistent_config.toml");
@@ -15258,5 +20899,1344 @@ shutdown-drain-secs = 42
         // Values exceeding i64::MAX (TOML integer range) must return InvalidInput.
         let err = persist_total_bandwidth_limit(&config_path, Some(u64::MAX)).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn desktop_tokio_runtime_sizing_caps_workers_and_sets_keep_alive() {
+        for (cores, expected_workers, expected_blocking) in [
+            (None, 1, 8),
+            (Some(0), 1, 4),
+            (Some(1), 1, 4),
+            (Some(2), 2, 4),
+            (Some(3), 3, 6),
+            (Some(4), 4, 8),
+            (Some(5), 4, 10),
+            (Some(8), 4, 16),
+            (Some(16), 4, 32),
+            (Some(17), 4, 32),
+            (Some(20), 4, 32),
+            (Some(32), 4, 32),
+            (Some(usize::MAX), 4, 32),
+        ] {
+            let desktop = MemoryProfile::Desktop.tokio_runtime_sizing(cores, None);
+            assert_eq!(desktop.worker_threads, expected_workers, "cores={cores:?}");
+            assert_eq!(
+                desktop.max_blocking_threads, expected_blocking,
+                "cores={cores:?}"
+            );
+            assert_eq!(desktop.thread_keep_alive, Duration::from_secs(60));
+            assert!(desktop.is_desktop_profile);
+        }
+
+        for (cores, expected_workers, expected_blocking) in [
+            (None, 1, 8),
+            (Some(0), 1, 4),
+            (Some(1), 1, 4),
+            (Some(3), 3, 6),
+            (Some(4), 4, 8),
+            (Some(5), 5, 10),
+            (Some(8), 8, 16),
+            (Some(16), 16, 32),
+            (Some(17), 17, 32),
+            (Some(20), 20, 32),
+            (Some(usize::MAX), usize::MAX, 32),
+        ] {
+            let server = MemoryProfile::Server.tokio_runtime_sizing(cores, None);
+            assert_eq!(server.worker_threads, expected_workers, "cores={cores:?}");
+            assert_eq!(
+                server.max_blocking_threads, expected_blocking,
+                "cores={cores:?}"
+            );
+            assert_eq!(server.thread_keep_alive, Duration::from_secs(60));
+            assert!(!server.is_desktop_profile);
+        }
+
+        // Explicit --max-blocking-threads overrides the default for both profiles
+        // (both above and below the default floor), while clamping to
+        // `1..=(usize::MAX - worker_threads)` so tokio::runtime::Builder never
+        // panics or overflows `max_blocking_threads + worker_threads`.
+        for profile in [MemoryProfile::Desktop, MemoryProfile::Server] {
+            assert_eq!(
+                profile
+                    .tokio_runtime_sizing(Some(20), Some(64))
+                    .max_blocking_threads,
+                64
+            );
+            assert_eq!(
+                profile
+                    .tokio_runtime_sizing(Some(20), Some(2))
+                    .max_blocking_threads,
+                2
+            );
+            assert_eq!(
+                profile
+                    .tokio_runtime_sizing(Some(20), Some(0))
+                    .max_blocking_threads,
+                1
+            );
+            let maxed = profile.tokio_runtime_sizing(Some(20), Some(usize::MAX));
+            assert_eq!(
+                maxed.max_blocking_threads,
+                usize::MAX - maxed.worker_threads
+            );
+        }
+    }
+
+    /// #6779: the pre-runtime peek reads the file `build()` will read, so a
+    /// local node's own `max_blocking_threads` sizes its runtime and the
+    /// network service's does not.
+    #[test]
+    fn runtime_sizing_peek_reads_the_mode_specific_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "max_blocking_threads = 48\n",
+        )
+        .unwrap();
+        let mut args = ConfigArgs::default();
+        args.config_paths.config_dir = Some(dir.path().to_path_buf());
+        args.mode = Some(OperationMode::Local);
+
+        // No local file yet: the local node starts from the shared one.
+        let seeded = args.tokio_runtime_sizing_for_cores(Some(20));
+        assert_eq!(seeded.max_blocking_threads, 48);
+
+        std::fs::write(local_config_toml(dir.path()), "max_blocking_threads = 40\n").unwrap();
+        let local = args.tokio_runtime_sizing_for_cores(Some(20));
+        assert_eq!(
+            local.max_blocking_threads, 40,
+            "local mode must peek its own file"
+        );
+
+        args.mode = Some(OperationMode::Network);
+        let network = args.tokio_runtime_sizing_for_cores(Some(20));
+        assert_eq!(
+            network.max_blocking_threads, 48,
+            "network mode must peek the shared file"
+        );
+
+        // Bare `freenet`: the mode comes from the shared file, as in `build()`.
+        args.mode = None;
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "mode = \"local\"\nmax_blocking_threads = 48\n",
+        )
+        .unwrap();
+        let modeless = args.tokio_runtime_sizing_for_cores(Some(20));
+        assert_eq!(
+            modeless.max_blocking_threads, 40,
+            "a modeless boot whose shared file says local must peek the local file"
+        );
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "mode = \"network\"\nmax_blocking_threads = 48\n",
+        )
+        .unwrap();
+        let modeless_network = args.tokio_runtime_sizing_for_cores(Some(20));
+        assert_eq!(
+            modeless_network.max_blocking_threads, 48,
+            "a modeless boot whose shared file says network must not peek local/"
+        );
+
+        // Only `freenet local` has run: no shared file, so a local file that
+        // does not name network mode keeps a bare `freenet` local.
+        std::fs::remove_file(dir.path().join("config.toml")).unwrap();
+        std::fs::write(
+            local_config_toml(dir.path()),
+            "mode = \"local\"\nmax_blocking_threads = 40\n",
+        )
+        .unwrap();
+        let only_local = args.tokio_runtime_sizing_for_cores(Some(20));
+        assert_eq!(
+            only_local.max_blocking_threads, 40,
+            "with no shared file a modeless boot must use the local file's mode"
+        );
+    }
+
+    #[test]
+    fn config_args_tokio_runtime_sizing_detects_persisted_gateway_and_hosted_roles() {
+        let make_args = |dir: &std::path::Path| {
+            let mut args = ConfigArgs::default();
+            args.config_paths.config_dir = Some(dir.to_path_buf());
+            args
+        };
+
+        // Default `ConfigArgs` (`config_dir = None` under test/debug) and a
+        // nonexistent `config_dir` stay read-only and default to Desktop profile.
+        let default_sizing = ConfigArgs::default().tokio_runtime_sizing_for_cores(Some(20));
+        assert!(default_sizing.is_desktop_profile);
+        assert_eq!(default_sizing.worker_threads, 4);
+        assert_eq!(default_sizing.max_blocking_threads, 32);
+
+        let missing_parent = tempfile::tempdir().unwrap();
+        let missing_dir = missing_parent.path().join("does-not-exist");
+        let missing_sizing = make_args(&missing_dir).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(missing_sizing.is_desktop_profile);
+        assert_eq!(missing_sizing.worker_threads, 4);
+        assert!(
+            !missing_dir.exists(),
+            "pre-runtime config peek must be strictly read-only"
+        );
+
+        // Empty config dir defaults to Desktop profile (4 workers, 32 blocking on 20-core host).
+        let empty = tempfile::tempdir().unwrap();
+        let sizing = make_args(empty.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 4);
+        assert_eq!(sizing.max_blocking_threads, 32);
+
+        // CLI flags take effect directly without needing a config file.
+        let mut cli_gw = make_args(empty.path());
+        cli_gw.network_api.is_gateway = true;
+        let sizing = cli_gw.tokio_runtime_sizing_for_cores(Some(20));
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
+
+        let mut cli_hosted = make_args(empty.path());
+        cli_hosted.ws_api.hosted_mode = Some(true);
+        cli_hosted.max_blocking_threads = Some(64);
+        let sizing = cli_hosted.tokio_runtime_sizing_for_cores(Some(20));
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
+        assert_eq!(sizing.max_blocking_threads, 64);
+
+        // Desktop peer (`!is_gateway && !hosted_mode`) inherits persisted
+        // `max_blocking_threads` while keeping Desktop worker capping.
+        let desktop_blocking = tempfile::tempdir().unwrap();
+        std::fs::write(
+            desktop_blocking.path().join("config.toml"),
+            "max_blocking_threads = 48\n",
+        )
+        .unwrap();
+        let sizing = make_args(desktop_blocking.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 4);
+        assert_eq!(sizing.max_blocking_threads, 48);
+
+        // CLI-specified Server role (`--is-gateway` or `--hosted-mode`) with
+        // unset `max_blocking_threads` still peeks persisted `max_blocking_threads`
+        // (exercises the `needs_blocking_peek` branch when `needs_role_peek` is false).
+        let mut cli_gw_peek = make_args(desktop_blocking.path());
+        cli_gw_peek.network_api.is_gateway = true;
+        let sizing = cli_gw_peek.tokio_runtime_sizing_for_cores(Some(20));
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
+        assert_eq!(sizing.max_blocking_threads, 48);
+
+        let mut cli_hosted_peek = make_args(desktop_blocking.path());
+        cli_hosted_peek.ws_api.hosted_mode = Some(true);
+        let sizing = cli_hosted_peek.tokio_runtime_sizing_for_cores(Some(20));
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
+        assert_eq!(sizing.max_blocking_threads, 48);
+
+        // Persisted `is_gateway = true` and `max_blocking_threads` are honored.
+        let gw_toml = tempfile::tempdir().unwrap();
+        std::fs::write(
+            gw_toml.path().join("config.toml"),
+            "is_gateway = true\nmax_blocking_threads = 64\n",
+        )
+        .unwrap();
+        let sizing = make_args(gw_toml.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
+        assert_eq!(sizing.max_blocking_threads, 64);
+
+        // CLI `--max-blocking-threads` overrides persisted `max_blocking_threads`,
+        // and CLI `--hosted-mode false` does not undo persisted `is_gateway = true`.
+        let mut gw_with_cli = make_args(gw_toml.path());
+        gw_with_cli.ws_api.hosted_mode = Some(false);
+        gw_with_cli.max_blocking_threads = Some(12);
+        let sizing = gw_with_cli.tokio_runtime_sizing_for_cores(Some(20));
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
+        assert_eq!(sizing.max_blocking_threads, 12);
+
+        // Persisted kebab-case `is-gateway = true` and `max-blocking-threads` also work.
+        let gw_kebab = tempfile::tempdir().unwrap();
+        std::fs::write(
+            gw_kebab.path().join("config.toml"),
+            "is-gateway = true\nmax-blocking-threads = 48\n",
+        )
+        .unwrap();
+        let sizing = make_args(gw_kebab.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
+        assert_eq!(sizing.max_blocking_threads, 48);
+
+        // Duplicate spellings follow CONFIG_KEY_SPELLINGS winner order (`is_gateway`
+        // and `max_blocking_threads` win over kebab-case aliases in TOML and JSON).
+        let gw_dup = tempfile::tempdir().unwrap();
+        std::fs::write(
+            gw_dup.path().join("config.toml"),
+            "is_gateway = false\nis-gateway = true\nmax_blocking_threads = 24\nmax-blocking-threads = 64\n",
+        )
+        .unwrap();
+        let sizing = make_args(gw_dup.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 4);
+        assert_eq!(sizing.max_blocking_threads, 24);
+
+        let json_dup = tempfile::tempdir().unwrap();
+        std::fs::write(
+            json_dup.path().join("config.json"),
+            r#"{"is_gateway":false,"is-gateway":true,"max_blocking_threads":24,"max-blocking-threads":64}"#,
+        )
+        .unwrap();
+        let sizing = make_args(json_dup.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 4);
+        assert_eq!(sizing.max_blocking_threads, 24);
+
+        // Persisted boundary values: 0 clamps safely to 1; negative falls back to default.
+        let zero_blocking = tempfile::tempdir().unwrap();
+        std::fs::write(
+            zero_blocking.path().join("config.toml"),
+            "max_blocking_threads = 0\n",
+        )
+        .unwrap();
+        let sizing = make_args(zero_blocking.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert_eq!(sizing.max_blocking_threads, 1);
+
+        let neg_blocking = tempfile::tempdir().unwrap();
+        std::fs::write(
+            neg_blocking.path().join("config.toml"),
+            "max_blocking_threads = -5\n",
+        )
+        .unwrap();
+        let sizing = make_args(neg_blocking.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert_eq!(sizing.max_blocking_threads, 32);
+
+        // Persisted `hosted-mode = true` switches to Server profile (in both TOML
+        // and JSON), unless CLI explicitly overrides `--hosted-mode false`.
+        let hosted = tempfile::tempdir().unwrap();
+        std::fs::write(hosted.path().join("config.toml"), "hosted-mode = true\n").unwrap();
+        let sizing = make_args(hosted.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
+
+        let mut cli_off = make_args(hosted.path());
+        cli_off.ws_api.hosted_mode = Some(false);
+        let sizing = cli_off.tokio_runtime_sizing_for_cores(Some(20));
+        assert!(sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 4);
+
+        let hosted_json = tempfile::tempdir().unwrap();
+        std::fs::write(
+            hosted_json.path().join("config.json"),
+            r#"{"hosted-mode":true}"#,
+        )
+        .unwrap();
+        let sizing = make_args(hosted_json.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
+
+        // `config.json` fallback works, null primary spellings fall back to aliases
+        // (#5124), and `config.toml` wins when both exist.
+        let json_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            json_dir.path().join("config.json"),
+            r#"{"is_gateway":null,"is-gateway":true,"max_blocking_threads":null,"max-blocking-threads":48}"#,
+        )
+        .unwrap();
+        let sizing = make_args(json_dir.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
+        assert_eq!(sizing.max_blocking_threads, 48);
+
+        std::fs::write(json_dir.path().join("config.toml"), "is_gateway = false\n").unwrap();
+        let sizing = make_args(json_dir.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 4);
+        assert_eq!(sizing.max_blocking_threads, 32);
+
+        // Fallback `config*.toml` (when no exact `config.toml` or `config.json` exists)
+        // matches `read_config_with_meta`.
+        let fuzzy_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            fuzzy_dir.path().join("config.gateway.toml"),
+            "is_gateway = true\nmax_blocking_threads = 40\n",
+        )
+        .unwrap();
+        let sizing = make_args(fuzzy_dir.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
+        assert_eq!(sizing.max_blocking_threads, 40);
+
+        // Malformed TOML and JSON must not panic during pre-runtime peek.
+        let broken_toml = tempfile::tempdir().unwrap();
+        std::fs::write(broken_toml.path().join("config.toml"), "not = [valid").unwrap();
+        let sizing = make_args(broken_toml.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 4);
+
+        let broken_json = tempfile::tempdir().unwrap();
+        std::fs::write(broken_json.path().join("config.json"), "{not valid json").unwrap();
+        let sizing = make_args(broken_json.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 4);
+    }
+
+    // #6675: settings the node wrote as defaults must not read back as choices.
+
+    fn written_table(cfg: &Config) -> toml::Table {
+        let text = std::fs::read_to_string(cfg.config_dir().join("config.toml")).unwrap();
+        toml::from_str(&text).unwrap()
+    }
+
+    fn write_table(cfg: &Config, table: &toml::Table) {
+        std::fs::write(
+            cfg.config_dir().join("config.toml"),
+            toml::to_string(table).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// config.toml as every release before `PRESENCE_CONFIG_FORMAT` wrote it:
+    /// every setting, and no `config-format`.
+    fn released_file(cfg: &Config) -> toml::Table {
+        let mut table = toml::Table::try_from(cfg).unwrap();
+        table.remove(CONFIG_FORMAT_KEY);
+        // Releases through 0.2.174 had one 32 GiB disk default on every
+        // profile, wrote it, and left `max-hosting-storage` out at that
+        // default. Where this build resolved the desktop default, a released
+        // file holds theirs instead; writing 5 GiB there would model an
+        // operator who chose 5 GiB, which is kept as a choice.
+        let desktop_default =
+            toml::Value::Integer(crate::ring::DESKTOP_DEFAULT_MAX_HOSTING_DISK_BYTES as i64);
+        if table.get("max-hosting-disk") == Some(&desktop_default) {
+            table.insert(
+                "max-hosting-disk".into(),
+                toml::Value::Integer(crate::ring::LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES as i64),
+            );
+            if table.get("max-hosting-storage") == Some(&desktop_default) {
+                table.remove("max-hosting-storage");
+            }
+        }
+        let legacy_default =
+            toml::Value::Integer(crate::ring::LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES as i64);
+        if table.get("max-hosting-storage") == Some(&legacy_default) {
+            table.remove("max-hosting-storage");
+        }
+        table
+    }
+
+    async fn rebuild(args: ConfigArgs, index_url: &str) -> Config {
+        args.build_with_gateways_index(index_url)
+            .await
+            .expect("config build")
+    }
+
+    /// The bug: `build` wrote every default into config.toml, and the next
+    /// start read it back as the operator's choice, so a release changing a
+    /// default never reached a node that had started once.
+    #[tokio::test]
+    async fn a_fresh_node_does_not_write_its_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let cfg = rebuild(
+            ws_api_test_args(OperationMode::Network, dir.path()),
+            &index_url,
+        )
+        .await;
+        let table = written_table(&cfg);
+        for key in [
+            "transient-budget",
+            "congestion-control",
+            "min-number-of-connections",
+            "max-number-of-connections",
+        ] {
+            assert!(
+                !table.contains_key(key),
+                "`{key}` holds its default, so writing it would freeze it"
+            );
+        }
+        assert_eq!(
+            table.get(CONFIG_FORMAT_KEY),
+            Some(&toml::Value::Integer(i64::from(CONFIG_FORMAT)))
+        );
+    }
+
+    /// A setting in a file of the current format is a choice, whatever its
+    /// value, and is written back.
+    #[tokio::test]
+    async fn a_setting_in_the_file_is_kept_as_a_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let args = || ws_api_test_args(OperationMode::Network, dir.path());
+        let first = rebuild(args(), &index_url).await;
+        let default_budget = first.network_api.transient_budget as i64;
+
+        let mut table = written_table(&first);
+        table.insert("transient-budget".into(), toml::Value::Integer(4321));
+        write_table(&first, &table);
+        let second = rebuild(args(), &index_url).await;
+        assert_eq!(second.network_api.transient_budget, 4321);
+        assert_eq!(
+            written_table(&second).get("transient-budget"),
+            Some(&toml::Value::Integer(4321))
+        );
+
+        // Equal to today's default, it is still a choice: writing a value is
+        // how an operator pins it against a later default change.
+        let mut table = written_table(&second);
+        table.insert(
+            "transient-budget".into(),
+            toml::Value::Integer(default_budget),
+        );
+        write_table(&second, &table);
+        let third = rebuild(args(), &index_url).await;
+        assert_eq!(
+            written_table(&third).get("transient-budget"),
+            Some(&toml::Value::Integer(default_budget))
+        );
+    }
+
+    /// Every config.toml a released node wrote holds every setting. Its first
+    /// rewrite drops the ones holding today's default, so they follow later
+    /// default changes, and keeps the rest. HostFat's file held
+    /// `transport-quic = "shadow"`; no release writes that key unless given a
+    /// value, so it is kept.
+    #[tokio::test]
+    async fn a_file_from_an_earlier_release_is_migrated_on_its_first_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let args = || ws_api_test_args(OperationMode::Network, dir.path());
+        let first = rebuild(args(), &index_url).await;
+        let mut legacy = released_file(&first);
+        assert!(legacy.contains_key("transient-budget"), "premise");
+        legacy.insert(
+            "transport-quic".into(),
+            toml::Value::String("shadow".into()),
+        );
+        legacy.insert("streaming-threshold".into(), toml::Value::Integer(12345));
+        write_table(&first, &legacy);
+
+        let migrated = rebuild(args(), &index_url).await;
+        assert_eq!(
+            migrated.network_api.transport_quic.as_deref(),
+            Some("shadow")
+        );
+        assert_eq!(migrated.network_api.streaming_threshold, 12345);
+        assert_eq!(
+            migrated.network_api.transient_budget,
+            first.network_api.transient_budget
+        );
+        let table = written_table(&migrated);
+        assert!(!table.contains_key("transient-budget"));
+        assert!(!table.contains_key("congestion-control"));
+        assert_eq!(
+            table.get("transport-quic"),
+            Some(&toml::Value::String("shadow".into()))
+        );
+        assert_eq!(
+            table.get("streaming-threshold"),
+            Some(&toml::Value::Integer(12345))
+        );
+        assert_eq!(
+            table.get(CONFIG_FORMAT_KEY),
+            Some(&toml::Value::Integer(i64::from(CONFIG_FORMAT)))
+        );
+    }
+
+    /// A released gateway wrote `max-number-of-connections = 200`, its role's
+    /// default, which migrates away. One holding 64, the PEER default, was set
+    /// by someone, so the migration must judge it against the gateway default
+    /// and keep it.
+    #[tokio::test]
+    async fn a_role_dependent_default_is_judged_against_the_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let args = || {
+            let mut args = ws_api_test_args(OperationMode::Network, dir.path());
+            args.network_api.is_gateway = true;
+            args
+        };
+        let first = rebuild(args(), &index_url).await;
+        let legacy = released_file(&first);
+        assert_eq!(
+            legacy.get("max-number-of-connections"),
+            Some(&toml::Value::Integer(
+                DEFAULT_GATEWAY_MAX_CONNECTIONS as i64
+            ))
+        );
+        write_table(&first, &legacy);
+        let second = rebuild(args(), &index_url).await;
+        assert_eq!(
+            second.network_api.max_connections,
+            DEFAULT_GATEWAY_MAX_CONNECTIONS
+        );
+        assert!(!written_table(&second).contains_key("max-number-of-connections"));
+
+        let mut legacy = released_file(&second);
+        legacy.insert(
+            "max-number-of-connections".into(),
+            toml::Value::Integer(DEFAULT_MAX_CONNECTIONS as i64),
+        );
+        write_table(&second, &legacy);
+        let third = rebuild(args(), &index_url).await;
+        assert_eq!(third.network_api.max_connections, DEFAULT_MAX_CONNECTIONS);
+        assert_eq!(
+            written_table(&third).get("max-number-of-connections"),
+            Some(&toml::Value::Integer(DEFAULT_MAX_CONNECTIONS as i64))
+        );
+    }
+
+    /// Settings a fresh node in these tests writes although nobody chose them,
+    /// with why. Any other written setting, unless the file needs it to parse,
+    /// is a default the node froze (#6675).
+    const WRITTEN_WITHOUT_A_CHOICE: &[(&str, &str)] = &[
+        (
+            "network-port",
+            "chosen at random on the first start and kept, so the node's \
+             address (and any NAT mapping to it) stays the same",
+        ),
+        (
+            "telemetry-enabled",
+            "written in the opt-in flip release so crash-loop rollback to a \
+             previous binary whose default is true does not re-enable telemetry (#6516)",
+        ),
+        (
+            "transport_keypair",
+            "derived from the data directory; it points at this node's own key file",
+        ),
+        (
+            "cipher",
+            "derived from the data directory; it points at this node's own cipher file",
+        ),
+        ("log_dir", "derived from where the node was started"),
+        ("wasmtime_cache_dir", "derived from the data directory"),
+        // The three below are set on this test's command line, so they are
+        // choices, not defaults.
+        ("public_network_address", "set by the test's command line"),
+        ("public_port", "set by the test's command line"),
+        (
+            "hosted-mode",
+            "set by the test's command line for the hosted role",
+        ),
+    ];
+
+    /// Discovers settings a fresh node writes although they hold a default,
+    /// for each role. A new setting whose default is neither its serde default
+    /// nor listed in `resolved_defaults` fails here.
+    #[tokio::test]
+    async fn a_fresh_node_writes_only_required_and_derived_settings() {
+        let (_server, index_url) = empty_gateways_index_server();
+        let mut frozen = Vec::new();
+        for (role, is_gateway, hosted) in [
+            ("peer", false, None),
+            ("gateway", true, None),
+            ("hosted", false, Some(true)),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut args = ws_api_test_args(OperationMode::Network, dir.path());
+            args.network_api.is_gateway = is_gateway;
+            args.ws_api.hosted_mode = hosted;
+            let cfg = rebuild(args, &index_url).await;
+            let table = written_table(&cfg);
+            // Without these, every key could be skipped below as "required"
+            // because the table did not parse at all.
+            let _: Config = toml::Value::Table(table.clone())
+                .try_into()
+                .unwrap_or_else(|e| panic!("{role}: the written file must parse: {e}"));
+            assert!(table.contains_key("mode"), "{role}: {table:?}");
+            for key in table.keys() {
+                if key == CONFIG_FORMAT_KEY
+                    || WRITTEN_WITHOUT_A_CHOICE.iter().any(|(k, _)| k == key)
+                    || serde_default(&table, key).is_none()
+                    || (key == "is_gateway" && is_gateway)
+                {
+                    continue;
+                }
+                frozen.push(format!("{role}: {key} = {}", table[key]));
+            }
+        }
+        assert!(
+            frozen.is_empty(),
+            "a fresh node wrote these settings although nobody chose them:\n{}",
+            frozen.join("\n")
+        );
+    }
+
+    /// Leaving a default out of the file must resolve the value it would have
+    /// held: a fresh node and its first restart resolve the same config and
+    /// write the same file. A merge line that takes the serde default for an
+    /// absent key where `build` resolves something else fails here.
+    #[tokio::test]
+    async fn a_restart_changes_nothing() {
+        let (_server, index_url) = empty_gateways_index_server();
+        for (is_gateway, hosted) in [(false, None), (true, None), (false, Some(true))] {
+            let dir = tempfile::tempdir().unwrap();
+            let args = || {
+                let mut args = ws_api_test_args(OperationMode::Network, dir.path());
+                args.network_api.is_gateway = is_gateway;
+                args.ws_api.hosted_mode = hosted;
+                args
+            };
+            let first = rebuild(args(), &index_url).await;
+            let path = first.config_dir().join("config.toml");
+            let first_text = std::fs::read_to_string(&path).unwrap();
+            let second = rebuild(args(), &index_url).await;
+            assert_eq!(
+                toml::to_string(&second).unwrap(),
+                toml::to_string(&first).unwrap(),
+                "gateway={is_gateway} hosted={hosted:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), first_text);
+        }
+    }
+
+    /// Crash-loop rollback restores an earlier release. It must parse the
+    /// file (every left-out setting takes its default), and its rewrite, which
+    /// writes every setting and drops `config-format`, must migrate back to the
+    /// same config and file on the next upgrade.
+    #[tokio::test]
+    async fn a_rollback_rewrite_migrates_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let args = || ws_api_test_args(OperationMode::Network, dir.path());
+        let first = rebuild(args(), &index_url).await;
+        let path = first.config_dir().join("config.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _: Config = toml::from_str(&text).expect("a file without its defaults must parse");
+        // An older release resolves the left-out settings to the same defaults
+        // (none changed between the two here) and writes all of them.
+        write_table(&first, &released_file(&first));
+
+        let upgraded = rebuild(args(), &index_url).await;
+        assert_eq!(
+            toml::to_string(&upgraded).unwrap(),
+            toml::to_string(&first).unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    /// A migration in `build` that replaces a released file's value with
+    /// today's default must not write that default back as a choice, or the
+    /// migration itself freezes it (#6675). A peer's pre-0.2.169 default of 200
+    /// connections is the case here.
+    #[tokio::test]
+    async fn a_value_a_migration_replaced_is_not_written_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let args = || ws_api_test_args(OperationMode::Network, dir.path());
+        let first = rebuild(args(), &index_url).await;
+        let mut legacy = released_file(&first);
+        legacy.insert(
+            "max-number-of-connections".into(),
+            toml::Value::Integer(LEGACY_DEFAULT_MAX_CONNECTIONS as i64),
+        );
+        write_table(&first, &legacy);
+        let migrated = rebuild(args(), &index_url).await;
+        assert_eq!(
+            migrated.network_api.max_connections,
+            DEFAULT_MAX_CONNECTIONS
+        );
+        assert!(!written_table(&migrated).contains_key("max-number-of-connections"));
+
+        // In a file of the current format, the node writes no default, so the
+        // same 200 is the operator's choice and stays.
+        let mut table = written_table(&migrated);
+        table.insert(
+            "max-number-of-connections".into(),
+            toml::Value::Integer(LEGACY_DEFAULT_MAX_CONNECTIONS as i64),
+        );
+        write_table(&migrated, &table);
+        let chosen = rebuild(args(), &index_url).await;
+        assert_eq!(
+            chosen.network_api.max_connections,
+            LEGACY_DEFAULT_MAX_CONNECTIONS
+        );
+        assert_eq!(
+            written_table(&chosen).get("max-number-of-connections"),
+            Some(&toml::Value::Integer(LEGACY_DEFAULT_MAX_CONNECTIONS as i64))
+        );
+    }
+
+    /// A released peer's file judged on a start that makes the node a gateway:
+    /// its peer default of 64 is a default for the role that wrote it, so the
+    /// node takes the gateway default and writes neither.
+    #[tokio::test]
+    async fn a_released_peer_file_started_as_a_gateway_takes_the_gateway_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let first = rebuild(
+            ws_api_test_args(OperationMode::Network, dir.path()),
+            &index_url,
+        )
+        .await;
+        let legacy = released_file(&first);
+        assert_eq!(
+            legacy.get("max-number-of-connections"),
+            Some(&toml::Value::Integer(DEFAULT_MAX_CONNECTIONS as i64)),
+            "premise"
+        );
+        write_table(&first, &legacy);
+        let mut args = ws_api_test_args(OperationMode::Network, dir.path());
+        args.network_api.is_gateway = true;
+        let gateway = rebuild(args, &index_url).await;
+        assert_eq!(
+            gateway.network_api.max_connections,
+            DEFAULT_GATEWAY_MAX_CONNECTIONS
+        );
+        assert!(!written_table(&gateway).contains_key("max-number-of-connections"));
+    }
+
+    /// A flag set to today's default is not written, so the node follows a
+    /// later default change like any setting nobody chose.
+    #[tokio::test]
+    async fn a_flag_equal_to_the_default_is_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let mut args = ws_api_test_args(OperationMode::Network, dir.path());
+        args.network_api.min_connections = Some(DEFAULT_MIN_CONNECTIONS);
+        let cfg = rebuild(args, &index_url).await;
+        assert!(!written_table(&cfg).contains_key("min-number-of-connections"));
+
+        let mut args = ws_api_test_args(OperationMode::Network, dir.path());
+        args.network_api.min_connections = Some(DEFAULT_MIN_CONNECTIONS + 1);
+        let cfg = rebuild(args, &index_url).await;
+        assert_eq!(
+            written_table(&cfg).get("min-number-of-connections"),
+            Some(&toml::Value::Integer(DEFAULT_MIN_CONNECTIONS as i64 + 1))
+        );
+    }
+
+    /// The settings a file must hold to parse. A release that gives one of
+    /// them a default stops writing it, and a crash-loop rollback to the
+    /// release before then cannot parse the file and stays down. Change this
+    /// list only after checking every release rollback can restore.
+    #[tokio::test]
+    async fn the_settings_a_file_needs_to_parse_stay_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let cfg = rebuild(
+            ws_api_test_args(OperationMode::Network, dir.path()),
+            &index_url,
+        )
+        .await;
+        let table = released_file(&cfg);
+        let mut required: Vec<&str> = table
+            .keys()
+            .filter(|key| serde_default(&table, key).is_none())
+            .map(String::as_str)
+            .collect();
+        required.sort_unstable();
+        assert_eq!(
+            required,
+            [
+                "config_dir",
+                "contracts_dir",
+                "data_dir",
+                "db_dir",
+                "delegates_dir",
+                "event_log",
+                "is_gateway",
+                "log_level",
+                "mode",
+                "secrets_dir",
+            ]
+        );
+    }
+
+    /// config.toml as v0.2.174 wrote it for a gateway, captured from the
+    /// released binary (paths and ports are replaced by the test's own). It
+    /// holds every default, including `compile-isolation = "off"`.
+    const V0_2_174_GATEWAY_CONFIG: &str = r#"
+mode = "network"
+network-address = "127.0.0.1"
+event_loop_channel_capacity = 2048
+transient-budget = 2048
+transient-ttl-secs = 30
+min-number-of-connections = 25
+max-number-of-connections = 200
+streaming-threshold = 65536
+ledbat-min-ssthresh = 102400
+congestion-control = "fixedrate"
+skip_load_from_network = true
+ws-api-address = "::1"
+ws-api-port = 37611
+token-ttl-seconds = 86400
+token-cleanup-interval-seconds = 300
+allowed-host = []
+allowed-source-cidrs = []
+hosted-mode = false
+per-user-op-rate-limit = 10
+per-user-op-burst = 500
+per-user-export-min-interval-secs = 10
+hosted-max-active-users = 0
+custom-domain-targets = []
+identity-handoff-origins = []
+log_level = "info"
+is_gateway = true
+hosting-disk-pct = 0.5
+hosting-mem-share = 0.125
+per-user-secret-quota = 4194304
+per-user-inactive-ttl = 2592000
+inactive-user-sweep-interval = 3600
+compile-isolation = "off"
+telemetry-enabled = true
+telemetry-endpoint = "http://telemetry.freenet.org:4318"
+transport-snapshot-interval-secs = 30
+reference-ping-enabled = false
+iface-tx-enabled = false
+otel-telemetry-enabled = false
+otel-auth-mode = "disabled"
+shutdown-drain-secs = 30
+"#;
+
+    #[tokio::test]
+    async fn a_file_written_by_v0_2_174_is_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let args = || ws_api_test_args(OperationMode::Network, dir.path());
+        let first = rebuild(args(), &index_url).await;
+        let mut released: toml::Table = toml::from_str(V0_2_174_GATEWAY_CONFIG).unwrap();
+        // This node's own paths, port and addresses, which the capture's
+        // machine-specific ones stood in for.
+        let own = released_file(&first);
+        for key in [
+            "network-port",
+            "public_network_address",
+            "public_port",
+            "transport_keypair",
+            "cipher",
+            "contracts_dir",
+            "delegates_dir",
+            "secrets_dir",
+            "db_dir",
+            "event_log",
+            "data_dir",
+            "config_dir",
+            "log_dir",
+            "wasmtime_cache_dir",
+        ] {
+            if let Some(value) = own.get(key) {
+                released.insert(key.into(), value.clone());
+            }
+        }
+        write_table(&first, &released);
+
+        let migrated = rebuild(args(), &index_url).await;
+        assert!(migrated.is_gateway);
+        assert!(migrated.compile_isolation_legacy_off);
+        assert_eq!(migrated.compile_isolation, None);
+        let table = written_table(&migrated);
+        assert_eq!(
+            table.get(CONFIG_FORMAT_KEY),
+            Some(&toml::Value::Integer(i64::from(CONFIG_FORMAT)))
+        );
+        for key in [
+            "compile-isolation",
+            "transient-budget",
+            "congestion-control",
+            "min-number-of-connections",
+            "max-number-of-connections",
+            "streaming-threshold",
+            "telemetry-endpoint",
+            "hosted-mode",
+            "shutdown-drain-secs",
+            "otel-auth-mode",
+        ] {
+            assert!(
+                !table.contains_key(key),
+                "`{key}` held v0.2.174's default and must not be written back"
+            );
+        }
+        // (`ws-api-port` is not here: `ConfigArgs::default()` sets it as if
+        // from the command line, which outranks the file.)
+        for key in ["is_gateway", "network-address"] {
+            assert!(table.contains_key(key), "`{key}` was set, so it stays");
+        }
+        let path = migrated.config_dir().join("config.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let again = rebuild(args(), &index_url).await;
+        assert!(!again.compile_isolation_legacy_off);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    /// Simulations set the streaming threshold to `usize::MAX`, which TOML's
+    /// integers cannot hold. `build` must still succeed, writing the whole
+    /// config as before format 3, rather than fail every simulated node.
+    #[tokio::test]
+    async fn a_setting_above_the_toml_integer_range_does_not_fail_the_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let mut args = ws_api_test_args(OperationMode::Network, dir.path());
+        args.network_api.streaming_threshold = Some(usize::MAX);
+        args.compile_isolation = Some(CompileIsolationMode::Off);
+        let cfg = rebuild(args, &index_url).await;
+        assert_eq!(cfg.network_api.streaming_threshold, usize::MAX);
+        // The whole config is written, labelled as format 2: below the
+        // presence format, but not format 1, whose `off` reads as a default.
+        let text = std::fs::read_to_string(cfg.config_dir().join("config.toml")).unwrap();
+        assert!(text.contains(&format!("{CONFIG_FORMAT_KEY} = 2")), "{text}");
+        assert!(text.contains(r#"compile-isolation = "off""#), "{text}");
+        assert!(text.contains("transient-budget"), "every setting: {text}");
+    }
+
+    /// In a file of the presence format a value the merge used to treat as an
+    /// old written default is a choice, because the node writes no defaults
+    /// there (#6675).
+    #[tokio::test]
+    async fn an_old_default_value_in_a_current_file_is_a_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let args = || ws_api_test_args(OperationMode::Network, dir.path());
+        let first = rebuild(args(), &index_url).await;
+        let old_cache: usize = 1_610_612_736;
+        let mut table = written_table(&first);
+        table.insert(
+            "telemetry-endpoint".into(),
+            LEGACY_TELEMETRY_ENDPOINT.into(),
+        );
+        table.insert(
+            "module-cache-budget-bytes".into(),
+            toml::Value::Integer(old_cache as i64),
+        );
+        write_table(&first, &table);
+        let chosen = rebuild(args(), &index_url).await;
+        assert_eq!(chosen.telemetry.endpoint, LEGACY_TELEMETRY_ENDPOINT);
+        assert_eq!(chosen.module_cache_budget_bytes, old_cache);
+
+        // The same values in a released file are its old defaults.
+        let mut legacy = written_table(&chosen);
+        legacy.remove(CONFIG_FORMAT_KEY);
+        write_table(&chosen, &legacy);
+        let migrated = rebuild(args(), &index_url).await;
+        assert_eq!(migrated.telemetry.endpoint, DEFAULT_TELEMETRY_ENDPOINT);
+        assert_ne!(migrated.module_cache_budget_bytes, old_cache);
+        let written = written_table(&migrated);
+        assert!(!written.contains_key("telemetry-endpoint"), "{written:?}");
+        assert!(
+            !written.contains_key("module-cache-budget-bytes"),
+            "{written:?}"
+        );
+    }
+
+    /// The dashboard saves the bandwidth limit into the file, which makes it a
+    /// choice even when it equals the default.
+    #[tokio::test]
+    async fn a_bandwidth_limit_saved_from_the_dashboard_is_a_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let args = || ws_api_test_args(OperationMode::Network, dir.path());
+        let first = rebuild(args(), &index_url).await;
+        let path = first.config_dir().join("config.toml");
+        let default_limit = DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT;
+        assert!(!written_table(&first).contains_key("total_bandwidth_limit"));
+
+        persist_total_bandwidth_limit(&path, Some(default_limit as u64)).unwrap();
+        let second = rebuild(args(), &index_url).await;
+        assert_eq!(
+            second.network_api.total_bandwidth_limit,
+            Some(default_limit)
+        );
+        assert!(written_table(&second).contains_key("total_bandwidth_limit"));
+    }
+
+    /// #6516: default telemetry is off, default endpoint is HTTPS, and the flip
+    /// release always writes `telemetry-enabled` to config.toml while omitting
+    /// the default `telemetry-endpoint`.
+    #[tokio::test]
+    async fn telemetry_defaults_off_and_uses_https_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let cfg = rebuild(
+            ws_api_test_args(OperationMode::Network, dir.path()),
+            &index_url,
+        )
+        .await;
+        assert!(!cfg.telemetry.enabled, "telemetry must default to off");
+        assert_eq!(cfg.telemetry.endpoint, "https://telemetry.freenet.org");
+
+        let table = written_table(&cfg);
+        assert_eq!(
+            table.get("telemetry-enabled"),
+            Some(&toml::Value::Boolean(false)),
+            "flip release must always write telemetry-enabled = false for rollback safety: {table:?}"
+        );
+        assert!(
+            !table.contains_key("telemetry-endpoint"),
+            "fresh node must not write default telemetry-endpoint: {table:?}"
+        );
+    }
+
+    /// #6516 rollback safety: if a node on the flip release rolls back to the
+    /// previous release (whose default for `telemetry-enabled` is `true`), the
+    /// written `telemetry-enabled = false` in `config.toml` keeps telemetry off.
+    #[tokio::test]
+    async fn rollback_after_flip_keeps_telemetry_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let cfg = rebuild(
+            ws_api_test_args(OperationMode::Network, dir.path()),
+            &index_url,
+        )
+        .await;
+        assert!(!cfg.telemetry.enabled);
+
+        let raw = std::fs::read_to_string(cfg.config_dir().join("config.toml")).unwrap();
+        let table: toml::Table = toml::from_str(&raw).unwrap();
+        let file_val = table
+            .get("telemetry-enabled")
+            .and_then(toml::Value::as_bool);
+        assert_eq!(
+            file_val,
+            Some(false),
+            "config.toml must explicitly record telemetry-enabled = false so a pre-flip binary keeps it off:
+{raw}"
+        );
+        // Simulate a rolled-back 0.2.177 binary whose default is `true`.
+        assert!(
+            !resolve_telemetry_enabled(None, file_val, true),
+            "rolled-back pre-flip binary must stay opted out"
+        );
+    }
+
+    /// #6516 HTTPS endpoint migration: pre-format-3 files carrying either old
+    /// plain-HTTP default re-derive to HTTPS and drop the key, while a format-3
+    /// file with an explicit plain-HTTP endpoint keeps the operator's choice.
+    #[tokio::test]
+    async fn legacy_http_telemetry_endpoint_re_derives_to_https_but_format3_explicit_survives() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let args = || ws_api_test_args(OperationMode::Network, dir.path());
+        let first = rebuild(args(), &index_url).await;
+
+        let old_http = "http://telemetry.freenet.org:4318";
+        let old_nova = "http://nova.locut.us:4318";
+
+        // Format-3 file with explicit plain-HTTP endpoint -> kept.
+        let mut f3 = written_table(&first);
+        f3.insert("telemetry-endpoint".into(), old_http.into());
+        write_table(&first, &f3);
+        let kept = rebuild(args(), &index_url).await;
+        assert_eq!(kept.telemetry.endpoint, old_http);
+        assert_eq!(
+            written_table(&kept)
+                .get("telemetry-endpoint")
+                .and_then(toml::Value::as_str),
+            Some(old_http),
+        );
+
+        // Pre-format-3 file with either old plain-HTTP default -> re-derives to HTTPS and drops key.
+        for legacy_ep in [old_http, old_nova] {
+            let mut legacy = written_table(&first);
+            legacy.remove(CONFIG_FORMAT_KEY);
+            legacy.insert("telemetry-endpoint".into(), legacy_ep.into());
+            write_table(&first, &legacy);
+            let migrated = rebuild(args(), &index_url).await;
+            assert_eq!(
+                migrated.telemetry.endpoint, "https://telemetry.freenet.org",
+                "pre-format-3 {legacy_ep} must migrate to HTTPS"
+            );
+            assert!(
+                !written_table(&migrated).contains_key("telemetry-endpoint"),
+                "re-derived HTTPS default must not be written back for {legacy_ep}"
+            );
+        }
+
+        // CLI endpoint always wins.
+        let mut cli = args();
+        cli.telemetry.endpoint = Some("http://custom.example.invalid:4318".into());
+        let over = rebuild(cli, &index_url).await;
+        assert_eq!(
+            over.telemetry.endpoint,
+            "http://custom.example.invalid:4318"
+        );
+    }
+
+    /// #6516: installer writes `telemetry-preference.toml` before first boot;
+    /// the first Network boot consumes it into `config.toml` and deletes it.
+    #[tokio::test]
+    async fn pending_installer_telemetry_preference_is_consumed_on_first_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        persist_telemetry_preference(dir.path(), true, true).unwrap();
+        let pending = dir.path().join(TELEMETRY_PREFERENCE_FILE);
+        assert!(
+            pending.exists(),
+            "fresh install writes telemetry-preference.toml"
+        );
+
+        let cfg = rebuild(
+            ws_api_test_args(OperationMode::Network, dir.path()),
+            &index_url,
+        )
+        .await;
+        assert!(
+            cfg.telemetry.enabled,
+            "first boot must apply installer opt-in"
+        );
+        assert!(
+            cfg.telemetry.prompted,
+            "first boot must record prompted=true"
+        );
+        assert!(
+            !pending.exists(),
+            "telemetry-preference.toml must be removed after consumption"
+        );
+
+        let table = written_table(&cfg);
+        assert_eq!(
+            table.get("telemetry-enabled"),
+            Some(&toml::Value::Boolean(true))
+        );
+        assert_eq!(
+            table.get("telemetry-prompted"),
+            Some(&toml::Value::Boolean(true))
+        );
+
+        // Calling persist_telemetry_preference when config.toml exists patches it in place.
+        persist_telemetry_preference(dir.path(), false, true).unwrap();
+        assert!(
+            !pending.exists(),
+            "must patch config.toml, not recreate pending file"
+        );
+        let second = rebuild(
+            ws_api_test_args(OperationMode::Network, dir.path()),
+            &index_url,
+        )
+        .await;
+        assert!(!second.telemetry.enabled);
+        assert!(second.telemetry.prompted);
+    }
+
+    /// Regression test (code-first/testing/skeptical blocking #1): upgrading from
+    /// a pre-format-3 `config.toml` via the installer and answering yes must keep
+    /// telemetry enabled on the next boot instead of stripping `true` as a stale default.
+    #[tokio::test]
+    async fn legacy_config_installer_opt_in_is_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let first = rebuild(
+            ws_api_test_args(OperationMode::Network, dir.path()),
+            &index_url,
+        )
+        .await;
+        // Simulate a pre-format-3 config.toml (no config-format key, telemetry-enabled = true).
+        let mut legacy = written_table(&first);
+        legacy.remove(CONFIG_FORMAT_KEY);
+        legacy.insert("telemetry-enabled".into(), toml::Value::Boolean(true));
+        legacy.insert(
+            "telemetry-endpoint".into(),
+            "http://custom-legacy.example.invalid:4318".into(),
+        );
+        write_table(&first, &legacy);
+
+        assert!(!is_telemetry_prompted(dir.path()));
+        persist_telemetry_preference(dir.path(), true, true).unwrap();
+        assert!(is_telemetry_prompted(dir.path()));
+
+        let upgraded = rebuild(
+            ws_api_test_args(OperationMode::Network, dir.path()),
+            &index_url,
+        )
+        .await;
+        assert!(
+            upgraded.telemetry.enabled,
+            "installer opt-in on pre-format-3 config must survive upgrade"
+        );
+        assert!(upgraded.telemetry.prompted);
+        assert_eq!(
+            upgraded.telemetry.endpoint, "http://custom-legacy.example.invalid:4318",
+            "custom endpoint in pre-format-3 config must survive migration"
+        );
+    }
+
+    /// Edge cases for `persist_telemetry_preference` and `telemetry-preference.toml`.
+    #[tokio::test]
+    async fn telemetry_preference_edge_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+
+        // 1. Malformed pending files are ignored cleanly without crashing.
+        let pending = dir.path().join(TELEMETRY_PREFERENCE_FILE);
+        for bad in [
+            "not = [valid toml",
+            "telemetry-enabled = \"yes\"\n",
+            "telemetry-prompted = true\n",
+        ] {
+            std::fs::write(&pending, bad).unwrap();
+            assert_eq!(read_pending_telemetry_preference(dir.path()), None);
+        }
+
+        // 2. Local mode neither applies nor deletes the pending preference file.
+        persist_telemetry_preference(dir.path(), true, true).unwrap();
+        assert!(is_telemetry_prompted(dir.path()));
+        let local_cfg = ws_api_test_args(OperationMode::Local, dir.path())
+            .build()
+            .await
+            .unwrap();
+        assert!(
+            !local_cfg.telemetry.enabled,
+            "local mode must ignore pending file"
+        );
+        assert!(
+            pending.exists(),
+            "local mode must leave pending file intact"
+        );
+
+        // 3. Pending enabled=false + CLI --telemetry-enabled: CLI wins this run, false saved.
+        persist_telemetry_preference(dir.path(), false, true).unwrap();
+        let mut cli = ws_api_test_args(OperationMode::Network, dir.path());
+        cli.telemetry.enabled = Some(true);
+        let booted = rebuild(cli, &index_url).await;
+        assert!(booted.telemetry.enabled, "CLI wins for this run");
+        assert!(
+            !booted.telemetry.saved_enabled,
+            "saved_enabled reflects persisted opt-out"
+        );
+        assert!(booted.telemetry.overridden_by_cli_or_env);
+        assert_eq!(
+            written_table(&booted).get("telemetry-enabled"),
+            Some(&toml::Value::Boolean(false)),
+            "one-off CLI flag must not overwrite pending opt-out"
+        );
+
+        // 4. Unparseable config.toml returns InvalidData.
+        std::fs::write(dir.path().join("config.toml"), "not = [valid").unwrap();
+        let err = persist_telemetry_preference(dir.path(), true, true).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    /// Concurrent live config writers (bandwidth cap + telemetry preference) share
+    /// `LIVE_CONFIG_WRITE_LOCK` so neither can clobber the other's key.
+    #[test]
+    fn concurrent_bandwidth_and_telemetry_writes_preserve_both_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, "config-format = 3\n").unwrap();
+
+        let dir_a = dir.path().to_path_buf();
+        let path_b = cfg_path.clone();
+        let t1 = std::thread::spawn(move || {
+            for i in 0..25 {
+                persist_telemetry_preference(&dir_a, i % 2 == 0, true).unwrap();
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            for i in 1..=25u64 {
+                persist_total_bandwidth_limit(&path_b, Some(i * 1024 * 1024)).unwrap();
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let table: toml::Table =
+            toml::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(
+            table.get("telemetry-enabled"),
+            Some(&toml::Value::Boolean(true))
+        );
+        assert_eq!(
+            table.get("telemetry-prompted"),
+            Some(&toml::Value::Boolean(true))
+        );
+        assert_eq!(
+            table.get("total_bandwidth_limit"),
+            Some(&toml::Value::Integer(25 * 1024 * 1024))
+        );
     }
 }

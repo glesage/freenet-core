@@ -50,7 +50,7 @@ use super::super::mock_runtime::test::create_test_contract as test_contract;
 /// them mid-run would tear down the OpManager's channels). The guard's concrete
 /// types are erased behind `Box<dyn Any>` so this helper needs no fragile type
 /// annotations for the channel halves.
-async fn build_op_manager(id: &str) -> (Arc<OpManager>, Box<dyn std::any::Any>) {
+pub(super) async fn build_op_manager(id: &str) -> (Arc<OpManager>, Box<dyn std::any::Any>) {
     let config_args = ConfigArgs {
         id: Some(id.to_string()),
         mode: Some(OperationMode::Local),
@@ -102,7 +102,7 @@ async fn build_op_manager(id: &str) -> (Arc<OpManager>, Box<dyn std::any::Any>) 
 /// silently raised to MIN and the gate would never fire. We therefore run at
 /// realistic scale — `state_seed` is a large integer, but it is only a counter
 /// (no real disk is written).
-fn install_tight_budget(
+pub(super) fn install_tight_budget(
     op_manager: &OpManager,
     seed_key: ContractKey,
     state_seed: u64,
@@ -342,10 +342,14 @@ async fn v1_put_second_instance_same_code_not_double_charged() {
 
     let seed_key = test_contract(b"disk_budget_dedup_seed_key").key();
 
-    // Budget sized so ONE blob + both states fit exactly; a SECOND blob charge
-    // (the double-count bug) would overshoot and reject the second PUT.
+    // Each instance's parameters are charged too (3 bytes each).
+    let params_len = 3 + 3;
+
+    // Budget sized so ONE blob + both states + both parameter sets fit
+    // exactly; a SECOND blob charge (the double-count bug) would overshoot
+    // and reject the second PUT.
     let budget = MIN_DEFAULT_HOSTING_BUDGET_BYTES;
-    let state_seed = budget - blob_len - state1_len - state2_len;
+    let state_seed = budget - blob_len - state1_len - state2_len - params_len;
     assert!(
         state_seed + 2 * blob_len + state1_len + state2_len > budget,
         "test math: a second wasm charge must overshoot the budget"
@@ -1346,7 +1350,7 @@ async fn v1_put_partial_store_params_and_delete_failure_preserves_code_and_clear
 // Direct `Executor<Runtime>::verify_and_store_contract` rollback tests
 // ============================================================================
 
-async fn build_real_runtime_executor(
+pub(super) async fn build_real_runtime_executor(
     op_manager: Arc<OpManager>,
 ) -> (
     Executor<crate::wasm_runtime::Runtime>,
@@ -1386,7 +1390,7 @@ async fn build_real_runtime_executor(
     (executor, contracts_dir, temp_dir)
 }
 
-async fn load_valid_test_contract(params: Parameters<'static>) -> ContractContainer {
+pub(super) async fn load_valid_test_contract(params: Parameters<'static>) -> ContractContainer {
     tokio::task::spawn_blocking(move || {
         crate::test_utils::load_contract("test-contract-mock-aligned", params)
     })
@@ -1848,5 +1852,104 @@ async fn executor_rejects_oversized_delta_and_drops_oversized_queued_replays_at_
         wasm_calls.load(Ordering::SeqCst),
         calls_after_step2 + 2,
         "exact MAX_STATE_SIZE queued delta must invoke WASM once"
+    );
+}
+
+/// #4868: a growing UPDATE through the real executor reaches the disk gate's
+/// refusal path, so the refusal is counted. The gate's own arithmetic is
+/// tested in `ring/hosting/disk_usage.rs`.
+#[tokio::test(flavor = "current_thread")]
+async fn v1_growing_update_over_budget_is_refused_and_counted() {
+    let (op_manager, _guards) = build_op_manager("disk-budget-update-refused").await;
+
+    let contract = test_contract(b"disk_budget_update_refused_contract");
+    let key = contract.key();
+    let seed_key = test_contract(b"disk_budget_update_refused_seed").key();
+    let budget = MIN_DEFAULT_HOSTING_BUDGET_BYTES;
+    // Room for the code blob and a small state, not for a 64 KiB one.
+    let blob_len = blob_len_of(&contract);
+    install_tight_budget(&op_manager, seed_key, budget - blob_len - 4096, budget);
+
+    let mut executor =
+        Executor::new_mock_wasm("t", MockStateStorage::new(), None, Some(op_manager.clone()))
+            .await
+            .expect("build mock-wasm executor");
+    executor
+        .upsert_contract_state(
+            key,
+            Either::Left(WrappedState::new(vec![1u8; 32])),
+            RelatedContracts::default(),
+            Some(contract.clone()),
+        )
+        .await
+        .expect("a small initial state fits");
+    assert_eq!(
+        op_manager
+            .ring
+            .otel_unified_hosting_snapshot()
+            .refused_growth
+            .total,
+        0
+    );
+
+    let grown = executor
+        .upsert_contract_state(
+            key,
+            Either::Left(WrappedState::new(vec![2u8; 64 * 1024])),
+            RelatedContracts::default(),
+            None,
+        )
+        .await;
+    assert!(
+        grown.is_err(),
+        "growth past the budget is refused: {grown:?}"
+    );
+    let counted = op_manager.ring.otel_unified_hosting_snapshot();
+    assert_eq!(
+        counted.refused_growth.total, 1,
+        "the executor's UPDATE path reaches the counted refusal"
+    );
+    assert_eq!(
+        counted.refused_growth.hosted, 0,
+        "this contract is not in the hosting cache, so it is not counted as hosted"
+    );
+
+    // A shrinking UPDATE is admitted and not counted, so the count does not
+    // measure every gate call.
+    executor
+        .upsert_contract_state(
+            key,
+            Either::Left(WrappedState::new(vec![3u8; 16])),
+            RelatedContracts::default(),
+            None,
+        )
+        .await
+        .expect("a shrinking update is admitted");
+    assert_eq!(
+        op_manager
+            .ring
+            .otel_unified_hosting_snapshot()
+            .refused_growth
+            .total,
+        1
+    );
+
+    // Every refusal counts, repeats included.
+    let again = executor
+        .upsert_contract_state(
+            key,
+            Either::Left(WrappedState::new(vec![4u8; 64 * 1024])),
+            RelatedContracts::default(),
+            None,
+        )
+        .await;
+    assert!(again.is_err(), "still over budget: {again:?}");
+    assert_eq!(
+        op_manager
+            .ring
+            .otel_unified_hosting_snapshot()
+            .refused_growth
+            .total,
+        2
     );
 }

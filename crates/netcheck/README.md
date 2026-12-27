@@ -14,10 +14,10 @@ Each `put-get` run:
    Having no replicas of its own, it cannot answer any of its own GETs.
 3. GETs this run's contracts through that peer (verifying the contract's
    instance id, a hash of its code and parameters, and the blake3 of its
-   state) together with contracts published by previous runs (24 h / 48 h / 7 d
+   state) together with contracts published by previous runs (24 h / 48 h / 7 d / 15 d
    windows, tracked in a persistent JSON manifest, verified against their
    blake3 state hashes). The two are issued as **one interleaved
-   sequence**: with a fixed 0 h → 24 h → 48 h → 7 d order, "how old the
+   sequence**: with a fixed 0 h → 24 h → 48 h → 7 d → 15 d order, "how old the
    contract is" and "how late in the run the GET was issued" were the same
    variable, so an age effect could not be told apart from a
    within-run session effect. The order is shuffled from a seed derived
@@ -51,7 +51,7 @@ being precise about it:
 **`--gateway-spec` pins the join, not the steady-state connection set.**
 Once the ephemeral peer is in the ring, topology maintenance opens further
 connections on its own, and the gateway that handled the PUTs can be one of
-them (`--min-number-of-connections` defaults to 10, and the public index
+them (`--min-number-of-connections` defaults to 25, and the public index
 lists only two gateways). A local two-gateway run shows this directly: the
 peer was pinned to gateway B and reported connections to *both* B and A.
 No client-side setting can force the answering peer to be someone else, so
@@ -64,7 +64,7 @@ The practical consequence, and the way to read a run:
 
 - **Same-day PUT/GET** is a liveness and transfer check. A peer holding the
   contract may be one hop away, so a success does not prove routing.
-- **The 24 h / 48 h / 7 d re-GETs carry the findability signal.** Those
+- **The 24 h / 48 h / 7 d / 15 d re-GETs carry the findability signal.** Those
   contracts were published by a run that is long gone, against a topology
   that has since changed, and nothing guarantees any currently-connected
   peer still holds them. This is the part that regresses, and the part
@@ -153,7 +153,25 @@ What the split changes for anyone reading the series:
   120 s) comes on top. `duration_ms` covers only the time spent in either
   phase.
 - The getter's address, and so its ring location, changes every night. The
-  run line records both (`ephemeral_addr`, `ephemeral_location`).
+  run line records both (`ephemeral_addr`, `ephemeral_location`), also on a
+  night the getter could not join.
+- The getter's join is a record of its own (`op: "join"`), with how long it
+  took from the node's start, including the wait for its websocket API. That
+  wait and the ring join share one `--join-timeout-secs` budget.
+  When the getter was seen running with an empty ring and still has no ring
+  connection at the deadline, the record fails under dimension `ring`, with the
+  reason and the number of GETs not attempted, and the night is a `fail`: a
+  fresh peer that cannot join may be what a new user's node behind a
+  similar NAT would hit. When the
+  harness loses the getter instead (it did not start, or its API did not
+  answer), the record fails under dimension `getter` and the night is an
+  `error`. Either way no GET is recorded that night, so the retention
+  windows' success rates do not count it.
+  The getter never joined on 2026-12-01 and 2026-12-07. On both nights every
+  hole punch to a NATed acceptor went unanswered, which is consistent with
+  the endpoint-dependent NAT problem in #6247; the mechanism is not
+  confirmed. Compare `ephemeral_addr` across nights before reading a join
+  failure as a change in the network.
 - The PUTs are recorded in the manifest before the GETs run, whatever they
   find, and a manifest that cannot be written no longer ends the night early:
   the GETs still run, and the run fails afterwards so the gap in later

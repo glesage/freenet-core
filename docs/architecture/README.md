@@ -122,7 +122,7 @@ See [transport/README.md](transport/README.md) for detailed documentation.
 DHT implementation with small-world routing:
 
 - **Location-based routing** – Peers and contracts positioned on 1D ring [0, 1]
-- **Connection management** – Maintains 25-200 peer connections
+- **Connection management** – Maintains 25-64 peer connections by default (25-200 on gateways)
 - **Performance-aware routing** – Learns from routing history to optimize peer selection
 - **Small-world topology** – Kleinberg 1/d connection distribution, built by targeting and accepting connections that fill gaps in log-distance coverage
 
@@ -206,7 +206,7 @@ congestion-control = "fixedrate"  # or "ledbat" or "bbr"
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| Per-connection bandwidth | 1.25 MB/s | Token bucket limit (FixedRate rate; no node-wide cap unless `total-bandwidth-limit` is set) |
+| Node-wide upload cap | 1 MB/s (regular peers), uncapped (gateways and hosted nodes) | Default `total-bandwidth-limit` for non-gateway, non-hosted peers unless `--bandwidth-limit` is set (`0` disables); per-connection FixedRate cap is 1.25 MB/s when uncapped |
 | Initial window | 38 KB | LEDBAT IW26 |
 | Target delay | 60ms | LEDBAT congestion threshold |
 | Keep-alive interval | 25s | Connection maintenance |

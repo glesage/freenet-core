@@ -192,8 +192,9 @@ where
                 // interest heartbeat). Bounded; past the bound it keeps warning
                 // rather than going quiet.
                 const REPORTED_CAP: usize = 4096;
-                static REPORTED: std::sync::LazyLock<dashmap::DashSet<ContractInstanceId>> =
-                    std::sync::LazyLock::new(dashmap::DashSet::new);
+                static REPORTED: std::sync::LazyLock<
+                    crate::util::CompactDashSet<ContractInstanceId>,
+                > = std::sync::LazyLock::new(crate::util::CompactDashSet::new);
                 let first_report = REPORTED.len() >= REPORTED_CAP || REPORTED.insert(*key.id());
                 if first_report {
                     tracing::warn!(
@@ -312,8 +313,34 @@ where
         related_contracts: RelatedContracts<'static>,
         code: Option<ContractContainer>,
     ) -> Result<UpsertResult, ExecutorError> {
-        self.bridged_upsert_contract_state_inner(key, update, related_contracts, code, false)
-            .await
+        self.bridged_upsert_contract_state_inner(
+            key,
+            update,
+            related_contracts,
+            code,
+            false,
+            super::UpsertBroadcastPolicy::Always,
+        )
+        .await
+    }
+
+    pub(in crate::contract::executor) async fn bridged_upsert_contract_state_with_policy(
+        &mut self,
+        key: ContractKey,
+        update: Either<WrappedState, StateDelta<'static>>,
+        related_contracts: RelatedContracts<'static>,
+        code: Option<ContractContainer>,
+        broadcast_policy: super::UpsertBroadcastPolicy,
+    ) -> Result<UpsertResult, ExecutorError> {
+        self.bridged_upsert_contract_state_inner(
+            key,
+            update,
+            related_contracts,
+            code,
+            false,
+            broadcast_policy,
+        )
+        .await
     }
 
     /// Inner implementation of [`bridged_upsert_contract_state`].
@@ -327,6 +354,9 @@ where
     ///   return [`ExecutorError::defer_related_fetch`] carrying the missing ids,
     ///   so the caller can off-load the GET from the serial event loop and
     ///   re-run the upsert with the states supplied. See issue #4391.
+    ///
+    /// `broadcast_policy` controls leg 4 (`BroadcastStateChange`) of
+    /// `finalize_state_commit`. Local fan-out legs always run.
     pub(in crate::contract::executor) async fn bridged_upsert_contract_state_inner(
         &mut self,
         key: ContractKey,
@@ -334,6 +364,7 @@ where
         related_contracts: RelatedContracts<'static>,
         code: Option<ContractContainer>,
         defer_related_fetch: bool,
+        broadcast_policy: super::UpsertBroadcastPolicy,
     ) -> Result<UpsertResult, ExecutorError> {
         // CRITICAL: When a ContractContainer is provided, use its key instead of the passed-in key.
         let key = if let Some(ref container) = code {
@@ -493,7 +524,11 @@ where
         let is_new_contract = match self.state_store.get(&key).await {
             Ok(_) => false,
             Err(StateStoreError::MissingContract(_)) => true,
-            Err(err @ (StateStoreError::Any(_) | StateStoreError::StateTooLarge { .. })) => {
+            Err(
+                err @ (StateStoreError::Any(_)
+                | StateStoreError::StateTooLarge { .. }
+                | StateStoreError::ParametersTooLarge { .. }),
+            ) => {
                 return Err(ExecutorError::other(err));
             }
         };
@@ -511,6 +546,26 @@ where
             return Err(ExecutorError::request(StdContractError::MissingContract {
                 key: key.into(),
             }));
+        }
+
+        // Parameter size bound for a contract new to this node, checked before
+        // its code, state or parameters are stored. This is the chokepoint every
+        // network path reaches (PUT store, GET-reply caching, auto-fetch); an
+        // already-stored contract is never checked, so parameters stored before
+        // the bound existed keep working.
+        if is_new_contract {
+            if let Err(too_large) = crate::wasm_runtime::check_new_contract_parameters(&params) {
+                tracing::warn!(
+                    contract = %key,
+                    size_bytes = too_large.size,
+                    limit_bytes = too_large.limit,
+                    "Rejecting new contract: parameters too large"
+                );
+                return Err(ExecutorError::request(StdContractError::Put {
+                    key,
+                    cause: too_large.to_string().into(),
+                }));
+            }
         }
 
         let instance_already_indexed = self.bridged_lookup_key(key.id()).is_some();
@@ -643,12 +698,22 @@ where
             // `state_store.update()` (which writes state only). New contracts
             // persist params atomically via `state_store.store()` once validated.
             if !is_new_contract && code.is_some() {
-                if let Err(e) = self.state_store.ensure_params(key, params.clone()).await {
-                    tracing::warn!(
-                        contract = %key,
-                        error = %e,
-                        "Failed to persist contract parameters to state_store"
-                    );
+                match self.state_store.ensure_params(key, params.clone()).await {
+                    // Charge the parameters just written (a held contract with
+                    // a missing params row), so the disk accounting and the
+                    // hosting cache's next refresh count them. Idempotent.
+                    Ok(()) => {
+                        if let Some(op_manager) = &self.op_manager {
+                            op_manager.ring.record_params_write(&key, params.size());
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            contract = %key,
+                            error = %e,
+                            "Failed to persist contract parameters to state_store"
+                        );
+                    }
                 }
             }
 
@@ -798,7 +863,11 @@ where
                                 // network via the non-fatal `StdContractError::Put`.
                                 if let Some(op_manager) = &self.op_manager {
                                     if let Err(over) =
-                                        op_manager.ring.admit_state_write(&key, written_bytes)
+                                        op_manager.ring.admit_state_write(
+                                            &key,
+                                            written_bytes,
+                                            params.size(),
+                                        )
                                     {
                                         tracing::warn!(
                                             contract = %key,
@@ -820,6 +889,9 @@ where
                                 // which a stale record describes the new state.
                                 if let Some(set) = &applied_payloads {
                                     set.reset(&key);
+                                }
+                                if let Some(op_manager) = &self.op_manager {
+                                    op_manager.broadcast_dedup_cache.remove_contract(&key);
                                 }
                                 self.stored_state_verified
                                     .lock()
@@ -844,6 +916,9 @@ where
                                 // See its rustdoc and `RuntimePool::remove_contract`
                                 // for the EvictContract re-host race this closes.
                                 if let Some(op_manager) = &self.op_manager {
+                                    // Parameters first, so the hosting-cache
+                                    // refresh in `commit_state_write` charges them.
+                                    op_manager.ring.record_params_write(&key, params.size());
                                     op_manager.ring.commit_state_write(&key, written_bytes);
                                 }
 
@@ -936,8 +1011,26 @@ where
                                          installed state; not emitting it twice"
                                     );
                                 } else {
-                                    self.finalize_state_commit(&key, &params, &installed_state)
-                                        .await;
+                                    let in_use = self
+                                        .op_manager
+                                        .as_ref()
+                                        .is_some_and(|op| op.ring.contract_in_use(&key));
+                                    // Defensive byte-identity guard: a queued replay that
+                                    // changes state sets `replay_committed` and takes the
+                                    // branch above, but checking here ensures we never
+                                    // suppress a fresh install whose bytes differ from input.
+                                    let broadcast = in_use
+                                        || broadcast_policy == super::UpsertBroadcastPolicy::Always
+                                        || incoming_full_state.as_ref().is_none_or(|inc| {
+                                            installed_state.as_ref() != inc.as_ref()
+                                        });
+                                    self.finalize_state_commit(
+                                        &key,
+                                        &params,
+                                        &installed_state,
+                                        broadcast,
+                                    )
+                                    .await;
                                 }
 
                                 // NOTE: the RETURN value stays `incoming_state`
@@ -1001,7 +1094,10 @@ where
                     }));
                 }
                 Err(StateStoreError::Any(err)) => return Err(ExecutorError::other(err)),
-                Err(err @ StateStoreError::StateTooLarge { .. }) => {
+                Err(
+                    err @ (StateStoreError::StateTooLarge { .. }
+                    | StateStoreError::ParametersTooLarge { .. }),
+                ) => {
                     return Err(ExecutorError::other(err));
                 }
             };
@@ -1481,6 +1577,9 @@ where
                 if let Some(set) = &applied_payloads {
                     set.reset(&key);
                 }
+                if let Some(op_manager) = &self.op_manager {
+                    op_manager.broadcast_dedup_cache.remove_contract(&key);
+                }
             }
             // Forget the verified record before the write so a failed commit cannot
             // leave a record describing a state that was not stored. A stored
@@ -1490,6 +1589,10 @@ where
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .invalidate(&key);
+            // Existing-contract updates (merges, stale-state overwrites, and
+            // corrupted-state recoveries) ALWAYS emit `BroadcastStateChange`:
+            // `SuppressFreshInstall` applies only to fresh initial installs so
+            // downstream subscribers never stay stuck on stale state.
             self.commit_state_update(&key, &params, &updated_state)
                 .await?;
             if trusted_stored && !recovery_performed {
@@ -1521,8 +1624,9 @@ where
         &mut self,
         instance_id: ContractInstanceId,
         cli_id: ClientId,
-        notification_ch: tokio::sync::mpsc::Sender<HostResult>,
+        notification_ch: tokio::sync::mpsc::Sender<crate::client_events::HostNotification>,
         summary: Option<StateSummary<'_>>,
+        user: Option<crate::wasm_runtime::UserId>,
     ) -> Result<(), Box<RequestError>> {
         // Check if already registered (immutable borrow)
         let already_registered = self
@@ -1530,9 +1634,9 @@ where
             .get(&instance_id)
             .and_then(|channels| {
                 channels
-                    .binary_search_by_key(&&cli_id, |(p, _)| p)
+                    .binary_search_by_key(&cli_id, |entry| entry.client_id)
                     .ok()
-                    .map(|i| (i, channels[i].1.same_channel(&notification_ch)))
+                    .map(|i| (i, channels[i].sender.same_channel(&notification_ch)))
             });
 
         if let Some((idx, same_channel)) = already_registered {
@@ -1553,29 +1657,69 @@ where
                 // The pool twin works through `Arc<DashMap>`, where that
                 // guarantee does not hold. Do NOT copy this shape there.
                 if let Some(channels) = self.update_notifications.get_mut(&instance_id) {
-                    channels[idx] = (cli_id, notification_ch);
+                    // Preserve original `user` ownership so channel refresh cannot
+                    // move an existing subscription to another user or evade the
+                    // per-user cap.
+                    channels[idx].sender = notification_ch;
                 }
             }
         } else {
-            // New subscriber: enforce per-contract limit
-            let contract_sub_count = self
+            // New subscriber: enforce per-contract limit. Hosted registrations
+            // (which carry a per-user token) share a higher ceiling so popular
+            // hosted contracts can serve concurrent visitors; non-hosted
+            // callers stay bounded by `MAX_SUBSCRIBERS_PER_CONTRACT`.
+            let contract_limit = if user.is_some() {
+                super::MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT
+            } else {
+                super::MAX_SUBSCRIBERS_PER_CONTRACT
+            };
+            let (contract_sub_count, user_sub_count) = self
                 .update_notifications
                 .get(&instance_id)
-                .map_or(0, |ch| ch.len());
-            if contract_sub_count >= super::MAX_SUBSCRIBERS_PER_CONTRACT {
-                tracing::warn!(
-                    client = %cli_id,
-                    contract = %instance_id,
-                    limit = super::MAX_SUBSCRIBERS_PER_CONTRACT,
-                    "Subscriber limit reached for contract, rejecting registration"
-                );
+                .map_or((0, 0), |ch| {
+                    let user_count =
+                        user.map_or(0, |uid| ch.iter().filter(|e| e.user == Some(uid)).count());
+                    (ch.len(), user_count)
+                });
+            if contract_sub_count >= contract_limit {
+                if let Some(suppressed) = super::CONTRACT_CAP_LOG.permit() {
+                    tracing::warn!(
+                        client = %cli_id,
+                        contract = %instance_id,
+                        limit = contract_limit,
+                        suppressed,
+                        "Subscriber limit reached for contract, rejecting registration (logged at most once a minute)"
+                    );
+                }
+                let key = self
+                    .bridged_lookup_key(&instance_id)
+                    .unwrap_or_else(|| synthetic_key(instance_id));
+                return Err(subscriber_limit_error(
+                    key,
+                    &format!("subscriber limit ({contract_limit}) reached for contract"),
+                ));
+            }
+
+            // The hosted contract cap is shared across all visitors, so bound
+            // each hosted user to what an ordinary node allows so one user's
+            // tabs cannot exhaust the shared cap.
+            if user.is_some() && user_sub_count >= super::MAX_SUBSCRIBERS_PER_CONTRACT {
+                if let Some(suppressed) = super::USER_CONTRACT_CAP_LOG.permit() {
+                    tracing::warn!(
+                        client = %cli_id,
+                        contract = %instance_id,
+                        limit = super::MAX_SUBSCRIBERS_PER_CONTRACT,
+                        suppressed,
+                        "Per-user subscriber limit reached for contract, rejecting registration (logged at most once a minute)"
+                    );
+                }
                 let key = self
                     .bridged_lookup_key(&instance_id)
                     .unwrap_or_else(|| synthetic_key(instance_id));
                 return Err(subscriber_limit_error(
                     key,
                     &format!(
-                        "subscriber limit ({}) reached for contract",
+                        "per-user subscriber limit ({}) reached for contract",
                         super::MAX_SUBSCRIBERS_PER_CONTRACT
                     ),
                 ));
@@ -1588,13 +1732,16 @@ where
                 .copied()
                 .unwrap_or(0);
             if client_sub_count >= super::MAX_SUBSCRIPTIONS_PER_CLIENT {
-                tracing::warn!(
-                    client = %cli_id,
-                    contract = %instance_id,
-                    limit = super::MAX_SUBSCRIPTIONS_PER_CLIENT,
-                    current = client_sub_count,
-                    "Per-client subscription limit reached, rejecting registration"
-                );
+                if let Some(suppressed) = super::CLIENT_CAP_LOG.permit() {
+                    tracing::warn!(
+                        client = %cli_id,
+                        contract = %instance_id,
+                        limit = super::MAX_SUBSCRIPTIONS_PER_CLIENT,
+                        current = client_sub_count,
+                        suppressed,
+                        "Per-client subscription limit reached, rejecting registration (logged at most once a minute)"
+                    );
+                }
                 let key = self
                     .bridged_lookup_key(&instance_id)
                     .unwrap_or_else(|| synthetic_key(instance_id));
@@ -1609,8 +1756,11 @@ where
 
             // Insert in sorted order for efficient lookup (matches pool path)
             let channels = self.update_notifications.entry(instance_id).or_default();
-            let insert_pos = channels.partition_point(|(id, _)| id < &cli_id);
-            channels.insert(insert_pos, (cli_id, notification_ch));
+            let insert_pos = channels.partition_point(|entry| entry.client_id < cli_id);
+            channels.insert(
+                insert_pos,
+                super::SubscriberEntry::new(cli_id, notification_ch, user),
+            );
             *self.client_subscription_counts.entry(cli_id).or_insert(0) += 1;
         }
 
@@ -1628,6 +1778,51 @@ where
             );
         }
         Ok(())
+    }
+
+    /// Standalone twin of `RuntimePool::remove_client`.
+    pub(in crate::contract::executor) fn bridged_remove_client(&mut self, cli_id: ClientId) {
+        let mut removal = super::pool::ClientRemoval::new(cli_id);
+        self.update_notifications
+            .retain(|_contract, channels| removal.retain_channels(channels));
+        self.subscriber_summaries
+            .retain(|_contract, summaries| removal.retain_summaries(summaries));
+        if removal.finish() {
+            self.client_subscription_counts.remove(&cli_id);
+        }
+    }
+
+    /// Standalone twin of `RuntimePool::remove_client_subscription`.
+    pub(in crate::contract::executor) fn bridged_remove_client_subscription(
+        &mut self,
+        instance_id: ContractInstanceId,
+        cli_id: ClientId,
+    ) -> bool {
+        let mut removed = false;
+        if let Some(channels) = self.update_notifications.get_mut(&instance_id) {
+            if let Ok(i) = channels.binary_search_by_key(&cli_id, |entry| entry.client_id) {
+                channels.remove(i);
+                removed = true;
+            }
+            if channels.is_empty() {
+                self.update_notifications.remove(&instance_id);
+            }
+        }
+        if let Some(summaries) = self.subscriber_summaries.get_mut(&instance_id) {
+            summaries.remove(&cli_id);
+            if summaries.is_empty() {
+                self.subscriber_summaries.remove(&instance_id);
+            }
+        }
+        if removed {
+            if let Some(count) = self.client_subscription_counts.get_mut(&cli_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.client_subscription_counts.remove(&cli_id);
+                }
+            }
+        }
+        removed
     }
 
     pub(in crate::contract::executor) async fn bridged_summarize_contract_state(
@@ -2578,7 +2773,8 @@ where
             "Contract state updated"
         );
 
-        self.finalize_state_commit(key, parameters, new_state).await;
+        self.finalize_state_commit(key, parameters, new_state, true)
+            .await;
 
         Ok(())
     }
@@ -2639,11 +2835,19 @@ where
     /// and metered, over a WASM `get_state_delta` trap for some OTHER
     /// client's subscription. The merge path has always logged and continued
     /// in exactly that situation; this makes the two agree.
+    ///
+    /// Local fan-out legs (telemetry, WebSocket clients, subscribed delegates)
+    /// always run on every successful state commit. Leg 4 (`BroadcastStateChange`)
+    /// is gated by `broadcast`, which is `false` only for
+    /// [`UpsertBroadcastPolicy::SuppressFreshInstall`] on a fresh initial install
+    /// whose committed bytes match the incoming payload and for which
+    /// `!ring.contract_in_use(key)`.
     pub(super) async fn finalize_state_commit(
         &mut self,
         key: &ContractKey,
         parameters: &Parameters<'_>,
         new_state: &WrappedState,
+        broadcast: bool,
     ) {
         // 1. Dashboard "last updated" telemetry.
         if let Some(op_manager) = &self.op_manager {
@@ -2667,7 +2871,15 @@ where
         self.send_delegate_contract_notifications(key, new_state);
 
         // 4. The network.
-        self.broadcast_state_change(*key, new_state.clone()).await;
+        if broadcast {
+            self.broadcast_state_change(*key, new_state.clone()).await;
+        } else if let Some(op_manager) = &self.op_manager {
+            crate::operations::update::propagation_stats::record_propagation_event(
+                op_manager,
+                key.id(),
+                crate::operations::update::propagation_stats::PropagationEvent::SuppressedFreshInstallBroadcast,
+            );
+        }
     }
 
     /// Send notifications to delegates subscribed to a contract's state changes.
@@ -3427,10 +3639,9 @@ where
             // a pure READ. Collapsing first and re-deriving the distinction from
             // a `remove_if` would take a shard WRITE lock on every committed
             // update for every contract with no local subscriber.
-            let notifiers_snapshot: Option<Vec<(ClientId, mpsc::Sender<HostResult>)>> =
-                shared_notifications
-                    .get(&instance_id)
-                    .map(|notifiers| notifiers.value().clone());
+            let notifiers_snapshot: Option<Vec<super::SubscriberEntry>> = shared_notifications
+                .get(&instance_id)
+                .map(|notifiers| notifiers.value().clone());
 
             // #4681, re-scoped by #5040: an empty snapshot is TWO distinct
             // states, and only one of them is an anomaly.
@@ -3450,10 +3661,10 @@ where
             //   relays/gateways) ... a follow-up could rate-limit it if it
             //   proves noisy").
             //
-            // * PRESENT but EMPTY — a subscriber's channel closed without a
-            //   Disconnect reaching the handler, so the failure `retain` below
-            //   emptied the vec in place. That loss is already reported at the
-            //   point of loss (one ERROR per closed channel, naming the client),
+            // * PRESENT but EMPTY: a subscriber's channel closed before its
+            //   Disconnect reached the handler, so the failure `retain` below
+            //   emptied the vec in place. That loss is already recorded at the
+            //   point of loss (counted, and one DEBUG line naming the client),
             //   so this is a backstop: it is reported ONCE and the stale entry
             //   (with its already-emptied summaries sibling) is dropped, rather
             //   than re-warning on every committed update forever. The `retain`
@@ -3510,7 +3721,7 @@ where
                             registered_contracts,
                             "send_update_notification: no subscriber snapshot for contract \
                              (shared storage); stale entry dropped — the subscriber was \
-                             lost on an earlier update (see the prior channel-closed ERROR)"
+                             lost on an earlier update, when its channel was found closed"
                         );
                     } else {
                         // The removal DECLINED: a client registered between the
@@ -3538,64 +3749,85 @@ where
                 Some(notifiers) => notifiers,
             };
 
-            let summaries_snapshot: HashMap<ClientId, Option<StateSummary<'static>>> =
-                shared_summaries
-                    .get(&instance_id)
-                    .map_or_else(HashMap::new, |s| s.value().clone());
-
-            if notifiers_snapshot.len() > super::FANOUT_WARNING_THRESHOLD {
-                tracing::warn!(
+            // Only clone at most `MAX_DELTA_COMPUTATIONS_PER_FANOUT` summaries
+            // instead of cloning the full subscriber summary map (up to 4096
+            // entries on hosted nodes) on every state update.
+            let mut delta_summaries: HashMap<ClientId, StateSummary<'static>> = HashMap::new();
+            let mut delta_cap_exceeded = false;
+            if let Some(contract_summaries) = shared_summaries.get(&instance_id) {
+                for entry in &notifiers_snapshot {
+                    if let Some(Some(summary)) = contract_summaries.get(&entry.client_id) {
+                        if delta_summaries.len() >= super::MAX_DELTA_COMPUTATIONS_PER_FANOUT {
+                            delta_cap_exceeded = true;
+                            break;
+                        }
+                        delta_summaries.insert(entry.client_id, summary.clone());
+                    }
+                }
+            }
+            if delta_cap_exceeded {
+                tracing::debug!(
                     contract = %key,
-                    subscriber_count = notifiers_snapshot.len(),
-                    "High subscriber count for notification fan-out"
+                    cap = super::MAX_DELTA_COMPUTATIONS_PER_FANOUT,
+                    "Delta computation cap reached, sending shared full state to remaining subscribers"
                 );
             }
 
-            let mut failures = Vec::with_capacity(32);
-            // Clients whose notification was dropped because their channel was
-            // full. Their cached summary is invalidated below so the NEXT
-            // notification is sent as full state — see the `Full` arm (#4681).
+            maybe_warn_high_fanout(&key, &notifiers_snapshot);
+
+            let mut failures: std::collections::HashSet<ClientId> =
+                std::collections::HashSet::new();
+            // Clients whose cached summary must be invalidated to `None` so
+            // subsequent notifications send full state: clients whose channel
+            // was full (#4681), or whose `get_state_delta` failed.
             let mut resync_clients: Vec<ClientId> = Vec::new();
-            let mut delta_computations = 0usize;
-            // Pre-allocate full state once for subscribers that don't get deltas
-            let full_state = State::from(new_state.as_ref()).into_owned();
+            let mut channel_full_count = 0usize;
+            let mut first_channel_full_client: Option<ClientId> = None;
+            // Lazily allocate a single shared full-state notification across all
+            // subscribers that do not receive a computed delta (no state clones
+            // per recipient, and wire bytes are serialized at most once per
+            // encoding via `SharedNotification`).
+            let mut shared_full_notification: Option<
+                Arc<crate::client_events::SharedNotification>,
+            > = None;
 
-            for (peer_key, notifier) in &notifiers_snapshot {
-                let peer_summary = summaries_snapshot.get(peer_key).and_then(|s| s.as_ref());
+            for entry in &notifiers_snapshot {
+                let peer_key = &entry.client_id;
+                let notifier = &entry.sender;
 
-                let update = match peer_summary {
-                    Some(summary)
-                        if delta_computations < super::MAX_DELTA_COMPUTATIONS_PER_FANOUT =>
-                    {
-                        delta_computations += 1;
+                let notification = match delta_summaries.get(peer_key) {
+                    Some(summary) => {
                         if let Some(m) = exec_metrics {
                             m.record_delta_wasm_uncached();
                         }
-                        self.runtime
+                        match self
+                            .runtime
                             .get_state_delta(&key, params, new_state, summary)
-                            .map_err(|err| {
-                                tracing::error!("{err}");
-                                ExecutorError::execution(err, Some(InnerOpError::Upsert(key)))
-                            })?
-                            .to_owned()
-                            .into()
+                        {
+                            Ok(delta) => crate::client_events::HostNotification::unique(Ok(
+                                ContractResponse::UpdateNotification {
+                                    key,
+                                    update: delta.to_owned().into(),
+                                }
+                                .into(),
+                            )),
+                            Err(err) => {
+                                resync_clients.push(*peer_key);
+                                tracing::warn!(
+                                    client = %peer_key,
+                                    contract = %key,
+                                    error = %err,
+                                    "Failed to compute state delta for subscriber (shared storage); \
+                                     clearing cached summary and falling back to full state"
+                                );
+                                shared_full_message(&mut shared_full_notification, key, new_state)
+                            }
+                        }
                     }
-                    Some(_) => {
-                        // Delta computation cap reached: send full state instead of
-                        // running another WASM get_state_delta() call
-                        tracing::debug!(
-                            client = %peer_key,
-                            contract = %key,
-                            "Delta computation cap reached, sending full state"
-                        );
-                        UpdateData::State(full_state.clone())
-                    }
-                    None => UpdateData::State(full_state.clone()),
+                    None => shared_full_message(&mut shared_full_notification, key, new_state),
                 };
 
-                match notifier.try_send(Ok(
-                    ContractResponse::UpdateNotification { key, update }.into()
-                )) {
+                match notifier.try_send(notification) {
                     Ok(()) => {
                         tracing::debug!(
                             client = %peer_key,
@@ -3615,7 +3847,7 @@ where
                         //
                         // So invalidate its cached summary below. An absent or
                         // `None` summary makes the next notification full state
-                        // (see the `peer_summary` match above), which resyncs
+                        // (see the `delta_summaries` lookup above), which resyncs
                         // the client. Deliberately NOT a blocking `send`/
                         // `send_timeout`: this runs on the serial
                         // contract-handling loop, and blocking here is the
@@ -3624,20 +3856,25 @@ where
                         if let Some(op_manager) = self.op_manager.as_ref() {
                             op_manager.ring.record_notification_dropped_channel_full();
                         }
-                        tracing::warn!(
-                            client = %peer_key,
-                            contract = %key,
-                            "Subscriber notification channel full — notification dropped; \
-                             invalidating cached summary so the next update resyncs this \
-                             client with full state"
-                        );
+                        channel_full_count += 1;
+                        if first_channel_full_client.is_none() {
+                            first_channel_full_client = Some(*peer_key);
+                        }
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => {
-                        failures.push(*peer_key);
+                        failures.insert(*peer_key);
                         if let Some(op_manager) = self.op_manager.as_ref() {
                             op_manager.ring.record_notification_dropped_channel_closed();
                         }
-                        tracing::error!(
+                        // The normal sign of a client that left (#6070): its
+                        // receiver drops with its connection, before its
+                        // Disconnect reaches this executor, so an update
+                        // queued ahead of the Disconnect lands here. The
+                        // Disconnect then removes whatever else the client
+                        // was subscribed to (`remove_client`). Not a fault,
+                        // hence DEBUG; release builds compile that out, and
+                        // the counter above is what stays visible there.
+                        tracing::debug!(
                             client = %peer_key,
                             contract = %key,
                             phase = "notification_send_failed_shared",
@@ -3647,9 +3884,23 @@ where
                 }
             }
 
-            // Force a full-state resync for every client whose notification was
-            // dropped by a full channel (#4681). The summary is set to `None`
-            // rather than removed so the client stays registered; the
+            if channel_full_count > 0
+                && let Some(suppressed) = super::CHANNEL_FULL_LOG.permit()
+            {
+                tracing::warn!(
+                    contract = %key,
+                    dropped_count = channel_full_count,
+                    first_client = ?first_channel_full_client,
+                    suppressed_warnings = suppressed,
+                    "Subscriber notification channel full: notifications dropped; \
+                     invalidating cached summaries so the next update resyncs affected \
+                     clients with full state (logged at most once a minute)"
+                );
+            }
+
+            // Force full-state resync for every client whose channel was full
+            // (#4681) or whose `get_state_delta` failed. Setting the summary to
+            // `None` rather than removing it keeps the client registered; the
             // delta/full-state match above reads `None` as "send full state".
             if !resync_clients.is_empty() {
                 if let Some(mut contract_summaries) = shared_summaries.get_mut(&instance_id) {
@@ -3663,7 +3914,7 @@ where
 
             if !failures.is_empty() {
                 if let Some(mut notifiers) = shared_notifications.get_mut(&instance_id) {
-                    notifiers.retain(|(c, _)| !failures.contains(c));
+                    notifiers.retain(|entry| !failures.contains(&entry.client_id));
                 }
                 if let Some(mut contract_summaries) = shared_summaries.get_mut(&instance_id) {
                     for failed_client in &failures {
@@ -3676,7 +3927,7 @@ where
                 // remove_client` from any client), so until then every
                 // committed update re-warned on it and it inflated the
                 // `registered_contracts` count in that warning. The loss
-                // itself is already reported above, one ERROR per closed
+                // itself is already reported above, one DEBUG line per closed
                 // channel. Separate statement so the `get_mut` guards above are
                 // released before `remove_if` takes the same shard lock.
                 //
@@ -3726,26 +3977,29 @@ where
             // below) is routed to the `else` WARN, not silently skipped.
             let summaries = self.subscriber_summaries.get_mut(&instance_id).unwrap();
 
-            if notifiers.len() > super::FANOUT_WARNING_THRESHOLD {
-                tracing::warn!(
-                    contract = %key,
-                    subscriber_count = notifiers.len(),
-                    "High subscriber count for notification fan-out"
-                );
-            }
+            maybe_warn_high_fanout(&key, notifiers);
 
-            let mut failures = Vec::with_capacity(32);
-            // See the shared arm: clients whose notification a full channel
-            // dropped, whose cached summary is invalidated so the next update
-            // resyncs them with full state (#4681).
+            let mut failures: std::collections::HashSet<ClientId> =
+                std::collections::HashSet::new();
+            // Clients whose cached summary is invalidated so future updates
+            // send full state (channel-full drops per #4681, or `get_state_delta`
+            // failures).
             let mut resync_clients: Vec<ClientId> = Vec::new();
+            let mut channel_full_count = 0usize;
+            let mut first_channel_full_client: Option<ClientId> = None;
             let mut delta_computations = 0usize;
-            // Pre-allocate full state once for subscribers that don't get deltas
-            let full_state = State::from(new_state.as_ref()).into_owned();
+            let mut delta_cap_logged = false;
+            // Lazily allocate a single shared full-state notification across all
+            // subscribers that do not receive a computed delta.
+            let mut shared_full_notification: Option<
+                Arc<crate::client_events::SharedNotification>,
+            > = None;
 
-            for (peer_key, notifier) in notifiers.iter() {
+            for entry in notifiers.iter() {
+                let peer_key = &entry.client_id;
+                let notifier = &entry.sender;
                 let peer_summary = summaries.get_mut(peer_key).unwrap();
-                let update = match peer_summary {
+                let notification = match peer_summary {
                     Some(summary)
                         if delta_computations < super::MAX_DELTA_COMPUTATIONS_PER_FANOUT =>
                     {
@@ -3753,29 +4007,45 @@ where
                         if let Some(m) = exec_metrics {
                             m.record_delta_wasm_uncached();
                         }
-                        self.runtime
+                        match self
+                            .runtime
                             .get_state_delta(&key, params, new_state, &*summary)
-                            .map_err(|err| {
-                                tracing::error!("{err}");
-                                ExecutorError::execution(err, Some(InnerOpError::Upsert(key)))
-                            })?
-                            .to_owned()
-                            .into()
+                        {
+                            Ok(delta) => crate::client_events::HostNotification::unique(Ok(
+                                ContractResponse::UpdateNotification {
+                                    key,
+                                    update: delta.to_owned().into(),
+                                }
+                                .into(),
+                            )),
+                            Err(err) => {
+                                resync_clients.push(*peer_key);
+                                tracing::warn!(
+                                    client = %peer_key,
+                                    contract = %key,
+                                    error = %err,
+                                    "Failed to compute state delta for subscriber; \
+                                     clearing cached summary and falling back to full state"
+                                );
+                                shared_full_message(&mut shared_full_notification, key, new_state)
+                            }
+                        }
                     }
                     Some(_) => {
-                        tracing::debug!(
-                            client = %peer_key,
-                            contract = %key,
-                            "Delta computation cap reached, sending full state"
-                        );
-                        UpdateData::State(full_state.clone())
+                        if !delta_cap_logged {
+                            delta_cap_logged = true;
+                            tracing::debug!(
+                                contract = %key,
+                                cap = super::MAX_DELTA_COMPUTATIONS_PER_FANOUT,
+                                "Delta computation cap reached, sending shared full state to remaining subscribers"
+                            );
+                        }
+                        shared_full_message(&mut shared_full_notification, key, new_state)
                     }
-                    None => UpdateData::State(full_state.clone()),
+                    None => shared_full_message(&mut shared_full_notification, key, new_state),
                 };
 
-                match notifier.try_send(Ok(
-                    ContractResponse::UpdateNotification { key, update }.into()
-                )) {
+                match notifier.try_send(notification) {
                     Ok(()) => {
                         tracing::debug!(
                             client = %peer_key,
@@ -3793,20 +4063,23 @@ where
                         if let Some(op_manager) = self.op_manager.as_ref() {
                             op_manager.ring.record_notification_dropped_channel_full();
                         }
-                        tracing::warn!(
-                            client = %peer_key,
-                            contract = %key,
-                            "Subscriber notification channel full — notification dropped; \
-                             invalidating cached summary so the next update resyncs this \
-                             client with full state"
-                        );
+                        channel_full_count += 1;
+                        if first_channel_full_client.is_none() {
+                            first_channel_full_client = Some(*peer_key);
+                        }
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => {
-                        failures.push(*peer_key);
+                        failures.insert(*peer_key);
                         if let Some(op_manager) = self.op_manager.as_ref() {
                             op_manager.ring.record_notification_dropped_channel_closed();
                         }
-                        tracing::error!(
+                        // DEBUG because this is a client that left, not a
+                        // fault: see the shared arm (#6070). That holds only
+                        // because `freenet local` removes a client on its
+                        // Disconnect too (`node::serve_local_clients`);
+                        // while it did not, every client that had ever left
+                        // was found here by the next update.
+                        tracing::debug!(
                             client = %peer_key,
                             contract = %key,
                             phase = "notification_send_failed",
@@ -3816,7 +4089,22 @@ where
                 }
             }
 
-            // Full-channel resync, local twin of the shared arm (#4681).
+            if channel_full_count > 0
+                && let Some(suppressed) = super::CHANNEL_FULL_LOG.permit()
+            {
+                tracing::warn!(
+                    contract = %key,
+                    dropped_count = channel_full_count,
+                    first_client = ?first_channel_full_client,
+                    suppressed_warnings = suppressed,
+                    "Subscriber notification channel full: notifications dropped; \
+                     invalidating cached summaries so the next update resyncs affected \
+                     clients with full state (logged at most once a minute)"
+                );
+            }
+
+            // Full-state resync (channel-full drops and delta errors), local
+            // twin of the shared arm.
             for client in &resync_clients {
                 if let Some(summary) = summaries.get_mut(client) {
                     *summary = None;
@@ -3824,7 +4112,7 @@ where
             }
 
             if !failures.is_empty() {
-                notifiers.retain(|(c, _)| !failures.contains(c));
+                notifiers.retain(|entry| !failures.contains(&entry.client_id));
                 // Prune the dead clients' summaries too, mirroring the shared
                 // arm. Without this the local path leaked one summary per lost
                 // subscriber until that client's `remove_client` ran (#5040
@@ -3851,7 +4139,7 @@ where
             // absent-vs-empty split (see the rationale there). Reached when the
             // entry is absent (no local subscriber — the ordinary case, and not
             // a drop) OR present-but-empty (a subscriber was lost, already
-            // reported per-client as an ERROR above). The emptied entry and its
+            // reported per-client at DEBUG above). The emptied entry and its
             // summaries sibling are removed together — the fan-out arm above
             // indexes `subscriber_summaries` on the strength of
             // `update_notifications` having an entry, so the two must stay
@@ -3900,6 +4188,56 @@ where
             self.subscriber_summaries.remove(&instance_id);
         }
         Ok(())
+    }
+}
+
+/// Lazily construct and share a single full-state [`HostNotification`] across
+/// all full-state recipients of one fan-out.
+fn shared_full_message(
+    slot: &mut Option<Arc<crate::client_events::SharedNotification>>,
+    key: ContractKey,
+    new_state: &WrappedState,
+) -> crate::client_events::HostNotification {
+    let arc = slot.get_or_insert_with(|| {
+        let full_state = State::from(new_state.as_ref()).into_owned();
+        crate::client_events::SharedNotification::new(Ok(ContractResponse::UpdateNotification {
+            key,
+            update: UpdateData::State(full_state),
+        }
+        .into()))
+    });
+    crate::client_events::HostNotification::from_shared(Arc::clone(arc))
+}
+
+/// Applicable fan-out warning threshold for `notifiers`:
+/// [`super::HOSTED_FANOUT_WARNING_THRESHOLD`] when any hosted subscriber is
+/// present, [`super::FANOUT_WARNING_THRESHOLD`] otherwise.
+pub(in crate::contract::executor) fn fanout_warning_threshold(
+    notifiers: &[super::SubscriberEntry],
+) -> usize {
+    if notifiers.iter().any(|e| e.user.is_some()) {
+        super::HOSTED_FANOUT_WARNING_THRESHOLD
+    } else {
+        super::FANOUT_WARNING_THRESHOLD
+    }
+}
+
+/// Rate-limited warning when notification fan-out exceeds [`fanout_warning_threshold`].
+fn maybe_warn_high_fanout(key: &ContractKey, notifiers: &[super::SubscriberEntry]) {
+    if notifiers.len() <= super::FANOUT_WARNING_THRESHOLD {
+        return;
+    }
+    let threshold = fanout_warning_threshold(notifiers);
+    if notifiers.len() > threshold {
+        if let Some(suppressed) = super::HIGH_FANOUT_LOG.permit() {
+            tracing::warn!(
+                contract = %key,
+                subscriber_count = notifiers.len(),
+                threshold,
+                suppressed,
+                "High subscriber count for notification fan-out (logged at most once a minute)"
+            );
+        }
     }
 }
 

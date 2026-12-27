@@ -71,6 +71,15 @@ case "$1 $2" in
             *" --latest ") exit "${LATEST_RC:-0}" ;;
         esac ;;
     "api *"|api*) printf '%s\n' "${API_OUT:-notes}" ;;
+    "release download")
+        # DOWNLOAD_FILES: space-separated names written into --dir, each with
+        # a line of content, standing in for the draft's assets.
+        dir=""
+        while [ $# -gt 0 ]; do
+            [ "$1" = --dir ] && { dir="$2"; break; }
+            shift
+        done
+        for f in ${DOWNLOAD_FILES:-}; do printf 'stand-in %s\n' "$f" > "$dir/$f"; done ;;
 esac
 exit 0
 EOF
@@ -495,6 +504,77 @@ print("latest" in meta, "minor" in meta, names.index("Move the floating tags") >
 ' "$DOCKER_YML")" "False False True"
 
 echo
+# --- cross-compile.yml: the draft-verify step runs the binary it extracts ------
+#
+# Release archives store freenet as mode 0644 (the updater and the install
+# scripts set the mode themselves). This step extracted it and ran it at once,
+# so the 0.2.172 cut failed here with exit 126 before verifying anything. The
+# stand-in binary below is packed exactly that way and records its argv, so the
+# case fails if the step stops making it executable or stops running it.
+VERIFY="$TEST_TMP/verify-draft"
+if load_step "$CROSS_YML" attach-to-release "Verify the draft's signature set with this release's binary" "$VERIFY"; then
+    mkdir -p "$VERIFY/pack"
+    printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" > "%s"\necho "OK: stand-in verify"\n' \
+        "$VERIFY/ran" > "$VERIFY/pack/freenet"
+    chmod 0644 "$VERIFY/pack/freenet"
+    tar -czf "$VERIFY/work/freenet-x86_64-unknown-linux-musl.tar.gz" -C "$VERIFY/pack" freenet
+    # The step verifies the served .sshsig through install.sh's own verifier,
+    # sourced from the checkout. A stand-in records the arguments it was given.
+    mkdir -p "$VERIFY/work/_src/scripts"
+    printf 'verify_manifest_signature() { printf "%%s\\n" "$*" > "%s"; }\n' \
+        "$VERIFY/sshsig_args" > "$VERIFY/work/_src/scripts/install.sh"
+    rc=$(run_step "$VERIFY" GITHUB_REF=refs/tags/v0.2.99 GITHUB_ENV="$VERIFY/github_env" \
+        DOWNLOAD_FILES="SHA256SUMS.txt SHA256SUMS.txt.sigset SHA256SUMS.txt.sig SHA256SUMS.txt.sshsig")
+    check "Verify draft: runs the extracted 0644 binary (exit status)" "$rc" 0
+    check "Verify draft: the served .sshsig is checked through install.sh's verifier" \
+        "$(sed -E 's#[^ ]*/(SHA256SUMS[^ ]*)#DIR/\1#g' "$VERIFY/sshsig_args" 2>/dev/null)" \
+        "DIR/SHA256SUMS.txt /dev/null DIR/SHA256SUMS.txt.sshsig"
+    check "Verify draft: the binary was invoked as verify-release --expect release" \
+        "$(sed -E 's#verify-release [^ ]+ #verify-release DIR #' "$VERIFY/ran" 2>/dev/null)" \
+        "verify-release DIR --expect release"
+    rm -f "$VERIFY/sshsig_args"
+    rc=$(run_step "$VERIFY" GITHUB_REF=refs/tags/v0.2.99 GITHUB_ENV="$VERIFY/github_env" \
+        DOWNLOAD_FILES="SHA256SUMS.txt SHA256SUMS.txt.sigset SHA256SUMS.txt.sig")
+    check "Verify draft: a draft serving no .sshsig fails the step" "$rc" 1
+    check "Verify draft: names the missing .sshsig" \
+        "$(grep -c 'the draft serves no SHA256SUMS.txt.sshsig' "$VERIFY/out")" "1"
+fi
+
+# Every place cross-compile.yml extracts freenet from a release archive must, as
+# its next command (continuation lines and comments skipped), make THAT file executable: `chmod +x "<the -C dir>/freenet"`
+# alone on its line (a chmod of another path, a commented-out one, or one
+# followed by `&& chmod -x` does not count). Any `tar` spelling that extracts
+# the musl archive is a site. The draft-verify step is also run for real above;
+# this is what covers the previous-release gate's fetch() and the pre-flight
+# canary, which the harness cannot run.
+exec_bit_report=$(python3 - "$CROSS_YML" <<'PY'
+import re, sys
+lines = open(sys.argv[1]).read().split("\n")
+tar = re.compile(r'^\s*tar\s+-?[a-z]*x[a-z]*f\s+"?[^"\s]*freenet-x86_64-unknown-linux-musl\.tar\.gz"?\s+-C\s+"?([^"\s]+)"?')
+sites = bad = 0
+for i, line in enumerate(lines):
+    m = tar.match(line)
+    if not m:
+        continue
+    sites += 1
+    want = re.compile(r'^\s*chmod \+x "?' + re.escape(m.group(1)) + r'/freenet"?\s*(#.*)?$')
+    j = i + 1
+    # Skip the extraction's own continuation lines, then comment lines.
+    while j < len(lines) and lines[j - 1].rstrip().endswith("\\"):
+        j += 1
+    while j < len(lines) and lines[j].lstrip().startswith("#"):
+        j += 1
+    if not (j < len(lines) and want.match(lines[j])):
+        bad += 1
+        print(f"line {i + 1}: no chmod +x {m.group(1)}/freenet as the next command", file=sys.stderr)
+print(f"{sites} {bad}")
+PY
+)
+check "every freenet extraction in cross-compile.yml is made executable as its next command (sites unchecked)" \
+    "${exec_bit_report#* }" 0
+check "cross-compile.yml extracts freenet at 3 sites (draft verify, previous-release gate, canary)" \
+    "${exec_bit_report% *}" 3
+
 if [[ "$FAILURES" -ne 0 ]]; then
     echo "FAILED: $FAILURES check(s)" >&2
     exit 1

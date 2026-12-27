@@ -16,7 +16,7 @@
 use std::net::SocketAddr;
 
 use axum::extract::{ConnectInfo, DefaultBodyLimit};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
@@ -24,7 +24,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use super::hosted_export::ExportOpManagerHandle;
 use super::hosted_import::{import_gate_or_reject, refuse_on_hosted_node};
-use super::permission_prompts::origin_is_exactly_same_origin;
+use super::permission_prompts::{is_json_content_type, origin_is_exactly_same_origin};
 use super::{ApiVersion, OriginContractMap};
 use crate::server::{AllowedHosts, AllowedSourceCidrs};
 use crate::transport::live_bandwidth::LiveBandwidthError;
@@ -71,14 +71,6 @@ pub(super) fn routes(version: ApiVersion) -> Router {
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
 }
 
-fn is_json_content_type(headers: &HeaderMap) -> bool {
-    headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(';').next())
-        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
-}
-
 async fn set_bandwidth_limit_handler(req: axum::extract::Request) -> Response {
     if refuse_on_hosted_node(req.extensions()).is_some() {
         return (
@@ -97,11 +89,7 @@ async fn set_bandwidth_limit_handler(req: axum::extract::Request) -> Response {
         .map(|ci| ci.0.ip());
     let allowed_hosts = parts.extensions.get::<AllowedHosts>();
     let allowed_source_cidrs = parts.extensions.get::<AllowedSourceCidrs>();
-    let empty_origin_contracts: OriginContractMap = std::sync::Arc::new(dashmap::DashMap::new());
-    let origin_contracts = parts
-        .extensions
-        .get::<OriginContractMap>()
-        .unwrap_or(&empty_origin_contracts);
+    let origin_contracts = parts.extensions.get::<OriginContractMap>();
 
     if let Err((status, reason)) = import_gate_or_reject(
         headers,
@@ -514,6 +502,13 @@ mod tests {
         assert_eq!(body.upload_cap_bytes_per_sec, None);
         assert_eq!(gbm.total_limit(), 0);
         assert!(!cap.is_enabled());
+        let disk = std::fs::read_to_string(&config_path).unwrap();
+        let parsed: toml::Table = toml::from_str(&disk).unwrap();
+        assert_eq!(
+            parsed["total_bandwidth_limit"].as_integer(),
+            Some(0),
+            "HTTP null cap must persist total_bandwidth_limit = 0 so Unlimited survives restart"
+        );
 
         // 5. Persist failure returns 500 with generic message and leaves cap unchanged.
         std::fs::remove_file(&config_path).unwrap();

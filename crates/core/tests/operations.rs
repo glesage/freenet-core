@@ -2209,6 +2209,7 @@ async fn test_get_with_blocking_subscribe(ctx: &mut TestContext) -> TestResult {
 }
 
 #[freenet_test(
+    precompile_delegates = ["test-delegate-integration"],
     health_check_readiness = true,
     nodes = ["gateway", "client-node"],
     // Increased timeout for CI where 8 parallel tests compete for resources
@@ -2220,15 +2221,7 @@ async fn test_get_with_blocking_subscribe(ctx: &mut TestContext) -> TestResult {
 async fn test_delegate_request(ctx: &mut TestContext) -> TestResult {
     const TEST_DELEGATE: &str = "test-delegate-integration";
 
-    // Configure environment variables for optimized release build
-    // SAFETY: test environment, no concurrent threads reading these env vars
-    unsafe {
-        std::env::set_var("CARGO_PROFILE_RELEASE_LTO", "true");
-        std::env::set_var("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "1");
-        std::env::set_var("CARGO_PROFILE_RELEASE_STRIP", "true");
-    }
-
-    // Load delegate (moving this outside the async block)
+    // Load delegate (built before the timeout by `precompile_delegates`)
     let params = Parameters::from(vec![]);
     let delegate = load_delegate(TEST_DELEGATE, params.clone())?;
     let delegate_key = delegate.key().clone();
@@ -2377,6 +2370,7 @@ async fn test_delegate_request(ctx: &mut TestContext) -> TestResult {
 /// 3. Register and invoke the `test-delegate-attested` WASM delegate
 /// 4. Assert the delegate received the correct ContractInstanceId bytes as `attested`
 #[freenet_test(
+    precompile_delegates = ["test-delegate-attested"],
     health_check_readiness = true,
     nodes = ["gateway"],
     timeout_secs = 120,
@@ -2807,6 +2801,7 @@ async fn test_subscription_introspection(ctx: &mut TestContext) -> TestResult {
 }
 
 #[freenet_test(
+    precompile_contracts = ["test-contract-update-nochange"],
     health_check_readiness = true,
     nodes = ["gateway", "peer-a"],
     // Increased timeout for CI where 8 parallel tests compete for resources
@@ -3772,11 +3767,12 @@ enum DelegateCommandResponse {
 /// Verifies the full delegate->contract capability pipeline:
 /// 1. Register a real WASM delegate (test-delegate-capabilities)
 /// 2. The delegate issues a PutContractRequest for a real WASM contract (test-contract-integration)
-/// 3. The runtime processes the PUT via upsert_contract_state (with BroadcastStateChange)
+/// 3. The runtime stores the PUT via upsert_contract_state and queues it to be published
 /// 4. A direct GET confirms the contract state was stored
 /// 5. The delegate issues an UpdateContractRequest with new state
 /// 6. A direct GET confirms the updated state
 #[freenet_test(
+    precompile_delegates = ["test-delegate-capabilities"],
     health_check_readiness = true,
     nodes = ["gateway"],
     timeout_secs = 300,
@@ -4083,6 +4079,7 @@ async fn test_delegate_contract_put_and_update(ctx: &mut TestContext) -> TestRes
 /// exists to watch, and it is the shape a lost first-executor wiring site in
 /// `pool.rs` produces.
 #[freenet_test(
+    precompile_delegates = ["test-delegate-capabilities"],
     health_check_readiness = true,
     nodes = ["gateway"],
     timeout_secs = 300,
@@ -4329,6 +4326,7 @@ async fn test_delegate_is_notified_when_a_subscribed_contract_updates(
 /// 4. The runtime fetches the state and sends GetContractResponse back to the delegate
 /// 5. The delegate wraps the result as an ApplicationMessage
 #[freenet_test(
+    precompile_delegates = ["test-delegate-capabilities"],
     health_check_readiness = true,
     nodes = ["gateway"],
     timeout_secs = 300,
@@ -4689,66 +4687,54 @@ async fn a_node_without_the_contract(
     // must be the farthest of all listed nodes. A descending chain only visits
     // strictly closer nodes, so it never reaches the probe.
     //
-    // This is a heuristic. It rests on a snapshot of node-a's connections (read
-    // from its diagnostics) taken before the PUT, once node-a is connected to
-    // every other node. It does not check that the connections stay that way
-    // until the PUT, or that routing picks the closest peer: the router also tries peers with no routing history first while it has few
-    // routing events. Earlier, without the snapshot, node-a's first hop was a
-    // farther node in 1 of 116 PUTs because it was not connected to the gateway at
-    // that moment. If the premise fails (connections change, or the router picks
-    // an untried farther peer), the local-presence probe after the PUT fails the
-    // test loudly instead of letting it pass vacuously. There are no retries.
+    // The guard has a precondition the argument above depends on: a relay can
+    // only tell that the chain descended to reach it if its UPSTREAM is one of
+    // its own ring connections (`put_routing_should_terminate` resolves the
+    // upstream's location through the relay's connection table, and treats an
+    // unresolvable upstream as "keep forwarding"). Ring membership is not always
+    // symmetric: while a CONNECT completes, the acceptor can hold the joiner in
+    // its ring before the joiner holds the acceptor. A relay reached from such
+    // an upstream is unguarded and forwards to any peer it has, farther or not.
+    // That is how this helper failed on 2026-10-27: the gateway had node-d in its
+    // ring, node-d did not yet have the gateway, so the descending chain
+    // node-a -> gateway -> node-d did not stop at node-d (the closest node to the
+    // key) but went on to node-c and then to the probe, node-b.
+    //
+    // So the key is chosen against a model of every route the PUT could take on
+    // the ring as each node reports it (`put_may_reach`), and that report is read
+    // until node-a is connected to every other node and two consecutive readings
+    // agree, so the model is not built from a topology that is changing under it.
+    //
+    // This is still a model, not a guarantee. It assumes node-a's first hop is
+    // its closest connected peer, while the router also tries peers with no
+    // routing history first when it has few routing events (earlier, before
+    // node-a's connections were read at all, its first hop was a farther node in
+    // 1 of 116 PUTs). And connections can still change between the reading and
+    // the PUT. If the premise fails, the local-presence probe after the PUT fails
+    // the test loudly instead of letting it pass vacuously. There are no retries.
     //
     assert!(
         !tag.is_empty(),
         "tag must be non-empty and unique per calling test"
     );
-    // Read the real ring positions and node-a's connections, search salts (pure
-    // computation, no network, no sleeping) for a key that satisfies the above,
+    // Read the real ring positions and every node's ring connections, search
+    // salts (pure computation, no network) for a key that satisfies the above,
     // PUT it once, and probe that the chosen node does not hold it.
     let publisher_name = "node-a";
-    let mut ring_positions: Vec<(String, f64)> = Vec::new();
-    // (address, ring position) of each peer node-a was connected to at snapshot time.
-    let mut publisher_peers: Vec<(String, f64)> = Vec::new();
-    for name in ["gateway", publisher_name].iter().chain(candidates.iter()) {
-        let node = ctx.node(name)?;
-        let (stream, _) = connect_async(&node.ws_url()).await?;
-        let mut client = WebApi::start(stream);
-        let (own, mut peers) = node_ring_location(&mut client).await?;
-        if *name == publisher_name {
-            // `health_check_readiness` only means each node answers; it does not
-            // mean the mesh has formed. Snapshotting node-a's connections before
-            // it has dialled its peers (seen as "node-a peers: [only node-d]"
-            // under CPU load) leaves the key search below no feasible key, or a
-            // premise that is stale by the time of the PUT. The harness targets
-            // a full mesh (min_connections = node_count - 1), so wait for it.
-            let expected = candidates.len() + 1; // every other node, gateway included
-            let deadline = std::time::Instant::now() + Duration::from_secs(300);
-            let distinct = |peers: &[(String, f64)]| {
-                peers
-                    .iter()
-                    .map(|(addr, _)| addr)
-                    .collect::<std::collections::HashSet<_>>()
-                    .len()
-            };
-            while distinct(&peers) < expected {
-                ensure!(
-                    std::time::Instant::now() < deadline,
-                    "{publisher_name} still has only {} of {expected} connections after 300s: {peers:?}",
-                    distinct(&peers)
-                );
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                peers = node_ring_location(&mut client).await?.1;
-            }
-            publisher_peers = peers;
-        }
-        ring_positions.push((name.to_string(), own));
-    }
+    let names: Vec<&str> = ["gateway", publisher_name]
+        .into_iter()
+        .chain(candidates.iter().copied())
+        .collect();
+    let views = settled_ring_views(ctx, &names, publisher_name).await?;
+    let ring_positions: Vec<(String, f64)> = views
+        .iter()
+        .map(|view| (view.name.clone(), view.position))
+        .collect();
     let position_of = |name: &str| {
-        ring_positions
+        views
             .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, loc)| freenet::dev_tool::Location::new(*loc))
+            .find(|view| view.name == name)
+            .map(|view| freenet::dev_tool::Location::new(view.position))
             .expect("position recorded for every node")
     };
 
@@ -4761,31 +4747,18 @@ async fn a_node_without_the_contract(
         let contract = load_contract(contract_name, Parameters::from(raw))?;
         let key_location = freenet::dev_tool::Location::from(&contract.key());
         let distance = |name: &str| position_of(name).distance(key_location).as_f64();
-        const MARGIN: f64 = 1e-6;
-        // The publisher's first hop must descend: its closest CONNECTED peer
-        // (as reported by its diagnostics just now) must be strictly closer to the
-        // key than the publisher itself.
-        let closest_peer = publisher_peers
-            .iter()
-            .map(|(_, loc)| {
-                freenet::dev_tool::Location::new(*loc)
-                    .distance(key_location)
-                    .as_f64()
-            })
-            .fold(f64::INFINITY, f64::min);
-        if closest_peer + MARGIN >= distance(publisher_name) {
-            continue;
-        }
         for probe in candidates {
             let probe_distance = distance(probe);
             // Strictly farther than every other node, with a margin so a
-            // rounding difference cannot flip the order.
+            // rounding difference cannot flip the order. This is what keeps a
+            // guarded, descending chain away from the probe even if symmetric
+            // connections are added after the reading.
             let farthest = ring_positions
                 .iter()
                 .map(|(n, _)| n.as_str())
                 .filter(|n| n != probe)
-                .all(|n| distance(n) + MARGIN < probe_distance);
-            if farthest {
+                .all(|n| distance(n) + RING_DISTANCE_MARGIN < probe_distance);
+            if farthest && !put_may_reach(&views, publisher_name, probe, key_location) {
                 chosen = Some((contract, probe));
                 break 'keys;
             }
@@ -4793,10 +4766,9 @@ async fn a_node_without_the_contract(
     }
     let Some((contract, probe)) = chosen else {
         bail!(
-            "no key among 256 salts of one tag gives {publisher_name} a connected peer closer to the key \
-             than itself with a candidate farthest of all; positions: {ring_positions:?}, \
-             {publisher_name} peers (address, position): {publisher_peers:?}. Failing rather than \
-             passing vacuously."
+            "no key among 256 salts of one tag puts a candidate farthest of all from the key \
+             AND out of reach of every route a PUT from {publisher_name} could take; ring as \
+             reported: {views:?}. Failing rather than passing vacuously."
         );
     };
     let contract_key = contract.key();
@@ -4815,6 +4787,7 @@ async fn a_node_without_the_contract(
     );
     tracing::info!(
         ?ring_positions,
+        ?views,
         probe,
         "#5627: ring layout and chosen probe node"
     );
@@ -4832,16 +4805,380 @@ async fn a_node_without_the_contract(
     ensure!(
         !holds,
         "{probe} holds the contract although the ring layout {ring_positions:?} should have kept \
-         the PUT away from it. Failing rather than passing vacuously: a delegate operation on \
-         {probe} would be answered from the local store and this run could not observe #5542 at \
-         all. The routing model described in this helper (#5627) no longer holds; re-derive it."
+         the PUT away from it (ring connections as read before the PUT: {views:?}). Failing \
+         rather than passing vacuously: a delegate operation on {probe} would be answered from \
+         the local store and this run could not observe #5542 at all. The routing model described \
+         in this helper (#5627) no longer holds; re-derive it."
     );
     Ok((client, contract))
 }
 
+/// Margin for comparing ring distances, so a rounding difference cannot flip an
+/// order the helper relies on.
+const RING_DISTANCE_MARGIN: f64 = 1e-6;
+
+/// One node's part of the ring as PUT routing sees it.
+#[derive(Debug, Clone, PartialEq)]
+struct RingView {
+    name: String,
+    /// The node's own address, as its peers know it.
+    addr: String,
+    /// Address-derived ring position (what PUT routing compares).
+    position: f64,
+    /// Addresses of the node's RING connections, sorted. These are the only
+    /// peers it routes to, and the only upstreams whose location the PUT
+    /// terminus guard can resolve.
+    peers: Vec<String>,
+}
+
+/// Read every node's [`RingView`], repeating until two consecutive readings
+/// agree AND `full_mesh_node` is connected to every other node, so the routing
+/// model is not built from a topology that is changing while it is read
+/// (connection maintenance can be mid-CONNECT when a test starts).
+///
+/// The full-mesh wait is #6148's: `health_check_readiness` only means each node
+/// answers, and under CPU load node-a was read with a single peer ("node-a
+/// peers: [only node-d]"), which leaves the key search no feasible key. Two
+/// equal readings of a partial mesh would otherwise settle the loop. The harness
+/// targets a full mesh (`min_connections = node_count - 1`), so the wait is
+/// legitimate; one loaded local run needed 111 s, hence the 300 s deadline.
+///
+/// Fails if the ring does not settle within that deadline, or if a node reports
+/// a ring peer that is not one of `names`.
+async fn settled_ring_views(
+    ctx: &mut TestContext,
+    names: &[&str],
+    full_mesh_node: &str,
+) -> anyhow::Result<Vec<RingView>> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(300);
+    let mut previous: Option<Vec<RingView>> = None;
+    loop {
+        let mut views = Vec::with_capacity(names.len());
+        for name in names {
+            let node = ctx.node(name)?;
+            let (stream, _) = connect_async(&node.ws_url()).await?;
+            let mut client = WebApi::start(stream);
+            let (addr, position, mut peers) = node_ring_view(&mut client).await?;
+            peers.sort();
+            views.push(RingView {
+                name: name.to_string(),
+                addr,
+                position,
+                peers,
+            });
+        }
+        for view in &views {
+            for peer in &view.peers {
+                ensure!(
+                    views.iter().any(|other| &other.addr == peer),
+                    "{} reports a ring peer {peer} that is not one of {names:?}: {views:?}",
+                    view.name
+                );
+            }
+        }
+        // `peers` is sorted; count distinct addresses so a duplicate
+        // connection entry cannot complete the mesh early.
+        let meshed = views
+            .iter()
+            .find(|view| view.name == full_mesh_node)
+            .map(|view| {
+                let mut distinct = view.peers.clone();
+                distinct.dedup();
+                distinct.len() + 1 == names.len()
+            })
+            .unwrap_or(false);
+        if meshed && previous.as_ref() == Some(&views) {
+            return Ok(views);
+        }
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "the ring did not settle with {full_mesh_node} fully meshed within 300s; last two \
+             readings: {previous:?} and {views:?}"
+        );
+        previous = Some(views);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Whether a PUT published by `publisher` for a key at `key` could reach
+/// `probe`, over every route PUT RELAY routing allows on the ring in `views`,
+/// given the publisher's first hop below. The first hop is an ASSUMPTION, not
+/// an over-approximation: with few routing events the router may try an
+/// untried farther peer first, and modelling every first hop would reject every
+/// key (a fully meshed publisher can send straight to the probe). The caller's
+/// post-PUT presence check is what catches a violated assumption.
+///
+/// It also relies on the replication forward being skipped, which happens only
+/// for streaming-size payloads; the caller `ensure!`s the payload is above the
+/// streaming threshold.
+///
+/// The model, per hop, mirrors `put_routing_should_terminate` in
+/// `crates/core/src/operations/put/op_ctx_task.rs`:
+/// - The publisher forwards to its closest ring peer. If that peer is not
+///   strictly closer to the key than the publisher, the descending argument
+///   does not apply and this returns `true` (reject the key).
+/// - A relay is GUARDED when its upstream is one of its own ring connections
+///   AND it is strictly closer to the key than that upstream. A guarded relay
+///   forwards only to a peer strictly closer than itself; otherwise it stops.
+/// - An unguarded relay may forward to ANY ring peer the PUT has not visited.
+///   The upstream-not-in-my-ring case is the one that defeated the old model.
+/// - A relay with an empty ring forwards to the gateway (bootstrap fallback).
+///
+/// Distances use [`RING_DISTANCE_MARGIN`] in the direction that admits more
+/// routes, so a rounding difference can only make the model more pessimistic.
+fn put_may_reach(
+    views: &[RingView],
+    publisher: &str,
+    probe: &str,
+    key: freenet::dev_tool::Location,
+) -> bool {
+    let index_of_name = |name: &str| {
+        views
+            .iter()
+            .position(|view| view.name == name)
+            .expect("every named node has a view")
+    };
+    let dist: Vec<f64> = views
+        .iter()
+        .map(|view| {
+            freenet::dev_tool::Location::new(view.position)
+                .distance(key)
+                .as_f64()
+        })
+        .collect();
+    let peers: Vec<Vec<usize>> = views
+        .iter()
+        .map(|view| {
+            view.peers
+                .iter()
+                .filter_map(|addr| views.iter().position(|other| &other.addr == addr))
+                .collect()
+        })
+        .collect();
+    // The visited set below is a u64 bitmask indexed by node position.
+    assert!(views.len() <= 64, "put_may_reach supports at most 64 nodes");
+    let publisher = index_of_name(publisher);
+    let probe = index_of_name(probe);
+    let gateway = index_of_name("gateway");
+
+    let Some(first) = peers[publisher].iter().copied().min_by(|a, b| {
+        dist[*a]
+            .partial_cmp(&dist[*b])
+            .expect("ring distances are not NaN")
+    }) else {
+        return true;
+    };
+    if dist[first] + RING_DISTANCE_MARGIN >= dist[publisher] {
+        return true;
+    }
+
+    // Depth-first over simple paths: (node holding the PUT, its upstream,
+    // nodes already on the path). The real skip list contains at least the
+    // path, so treating only the path as visited admits more routes, never fewer.
+    let mut stack = vec![(first, publisher, (1u64 << publisher) | (1u64 << first))];
+    while let Some((here, upstream, visited)) = stack.pop() {
+        if here == probe {
+            return true;
+        }
+        let guarded =
+            peers[here].contains(&upstream) && dist[here] + RING_DISTANCE_MARGIN < dist[upstream];
+        // A relay with an empty ring forwards to its configured gateway instead
+        // (the bootstrap fallback in the PUT drivers), unguarded.
+        let successors: &[usize] = if peers[here].is_empty() {
+            std::slice::from_ref(&gateway)
+        } else {
+            &peers[here]
+        };
+        for &next in successors {
+            if visited & (1u64 << next) != 0 {
+                continue;
+            }
+            if guarded && dist[next] >= dist[here] + RING_DISTANCE_MARGIN {
+                continue;
+            }
+            stack.push((next, here, visited | (1u64 << next)));
+        }
+    }
+    false
+}
+
+/// The ring connections from the failing run of 2026-10-27, read from its log:
+/// `(name, address, ring position, ring peers by name)`.
+fn ring_of_2026_10_27(node_d_has_gateway: bool) -> Vec<RingView> {
+    let nodes: [(&str, &str, f64, &[&str]); 5] = [
+        (
+            "gateway",
+            "127.162.75.1:49402",
+            0.21972066104683402,
+            &["node-a", "node-b", "node-c", "node-d"],
+        ),
+        (
+            "node-a",
+            "127.162.76.1:46034",
+            0.6999106339873574,
+            &["gateway", "node-b"],
+        ),
+        (
+            "node-b",
+            "127.162.77.1:43812",
+            0.12925405100227003,
+            &["gateway", "node-c", "node-a"],
+        ),
+        (
+            "node-c",
+            "127.162.78.1:53776",
+            0.21855092344577773,
+            &["gateway", "node-d", "node-b"],
+        ),
+        (
+            "node-d",
+            "127.162.79.1:40821",
+            0.25703084314563757,
+            if node_d_has_gateway {
+                &["node-c", "gateway"]
+            } else {
+                &["node-c"]
+            },
+        ),
+    ];
+    let addr_of = |name: &str| {
+        nodes
+            .iter()
+            .find(|(n, ..)| *n == name)
+            .map(|(_, addr, ..)| addr.to_string())
+            .expect("known node")
+    };
+    nodes
+        .iter()
+        .map(|(name, addr, position, peers)| {
+            let mut peers: Vec<String> = peers.iter().map(|p| addr_of(p)).collect();
+            peers.sort();
+            RingView {
+                name: name.to_string(),
+                addr: addr.to_string(),
+                position: *position,
+                peers,
+            }
+        })
+        .collect()
+}
+
+/// The 2026-10-27 failure, replayed through the model. The key's location is
+/// that of the contract the run chose (`8XMe18ntoY3gEmbKxXdi1B5T2MkNaCUViN1iSnXix7HZ`).
+/// Its PUT went node-a -> gateway -> node-d -> node-c -> node-b: node-d had not
+/// yet added the gateway to its ring, so it could not tell it had descended and
+/// forwarded past the local minimum. The model must reject that key, and must
+/// A ring for the pure model tests: `(name, position, ring peers by name)`,
+/// with each node's address derived from its name.
+fn model_ring(nodes: &[(&str, f64, &[&str])]) -> Vec<RingView> {
+    nodes
+        .iter()
+        .map(|(name, position, peers)| {
+            let mut peers: Vec<String> = peers.iter().map(|p| format!("addr-{p}")).collect();
+            peers.sort();
+            RingView {
+                name: name.to_string(),
+                addr: format!("addr-{name}"),
+                position: *position,
+                peers,
+            }
+        })
+        .collect()
+}
+
+/// The publisher-side rejections: no ring peers, or a closest peer that is not
+/// strictly closer to the key (within the margin counts as not closer).
+#[test]
+fn put_route_model_rejects_when_the_first_hop_does_not_descend() {
+    let key = freenet::dev_tool::Location::new(0.5);
+    let alone = model_ring(&[
+        ("gateway", 0.45, &[]),
+        ("node-a", 0.4, &[]),
+        ("node-b", 0.1, &[]),
+    ]);
+    assert!(put_may_reach(&alone, "node-a", "node-b", key));
+    // The gateway is farther from the key than node-a.
+    let farther = model_ring(&[
+        ("gateway", 0.3, &["node-a"]),
+        ("node-a", 0.4, &["gateway"]),
+        ("node-b", 0.1, &[]),
+    ]);
+    assert!(put_may_reach(&farther, "node-a", "node-b", key));
+    // Equal distance (0.4 and 0.6 are both 0.1 from 0.5): not strictly closer.
+    let equal = model_ring(&[
+        ("gateway", 0.6, &["node-a"]),
+        ("node-a", 0.4, &["gateway"]),
+        ("node-b", 0.1, &[]),
+    ]);
+    assert!(put_may_reach(&equal, "node-a", "node-b", key));
+}
+
+/// A guarded relay keeps descending through a strictly closer peer and never
+/// forwards to a farther one: with symmetric rings node-a -> gateway -> node-c
+/// (the closest node) stops at node-c, so node-b is out of reach. When node-c
+/// does not hold its upstream in its ring it is unguarded and node-b is
+/// reachable.
+#[test]
+fn put_route_model_lets_a_guarded_relay_descend_but_not_climb() {
+    let key = freenet::dev_tool::Location::new(0.5);
+    let views = model_ring(&[
+        ("gateway", 0.45, &["node-a", "node-c", "node-b"]),
+        ("node-a", 0.4, &["gateway"]),
+        ("node-c", 0.49, &["gateway", "node-b"]),
+        ("node-b", 0.1, &["gateway", "node-c"]),
+    ]);
+    assert!(!put_may_reach(&views, "node-a", "node-b", key));
+    // Same layout, but node-c does not hold the gateway in its ring: node-c is
+    // unguarded and may forward to node-b.
+    let asymmetric = model_ring(&[
+        ("gateway", 0.45, &["node-a", "node-c", "node-b"]),
+        ("node-a", 0.4, &["gateway"]),
+        ("node-c", 0.49, &["node-b"]),
+        ("node-b", 0.1, &["gateway", "node-c"]),
+    ]);
+    assert!(put_may_reach(&asymmetric, "node-a", "node-b", key));
+}
+
+/// A relay with an empty ring falls back to the gateway, unguarded, and the
+/// gateway may forward on from there.
+#[test]
+fn put_route_model_follows_the_empty_ring_gateway_fallback() {
+    let key = freenet::dev_tool::Location::new(0.5);
+    // node-a -> node-c (closest); node-c has no ring peers, so it forwards to
+    // the gateway, which is unguarded (node-c is not in its ring) and forwards
+    // to node-b.
+    let views = model_ring(&[
+        ("gateway", 0.3, &["node-b"]),
+        ("node-a", 0.4, &["node-c"]),
+        ("node-c", 0.49, &[]),
+        ("node-b", 0.1, &["gateway"]),
+    ]);
+    assert!(put_may_reach(&views, "node-a", "node-b", key));
+}
+
+/// accept it once node-d's ring holds the gateway (the guard then stops the
+/// PUT at node-d, as the old model assumed).
+#[test]
+fn put_route_model_rejects_the_2026_10_27_layout() {
+    let key = freenet::dev_tool::Location::new(0.43665417762580117);
+    // The old premise held: node-b is farthest of all from the key, and
+    // node-a's closest peer (the gateway) is closer to the key than node-a.
+    let views = ring_of_2026_10_27(false);
+    assert!(
+        put_may_reach(&views, "node-a", "node-b", key),
+        "node-d is unguarded (its upstream, the gateway, is not in its ring), so the PUT \
+         can continue past it to node-c and node-b"
+    );
+    let views = ring_of_2026_10_27(true);
+    assert!(
+        !put_may_reach(&views, "node-a", "node-b", key),
+        "with symmetric rings the PUT stops at node-d, the closest node to the key"
+    );
+}
+
 /// The ring position PUT routing uses for `client`'s node (derived from its
-/// address), and the ring positions of the peers it is connected to right now.
-async fn node_ring_location(client: &mut WebApi) -> anyhow::Result<(f64, Vec<(String, f64)>)> {
+/// address), its address, and the addresses of its ring connections right now.
+async fn node_ring_view(client: &mut WebApi) -> anyhow::Result<(String, f64, Vec<String>)> {
     let config = freenet_stdlib::client_api::NodeDiagnosticsConfig {
         include_node_info: true,
         include_network_info: false,
@@ -4867,19 +5204,23 @@ async fn node_ring_location(client: &mut WebApi) -> anyhow::Result<(f64, Vec<(St
                 // PUT routing compares address-derived positions
                 // (`ConnectionManager::own_location`), NOT the position in
                 // `NodeInfo::location`, which the harness assigns at random.
-                let own = freenet::dev_tool::Location::from_address(&addr.parse()?).as_f64();
+                let addr: std::net::SocketAddr = addr
+                    .parse()
+                    .with_context(|| format!("bad node address {addr}"))?;
+                let own = freenet::dev_tool::Location::from_address(&addr).as_f64();
+                // `connected_peers_detailed` lists ring connections only
+                // (`connections_by_location`), not transient transports.
+                // Addresses are normalised through `SocketAddr` so they compare
+                // equal to the peers' own `listening_address`.
                 let mut peers = Vec::new();
                 for peer in &response.connected_peers_detailed {
-                    let addr = peer
+                    let peer_addr: std::net::SocketAddr = peer
                         .address
                         .parse()
                         .with_context(|| format!("bad peer address {}", peer.address))?;
-                    peers.push((
-                        peer.address.clone(),
-                        freenet::dev_tool::Location::from_address(&addr).as_f64(),
-                    ));
+                    peers.push(peer_addr.to_string());
                 }
-                return Ok((own, peers));
+                return Ok((addr.to_string(), own, peers));
             }
             Ok(Ok(other)) => tracing::debug!(?other, "ignoring while awaiting diagnostics"),
             Ok(Err(e)) => bail!("websocket error awaiting diagnostics: {e}"),
@@ -4904,6 +5245,7 @@ async fn node_ring_location(client: &mut WebApi) -> anyhow::Result<(f64, Vec<(St
 /// its GET returned `state: None`, silently, indistinguishable from an empty
 /// contract.
 #[freenet_test(
+    precompile_delegates = ["test-delegate-capabilities"],
     health_check_readiness = true,
     nodes = ["gateway", "node-a", "node-b", "node-c", "node-d"],
     timeout_secs = 600,
@@ -4972,6 +5314,160 @@ async fn test_delegate_get_reaches_the_network_for_an_unseen_contract(
     Ok(())
 }
 
+/// GET `key` through `client`, returning the state, or `None` if the node
+/// answered that it could not find the contract.
+async fn get_state(client: &mut WebApi, key: ContractKey) -> anyhow::Result<Option<WrappedState>> {
+    make_get(client, key, true, false).await?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while std::time::Instant::now() < deadline {
+        match timeout(Duration::from_secs(5), client.recv()).await {
+            Ok(Ok(HostResponse::ContractResponse(ContractResponse::GetResponse {
+                key: got,
+                state,
+                ..
+            }))) => {
+                ensure!(got == key, "GET response for the wrong contract");
+                return Ok(Some(state));
+            }
+            Ok(Ok(HostResponse::ContractResponse(ContractResponse::NotFound { .. }))) => {
+                return Ok(None);
+            }
+            Ok(Ok(other)) => tracing::debug!(?other, "ignoring while awaiting GET"),
+            Ok(Err(e)) => {
+                tracing::warn!("GET failed: {e}");
+                return Ok(None);
+            }
+            Err(_) => {}
+        }
+    }
+    bail!("no answer to a GET within 120s")
+}
+
+/// Regression test for #6409: a contract a delegate creates is published to the
+/// network, and the delegate's own node serves it to its clients at once.
+///
+/// Before the fix the node only stored the contract. No other node received
+/// it, and because the node did not host it, a GET from the node's own client
+/// went to the network and came back NotFound.
+///
+/// The key is chosen so that every other node is closer to it than node-a: a
+/// routed PUT has to leave node-a. Another node HOLDING the contract is the
+/// evidence, checked before any other node asks for it, because a GET that
+/// reaches node-a is answered from its store with or without the fix.
+#[freenet_test(
+    precompile_delegates = ["test-delegate-capabilities"],
+    health_check_readiness = true,
+    nodes = ["gateway", "node-a", "node-b", "node-c", "node-d"],
+    timeout_secs = 600,
+    startup_wait_secs = 40,
+    tokio_flavor = "multi_thread",
+    tokio_worker_threads = 4
+)]
+async fn test_delegate_put_of_a_new_contract_reaches_the_network(
+    ctx: &mut TestContext,
+) -> TestResult {
+    const TEST_DELEGATE: &str = "test-delegate-capabilities";
+    const TEST_CONTRACT: &str = "test-contract-integration";
+    const ALL: [&str; 5] = ["gateway", "node-a", "node-b", "node-c", "node-d"];
+    const OTHERS: [&str; 4] = ["gateway", "node-b", "node-c", "node-d"];
+
+    let views = settled_ring_views(ctx, &ALL, "node-a").await?;
+    let mut chosen = None;
+    for salt in 0..=u8::MAX {
+        let mut raw = b"delegate-put-new-contract".to_vec();
+        raw.push(salt);
+        let contract = load_contract(TEST_CONTRACT, Parameters::from(raw))?;
+        let key_location = freenet::dev_tool::Location::from(&contract.key());
+        let distance = |view: &RingView| {
+            freenet::dev_tool::Location::new(view.position)
+                .distance(key_location)
+                .as_f64()
+        };
+        let own = views
+            .iter()
+            .find(|view| view.name == "node-a")
+            .map(&distance)
+            .expect("node-a was read");
+        if views
+            .iter()
+            .filter(|view| view.name != "node-a")
+            .all(|view| distance(view) + RING_DISTANCE_MARGIN < own)
+        {
+            chosen = Some(contract);
+            break;
+        }
+    }
+    let Some(contract) = chosen else {
+        bail!("no key among 256 salts puts node-a farthest from it; ring: {views:?}");
+    };
+    let contract_key = contract.key();
+
+    let params = Parameters::from(b"delegate-put-new-contract".to_vec());
+    let delegate = load_delegate(TEST_DELEGATE, params.clone())?;
+    let delegate_key = delegate.key().clone();
+    let (stream, _) = connect_async(&ctx.node("node-a")?.ws_url()).await?;
+    let mut client_a = WebApi::start(stream);
+    register_delegate(&mut client_a, &delegate, &delegate_key).await?;
+
+    let state = test_utils::create_todo_list_with_item("Created by a delegate");
+    let response = run_delegate_command(
+        &mut client_a,
+        &delegate_key,
+        &params,
+        &DelegateCommand::PutContractState {
+            contract,
+            state: state.clone(),
+        },
+        Duration::from_secs(120),
+    )
+    .await?;
+    ensure!(
+        matches!(
+            response,
+            DelegateCommandResponse::ContractPutResult { success: true, .. }
+        ),
+        "the delegate's PUT failed: {response:?}"
+    );
+
+    // The delegate has been told the PUT succeeded, so its app may read the
+    // contract straight away.
+    let own_read = get_state(&mut client_a, contract_key).await?;
+
+    let mut holder = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while holder.is_none() && std::time::Instant::now() < deadline {
+        for name in OTHERS {
+            let (stream, _) = connect_async(&ctx.node(name)?.ws_url()).await?;
+            let mut client = WebApi::start(stream);
+            if node_has_contract_locally(&mut client, contract_key).await? {
+                holder = Some(name);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    ensure!(
+        holder.is_some() && own_read.is_some(),
+        "#6409: contract created by a delegate on node-a: held by another node = {holder:?}, readable by node-a's own client = {}",
+        own_read.is_some()
+    );
+    ensure!(
+        own_read.is_some_and(|read| read.as_ref() == state.as_slice()),
+        "node-a's own client read a different state from the one its delegate PUT"
+    );
+
+    // And every other node can read it.
+    for name in OTHERS {
+        let (stream, _) = connect_async(&ctx.node(name)?.ws_url()).await?;
+        let mut client = WebApi::start(stream);
+        ensure!(
+            get_state(&mut client, contract_key).await?.is_some(),
+            "{name} could not GET the contract a delegate on node-a created (#6409)"
+        );
+    }
+    Ok(())
+}
+
 /// Regression test for #5542: a delegate SUBSCRIBE succeeds for a contract this
 /// node has never seen.
 ///
@@ -4998,6 +5494,7 @@ async fn test_delegate_get_reaches_the_network_for_an_unseen_contract(
 /// Ok" reading as "the delegate will now hear about changes" is precisely the
 /// silent failure #5467 describes.
 #[freenet_test(
+    precompile_delegates = ["test-delegate-capabilities"],
     health_check_readiness = true,
     nodes = ["gateway", "node-a", "node-b", "node-c", "node-d"],
     timeout_secs = 600,
@@ -5362,6 +5859,7 @@ async fn test_client_disconnect_does_not_immediately_unsubscribe_with_recent_rea
 /// rejects no-op updates, which would cause the GET to fail if the caching path
 /// attempted a redundant PutQuery instead of skipping it.
 #[freenet_test(
+    precompile_contracts = ["test-contract-update-nochange"],
     health_check_readiness = true,
     nodes = ["gateway", "peer-a"],
     timeout_secs = 300,

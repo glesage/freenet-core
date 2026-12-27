@@ -139,6 +139,7 @@ pub(in crate::transport::quic) async fn establish_gateway_join<T: TimeSource>(
     if window.is_zero() {
         return Err(GatewayAdmission::HandshakeFailed);
     }
+    let hello_version = joiner.hello_version();
     let Some(established) = clock.timeout(window, joiner.establish()).await else {
         return Err(GatewayAdmission::HandshakeFailed);
     };
@@ -153,8 +154,11 @@ pub(in crate::transport::quic) async fn establish_gateway_join<T: TimeSource>(
             return Err(GatewayAdmission::HandshakeFailed);
         }
     };
-    let own =
-        crate::transport::quic::native::setup::own_hello(connection.inner().remote_address(), 0);
+    let own = crate::transport::quic::native::setup::own_hello(
+        connection.inner().remote_address(),
+        0,
+        hello_version,
+    );
     let left = NATIVE_JOIN_WINDOW.saturating_sub(clock.now().saturating_sub(start));
     match crate::transport::quic::native::exchange::exchange_confirmed(
         &connection,
@@ -425,7 +429,7 @@ struct SeedStore {
 impl SeedStore {
     fn new(entries: NonZeroUsize) -> Self {
         Self {
-            filed: lru::LruCache::new(entries),
+            filed: lru::LruCache::sparse(entries),
         }
     }
 
@@ -691,8 +695,8 @@ impl QuicUpgrades {
             policy,
             local_key,
             path_clock,
-            routes: DashMap::new(),
-            by_key: DashMap::new(),
+            routes: crate::util::compact_dashmap(),
+            by_key: crate::util::compact_dashmap(),
             seeds: Mutex::new(SeedStore::new(SEED_STORE_ENTRIES)),
             next_session: AtomicU64::new(1),
             inbox_overflow: AtomicU64::new(0),
@@ -1579,6 +1583,7 @@ impl Session {
             self.budget.clone(),
             self.data.clone(),
             Some(self.hub.endpoint.buffer_budget()),
+            self.hub.endpoint.link_quality(),
         );
         let pump = spawn_pump(
             attempt,

@@ -2,7 +2,7 @@ use crate::node::OpManager;
 use crate::operations::OpError;
 use freenet_stdlib::client_api::RequestError;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub(crate) enum Error {
     #[error("Node not connected to network")]
     Disconnected,
@@ -16,6 +16,15 @@ pub(crate) enum Error {
     PeerNotJoined,
     #[error("No ring connections found")]
     EmptyRing,
+    /// The client already has the maximum number of streaming PUTs waiting
+    /// for one of its concurrent-PUT permits (#6679).
+    #[error(
+        "too many streaming PUTs queued for this client ({} in flight, {} waiting); \
+         retry once some have completed",
+        crate::client_events::client_put_admission::PER_CLIENT_STREAMING_PUTS,
+        crate::client_events::client_put_admission::PER_CLIENT_QUEUED_STREAMING_PUTS
+    )]
+    ClientPutQueueFull,
     #[error("Node error: {0}")]
     Node(String),
     #[error(transparent)]
@@ -26,6 +35,27 @@ pub(crate) enum Error {
     Executor(#[from] crate::contract::ExecutorError),
     #[error(transparent)]
     Panic(#[from] tokio::task::JoinError),
+}
+
+impl std::fmt::Debug for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::{RequestErrorSummary, StrPreview};
+        match self {
+            Self::Disconnected => f.write_str("Disconnected"),
+            Self::Registration(req_err) => f
+                .debug_tuple("Registration")
+                .field(&RequestErrorSummary(req_err.as_ref()))
+                .finish(),
+            Self::PeerNotJoined => f.write_str("PeerNotJoined"),
+            Self::EmptyRing => f.write_str("EmptyRing"),
+            Self::ClientPutQueueFull => f.write_str("ClientPutQueueFull"),
+            Self::Node(msg) => f.debug_tuple("Node").field(&StrPreview(msg)).finish(),
+            Self::Contract(err) => f.debug_tuple("Contract").field(err).finish(),
+            Self::Op(err) => f.debug_tuple("Op").field(err).finish(),
+            Self::Executor(err) => f.debug_tuple("Executor").field(err).finish(),
+            Self::Panic(err) => f.debug_tuple("Panic").field(err).finish(),
+        }
+    }
 }
 
 impl From<crate::ring::RingError> for Error {

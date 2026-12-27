@@ -106,7 +106,8 @@ pub(crate) use event_kind::{
 };
 pub use event_kind::{
     ConnectionType, DisconnectReason, EventKind, HostingStoppedReason, InterestSyncEvent,
-    OperationFailure, PeerLifecycleEvent, TransferDirection, TransferEvent, TransferTransport,
+    OperationFailure, PeerLifecycleEvent, QuicReceiveDetail, QuicSendDetail, QuicTransferDetail,
+    QuicTransferSide, TransferDirection, TransferEvent, TransferTransport,
 };
 pub(crate) use metrics_client::{
     connect_to_metrics_server, received_from_metrics_server, send_to_metrics_server,
@@ -137,8 +138,8 @@ pub(super) mod test {
     impl TestEventListener {
         pub async fn new() -> Self {
             TestEventListener {
-                node_labels: Arc::new(DashMap::new()),
-                tx_log: Arc::new(DashMap::new()),
+                node_labels: Arc::new(crate::util::compact_dashmap()),
+                tx_log: Arc::new(crate::util::compact_dashmap()),
                 logs: Arc::new(tokio::sync::Mutex::new(Vec::new())),
                 network_metrics_server: Arc::new(tokio::sync::Mutex::new(
                     connect_to_metrics_server().await,

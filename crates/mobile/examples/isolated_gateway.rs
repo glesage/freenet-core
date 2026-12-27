@@ -121,7 +121,7 @@ async fn main() -> anyhow::Result<()> {
         disable_auto_update: true,
         ..Default::default()
     };
-    config_args.telemetry.enabled = false;
+    config_args.telemetry.enabled = Some(false);
     let mut config = config_args.build().await?;
     config.ws_api.port = args.ws_port;
     let clients = serve_client_api_with_listener(config.ws_api.clone(), listener).await?;

@@ -47,20 +47,18 @@
 //! (`client_vanishing_without_close_frame_drops_listeners`).
 //!
 //! This is the lifecycle-event bound the AGENTS.md cleanup rule allows: the
-//! bound is the connection's lifetime, not a TTL. That lifetime is NOT bounded
-//! in time by anything in the node:
+//! bound is the connection's lifetime, not a TTL. What bounds that lifetime:
 //!
-//!  * A peer that vanished without closing is cut off by the kernel. The
-//!    connection task pings every 30 s, the ping goes unacknowledged, and the
-//!    TCP retransmission timeout (about 15 minutes on Linux defaults) errors the
-//!    socket. Behind a reverse proxy the node's TCP peer is the proxy, so this
-//!    depends on the proxy tearing down its upstream.
-//!  * A peer whose TCP stack stays up keeps its connection for as long as it
-//!    likes, even if it never reads: there is no WebSocket pong or idle
-//!    deadline, and a ping send into a full socket buffer waits indefinitely
-//!    (#5922 tracks bounding this at the connection).
+//!  * A client that stops answering is cut off by the connection task, whether
+//!    it vanished without closing or its TCP stack stays up but it no longer
+//!    reads. The task pings every 30 s and closes the connection once a ping
+//!    has gone unanswered for `WEBSOCKET_CLIENT_IDLE_DEADLINE` (5 minutes,
+//!    #5922); a send into a full socket buffer times out sooner. This holds
+//!    behind a reverse proxy too, since the client answers the pings.
+//!  * A client that keeps answering pings keeps its connection for as long as
+//!    it likes. Nothing in the node bounds that in time.
 //!
-//! That is acceptable because the registration is not what such a peer holds
+//! That is acceptable because the registration is not what such a client holds
 //! open. Its connection, task, socket buffers and contract subscriptions live
 //! exactly as long, with or without this registry. A registration adds that
 //! request's notification channel and its listener entry, within the caps
@@ -83,13 +81,16 @@
 //! request, and both caps refuse newcomers. Behind a colocated reverse proxy
 //! every client is `Local` (see `ConnectionScope::from_source_ip`), so
 //! [`LOCAL_RESERVED_SLOTS`] does not help there, and the 129th concurrent
-//! connection to one delegate is refused until one of the 128 disconnects. The
-//! refusal is silent to the app: its direct replies still arrive, but it gets
-//! no pushes. Registration also happens before the executor checks that the
-//! delegate exists, so a request to a key that is not installed holds a
-//! per-client slot for the connection's life too. Under the TTL a newcomer got
-//! a slot only once an idle incumbent had been silently cut off, which is the
-//! bug this replaced.
+//! connection to one delegate is refused until one of the 128 disconnects. A
+//! hosted node, where that proxy is the normal deployment, gets a higher cap
+//! shared by its users ([`MAX_HOSTED_APPS_PER_DELEGATE`]). The refusal is
+//! silent to the app: its direct replies still arrive, but it gets no pushes.
+//! (On a hosted node it loses nothing today: the node starts no delegate run
+//! of its own there, so there are no pushes to miss.) Registration also
+//! happens before the executor checks that the delegate exists, so a request
+//! to a key that is not installed holds a per-client slot for the connection's
+//! life too. Under the TTL a newcomer got a slot only once an idle incumbent
+//! had been silently cut off, which is the bug this replaced.
 //!
 //! This is a deliberate exception to the rule in `.claude/rules/code-style.md`
 //! and `bug-prevention-patterns.md` that a cap over entries that do not age out
@@ -101,15 +102,35 @@
 use std::sync::LazyLock;
 
 use dashmap::DashMap;
-use freenet_stdlib::prelude::DelegateKey;
+use freenet_stdlib::prelude::{ContractInstanceId, DelegateKey};
 use tokio::sync::mpsc;
 
-use crate::client_events::{ClientId, HostResult};
+use crate::client_events::{ClientId, HostNotification, HostResult};
+use crate::util::log_limiter::LogLimiter;
 use crate::wasm_runtime::UserId;
 
 /// Maximum number of distinct client connections that may register with a
 /// single delegate. Caps notification fan-out cost per delegate.
+///
+/// On a hosted node this is what ONE user may hold; the delegate as a whole is
+/// bounded by [`MAX_HOSTED_APPS_PER_DELEGATE`].
 pub(crate) const MAX_APPS_PER_DELEGATE: usize = 128;
+
+/// Maximum number of client connections, over all users, that may register
+/// with a single delegate on a hosted node.
+///
+/// Every visitor of a hosted node uses the same few delegates (each River
+/// visitor registers with River's), so the ordinary cap is a cap on visitors
+/// there. try.freenet.org reached it on 2026-12-25, with its own cap set at
+/// 200 active users; this leaves room for about twenty times that. (A contract
+/// has its own limit on subscribed clients, `MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT`
+/// on hosted nodes and `MAX_SUBSCRIBERS_PER_CONTRACT` otherwise.)
+///
+/// The cost it bounds: a registration is a small struct that keeps one
+/// notification channel and its listener entry alive, and output goes to one
+/// user's registrations only ([`Recipients::User`]), so a run costs one pass
+/// over the list and at most [`MAX_APPS_PER_DELEGATE`] sends.
+pub(crate) const MAX_HOSTED_APPS_PER_DELEGATE: usize = 4096;
 
 /// Slots within [`MAX_APPS_PER_DELEGATE`] that only LOCAL registrations may
 /// occupy.
@@ -166,6 +187,16 @@ impl AppIdentity {
     }
 }
 
+/// Limit the refusal lines in [`register_app_for_user`]. A refused client is
+/// refused again on every request it sends: 128 full slots wrote about 100
+/// lines a minute on try.freenet.org. One limiter per reason, so a common
+/// refusal does not hide a rare one. They are shared by all delegates, so the
+/// `suppressed` count may include refusals from others than the one named.
+static AT_CAP_LOG: LogLimiter = LogLimiter::once_a_minute();
+static AT_USER_CAP_LOG: LogLimiter = LogLimiter::once_a_minute();
+static AT_OFF_HOST_CAP_LOG: LogLimiter = LogLimiter::once_a_minute();
+static AT_CLIENT_CAP_LOG: LogLimiter = LogLimiter::once_a_minute();
+
 /// One app's registration with a delegate: where to push messages and who
 /// registered it.
 struct AppRegistration {
@@ -191,7 +222,14 @@ struct AppRegistration {
     /// Only the user's id, never the user's secret: routing needs to know whose
     /// registration this is, and nothing here runs a delegate.
     user: Option<UserId>,
-    sender: mpsc::Sender<HostResult>,
+    /// The web app the registering connection was attested as, recorded only
+    /// for a LOCAL connection (`None` for a tokenless local client, the node
+    /// owner's own tools, and for every `Remote` one). A registration with an
+    /// app receives a delegate's output only when that app is one the output
+    /// serves ([`Recipients`]); a tokenless local registration receives it as
+    /// before.
+    app: Option<ContractInstanceId>,
+    sender: mpsc::Sender<HostNotification>,
 }
 
 impl AppRegistration {
@@ -229,20 +267,22 @@ impl AppRegistration {
 ///
 /// A `Vec` (not a map keyed by `ClientId`) because the expected cardinality is
 /// small (one app, occasionally a few) and we iterate the whole list on every
-/// notification fan-out anyway. Bounded by [`MAX_APPS_PER_DELEGATE`].
+/// notification fan-out anyway. Bounded by [`MAX_APPS_PER_DELEGATE`], or by
+/// [`MAX_HOSTED_APPS_PER_DELEGATE`] on a hosted node.
 static DELEGATE_APPS: LazyLock<DashMap<DelegateKey, Vec<AppRegistration>>> =
-    LazyLock::new(DashMap::default);
+    LazyLock::new(crate::util::compact_dashmap);
 
 /// `client -> number of delegates it is registered with`, for O(1)
 /// per-client cap enforcement without scanning [`DELEGATE_APPS`].
 static CLIENT_REGISTRATION_COUNTS: LazyLock<DashMap<ClientId, usize>> =
-    LazyLock::new(DashMap::default);
+    LazyLock::new(crate::util::compact_dashmap);
 
 /// Register `client_id`'s notification channel with `delegate_key`, or replace
 /// its channel if already registered.
 ///
-/// Returns `false` (and does not register) when the per-key, off-host or
-/// per-client cap would be exceeded, so the caller can log the rejection. Re-registering an
+/// Returns `false` (and does not register) when the per-key, per-user, off-host
+/// or per-client cap would be exceeded, having logged it (at most once a minute
+/// per reason). Re-registering an
 /// existing `(delegate, client)` pair always succeeds and replaces the sender:
 /// each request carries a fresh channel, and the one it replaces is dropped.
 #[cfg(test)]
@@ -250,19 +290,24 @@ pub(crate) fn register_app(
     delegate_key: &DelegateKey,
     client_id: ClientId,
     identity: AppIdentity,
-    sender: mpsc::Sender<HostResult>,
+    sender: mpsc::Sender<HostNotification>,
 ) -> bool {
-    register_app_for_user(delegate_key, client_id, identity, None, sender)
+    register_app_for_user(delegate_key, client_id, identity, None, None, sender)
 }
 
-/// [`register_app`], recording the hosted user whose connection registered.
+/// [`register_app`], recording the hosted user whose connection registered
+/// and the app it was attested as (`app`, only for a local connection; it is
+/// dropped for a `Remote` one).
 pub(crate) fn register_app_for_user(
     delegate_key: &DelegateKey,
     client_id: ClientId,
     identity: AppIdentity,
     user: Option<UserId>,
-    sender: mpsc::Sender<HostResult>,
+    app: Option<ContractInstanceId>,
+    sender: mpsc::Sender<HostNotification>,
 ) -> bool {
+    // An app claim is only meaningful on a connection the node proved local.
+    let app = if identity.may_receive() { app } else { None };
     let mut apps = DELEGATE_APPS.entry(delegate_key.clone()).or_default();
 
     // Refresh path: already registered → update sender, no cap change.
@@ -270,6 +315,7 @@ pub(crate) fn register_app_for_user(
         existing.sender = sender;
         existing.identity = identity;
         existing.user = user;
+        existing.app = app;
         // `full_logged` is left alone: the fresh channel has room (it holds at
         // most the request's own reply), so the next delivery succeeds and
         // clears it, and the next stall on the new channel is reported.
@@ -284,7 +330,7 @@ pub(crate) fn register_app_for_user(
     // keeps refusing newcomers until the next notification-path sweep, which
     // runs only when some delegate on the node is notified and so may never
     // come on a quiet node. Only this delegate's list is pruned. O(n) over a
-    // list bounded by `MAX_APPS_PER_DELEGATE`, on a path that already scans it.
+    // list bounded by the per-key cap, on a path that already scans it.
     let mut closed: Vec<ClientId> = Vec::new();
     apps.retain(|a| {
         let keep = !a.sender.is_closed();
@@ -297,14 +343,41 @@ pub(crate) fn register_app_for_user(
         decrement_client_count(dead);
     }
 
-    // New registration for this delegate: enforce per-key cap.
-    if apps.len() >= MAX_APPS_PER_DELEGATE {
-        tracing::warn!(
-            delegate = %delegate_key,
-            %client_id,
-            cap = MAX_APPS_PER_DELEGATE,
-            "Rejecting app registration: delegate at max apps"
-        );
+    // New registration for this delegate: enforce per-key cap. Only a hosted
+    // node's connections carry a user, so only they get the hosted cap.
+    let cap = if user.is_some() {
+        MAX_HOSTED_APPS_PER_DELEGATE
+    } else {
+        MAX_APPS_PER_DELEGATE
+    };
+    if apps.len() >= cap {
+        if let Some(suppressed) = AT_CAP_LOG.permit() {
+            tracing::warn!(
+                delegate = %delegate_key,
+                %client_id,
+                cap,
+                suppressed,
+                "Rejecting app registration: delegate at max apps. The app gets \
+                 replies but no pushes. Logged at most once a minute"
+            );
+        }
+        return false;
+    }
+
+    // The hosted cap is shared by every user, so hold each one to what an
+    // ordinary node allows. User tokens are free to mint, so this stops one
+    // user's many tabs, not a determined client; the per-key cap bounds that.
+    if user.is_some() && apps.iter().filter(|a| a.user == user).count() >= MAX_APPS_PER_DELEGATE {
+        if let Some(suppressed) = AT_USER_CAP_LOG.permit() {
+            tracing::warn!(
+                delegate = %delegate_key,
+                %client_id,
+                cap = MAX_APPS_PER_DELEGATE,
+                suppressed,
+                "Rejecting app registration: hosted user at max apps for this \
+                 delegate. Logged at most once a minute"
+            );
+        }
         return false;
     }
 
@@ -312,18 +385,22 @@ pub(crate) fn register_app_for_user(
     // registrations are capped BELOW the total, so holding connections open can
     // never crowd the local app out of the registry. Counted over `Remote`
     // entries only, so a delegate legitimately used by many local clients is
-    // unaffected. O(n) over a list bounded by `MAX_APPS_PER_DELEGATE`, on a path
+    // unaffected. O(n) over a list bounded by the per-key cap, on a path
     // that already scans it for the refresh check above.
     if !identity.may_receive() {
         let remote_occupancy = apps.iter().filter(|a| !a.identity.may_receive()).count();
         if remote_occupancy >= MAX_APPS_PER_DELEGATE - LOCAL_RESERVED_SLOTS {
-            tracing::warn!(
-                delegate = %delegate_key,
-                %client_id,
-                cap = MAX_APPS_PER_DELEGATE - LOCAL_RESERVED_SLOTS,
-                "Rejecting non-local app registration: at the off-host cap, which \
-                 exists so a local app can always register (GHSA-824h-7x5x-wfmf)"
-            );
+            if let Some(suppressed) = AT_OFF_HOST_CAP_LOG.permit() {
+                tracing::warn!(
+                    delegate = %delegate_key,
+                    %client_id,
+                    cap = MAX_APPS_PER_DELEGATE - LOCAL_RESERVED_SLOTS,
+                    suppressed,
+                    "Rejecting non-local app registration: at the off-host cap, which \
+                     exists so a local app can always register (GHSA-824h-7x5x-wfmf). \
+                     Logged at most once a minute"
+                );
+            }
             return false;
         }
     }
@@ -331,12 +408,16 @@ pub(crate) fn register_app_for_user(
     // Enforce per-client cap.
     let mut count = CLIENT_REGISTRATION_COUNTS.entry(client_id).or_insert(0);
     if *count >= MAX_DELEGATES_PER_CLIENT {
-        tracing::warn!(
-            delegate = %delegate_key,
-            %client_id,
-            cap = MAX_DELEGATES_PER_CLIENT,
-            "Rejecting app registration: client at max delegate registrations"
-        );
+        if let Some(suppressed) = AT_CLIENT_CAP_LOG.permit() {
+            tracing::warn!(
+                delegate = %delegate_key,
+                %client_id,
+                cap = MAX_DELEGATES_PER_CLIENT,
+                suppressed,
+                "Rejecting app registration: client at max delegate registrations. \
+                 Logged at most once a minute"
+            );
+        }
         // Do not leave behind an empty entry for a delegate this client was
         // refused on (one `or_default` just created, or one the prune above
         // emptied): nothing else removes it until the next notification-path
@@ -357,6 +438,7 @@ pub(crate) fn register_app_for_user(
         withhold_logged: false,
         full_logged: false,
         user,
+        app,
         sender,
     });
     *count += 1;
@@ -365,44 +447,37 @@ pub(crate) fn register_app_for_user(
 
 /// Route a notification-driven `ApplicationMessage` (already wrapped in a
 /// [`HostResult`]) to the LOCAL registrations for `delegate_key` that
-/// `recipients` names: every local one on a node that is not hosted
-/// ([`Recipients::EveryLocal`]), only the run's own user's on a hosted node
+/// `recipients` names: local ones on a node that is not hosted
+/// ([`Recipients::Local`]), only the run's own user's on a hosted node
 /// ([`Recipients::User`]), since there every delegate run belongs to a user.
-/// A registration that is not a recipient is skipped after the same
-/// closed-channel prune every registration gets, so a user filter never
-/// leaves a dead registration holding a slot.
+/// Within those, a registration made by an attested app receives the message
+/// only if that app is one the output serves; a tokenless local registration
+/// receives it regardless. A registration that is not a recipient is skipped
+/// after the same closed-channel prune every registration gets, so a filter
+/// never leaves a dead registration holding a slot.
 ///
 /// A registration from a connection the node could not prove is local is
 /// skipped: before GHSA-824h-7x5x-wfmf, sending a delegate one
 /// `ApplicationMessages` request subscribed you to its output, so any off-host
 /// caller could harvest a local app's delegate traffic.
 ///
-/// # Why this does NOT match on the app's attested identity
+/// # Which app identity the app filter matches against
 ///
-/// The obvious-looking rule — deliver only to the app whose identity equals the
-/// delegate's own — was implemented and REVERTED, because the only durable
-/// notion of "the delegate's own identity" is its first-registration origin
-/// record, which is first-writer-wins and IMMUTABLE (`redb.rs`). Matching on it
-/// would have created two failures strictly worse than the bug being fixed:
+/// NOT the delegate's first-registration origin record. That record is
+/// first-writer-wins and IMMUTABLE (`redb.rs`), so matching on it would let
+/// anyone who registers a delegate first (its WASM and params are public, so
+/// the key is derivable) cut the legitimate app off for good, and would break
+/// an app that re-keys its UI container, whose contract id can never match the
+/// frozen record. That rule was implemented once and reverted for exactly
+/// those reasons.
 ///
-///  * **Permanent, remotely-triggerable denial of service.** Anyone who can
-///    register a delegate first fixes that record forever. Delegate WASM and
-///    params are public, so the key is derivable; a poisoned record would make
-///    every later notification to the legitimate app be dropped, with no way to
-///    correct it short of wiping the node's database.
-///  * **Breakage on re-key.** An app that re-keys (River does so routinely) gets
-///    a new contract id, which can never match the frozen record.
-///
-/// Locality is the boundary this fix can actually enforce, so it is the only one
-/// used here. The consequence is stated plainly rather than papered over:
-/// **unattested local clients are not separated from each other.** A local
-/// process that talks to a delegate still receives that delegate's output, as it
-/// always has. "Local" means this HOST, not this USER — closing that needs a
-/// real per-client authorization model, not a routing filter.
-///
-/// That is the rule on a node that is not hosted. On a hosted node each
-/// connection carries a user, every delegate run belongs to one, and the
-/// run's output is routed to that user alone ([`Recipients::User`]).
+/// The served set comes from records an app cannot write for itself (see
+/// `contract::served_apps`): the apps whose runs made the delegate subscribe
+/// to the notifying contract (the delegate's own code chose to act for them),
+/// the apps the user granted background runs, and the app whose delegate
+/// created this one. A local client with no app identity is not separated
+/// from anything: it receives the output as it always has, because it is the
+/// node owner's own tooling. "Local" means this HOST, not this USER.
 ///
 /// Uses `try_send` (never `.await`) so it is safe to call from the
 /// single-threaded contract-handling loop: a message to a full channel is
@@ -419,6 +494,7 @@ pub(crate) fn route_to_apps_for(
         return 0;
     };
 
+    let shared_message = HostNotification::shared(message);
     let mut delivered = 0usize;
     let mut closed_clients: Vec<ClientId> = Vec::new();
 
@@ -448,8 +524,8 @@ pub(crate) fn route_to_apps_for(
             // ships (`release_max_level_info`) and the fan-out runs per
             // contract-state change, so a per-message log would let an attacker
             // turn every room update into one line per parked connection. The
-            // flag lives on the registration, so `MAX_APPS_PER_DELEGATE` bounds
-            // the total.
+            // flag lives on the registration, so the off-host cap bounds the
+            // total.
             if app.latch_withhold_report() {
                 tracing::info!(
                     delegate = %delegate_key,
@@ -461,16 +537,17 @@ pub(crate) fn route_to_apps_for(
             }
             return true;
         }
-        if !recipients.includes(app.user.as_ref()) {
+        if !recipients.includes(app.user.as_ref(), app.app.as_ref()) {
             // Another user's registration (or a user-less one when routing to a
-            // user). Same prune as above, then skip without delivering.
+            // user), or another app's. Same prune as above, then skip without
+            // delivering.
             if app.sender.is_closed() {
                 closed_clients.push(app.client_id);
                 return false;
             }
             return true;
         }
-        match app.sender.try_send(message.clone()) {
+        match app.sender.try_send(shared_message.clone()) {
             Ok(()) => {
                 app.full_logged = false;
                 delivered += 1;
@@ -515,34 +592,51 @@ pub(crate) fn route_to_apps_for(
 }
 
 /// Which registrations a delegate's output may go to.
+///
+/// Both variants also carry `served`: the apps this output is for (the apps
+/// the delegate subscribed to the notifying contract for, the apps granted
+/// its background runs, the app whose delegate created it; see
+/// `contract::served_apps`). A registration made by an attested app receives
+/// the output only if that app is in `served`, so one local app does not
+/// receive the output a delegate produces for another. A registration with no
+/// app (a tokenless local client, the node owner's own tools) receives it as
+/// it always has.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Recipients<'a> {
-    /// Every local registration. The rule on a node that is not hosted, where
-    /// no registration carries a user.
-    EveryLocal,
-    /// Only the local registrations of this hosted user. The rule for a run on
-    /// a hosted node: a run belongs to one user, and its output reaches only
-    /// that user.
-    User(&'a UserId),
+    /// Local registrations of the apps in `served`, plus tokenless local
+    /// ones. The rule on a node that is not hosted, where no registration
+    /// carries a user.
+    Local { served: &'a [ContractInstanceId] },
+    /// Only the local registrations of this hosted user, under the same app
+    /// rule. The rule for a run on a hosted node: a run belongs to one user,
+    /// and its output reaches only that user.
+    User {
+        user: &'a UserId,
+        served: &'a [ContractInstanceId],
+    },
 }
 
 impl Recipients<'_> {
-    /// Whether a registration made by `user` is one of these recipients.
-    /// Locality is checked separately, before this.
-    fn includes(self, user: Option<&UserId>) -> bool {
-        match self {
-            Self::EveryLocal => true,
-            Self::User(wanted) => user == Some(wanted),
-        }
+    /// Whether a registration made by `user`, attested as `app`, is one of
+    /// these recipients. Locality is checked separately, before this.
+    fn includes(self, user: Option<&UserId>, app: Option<&ContractInstanceId>) -> bool {
+        let (user_ok, served) = match self {
+            Self::Local { served } => (true, served),
+            Self::User {
+                user: wanted,
+                served,
+            } => (user == Some(wanted), served),
+        };
+        user_ok && app.is_none_or(|app| served.contains(app))
     }
 }
 
-/// [`route_to_apps_for`] with [`Recipients::EveryLocal`], the rule on a node
-/// that is not hosted. Test-only: production routing always names its
-/// recipients, so a hosted run cannot reach every local app by omission.
+/// [`route_to_apps_for`] with [`Recipients::Local`] serving no app: reaches
+/// only tokenless local registrations. Test-only: production routing always
+/// names its recipients.
 #[cfg(test)]
 pub(crate) fn route_to_apps(delegate_key: &DelegateKey, message: HostResult) -> usize {
-    route_to_apps_for(delegate_key, Recipients::EveryLocal, message)
+    route_to_apps_for(delegate_key, Recipients::Local { served: &[] }, message)
 }
 
 /// Remove every registration for `client_id` (clean disconnect).
@@ -577,6 +671,31 @@ pub(crate) fn remove_user_registrations(delegate_key: &DelegateKey, user: &UserI
     let mut removed: Vec<ClientId> = Vec::new();
     apps.retain(|a| {
         let keep = a.user.as_ref() != Some(user);
+        if !keep {
+            removed.push(a.client_id);
+        }
+        keep
+    });
+    let now_empty = apps.is_empty();
+    drop(apps);
+    if now_empty {
+        DELEGATE_APPS.remove_if(delegate_key, |_, v| v.is_empty());
+    }
+    for client in removed {
+        decrement_client_count(client);
+    }
+}
+
+/// Remove `app`'s registrations for `delegate_key`, leaving every other
+/// app's (an app unregistered a delegate it does not own; see the
+/// `UnregisterDelegate` arm in `executor/runtime/delegates.rs`).
+pub(crate) fn remove_app_registrations(delegate_key: &DelegateKey, app: &ContractInstanceId) {
+    let Some(mut apps) = DELEGATE_APPS.get_mut(delegate_key) else {
+        return;
+    };
+    let mut removed: Vec<ClientId> = Vec::new();
+    apps.retain(|a| {
+        let keep = a.app.as_ref() != Some(app);
         if !keep {
             removed.push(a.client_id);
         }
@@ -683,7 +802,7 @@ mod tests {
     async fn register_and_route_delivers_to_app() {
         let ns = Namespace::new();
         let dk = ns.key(0);
-        let (tx, mut rx) = mpsc::channel::<HostResult>(4);
+        let (tx, mut rx) = mpsc::channel::<HostNotification>(4);
         assert!(register_app(&dk, ns.client(0), AppIdentity::Local, tx));
 
         let delivered = route_to_apps(&dk, host_msg());
@@ -706,14 +825,15 @@ mod tests {
         let ctx_a = UserSecretContext::from_token(b"registry-remove-user-a");
         let ctx_b = UserSecretContext::from_token(b"registry-remove-user-b");
         let (user_a, user_b) = (*ctx_a.user_id(), *ctx_b.user_id());
-        let (tx_a, _rx_a) = mpsc::channel::<HostResult>(4);
-        let (tx_b, mut rx_b) = mpsc::channel::<HostResult>(4);
-        let (tx_none, mut rx_none) = mpsc::channel::<HostResult>(4);
+        let (tx_a, _rx_a) = mpsc::channel::<HostNotification>(4);
+        let (tx_b, mut rx_b) = mpsc::channel::<HostNotification>(4);
+        let (tx_none, mut rx_none) = mpsc::channel::<HostNotification>(4);
         assert!(register_app_for_user(
             &dk,
             ns.client(0),
             AppIdentity::Local,
             Some(*ctx_a.user_id()),
+            None,
             tx_a
         ));
         assert!(register_app_for_user(
@@ -721,6 +841,7 @@ mod tests {
             ns.client(1),
             AppIdentity::Local,
             Some(*ctx_b.user_id()),
+            None,
             tx_b
         ));
         assert!(register_app(&dk, ns.client(2), AppIdentity::Local, tx_none));
@@ -769,14 +890,15 @@ mod tests {
         let other = ns.key(1);
         let ctx = UserSecretContext::from_token(b"registry-remove-user-c");
         let user = *ctx.user_id();
-        let (tx0, _rx0) = mpsc::channel::<HostResult>(4);
-        let (tx1, _rx1) = mpsc::channel::<HostResult>(4);
-        let (tx2, mut rx2) = mpsc::channel::<HostResult>(4);
+        let (tx0, _rx0) = mpsc::channel::<HostNotification>(4);
+        let (tx1, _rx1) = mpsc::channel::<HostNotification>(4);
+        let (tx2, mut rx2) = mpsc::channel::<HostNotification>(4);
         assert!(register_app_for_user(
             &dk,
             ns.client(0),
             AppIdentity::Local,
             Some(*ctx.user_id()),
+            None,
             tx0
         ));
         assert!(register_app_for_user(
@@ -784,6 +906,7 @@ mod tests {
             ns.client(1),
             AppIdentity::Local,
             Some(*ctx.user_id()),
+            None,
             tx1
         ));
         assert!(register_app_for_user(
@@ -791,6 +914,7 @@ mod tests {
             ns.client(2),
             AppIdentity::Local,
             Some(*ctx.user_id()),
+            None,
             tx2
         ));
 
@@ -804,13 +928,14 @@ mod tests {
         assert_eq!(route_to_apps(&other, host_msg()), 1);
         assert!(rx2.try_recv().is_ok());
 
-        let (tx3, mut rx3) = mpsc::channel::<HostResult>(4);
+        let (tx3, mut rx3) = mpsc::channel::<HostNotification>(4);
         assert!(
             register_app_for_user(
                 &dk,
                 ns.client(0),
                 AppIdentity::Local,
                 Some(*ctx.user_id()),
+                None,
                 tx3
             ),
             "the user can register again"
@@ -839,11 +964,11 @@ mod tests {
         // for any concurrent test's `sweep_closed`, which would free a slot.
         let mut keepalive = Vec::new();
         for i in 0..MAX_APPS_PER_DELEGATE {
-            let (tx, rx) = mpsc::channel::<HostResult>(1);
+            let (tx, rx) = mpsc::channel::<HostNotification>(1);
             keepalive.push(rx);
             assert!(register_app(&dk, ns.client(i), AppIdentity::Local, tx));
         }
-        let (tx, _rx) = mpsc::channel::<HostResult>(1);
+        let (tx, _rx) = mpsc::channel::<HostNotification>(1);
         assert!(
             !register_app(
                 &dk,
@@ -853,6 +978,198 @@ mod tests {
             ),
             "registration past per-delegate cap must be rejected"
         );
+    }
+
+    /// Register `user`'s client `n` with `dk` over a fresh channel, the way a
+    /// hosted connection does, returning the receiver when it is accepted.
+    fn register_hosted(
+        ns: &Namespace,
+        dk: &DelegateKey,
+        n: usize,
+        user: &UserSecretContext,
+    ) -> Option<mpsc::Receiver<HostNotification>> {
+        let (tx, rx) = mpsc::channel::<HostNotification>(1);
+        register_app_for_user(
+            dk,
+            ns.client(n),
+            AppIdentity::Local,
+            Some(*user.user_id()),
+            None,
+            tx,
+        )
+        .then_some(rx)
+    }
+
+    /// A hosted node serves many users of one delegate at once: visitors past
+    /// the ordinary node's cap register too, and output for one of them still
+    /// reaches only that one.
+    ///
+    /// FALSIFY by applying `MAX_APPS_PER_DELEGATE` to hosted registrations:
+    /// user 128 is refused. FALSIFY the second half by making
+    /// `Recipients::includes` ignore the user: every channel receives.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn hosted_users_past_the_ordinary_cap_register_and_output_stays_per_user() {
+        const USERS: usize = MAX_APPS_PER_DELEGATE * 3;
+        let ns = Namespace::new();
+        let dk = ns.key(0);
+        let users: Vec<_> = (0..USERS)
+            .map(|n| UserSecretContext::from_token(format!("registry-many-{n}").as_bytes()))
+            .collect();
+        let mut receivers: Vec<_> = users
+            .iter()
+            .enumerate()
+            .map(|(n, user)| {
+                register_hosted(&ns, &dk, n, user)
+                    .unwrap_or_else(|| panic!("hosted user {n} was refused"))
+            })
+            .collect();
+
+        let last = USERS - 1;
+        let delivered = route_to_apps_for(
+            &dk,
+            Recipients::User {
+                user: users[last].user_id(),
+                served: &[],
+            },
+            host_msg(),
+        );
+        assert_eq!(delivered, 1, "one user's output goes to one user");
+        for (n, rx) in receivers.iter_mut().enumerate() {
+            assert_eq!(rx.try_recv().is_ok(), n == last, "user {n}");
+        }
+        for n in 0..USERS {
+            remove_client(ns.client(n));
+        }
+    }
+
+    /// The higher hosted cap is shared by users, so one user is held to what an
+    /// ordinary node allows and cannot take the slots of the rest.
+    ///
+    /// FALSIFY by dropping the per-user check: the refused registration below
+    /// is accepted.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn one_hosted_user_is_held_to_the_ordinary_cap() {
+        let ns = Namespace::new();
+        let dk = ns.key(0);
+        let greedy = UserSecretContext::from_token(b"registry-greedy");
+        let other = UserSecretContext::from_token(b"registry-not-greedy");
+        let mut held: Vec<_> = (0..MAX_APPS_PER_DELEGATE)
+            .map(|n| register_hosted(&ns, &dk, n, &greedy).expect("below the per-user cap"))
+            .collect();
+        assert!(
+            register_hosted(&ns, &dk, MAX_APPS_PER_DELEGATE, &greedy).is_none(),
+            "one user must not register past the ordinary cap"
+        );
+        held.push(
+            register_hosted(&ns, &dk, MAX_APPS_PER_DELEGATE + 1, &other)
+                .expect("another user still registers"),
+        );
+        // Reconnecting frees the slot, so the refusal is not permanent.
+        remove_client(ns.client(0));
+        held.push(
+            register_hosted(&ns, &dk, MAX_APPS_PER_DELEGATE, &greedy)
+                .expect("a freed slot is usable again"),
+        );
+        for n in 0..=MAX_APPS_PER_DELEGATE + 1 {
+            remove_client(ns.client(n));
+        }
+    }
+
+    /// The hosted cap is a cap: the list, and so the cost of a pass over it,
+    /// stays bounded however many users connect.
+    ///
+    /// FALSIFY by dropping the per-key check for hosted registrations: the
+    /// last one is accepted.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn the_hosted_cap_refuses_users_past_it() {
+        let ns = Namespace::new();
+        let dk = ns.key(0);
+        let user = |n: usize| UserSecretContext::from_token(format!("registry-cap-{n}").as_bytes());
+        let held: Vec<_> = (0..MAX_HOSTED_APPS_PER_DELEGATE)
+            .map(|n| register_hosted(&ns, &dk, n, &user(n)).expect("below the hosted cap"))
+            .collect();
+        let last = MAX_HOSTED_APPS_PER_DELEGATE;
+        assert!(register_hosted(&ns, &dk, last, &user(last)).is_none());
+        assert_eq!(registration_count(&dk), MAX_HOSTED_APPS_PER_DELEGATE);
+        drop(held);
+        remove_delegate(&dk);
+    }
+
+    /// A refused client is refused again on every request it sends, so no
+    /// refusal may write a line each time, whichever limit it met.
+    ///
+    /// FALSIFY by logging every refusal of any one reason: 50 lines.
+    #[cfg(feature = "trace")]
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn repeated_refusals_do_not_repeat_the_log_line() {
+        fn assert_one_line(limiter: &LogLimiter, text: &str, attempt: impl Fn() -> bool) {
+            let (logs, _guard) = crate::util::test_log_capture::install();
+            limiter.reset();
+            for _ in 0..50 {
+                assert!(!attempt(), "must be refused: {text}");
+            }
+            let lines = logs.lock().unwrap();
+            let count = lines.iter().filter(|l| l.contains(text)).count();
+            assert_eq!(count, 1, "50 refusals write one line: {text}");
+        }
+
+        let ns = Namespace::new();
+        // Receivers stay alive in `held`, so no registration is pruned as dead.
+        let mut held = Vec::new();
+        let mut fill = |dk: &DelegateKey, client: usize, identity: AppIdentity| {
+            let (tx, rx) = mpsc::channel::<HostNotification>(1);
+            held.push(rx);
+            assert!(register_app(dk, ns.client(client), identity, tx));
+        };
+        let refused = |dk: &DelegateKey, client: usize, identity: AppIdentity| {
+            let (tx, _rx) = mpsc::channel::<HostNotification>(1);
+            register_app(dk, ns.client(client), identity, tx)
+        };
+        let newcomer = 1000;
+
+        let full = ns.key(0);
+        for n in 0..MAX_APPS_PER_DELEGATE {
+            fill(&full, n, AppIdentity::Local);
+        }
+        assert_one_line(&AT_CAP_LOG, "delegate at max apps", || {
+            refused(&full, newcomer, AppIdentity::Local)
+        });
+
+        let off_host = ns.key(1);
+        for n in 0..MAX_APPS_PER_DELEGATE - LOCAL_RESERVED_SLOTS {
+            fill(&off_host, n, AppIdentity::Remote);
+        }
+        assert_one_line(&AT_OFF_HOST_CAP_LOG, "at the off-host cap", || {
+            refused(&off_host, newcomer, AppIdentity::Remote)
+        });
+
+        let busy_client = 2000;
+        for n in 0..MAX_DELEGATES_PER_CLIENT {
+            fill(&ns.key(10 + n), busy_client, AppIdentity::Local);
+        }
+        let one_more = ns.key(10 + MAX_DELEGATES_PER_CLIENT);
+        assert_one_line(
+            &AT_CLIENT_CAP_LOG,
+            "client at max delegate registrations",
+            || refused(&one_more, busy_client, AppIdentity::Local),
+        );
+
+        let hosted = ns.key(2);
+        let user = UserSecretContext::from_token(b"registry-log-user");
+        let _hosted_held: Vec<_> = (0..MAX_APPS_PER_DELEGATE)
+            .map(|n| register_hosted(&ns, &hosted, n, &user).expect("below the per-user cap"))
+            .collect();
+        assert_one_line(&AT_USER_CAP_LOG, "hosted user at max apps", || {
+            register_hosted(&ns, &hosted, newcomer, &user).is_some()
+        });
+
+        for n in (0..MAX_APPS_PER_DELEGATE).chain([busy_client]) {
+            remove_client(ns.client(n));
+        }
     }
 
     /// A dead registration does not hold a slot against a newcomer, even with
@@ -866,14 +1183,14 @@ mod tests {
         let dk = ns.key(0);
         let mut keepalive = Vec::new();
         for i in 0..MAX_APPS_PER_DELEGATE {
-            let (tx, rx) = mpsc::channel::<HostResult>(1);
+            let (tx, rx) = mpsc::channel::<HostNotification>(1);
             keepalive.push(rx);
             assert!(register_app(&dk, ns.client(i), AppIdentity::Local, tx));
         }
         // One incumbent's connection ends without a clean disconnect.
         drop(keepalive.pop());
 
-        let (tx, _rx) = mpsc::channel::<HostResult>(1);
+        let (tx, _rx) = mpsc::channel::<HostNotification>(1);
         assert!(
             register_app(
                 &dk,
@@ -900,11 +1217,11 @@ mod tests {
         // Held for the whole test, as in `per_delegate_cap_rejects_excess_apps`.
         let mut keepalive = Vec::new();
         for i in 0..MAX_DELEGATES_PER_CLIENT {
-            let (tx, rx) = mpsc::channel::<HostResult>(1);
+            let (tx, rx) = mpsc::channel::<HostNotification>(1);
             keepalive.push(rx);
             assert!(register_app(&ns.key(i), client, AppIdentity::Local, tx));
         }
-        let (tx, _rx) = mpsc::channel::<HostResult>(1);
+        let (tx, _rx) = mpsc::channel::<HostNotification>(1);
         assert!(
             !register_app(
                 &ns.key(MAX_DELEGATES_PER_CLIENT),
@@ -925,14 +1242,14 @@ mod tests {
         // a delegate that holds another client's live registration must leave
         // that registration alone.
         let shared = ns.key(MAX_DELEGATES_PER_CLIENT + 1);
-        let (other_tx, mut other_rx) = mpsc::channel::<HostResult>(1);
+        let (other_tx, mut other_rx) = mpsc::channel::<HostNotification>(1);
         assert!(register_app(
             &shared,
             ns.client(1),
             AppIdentity::Local,
             other_tx
         ));
-        let (tx, _rx2) = mpsc::channel::<HostResult>(1);
+        let (tx, _rx2) = mpsc::channel::<HostNotification>(1);
         assert!(!register_app(&shared, client, AppIdentity::Local, tx));
         assert_eq!(registration_count(&shared), 1);
         assert_eq!(route_to_apps(&shared, host_msg()), 1);
@@ -945,13 +1262,13 @@ mod tests {
         let ns = Namespace::new();
         let dk = ns.key(0);
         let client = ns.client(0);
-        let (tx, _rx) = mpsc::channel::<HostResult>(1);
+        let (tx, _rx) = mpsc::channel::<HostNotification>(1);
         assert!(register_app(&dk, client, AppIdentity::Local, tx));
         remove_client(client);
         assert_eq!(route_to_apps(&dk, host_msg()), 0);
         // Count freed, so client can register up to the cap again.
         for i in 0..MAX_DELEGATES_PER_CLIENT {
-            let (tx, _rx) = mpsc::channel::<HostResult>(1);
+            let (tx, _rx) = mpsc::channel::<HostNotification>(1);
             assert!(register_app(&ns.key(i + 1), client, AppIdentity::Local, tx));
         }
     }
@@ -962,13 +1279,13 @@ mod tests {
         let ns = Namespace::new();
         let dk = ns.key(0);
         let client = ns.client(0);
-        let (tx, rx) = mpsc::channel::<HostResult>(1);
+        let (tx, rx) = mpsc::channel::<HostNotification>(1);
         assert!(register_app(&dk, client, AppIdentity::Local, tx));
         drop(rx); // client gone
         assert_eq!(route_to_apps(&dk, host_msg()), 0);
         // Registration pruned and client count freed: can fill cap again.
         for i in 0..MAX_DELEGATES_PER_CLIENT {
-            let (t, _r) = mpsc::channel::<HostResult>(1);
+            let (t, _r) = mpsc::channel::<HostNotification>(1);
             assert!(register_app(&ns.key(i + 1), client, AppIdentity::Local, t));
         }
     }
@@ -983,8 +1300,8 @@ mod tests {
     async fn sweep_prunes_closed_registration() {
         let ns = Namespace::new();
         let dk = ns.key(0);
-        let (dead_tx, dead_rx) = mpsc::channel::<HostResult>(1);
-        let (live_tx, mut live_rx) = mpsc::channel::<HostResult>(1);
+        let (dead_tx, dead_rx) = mpsc::channel::<HostNotification>(1);
+        let (live_tx, mut live_rx) = mpsc::channel::<HostNotification>(1);
         assert!(register_app(&dk, ns.client(0), AppIdentity::Local, dead_tx));
         assert!(register_app(&dk, ns.client(1), AppIdentity::Local, live_tx));
         drop(dead_rx);
@@ -1033,11 +1350,11 @@ mod tests {
     async fn idle_live_registration_still_receives_pushes() {
         let ns = Namespace::new();
         let dk = ns.key(0);
-        let (tx, mut rx) = mpsc::channel::<HostResult>(4);
+        let (tx, mut rx) = mpsc::channel::<HostNotification>(4);
         assert!(register_app(&dk, ns.client(0), AppIdentity::Local, tx));
         // An off-host registration lives by the same rule: it is never a
         // delivery target, but it is not reaped while connected either.
-        let (remote_tx, _remote_rx) = mpsc::channel::<HostResult>(4);
+        let (remote_tx, _remote_rx) = mpsc::channel::<HostNotification>(4);
         assert!(register_app(
             &dk,
             ns.client(1),
@@ -1067,9 +1384,9 @@ mod tests {
         let ns = Namespace::new();
         let dk = ns.key(0);
         let client = ns.client(0);
-        let (old_tx, old_rx) = mpsc::channel::<HostResult>(4);
+        let (old_tx, old_rx) = mpsc::channel::<HostNotification>(4);
         assert!(register_app(&dk, client, AppIdentity::Local, old_tx));
-        let (new_tx, mut new_rx) = mpsc::channel::<HostResult>(4);
+        let (new_tx, mut new_rx) = mpsc::channel::<HostNotification>(4);
         assert!(register_app(&dk, client, AppIdentity::Local, new_tx));
         drop(old_rx);
 
@@ -1109,9 +1426,9 @@ mod tests {
         let ns = Namespace::new();
         let dk = ns.key(0);
 
-        let (app_tx, mut app_rx) = mpsc::channel::<HostResult>(4);
-        let (cli_tx, mut cli_rx) = mpsc::channel::<HostResult>(4);
-        let (remote_tx, mut remote_rx) = mpsc::channel::<HostResult>(4);
+        let (app_tx, mut app_rx) = mpsc::channel::<HostNotification>(4);
+        let (cli_tx, mut cli_rx) = mpsc::channel::<HostNotification>(4);
+        let (remote_tx, mut remote_rx) = mpsc::channel::<HostNotification>(4);
 
         assert!(register_app(&dk, ns.client(0), AppIdentity::Local, app_tx));
         assert!(register_app(&dk, ns.client(1), AppIdentity::Local, cli_tx));
@@ -1147,7 +1464,7 @@ mod tests {
     async fn skipped_remote_registration_is_retained_not_evicted() {
         let ns = Namespace::new();
         let dk = ns.key(0);
-        let (remote_tx, _remote_rx) = mpsc::channel::<HostResult>(4);
+        let (remote_tx, _remote_rx) = mpsc::channel::<HostNotification>(4);
         assert!(register_app(
             &dk,
             ns.client(0),
@@ -1175,7 +1492,7 @@ mod tests {
     async fn dead_non_local_registration_is_pruned_not_parked() {
         let ns = Namespace::new();
         let dk = ns.key(0);
-        let (remote_tx, remote_rx) = mpsc::channel::<HostResult>(4);
+        let (remote_tx, remote_rx) = mpsc::channel::<HostNotification>(4);
         assert!(register_app(
             &dk,
             ns.client(0),
@@ -1216,19 +1533,19 @@ mod tests {
         let off_host_cap = MAX_APPS_PER_DELEGATE - LOCAL_RESERVED_SLOTS;
         let mut keepalive = Vec::new();
         for i in 0..off_host_cap {
-            let (tx, rx) = mpsc::channel::<HostResult>(1);
+            let (tx, rx) = mpsc::channel::<HostNotification>(1);
             keepalive.push(rx);
             assert!(register_app(&dk, ns.client(i), AppIdentity::Remote, tx));
         }
         // Counterfactual: at the off-host cap, a live set refuses the next one.
-        let (tx, _rx) = mpsc::channel::<HostResult>(1);
+        let (tx, _rx) = mpsc::channel::<HostNotification>(1);
         assert!(
             !register_app(&dk, ns.client(off_host_cap), AppIdentity::Remote, tx),
             "the off-host cap must hold while every incumbent is live"
         );
 
         drop(keepalive.pop());
-        let (tx, _rx2) = mpsc::channel::<HostResult>(1);
+        let (tx, _rx2) = mpsc::channel::<HostNotification>(1);
         assert!(
             register_app(&dk, ns.client(off_host_cap), AppIdentity::Remote, tx),
             "a dead off-host registration must not hold an off-host slot"
@@ -1266,7 +1583,7 @@ mod tests {
         let mut keepalive = Vec::new();
         let mut accepted = 0usize;
         for i in 0..MAX_APPS_PER_DELEGATE {
-            let (tx, rx) = mpsc::channel::<HostResult>(1);
+            let (tx, rx) = mpsc::channel::<HostNotification>(1);
             keepalive.push(rx);
             if register_app(&dk, ns.client(i), AppIdentity::Remote, tx) {
                 accepted += 1;
@@ -1279,7 +1596,7 @@ mod tests {
         );
 
         // The local app must still get in, and must actually receive output.
-        let (local_tx, mut local_rx) = mpsc::channel::<HostResult>(4);
+        let (local_tx, mut local_rx) = mpsc::channel::<HostNotification>(4);
         assert!(
             register_app(
                 &dk,
@@ -1303,7 +1620,7 @@ mod tests {
     async fn withhold_is_reported_once_per_registration() {
         let ns = Namespace::new();
         let dk = ns.key(0);
-        let (remote_tx, _remote_rx) = mpsc::channel::<HostResult>(4);
+        let (remote_tx, _remote_rx) = mpsc::channel::<HostNotification>(4);
         assert!(register_app(
             &dk,
             ns.client(0),
@@ -1341,7 +1658,7 @@ mod tests {
     async fn full_channel_is_reported_once_per_stall() {
         let ns = Namespace::new();
         let dk = ns.key(0);
-        let (tx, mut rx) = mpsc::channel::<HostResult>(1);
+        let (tx, mut rx) = mpsc::channel::<HostNotification>(1);
         assert!(register_app(&dk, ns.client(0), AppIdentity::Local, tx));
 
         assert_eq!(route_to_apps(&dk, host_msg()), 1, "fills the channel");
@@ -1383,8 +1700,8 @@ mod tests {
     async fn delivery_keys_only_on_locality_not_on_app_identity() {
         let ns = Namespace::new();
         let dk = ns.key(0);
-        let (a_tx, mut a_rx) = mpsc::channel::<HostResult>(4);
-        let (b_tx, mut b_rx) = mpsc::channel::<HostResult>(4);
+        let (a_tx, mut a_rx) = mpsc::channel::<HostNotification>(4);
+        let (b_tx, mut b_rx) = mpsc::channel::<HostNotification>(4);
         assert!(register_app(&dk, ns.client(0), AppIdentity::Local, a_tx));
         assert!(register_app(&dk, ns.client(1), AppIdentity::Local, b_tx));
 
@@ -1394,10 +1711,10 @@ mod tests {
     }
 
     /// Payload of the single `ApplicationMessage` in a routed message.
-    fn payload_of(msg: HostResult) -> Vec<u8> {
+    fn payload_of(msg: HostNotification) -> Vec<u8> {
         use freenet_stdlib::client_api::HostResponse;
         use freenet_stdlib::prelude::OutboundDelegateMsg;
-        match msg {
+        match msg.as_result() {
             Ok(HostResponse::DelegateResponse { values, .. }) => match values.as_slice() {
                 [OutboundDelegateMsg::ApplicationMessage(m)] => m.payload.clone(),
                 other => panic!("expected one ApplicationMessage, got {other:?}"),
@@ -1431,11 +1748,11 @@ mod tests {
         let dk = ns.key(0);
         let a = UserSecretContext::from_token(b"registry-route-user-a");
         let b = UserSecretContext::from_token(b"registry-route-user-b");
-        let (a1_tx, mut a1_rx) = mpsc::channel::<HostResult>(4);
-        let (a2_tx, mut a2_rx) = mpsc::channel::<HostResult>(4);
-        let (a_remote_tx, mut a_remote_rx) = mpsc::channel::<HostResult>(4);
-        let (b_tx, mut b_rx) = mpsc::channel::<HostResult>(4);
-        let (none_tx, mut none_rx) = mpsc::channel::<HostResult>(4);
+        let (a1_tx, mut a1_rx) = mpsc::channel::<HostNotification>(4);
+        let (a2_tx, mut a2_rx) = mpsc::channel::<HostNotification>(4);
+        let (a_remote_tx, mut a_remote_rx) = mpsc::channel::<HostNotification>(4);
+        let (b_tx, mut b_rx) = mpsc::channel::<HostNotification>(4);
+        let (none_tx, mut none_rx) = mpsc::channel::<HostNotification>(4);
         for (n, identity, user, tx) in [
             (0, AppIdentity::Local, Some(*a.user_id()), a1_tx),
             (1, AppIdentity::Local, Some(*a.user_id()), a2_tx),
@@ -1443,10 +1760,24 @@ mod tests {
             (3, AppIdentity::Local, Some(*b.user_id()), b_tx),
             (4, AppIdentity::Local, None, none_tx),
         ] {
-            assert!(register_app_for_user(&dk, ns.client(n), identity, user, tx));
+            assert!(register_app_for_user(
+                &dk,
+                ns.client(n),
+                identity,
+                user,
+                None,
+                tx
+            ));
         }
 
-        let delivered = route_to_apps_for(&dk, Recipients::User(a.user_id()), msg_with(b"for-a"));
+        let delivered = route_to_apps_for(
+            &dk,
+            Recipients::User {
+                user: a.user_id(),
+                served: &[],
+            },
+            msg_with(b"for-a"),
+        );
         assert_eq!(delivered, 2, "both of A's local connections, nothing else");
         assert_eq!(
             payload_of(a1_rx.try_recv().expect("A's first tab")),
@@ -1491,13 +1822,14 @@ mod tests {
         let dk = ns.key(0);
         let a = UserSecretContext::from_token(b"registry-prune-user-a");
         let b = UserSecretContext::from_token(b"registry-prune-user-b");
-        let (a_tx, mut a_rx) = mpsc::channel::<HostResult>(4);
-        let (b_tx, b_rx) = mpsc::channel::<HostResult>(4);
+        let (a_tx, mut a_rx) = mpsc::channel::<HostNotification>(4);
+        let (b_tx, b_rx) = mpsc::channel::<HostNotification>(4);
         assert!(register_app_for_user(
             &dk,
             ns.client(0),
             AppIdentity::Local,
             Some(*a.user_id()),
+            None,
             a_tx
         ));
         assert!(register_app_for_user(
@@ -1505,12 +1837,20 @@ mod tests {
             ns.client(1),
             AppIdentity::Local,
             Some(*b.user_id()),
+            None,
             b_tx
         ));
         drop(b_rx);
 
         assert_eq!(
-            route_to_apps_for(&dk, Recipients::User(a.user_id()), msg_with(b"x")),
+            route_to_apps_for(
+                &dk,
+                Recipients::User {
+                    user: a.user_id(),
+                    served: &[]
+                },
+                msg_with(b"x")
+            ),
             1
         );
         assert!(a_rx.try_recv().is_ok());
@@ -1524,5 +1864,173 @@ mod tests {
             "and its per-client count freed"
         );
         remove_client(ns.client(0));
+    }
+
+    /// A registration made by an attested app receives routed output only
+    /// when the app is one the output serves; a tokenless local registration
+    /// always does. Remote registrations never do. The app is dropped for a
+    /// remote registration, so a remote caller's token cannot name an app.
+    ///
+    /// FALSIFY by ignoring `served` in `Recipients::includes`: app B receives.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn output_reaches_only_the_apps_it_serves_and_tokenless_clients() {
+        let ns = Namespace::new();
+        let dk = ns.key(0);
+        let app_a = ContractInstanceId::new([0xA0; 32]);
+        let app_b = ContractInstanceId::new([0xB0; 32]);
+        let (a_tx, mut a_rx) = mpsc::channel(4);
+        let (b_tx, mut b_rx) = mpsc::channel(4);
+        let (t_tx, mut t_rx) = mpsc::channel(4);
+        let (r_tx, mut r_rx) = mpsc::channel(4);
+        assert!(register_app_for_user(
+            &dk,
+            ns.client(0),
+            AppIdentity::Local,
+            None,
+            Some(app_a),
+            a_tx
+        ));
+        assert!(register_app_for_user(
+            &dk,
+            ns.client(1),
+            AppIdentity::Local,
+            None,
+            Some(app_b),
+            b_tx
+        ));
+        assert!(register_app_for_user(
+            &dk,
+            ns.client(2),
+            AppIdentity::Local,
+            None,
+            None,
+            t_tx
+        ));
+        assert!(register_app_for_user(
+            &dk,
+            ns.client(3),
+            AppIdentity::Remote,
+            None,
+            Some(app_a),
+            r_tx
+        ));
+
+        let delivered = route_to_apps_for(&dk, Recipients::Local { served: &[app_a] }, host_msg());
+        assert_eq!(delivered, 2, "app A and the tokenless client");
+        assert!(a_rx.try_recv().is_ok());
+        assert!(t_rx.try_recv().is_ok());
+        assert!(b_rx.try_recv().is_err(), "app B is not served");
+        assert!(r_rx.try_recv().is_err(), "a remote registration never is");
+
+        // Nothing served: only the tokenless client.
+        assert_eq!(
+            route_to_apps_for(&dk, Recipients::Local { served: &[] }, host_msg()),
+            1
+        );
+        assert!(t_rx.try_recv().is_ok());
+        assert!(a_rx.try_recv().is_err());
+        for n in 0..4 {
+            remove_client(ns.client(n));
+        }
+    }
+
+    /// On a hosted node both filters apply to a registration: it must belong
+    /// to the run's user AND, if it names an app, that app must be served.
+    ///
+    /// FALSIFY by ignoring `served` for `Recipients::User` (the same user's
+    /// unserved app receives), or by ignoring the user when `served` matches
+    /// (another user's served app receives).
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn a_user_route_applies_the_user_and_the_served_app_filters_together() {
+        let ns = Namespace::new();
+        let dk = ns.key(0);
+        let u = UserSecretContext::from_token(b"registry-both-user-u");
+        let v = UserSecretContext::from_token(b"registry-both-user-v");
+        let app_a = ContractInstanceId::new([0xA2; 32]);
+        let app_b = ContractInstanceId::new([0xB2; 32]);
+        let (ua_tx, mut ua_rx) = mpsc::channel::<HostNotification>(4);
+        let (ub_tx, mut ub_rx) = mpsc::channel::<HostNotification>(4);
+        let (ut_tx, mut ut_rx) = mpsc::channel::<HostNotification>(4);
+        let (va_tx, mut va_rx) = mpsc::channel::<HostNotification>(4);
+        for (n, user, app, tx) in [
+            (0, &u, Some(app_a), ua_tx),
+            (1, &u, Some(app_b), ub_tx),
+            (2, &u, None, ut_tx),
+            (3, &v, Some(app_a), va_tx),
+        ] {
+            assert!(register_app_for_user(
+                &dk,
+                ns.client(n),
+                AppIdentity::Local,
+                Some(*user.user_id()),
+                app,
+                tx
+            ));
+        }
+
+        let delivered = route_to_apps_for(
+            &dk,
+            Recipients::User {
+                user: u.user_id(),
+                served: &[app_a],
+            },
+            msg_with(b"x"),
+        );
+        assert_eq!(delivered, 2, "the user's served app and tokenless channel");
+        assert!(ua_rx.try_recv().is_ok());
+        assert!(ut_rx.try_recv().is_ok());
+        assert!(ub_rx.try_recv().is_err(), "an app that is not served");
+        assert!(va_rx.try_recv().is_err(), "another user, though served");
+        for n in 0..4 {
+            remove_client(ns.client(n));
+        }
+    }
+
+    /// `remove_app_registrations` removes exactly that app's registrations and
+    /// frees their per-client counts; other apps' and tokenless ones stay.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn removing_one_apps_registrations_leaves_the_others() {
+        let ns = Namespace::new();
+        let dk = ns.key(0);
+        let app_a = ContractInstanceId::new([0xA1; 32]);
+        let app_b = ContractInstanceId::new([0xB1; 32]);
+        let (a_tx, _a_rx) = mpsc::channel(4);
+        let (b_tx, _b_rx) = mpsc::channel(4);
+        let (t_tx, _t_rx) = mpsc::channel(4);
+        assert!(register_app_for_user(
+            &dk,
+            ns.client(0),
+            AppIdentity::Local,
+            None,
+            Some(app_a),
+            a_tx
+        ));
+        assert!(register_app_for_user(
+            &dk,
+            ns.client(1),
+            AppIdentity::Local,
+            None,
+            Some(app_b),
+            b_tx
+        ));
+        assert!(register_app_for_user(
+            &dk,
+            ns.client(2),
+            AppIdentity::Local,
+            None,
+            None,
+            t_tx
+        ));
+
+        remove_app_registrations(&dk, &app_a);
+        assert_eq!(registration_count(&dk), 2);
+        assert!(CLIENT_REGISTRATION_COUNTS.get(&ns.client(0)).is_none());
+        assert!(CLIENT_REGISTRATION_COUNTS.get(&ns.client(1)).is_some());
+        for n in 0..3 {
+            remove_client(ns.client(n));
+        }
     }
 }

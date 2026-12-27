@@ -358,6 +358,471 @@ else
 fi
 rm -rf "$shim"
 
+
+# -- sudo hints name the freenet binary by its absolute path --
+# `sudo freenet ...` fails with "command not found": sudo's secure_path does
+# not include ~/.local/bin, where install.sh puts the binary. The hint must
+# name the binary the system unit runs (its ExecStart), else the one on PATH.
+hint_tmp=$(mktemp -d)
+printf '[Service]\nUser=alice\nExecStart=/home/alice/.local/bin/freenet network\n' > "$hint_tmp/freenet.service"
+# shellcheck disable=SC2016
+hint_unit=$(FREENET_UNINSTALL_SH_LIB=1 sh -c '. "$1"; SYSTEM_UNIT="$2"; sudo_freenet_cmd' _ "$UNINSTALL" "$hint_tmp/freenet.service" 2>&1)
+if [ "$hint_unit" = "sudo /home/alice/.local/bin/freenet" ]; then
+    pass "sudo_freenet_cmd: uses the system unit's ExecStart binary"
+else
+    fail "sudo_freenet_cmd: uses the system unit's ExecStart binary" "got: $hint_unit"
+fi
+mkdir -p "$hint_tmp/my bin"
+printf '#!/bin/sh\n' > "$hint_tmp/my bin/freenet"
+chmod +x "$hint_tmp/my bin/freenet"
+# shellcheck disable=SC2016
+hint_path=$(PATH="$hint_tmp/my bin:$PATH" FREENET_UNINSTALL_SH_LIB=1 sh -c '. "$1"; SYSTEM_UNIT="$2/missing.service"; OPENRC_SUPERVISOR="$2/missing-openrc"; RUNIT_SV_DIR="$2/missing-void"; RUNIT_ARTIX_SV_DIR="$2/missing-artix"; sudo_freenet_cmd' _ "$UNINSTALL" "$hint_tmp" 2>&1)
+if [ "$hint_path" = "sudo '$hint_tmp/my bin/freenet'" ]; then
+    pass "sudo_freenet_cmd: no unit, uses the absolute PATH binary, quoted"
+else
+    fail "sudo_freenet_cmd: no unit, uses the absolute PATH binary, quoted" "got: $hint_path"
+fi
+# End to end: the HOME=/root refusal names an absolute path, never a bare
+# `sudo freenet`. (The host's real system unit, if any, may supply the path.)
+root_hint=$(HOME=/root PATH="$hint_tmp/my bin:$PATH" sh "$UNINSTALL" 2>&1 || true)
+case "$root_hint" in
+    *"sudo freenet "*) fail "HOME=/root refusal: no bare 'sudo freenet'" "got: $root_hint" ;;
+    *"sudo /"*"service uninstall --system"*|*"sudo '/"*"service uninstall --system"*) pass "HOME=/root refusal: no bare 'sudo freenet'" ;;
+    *) fail "HOME=/root refusal: no bare 'sudo freenet'" "got: $root_hint" ;;
+esac
+# The system-unit warning must not name the freenet binary: Step 2 of the
+# uninstaller deletes ~/.local/bin/freenet, so a `sudo <that path> service
+# uninstall --system` hint fails with "command not found" once it finishes.
+# shellcheck disable=SC2016
+unit_warn=$(FREENET_UNINSTALL_SH_LIB=1 sh -c '. "$1"; SYSTEM_UNIT="$2"; warn_system_unit' _ "$UNINSTALL" "$hint_tmp/freenet.service" 2>&1)
+case "$unit_warn" in
+    *"service uninstall"*) fail "warn_system_unit: no command that runs the binary this script deletes" "got: $unit_warn" ;;
+    *"sudo systemctl disable --now freenet && sudo rm $hint_tmp/freenet.service && sudo systemctl daemon-reload"*) pass "warn_system_unit: no command that runs the binary this script deletes" ;;
+    *) fail "warn_system_unit: no command that runs the binary this script deletes" "got: $unit_warn" ;;
+esac
+# The Linux service step must use that helper for an existing system unit.
+# shellcheck disable=SC2016
+if grep -q '^    if \[ -f "\$SYSTEM_UNIT" \]; then$' "$UNINSTALL" && grep -q '^        warn_system_unit$' "$UNINSTALL"; then
+    pass "uninstall.sh: an existing system unit gets warn_system_unit"
+else
+    fail "uninstall.sh: an existing system unit gets warn_system_unit" "call site not found"
+fi
+
+# runit and OpenRC system services also supply the binary path to sudo_freenet_cmd
+# (with spaces and apostrophes preserved) and emit native removal warnings that
+# never invoke the freenet binary Step 2 deletes.
+mkdir -p "$hint_tmp/sv/freenet" "$hint_tmp/openrc"
+cat > "$hint_tmp/sv/freenet/run" <<'EOF'
+#!/bin/sh
+SERVICE_USER='alice'
+exec chpst -u "$SERVICE_USER" env HOME='/home/alice' USER="$SERVICE_USER" \
+    LOGNAME="$SERVICE_USER" FREENET_SUPERVISED=1 FREENET_SYSTEMD_FAST_CRASH=1 '/home/al ice/o'\''connor/freenet' network
+EOF
+# shellcheck disable=SC2016
+hint_runit=$(FREENET_UNINSTALL_SH_LIB=1 sh -c '
+    . "$1"
+    SYSTEM_UNIT="$2/missing.service"
+    OPENRC_SUPERVISOR="$2/missing-openrc"
+    RUNIT_SV_DIR="$2/sv/freenet"
+    RUNIT_ARTIX_SV_DIR="$2/missing-artix"
+    sudo_freenet_cmd
+' _ "$UNINSTALL" "$hint_tmp" 2>&1)
+if [ "$hint_runit" = "sudo '/home/al ice/o'\''connor/freenet'" ]; then
+    pass "sudo_freenet_cmd: uses the runit service's quoted binary"
+else
+    fail "sudo_freenet_cmd: uses the runit service's quoted binary" "got: $hint_runit"
+fi
+
+cat > "$hint_tmp/openrc/openrc-supervisor" <<'EOF'
+#!/bin/sh
+SERVICE_USER='alice'
+BINARY='/opt/fn dir/freenet'
+EOF
+# shellcheck disable=SC2016
+hint_openrc=$(FREENET_UNINSTALL_SH_LIB=1 sh -c '
+    . "$1"
+    SYSTEM_UNIT="$2/missing.service"
+    OPENRC_SUPERVISOR="$2/openrc/openrc-supervisor"
+    RUNIT_SV_DIR="$2/missing-void"
+    RUNIT_ARTIX_SV_DIR="$2/missing-artix"
+    sudo_freenet_cmd
+' _ "$UNINSTALL" "$hint_tmp" 2>&1)
+if [ "$hint_openrc" = "sudo '/opt/fn dir/freenet'" ]; then
+    pass "sudo_freenet_cmd: uses the OpenRC supervisor's BINARY path"
+else
+    fail "sudo_freenet_cmd: uses the OpenRC supervisor's BINARY path" "got: $hint_openrc"
+fi
+
+# shellcheck disable=SC2016
+runit_warn=$(FREENET_UNINSTALL_SH_LIB=1 sh -c '. "$1"; warn_runit_service "$2"' _ "$UNINSTALL" "$hint_tmp/sv/freenet" 2>&1 || true)
+case "$runit_warn" in
+    *"service uninstall"*) fail "warn_runit_service: no command that runs the deleted binary" "got: $runit_warn" ;;
+    *"sudo sv down $hint_tmp/sv/freenet"*"sudo rm -rf $hint_tmp/sv/freenet"*) pass "warn_runit_service: prints native runit removal command" ;;
+    *) fail "warn_runit_service: prints native runit removal command" "got: $runit_warn" ;;
+esac
+
+printf '#!/sbin/openrc-run\n# Managed by freenet service install\n' > "$hint_tmp/openrc/init-freenet"
+# shellcheck disable=SC2016
+openrc_warn=$(FREENET_UNINSTALL_SH_LIB=1 sh -c '
+    . "$1"
+    OPENRC_INIT="$2/openrc/init-freenet"
+    OPENRC_SUPERVISOR="$2/openrc/openrc-supervisor"
+    has_cmd() { [ "$1" = sudo ]; }
+    warn_openrc_service
+    has_cmd() { [ "$1" = doas ]; }
+    warn_openrc_service
+' _ "$UNINSTALL" "$hint_tmp" 2>&1 || true)
+case "$openrc_warn" in
+    *"doas rc-service freenet stop"*) pass "warn_openrc_service: names doas where there is no sudo" ;;
+    *) fail "warn_openrc_service: names doas where there is no sudo" "got: $openrc_warn" ;;
+esac
+case "$openrc_warn" in
+    *"service uninstall"*) fail "warn_openrc_service: no command that runs the deleted binary" "got: $openrc_warn" ;;
+    *"sudo rc-service freenet stop"*"sudo rc-update del freenet default"*"sudo rm -f $hint_tmp/openrc/init-freenet $hint_tmp/openrc/openrc-supervisor"*) pass "warn_openrc_service: prints native OpenRC removal command" ;;
+    *) fail "warn_openrc_service: prints native OpenRC removal command" "got: $openrc_warn" ;;
+esac
+
+printf '#!/sbin/openrc-run\n# Foreign init script\n' > "$hint_tmp/openrc/foreign-freenet"
+# shellcheck disable=SC2016
+foreign_check=$(FREENET_UNINSTALL_SH_LIB=1 sh -c '
+    . "$1"
+    OPENRC_INIT="$2/openrc/foreign-freenet"
+    OPENRC_SUPERVISOR="$2/openrc/missing-supervisor"
+    if has_openrc_system_service; then echo yes; else echo no; fi
+' _ "$UNINSTALL" "$hint_tmp" 2>&1 || true)
+if [ "$foreign_check" = "no" ]; then
+    pass "has_openrc_system_service: ignores foreign /etc/init.d/freenet"
+else
+    fail "has_openrc_system_service: ignores foreign /etc/init.d/freenet" "got: $foreign_check"
+fi
+
+mkdir -p "$hint_tmp/ours" "$hint_tmp/foreign"
+# shellcheck disable=SC2016  # literal text, not an expansion
+printf '#!/bin/sh\n# `freenet service install --system`; running that again rewrites this file.\n' > "$hint_tmp/ours/run"
+printf '#!/bin/sh\nexec freenet network\n' > "$hint_tmp/foreign/run"
+for case_ in ours:yes foreign:no missing:no; do
+    # shellcheck disable=SC2016
+    got=$(FREENET_UNINSTALL_SH_LIB=1 sh -c '. "$1"; if is_our_runit_service "$2"; then echo yes; else echo no; fi' _ "$UNINSTALL" "$hint_tmp/${case_%:*}" 2>&1 || true)
+    if [ "$got" = "${case_#*:}" ]; then
+        pass "is_our_runit_service: ${case_%:*}"
+    else
+        fail "is_our_runit_service: ${case_%:*}" "got: $got"
+    fi
+done
+# The comment is_our_runit_service looks for is the one runit.rs writes.
+# shellcheck disable=SC2016  # literal text, not an expansion
+if grep -q '^# `freenet service install --system`;' "$(dirname "$UNINSTALL")/../crates/core/src/bin/commands/service/runit.rs"; then
+    pass "is_our_runit_service: matches what runit.rs writes"
+else
+    fail "is_our_runit_service: matches what runit.rs writes" "comment not found in runit.rs"
+fi
+# shellcheck disable=SC2016  # literal text, not an expansion
+for call in 'if is_our_runit_service "$runit_dir"; then' 'warn_runit_service "$runit_dir"' 'if has_openrc_system_service; then' 'warn_openrc_service'; do
+    if grep -q "^  *$call\$" "$UNINSTALL"; then
+        pass "main flow: $call"
+    else
+        fail "main flow: $call" "not found in $UNINSTALL"
+    fi
+done
+rm -rf "$hint_tmp"
+
+# ── macOS: Freenet.app and its links ──
+#
+# `ps` and `launchctl` are stand-ins. The processes that `ps` lists are the rows
+# of $mac/table, and what is signalled are harmless scripts: this suite must
+# never signal a real Freenet on the machine running it.
+mac=$(mktemp -d)
+mkdir -p "$mac/stubs"
+cat > "$mac/stubs/uname" <<'STUB'
+#!/bin/sh
+echo Darwin
+STUB
+# Rows: uid|pid|parent|executable|command. A pid "N.x" is a child of N: it is
+# listed as Nx and lives as long as N does.
+real_ps=$(command -v ps)
+cat > "$mac/stubs/ps" <<STUB
+#!/bin/sh
+[ ! -e "$mac/ps-broken" ] || exit 1
+echo "0 1 0 S /sbin/launchd"
+while IFS='|' read -r uid pid parent exe command; do
+    case "\$("$real_ps" -o stat= -p "\${pid%.*}")" in ""|Z*) continue ;; esac
+    pid=\$(echo "\$pid" | tr -d .)
+    case "\$*" in
+        *comm=*) echo "  \$uid   \$pid \$parent Ss   \$exe" ;;
+        *) echo "  \$pid \$command" ;;
+    esac
+done < "$mac/table"
+STUB
+# Agent org.freenet.node is loaded while the pid in $mac/agent runs, in the
+# domain in $mac/domain, or always if $mac/agent-stuck exists. Like the real one,
+# bootout returns before the job has stopped.
+cat > "$mac/stubs/launchctl" <<STUB
+#!/bin/sh
+pid=\$(cat "$mac/agent" 2>/dev/null)
+target="\$(cat "$mac/domain" 2>/dev/null)/$(id -u)/org.freenet.node"
+case "\$*" in
+    "print \$target")
+        [ ! -e "$mac/agent-stuck" ] || exit 0
+        case "\$("$real_ps" -o stat= -p "\${pid:-0}" 2>/dev/null)" in ""|Z*) exit 113 ;; esac ;;
+    "bootout \$target") [ -e "$mac/agent-stuck" ] || kill -TERM "\$pid"; exit 36 ;;
+    *) exit 113 ;;
+esac
+STUB
+# The script's waits, at a tenth of the time unless a case needs them whole.
+cat > "$mac/stubs/sleep" <<STUB
+#!/bin/sh
+exec "$(command -v sleep)" "\${MAC_SECOND:-0.1}"
+STUB
+chmod +x "$mac"/stubs/*
+
+new_mac_home() {
+    home=$(mktemp -d "$mac/home.XXXXXX")
+    app_bin="$home/Applications/Freenet.app/Contents/MacOS/freenet-bin"
+    mkdir -p "$(dirname "$app_bin")" "$home/Library/LaunchAgents" "$home/.local/bin" \
+        "$home/Library/Application Support/The-Freenet-Project-Inc.Freenet"
+    touch "$home/.local/bin/freenet" "$home/Library/LaunchAgents/org.freenet.node.plist" \
+        "$home/Library/LaunchAgents/org.freenet.Freenet.plist"
+    : > "$mac/table"
+    rm -f "$mac/agent"
+    echo gui > "$mac/domain"
+}
+# Start a process that exits when told to; its pid is in $pid.
+start_process() {
+    sleep 600 &
+    pid=$!
+}
+# Start one that takes $1 seconds to exit: longer than the script's last look
+# allows, but not longer than the app or an agent may take.
+start_slow_process() {
+    rm -f "$home/up"
+    sh -c "trap 'sleep $1; exit 0' TERM; : > \"\$0\"; while :; do sleep 0.1; done" "$home/up" &
+    pid=$!
+    while [ ! -e "$home/up" ]; do sleep 0.1; done
+}
+# list_process <parent> <executable> <command> [<uid>]: $pid is such a process.
+list_process() { echo "${4:-$(id -u)}|$pid|$1|$2|$3" >> "$mac/table"; }
+alive() { case "$(ps -o stat= -p "$1")" in ""|Z*) return 1 ;; esac; }
+end_process() {
+    kill -KILL "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+}
+mac_uninstall() {
+    HOME="$home" PATH="$mac/stubs:$PATH" sh "$UNINSTALL" "$@" </dev/null >"$home/out.log" 2>&1
+}
+mac_expect() { # <text in the output>
+    grep -qF "$1" "$home/out.log" || fail "$case_name" "no '$1' in: $(cat "$home/out.log")"
+}
+mac_removed() {
+    mac_uninstall --purge || fail "$case_name" "exit $?: $(cat "$home/out.log")"
+    assert_absent "$case_name" "$home/.local/bin/freenet"
+    assert_absent "$case_name" "$home/Library/LaunchAgents/org.freenet.node.plist"
+    assert_absent "$case_name" "$home/Library/LaunchAgents/org.freenet.Freenet.plist"
+    assert_absent "$case_name" "$home/Library/Application Support/The-Freenet-Project-Inc.Freenet"
+}
+mac_refused() { # <text in the output>
+    mac_uninstall --purge && fail "$case_name" "reported success"
+    mac_expect "$1"
+    assert_present "$case_name" "$home/.local/bin/freenet"
+    assert_present "$case_name" "$home/Library/LaunchAgents/org.freenet.node.plist"
+    assert_present "$case_name" "$home/Library/LaunchAgents/org.freenet.Freenet.plist"
+    assert_present "$case_name" "$home/Library/Application Support/The-Freenet-Project-Inc.Freenet"
+}
+
+if [ "$(id -u)" -eq 0 ]; then
+    echo "SKIP  macOS cases: uninstall.sh refuses root on a Mac"
+else
+    for args in "" " service run-wrapper"; do
+        case_name="macOS: the app is stopped with its node, then everything goes (freenet-bin$args)"
+        before=$fails
+        new_mac_home
+        start_slow_process 3
+        list_process 1 "$app_bin" "$app_bin$args"
+        echo "$(id -u)|$pid.1|$pid|$app_bin|$app_bin network" >> "$mac/table"
+        mac_removed
+        alive "$pid" && fail "$case_name" "still running"
+        mac_expect "move $home/Applications/Freenet.app to the Trash"
+        end_process
+        [ "$fails" -eq "$before" ] && pass "$case_name"
+    done
+
+    # None is the app as macOS starts it.
+    for row in "60||network" "1||network" "60||" "1|| --data-dir /srv/x" "60|/opt/freenet|network" \
+        "60|freenet|" "1|/opt/freenet|network --ws-api-port 7600"; do
+        case_name="macOS: another Freenet process is left alone, and nothing is removed ($row)"
+        before=$fails
+        new_mac_home
+        exe=${row#*|}
+        args=${exe#*|}
+        exe=${exe%%|*}
+        exe=${exe:-$app_bin}
+        start_process
+        list_process "${row%%|*}" "$exe" "$exe${args:+ $args}"
+        mac_refused "kill $pid"
+        alive "$pid" || fail "$case_name" "killed it"
+        end_process
+        [ "$fails" -eq "$before" ] && pass "$case_name"
+    done
+
+    case_name="macOS: a command that exits within a few seconds is waited for"
+    before=$fails
+    new_mac_home
+    sleep 2 &
+    pid=$!
+    list_process 60 freenet "freenet open x"
+    MAC_SECOND=1 mac_removed
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+
+    case_name="macOS: programs that only name Freenet's files, and other users' nodes, do not count"
+    before=$fails
+    new_mac_home
+    start_process
+    list_process 60 vim "vim $app_bin"
+    list_process 60 /bin/bash "/bin/bash -c freenet network"
+    list_process 60 tail "tail -f /x/macos-bundle-updater.sh x"
+    list_process 1 "$app_bin" "$app_bin" 4242
+    mac_removed
+    alive "$pid" || fail "$case_name" "killed it"
+    end_process
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+
+    case_name="macOS: a node of root's blocks only the purge"
+    before=$fails
+    new_mac_home
+    start_process
+    list_process 60 /opt/freenet "/opt/freenet network" 0
+    mac_uninstall --keep-data || fail "$case_name" "exit $?: $(cat "$home/out.log")"
+    mac_uninstall --purge && fail "$case_name" "purged data in use"
+    mac_expect "The data was not removed."
+    assert_present "$case_name" "$home/Library/Application Support/The-Freenet-Project-Inc.Freenet"
+    end_process
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+
+    case_name="macOS: nothing is stopped or removed during an update"
+    before=$fails
+    new_mac_home
+    start_process
+    list_process 1 "$app_bin" "$app_bin"
+    app_pid=$pid
+    start_process
+    list_process 1 /bin/bash "/bin/bash /x/macos-bundle-updater.sh $home/Applications/Freenet.app"
+    mac_refused "Try again in a minute"
+    alive "$pid" || fail "$case_name" "killed the updater"
+    alive "$app_pid" || fail "$case_name" "stopped the app"
+    end_process
+    pid=$app_pid
+    end_process
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+
+    for domain in gui user; do
+        case_name="macOS: waits for the install.sh agent's node to finish stopping ($domain domain)"
+        before=$fails
+        new_mac_home
+        echo "$domain" > "$mac/domain"
+        start_slow_process 2
+        echo "$pid" > "$mac/agent"
+        echo "$(id -u)|$pid.1|$pid|$home/.local/bin/freenet|$home/.local/bin/freenet network" > "$mac/table"
+        mac_removed
+        alive "$pid" && fail "$case_name" "still running"
+        end_process
+        [ "$fails" -eq "$before" ] && pass "$case_name"
+    done
+
+    case_name="macOS: nothing is removed if launchd keeps an agent loaded"
+    before=$fails
+    new_mac_home
+    touch "$mac/agent-stuck"
+    mac_refused "launchd did not unload"
+    rm "$mac/agent-stuck"
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+
+    case_name="macOS: nothing is removed if processes cannot be listed"
+    before=$fails
+    new_mac_home
+    touch "$mac/ps-broken"
+    mac_refused "Could not list processes"
+    rm "$mac/ps-broken"
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+
+    case_name="macOS: an app link it may not delete in FREENET_INSTALL_DIR is reported"
+    before=$fails
+    new_mac_home
+    mkdir "$home/ian's"
+    ln -s "$app_bin" "$home/ian's/freenet"
+    chmod 555 "$home/ian's"
+    FREENET_INSTALL_DIR="$home/ian's" mac_removed
+    chmod 755 "$home/ian's"
+    mac_expect "sudo rm '$home/ian'\\''s/freenet'"
+    grep -qi 'denied' "$home/out.log" && fail "$case_name" "tried to delete it anyway"
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+fi
+
+# Root on a Mac, whatever FREENET_ALLOW_ROOT says: sudo keeps $HOME there, but
+# root does not see the user's node. Where this suite can be root harmlessly.
+case_name="macOS: root is refused, even with FREENET_ALLOW_ROOT"
+if [ "$(id -u)" -eq 0 ]; then
+    as_root=""
+elif unshare -Ur true 2>/dev/null; then
+    as_root="unshare -Ur"
+elif [ -n "${CI:-}" ] && sudo -n true 2>/dev/null; then
+    as_root="sudo -n"
+else
+    as_root="none"
+fi
+if [ "$as_root" = "none" ]; then
+    echo "SKIP  $case_name: cannot become root here"
+else
+    before=$fails
+    new_mac_home
+    # shellcheck disable=SC2086  # a command and its arguments
+    $as_root env HOME="$home" PATH="$mac/stubs:$PATH" FREENET_ALLOW_ROOT=1 \
+        sh "$UNINSTALL" --purge </dev/null >"$home/out.log" 2>&1 && fail "$case_name" "reported success"
+    grep -q 'without sudo' "$home/out.log" || fail "$case_name" "got: $(cat "$home/out.log")"
+    assert_present "$case_name" "$home/Library/Application Support/The-Freenet-Project-Inc.Freenet"
+    assert_present "$case_name" "$home/Library/LaunchAgents/org.freenet.Freenet.plist"
+    [ "$fails" -eq "$before" ] && pass "$case_name"
+fi
+
+# Links: only Freenet.app's own go, dangling or not.
+mkdir -p "$mac/bin"
+links_run() {
+    # shellcheck disable=SC2016
+    FREENET_UNINSTALL_SH_LIB=1 sh -c '. "$1"; remove_cli_links "$2"; echo "left:$links_left"' _ "$UNINSTALL" "$mac/bin" 2>&1
+}
+for link_case in \
+    "freenet|/Applications/Freenet.app/Contents/MacOS/freenet-bin|gone" \
+    "fdev|/Users/a/Freenet 2.app/Contents/MacOS/fdev|gone" \
+    "freenet|/opt/homebrew/bin/freenet-real|kept" \
+    "fdev|/Freenet.app/Other.app/Contents/MacOS/fdev|kept"; do
+    name=${link_case%%|*}
+    rest=${link_case#*|}
+    ln -sfn "${rest%|*}" "$mac/bin/$name"
+    links_run >/dev/null
+    if [ -L "$mac/bin/$name" ]; then got=kept; else got=gone; fi
+    if [ "$got" = "${rest##*|}" ]; then
+        pass "remove_cli_links: $link_case"
+    else
+        fail "remove_cli_links: $link_case" "$got"
+    fi
+    rm -f "$mac/bin/$name"
+done
+if [ "$(id -u)" -ne 0 ]; then
+    ln -s /Applications/Freenet.app/Contents/MacOS/freenet-bin "$mac/bin/freenet"
+    chmod 555 "$mac/bin"
+    got=$(links_run)
+    chmod 755 "$mac/bin"
+    if [ "$got" = "left: '$mac/bin/freenet'" ]; then
+        pass "remove_cli_links: reports a link it may not delete"
+    else
+        fail "remove_cli_links: reports a link it may not delete" "got: $got"
+    fi
+fi
+if grep -q '^    remove_cli_links /usr/local/bin$' "$UNINSTALL"; then
+    pass "main flow: remove_cli_links /usr/local/bin"
+else
+    fail "main flow: remove_cli_links /usr/local/bin" "not found in $UNINSTALL"
+fi
+rm -rf "$mac"
+
 # Note: the `FREENET_ALLOW_ROOT=1` escape hatch for the id==0 guard cannot
 # be tested without actually running as root (since we use /usr/bin/id by
 # absolute path, a PATH shim no longer spoofs the check). Its correctness

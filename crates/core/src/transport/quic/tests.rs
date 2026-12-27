@@ -52,11 +52,22 @@ struct Recording<S> {
     /// While set, a datagram sent through this socket is lost on the way:
     /// the send reports success and nothing is delivered or logged.
     muted: Arc<std::sync::atomic::AtomicBool>,
+    /// When non-zero, every this-many-th datagram sent through this socket
+    /// is lost the same way (a fixed loss rate, the same on every run).
+    lose_every: Arc<std::sync::atomic::AtomicU64>,
+    sends: std::sync::atomic::AtomicU64,
 }
 
 impl<S: Socket> Recording<S> {
+    /// Whether this datagram is lost: muted, or the next one of every
+    /// `lose_every`.
     fn is_muted(&self) -> bool {
-        self.muted.load(std::sync::atomic::Ordering::SeqCst)
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.muted.load(SeqCst) {
+            return true;
+        }
+        let every = self.lose_every.load(SeqCst);
+        every > 0 && self.sends.fetch_add(1, SeqCst) % every == every - 1
     }
 
     fn note(&self, buf: &[u8], to: SocketAddr) {
@@ -336,6 +347,38 @@ pub(in crate::transport::quic) fn settings() -> QuicSettings {
         idle_timeout: None,
         initial_window: Some(TEST_WINDOW),
         rate_limit: Default::default(),
+        hello_version: None,
+        link_quality: None,
+        floor_gate_percent: 0,
+    }
+}
+
+/// A native Hello version this build accepts that is not
+/// `native_version::OWN`: this build's version with its patch one higher (the
+/// floor is kept), with what `native_version::check` decodes it as. A Hello
+/// site that sends OWN instead of the endpoint's `hello_version` is then
+/// visible in what the peer decodes.
+pub(in crate::transport::quic) fn other_hello_version() -> ([u8; 8], (u8, u8, u16)) {
+    use crate::transport::connection_handler::native_version;
+    let own = native_version::check(&native_version::OWN).expect("own version");
+    let version = (own.0, own.1, own.2 + 1);
+    let mut bytes = native_version::OWN;
+    bytes[3..5].copy_from_slice(&version.2.to_be_bytes());
+    assert_ne!(bytes, native_version::OWN);
+    assert_eq!(
+        native_version::check(&bytes),
+        Ok(version),
+        "premise: a version this build accepts"
+    );
+    (bytes, version)
+}
+
+/// [`settings`] whose native Hello carries `version`.
+pub(in crate::transport::quic) fn settings_with_hello(version: [u8; 8]) -> QuicSettings {
+    QuicSettings {
+        hello_version: Some(version),
+        link_quality: None,
+        ..settings()
     }
 }
 
@@ -354,6 +397,8 @@ pub(in crate::transport::quic) struct Pair {
     log: Arc<Mutex<Vec<Sent>>>,
     /// Loses every datagram `b` sends while set.
     pub(super) b_muted: Arc<std::sync::atomic::AtomicBool>,
+    /// Loses every this-many-th datagram `a` sends while non-zero.
+    pub(super) a_lose_every: Arc<std::sync::atomic::AtomicU64>,
     pumps: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -393,31 +438,37 @@ pub(in crate::transport::quic) async fn pair_with(
     register_address_network(b_addr, network);
     let log = Arc::new(Mutex::new(Vec::new()));
     let b_muted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let bind =
-        |addr: SocketAddr, cap: Option<EgressCap>, muted: Arc<std::sync::atomic::AtomicBool>| {
-            let time = time.clone();
-            let log = log.clone();
-            async move {
-                let inner = SimulationSocket::bind(addr).await.expect("sim bind");
-                Arc::new(DemuxSocket::wrap(
-                    Recording {
-                        inner,
-                        addr,
-                        time,
-                        log,
-                        muted,
-                    },
-                    cap,
-                ))
-            }
-        };
+    let a_lose_every = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let bind = |addr: SocketAddr,
+                cap: Option<EgressCap>,
+                muted: Arc<std::sync::atomic::AtomicBool>,
+                lose_every: Arc<std::sync::atomic::AtomicU64>| {
+        let time = time.clone();
+        let log = log.clone();
+        async move {
+            let inner = SimulationSocket::bind(addr).await.expect("sim bind");
+            Arc::new(DemuxSocket::wrap(
+                Recording {
+                    inner,
+                    addr,
+                    time,
+                    log,
+                    muted,
+                    lose_every,
+                    sends: Default::default(),
+                },
+                cap,
+            ))
+        }
+    };
     let a_socket = bind(
         a_addr,
         a_cap.map(|rate| EgressCap::new(rate, time.clone())),
         Arc::default(),
+        a_lose_every.clone(),
     )
     .await;
-    let b_socket = bind(b_addr, None, b_muted.clone()).await;
+    let b_socket = bind(b_addr, None, b_muted.clone(), Arc::default()).await;
     let a_keys = TransportKeypair::new();
     let b_keys = TransportKeypair::new();
     let a = QuicEndpoint::bind(a_socket.clone(), a_addr, time.clone(), &settings, &a_keys)
@@ -438,6 +489,7 @@ pub(in crate::transport::quic) async fn pair_with(
         b_socket,
         log,
         b_muted,
+        a_lose_every,
         pumps,
     }
 }
@@ -520,6 +572,8 @@ impl Pair {
                 time: self.time.clone(),
                 log: self.log.clone(),
                 muted: Arc::default(),
+                lose_every: Arc::default(),
+                sends: Default::default(),
             },
             None,
         ));
@@ -632,6 +686,486 @@ fn handshake_and_one_mib_stream_on_virtual_time() {
                 datagram.bytes[0]
             );
         }
+    })
+}
+
+/// The congestion controller a connection runs, by its telemetry name.
+fn controller_of(conn: &QuicConnection) -> &'static str {
+    conn.inner()
+        .congestion_state()
+        .into_any()
+        .downcast::<super::recycle::CappedCubic>()
+        .expect("the acknowledgement-counting controller")
+        .controller_name()
+}
+
+/// [`settings`] with `quic-floor-gate-percent` at `percent`.
+fn floor_settings(percent: u8) -> QuicSettings {
+    QuicSettings {
+        floor_gate_percent: percent,
+        ..settings()
+    }
+}
+
+/// `quic-floor-gate-percent` chooses the controller on both ends of an
+/// upgrade connection: at 100 the client's `connect` and the server's
+/// accept both run FloorGate, at 0 both run the loss gate.
+#[test]
+fn the_floor_gate_percent_chooses_the_controller_on_connect_and_accept() {
+    bounded(|| async move {
+        for (percent, name) in [(100u8, "cubic_floor"), (0, "cubic_gate")] {
+            let _seed = GlobalRng::seed_guard(SEED);
+            let net = crate::transport::test_net::subnet();
+            let pair = pair_with(
+                &format!("quic-floor-choice-{percent}"),
+                net.addr(1),
+                net.addr(2),
+                None,
+                floor_settings(percent),
+            )
+            .await;
+            let (received, client, server) = pair
+                .transfer(payload(64 * 1024), Duration::from_secs(60))
+                .await;
+            assert_eq!(received.len(), 64 * 1024);
+            assert_eq!(controller_of(&client), name, "connect at {percent}%");
+            assert_eq!(controller_of(&server), name, "accept at {percent}%");
+            // At 0 the pool is empty, so a connection that was selected all
+            // the same would also run the loss gate: no refusal says none was.
+            assert_eq!(pair.a.floor.slots.refused(), 0, "a at {percent}%");
+            assert_eq!(pair.b.floor.slots.refused(), 0, "b at {percent}%");
+        }
+    })
+}
+
+/// The same on a native connection: the dialler's native transport and the
+/// native waiter's accept follow the percent.
+#[test]
+fn the_floor_gate_percent_chooses_the_controller_on_a_native_connection() {
+    bounded(|| async move {
+        for (percent, name) in [(100u8, "cubic_floor"), (0, "cubic_gate")] {
+            let _seed = GlobalRng::seed_guard(SEED);
+            let net = crate::transport::test_net::subnet();
+            let pair = pair_with(
+                &format!("quic-floor-native-{percent}"),
+                net.addr(1),
+                net.addr(2),
+                None,
+                floor_settings(percent),
+            )
+            .await;
+            let _permit = pair
+                .b
+                .allow_native_peer_for_test(pair.a_addr, pair.a_keys.public())
+                .expect("room");
+            let (a, b, b_addr, b_key) = (
+                pair.a.clone(),
+                pair.b.clone(),
+                pair.b_addr,
+                pair.b_keys.public().clone(),
+            );
+            let (client, server) = drive(&pair.time, Duration::from_secs(60), async move {
+                tokio::join!(a.dial_native_for_test(b_addr, &b_key), async {
+                    let attempt = b.accept().await.expect("an attempt");
+                    assert!(attempt.is_native());
+                    attempt.establish().await
+                })
+            })
+            .await;
+            let (client, server) = (client.expect("client"), server.expect("server"));
+            assert_eq!(controller_of(&client), name, "native dial at {percent}%");
+            assert_eq!(controller_of(&server), name, "native accept at {percent}%");
+            assert_eq!(pair.a.floor.slots.refused(), 0, "a at {percent}%");
+            assert_eq!(pair.b.floor.slots.refused(), 0, "b at {percent}%");
+            // The native dial takes the native FloorGate transport (its own
+            // initial RTT), not the upgrade one, when selected.
+            let core: &EndpointCore = &pair.a;
+            let chosen = core.transport_for(pair.b_addr, &core.native_transport, true);
+            let expected = if percent == 100 {
+                &core.floor.native_transport
+            } else {
+                &core.native_transport
+            };
+            assert!(
+                Arc::ptr_eq(&chosen, expected),
+                "native transport at {percent}%"
+            );
+            let upgrade = core.transport_for(pair.b_addr, &core.transport, false);
+            assert!(!Arc::ptr_eq(&upgrade, &chosen), "upgrade and native differ");
+        }
+    })
+}
+
+/// A gateway's admitted joiner runs the controller the gateway's percent
+/// chooses: the joiner's server config is cloned from the admission config
+/// and must take the FloorGate transport when selected.
+#[test]
+fn the_floor_gate_percent_chooses_the_controller_of_a_gateway_joiner() {
+    bounded(|| async move {
+        for (percent, name) in [(100u8, "cubic_floor"), (0, "cubic_gate")] {
+            let _seed = GlobalRng::seed_guard(SEED);
+            let net = crate::transport::test_net::subnet();
+            let pair = pair_with(
+                &format!("quic-floor-joiner-{percent}"),
+                net.addr(1),
+                net.addr(2),
+                None,
+                floor_settings(percent),
+            )
+            .await;
+            assert!(enable_admission(&pair.b, pair.time.clone()));
+            let (dialled, joined) = native_dial_to_gateway(
+                &pair.time,
+                &pair.a,
+                &pair.b,
+                pair.b_addr,
+                pair.b_keys.public(),
+                Duration::from_secs(30),
+            )
+            .await;
+            let _client = dialled.expect("the client connects");
+            let server = joined
+                .expect("an admitted joiner")
+                .expect("the handshake proves a key");
+            assert_eq!(controller_of(&server), name, "joiner at {percent}%");
+            assert_eq!(pair.b.floor.slots.refused(), 0, "gateway at {percent}%");
+        }
+    })
+}
+
+/// A selected connection that finds the node's FloorGate pool empty runs
+/// the loss gate, and the refusal is counted; the other end, with its own
+/// pool, still runs FloorGate.
+#[test]
+fn a_selected_connection_with_no_free_slot_runs_the_loss_gate() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair_with(
+            "quic-floor-pool-empty",
+            net.addr(1),
+            net.addr(2),
+            None,
+            floor_settings(100),
+        )
+        .await;
+        let pool = pair.a.floor.slots.clone();
+        assert_eq!(
+            pool.capacity(),
+            config::quic_floor_slots(settings().memory_limit, 100)
+        );
+        let held: Vec<_> = std::iter::from_fn(|| pool.try_take()).collect();
+        assert_eq!(held.len(), pool.capacity());
+        let refused = pool.refused();
+        let (_, client, server) = pair.transfer(payload(1024), Duration::from_secs(60)).await;
+        assert_eq!(controller_of(&client), "cubic_gate");
+        assert_eq!(pool.refused(), refused + 1);
+        assert_eq!(controller_of(&server), "cubic_floor");
+        let b_pool = pair.b.floor.slots.clone();
+        assert_eq!(b_pool.in_use(), 1, "the server's FloorGate holds a slot");
+        drop(held);
+        assert_eq!(pool.in_use(), 0, "the held slots came back");
+        // The server's slot comes back once the connection has ended.
+        drop((client, server));
+        slots_settle(&pair.time, pool, b_pool, (0, 0)).await;
+    })
+}
+
+/// Drive `time` until the two pools hold `want` slots, failing if that takes
+/// more than two minutes of virtual time (a slot that never comes back).
+async fn slots_settle(
+    time: &VirtualTime,
+    a: Arc<super::recycle::floor_gate::FloorSlots>,
+    b: Arc<super::recycle::floor_gate::FloorSlots>,
+    want: (usize, usize),
+) {
+    let clock = time.clone();
+    drive(time, Duration::from_secs(120), async move {
+        while (a.in_use(), b.in_use()) != want {
+            clock.sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+}
+
+/// A FloorGate's slot comes back when its connection ends, on both sides:
+/// with one free slot per side, three connections in a row each run
+/// FloorGate, which they can only if the one before gave its slot back
+/// after both ends closed and dropped every handle. Then nothing is held.
+#[test]
+fn floor_gate_slots_come_back_when_connections_end() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair_with(
+            "quic-floor-slot-release",
+            net.addr(1),
+            net.addr(2),
+            None,
+            floor_settings(100),
+        )
+        .await;
+        let (pa, pb) = (pair.a.floor.slots.clone(), pair.b.floor.slots.clone());
+        let (ca, cb) = (pa.capacity(), pb.capacity());
+        assert!(ca >= 1 && cb >= 1, "premise: a pool on both sides");
+        let held_a: Vec<_> = std::iter::from_fn(|| pa.try_take()).take(ca - 1).collect();
+        let held_b: Vec<_> = std::iter::from_fn(|| pb.try_take()).take(cb - 1).collect();
+        for round in 0..3 {
+            let (received, client, server) = pair
+                .transfer(payload(64 * 1024), Duration::from_secs(60))
+                .await;
+            assert_eq!(received.len(), 64 * 1024);
+            assert_eq!(
+                controller_of(&client),
+                "cubic_floor",
+                "client, round {round}"
+            );
+            assert_eq!(
+                controller_of(&server),
+                "cubic_floor",
+                "server, round {round}"
+            );
+            assert_eq!((pa.in_use(), pb.in_use()), (ca, cb), "round {round}");
+            drop((client, server));
+            slots_settle(&pair.time, pa.clone(), pb.clone(), (ca - 1, cb - 1)).await;
+        }
+        assert_eq!((pa.refused(), pb.refused()), (0, 0));
+        drop((held_a, held_b));
+        assert_eq!((pa.in_use(), pb.in_use()), (0, 0));
+    })
+}
+
+/// A handshake that fails (the client expects another key than the server
+/// holds) gives back the slots both sides took for it: the next connection,
+/// with one free slot per side, still runs FloorGate on both.
+#[test]
+fn a_failed_handshake_gives_its_floor_gate_slots_back() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair_with(
+            "quic-floor-slot-failed",
+            net.addr(1),
+            net.addr(2),
+            None,
+            floor_settings(100),
+        )
+        .await;
+        let (pa, pb) = (pair.a.floor.slots.clone(), pair.b.floor.slots.clone());
+        let (ca, cb) = (pa.capacity(), pb.capacity());
+        let held_a: Vec<_> = std::iter::from_fn(|| pa.try_take()).take(ca - 1).collect();
+        let held_b: Vec<_> = std::iter::from_fn(|| pb.try_take()).take(cb - 1).collect();
+        let permit = pair.b.allow_peer(pair.a_addr, &pair.a_key()).expect("room");
+        let someone_else = TransportKeypair::new().public().clone();
+        let (a, b, b_addr) = (pair.a.clone(), pair.b.clone(), pair.b_addr);
+        let (pa2, pb2) = (pa.clone(), pb.clone());
+        let (client, server, taken) = drive(&pair.time, Duration::from_secs(60), async move {
+            let (client, server) = tokio::join!(a.connect(b_addr, &someone_else), async {
+                b.accept().await.expect("an attempt").establish().await
+            });
+            (client, server, (pa2.in_use(), pb2.in_use()))
+        })
+        .await;
+        assert!(client.is_err() && server.is_err(), "the handshake failed");
+        assert_eq!(
+            taken,
+            (ca, cb),
+            "premise: the attempt took a slot each side"
+        );
+        drop((client, server, permit));
+        slots_settle(&pair.time, pa.clone(), pb.clone(), (ca - 1, cb - 1)).await;
+        let (_, client, server) = pair.transfer(payload(1024), Duration::from_secs(60)).await;
+        assert_eq!(controller_of(&client), "cubic_floor");
+        assert_eq!(controller_of(&server), "cubic_floor");
+        assert_eq!((pa.refused(), pb.refused()), (0, 0));
+        drop((client, server, held_a, held_b));
+        slots_settle(&pair.time, pa, pb, (0, 0)).await;
+    })
+}
+
+/// At 50% the choice is made per connection from this node's key and the
+/// REMOTE address, on every path that builds a connection: an upgrade
+/// connect and accept, and a native dial and accept. Pairs are picked so
+/// that, on each side, the remote address selects differently from this
+/// side's own address, and so both outcomes appear on each side: passing
+/// the wrong address, or not choosing per connection, turns this red.
+#[test]
+fn at_fifty_percent_each_connection_follows_its_own_selection() {
+    use super::recycle::floor_selected;
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let name = |selected: bool| {
+            if selected {
+                "cubic_floor"
+            } else {
+                "cubic_gate"
+            }
+        };
+        // (native, the client's selection): each wanted once.
+        let mut wanted = vec![(false, true), (false, false), (true, true), (true, false)];
+        let mut tries = 0;
+        while !wanted.is_empty() {
+            tries += 1;
+            assert!(tries <= 400, "no pair found for {wanted:?}");
+            let net = crate::transport::test_net::subnet();
+            let pair = pair_with(
+                &format!("quic-floor-fifty-{tries}"),
+                net.addr(1),
+                net.addr(2),
+                None,
+                floor_settings(50),
+            )
+            .await;
+            let (a_key, b_key) = (pair.a_keys.public().clone(), pair.b_keys.public().clone());
+            let a_sel = floor_selected(&a_key, pair.b_addr, 50);
+            let b_sel = floor_selected(&b_key, pair.a_addr, 50);
+            let discriminating = a_sel != floor_selected(&a_key, pair.a_addr, 50)
+                && b_sel != floor_selected(&b_key, pair.b_addr, 50)
+                && a_sel != b_sel;
+            let Some(at) = wanted
+                .iter()
+                .position(|(_, client)| discriminating && *client == a_sel)
+            else {
+                continue;
+            };
+            let (native, _) = wanted.remove(at);
+            let (client, server) = if native {
+                let _permit = pair
+                    .b
+                    .allow_native_peer_for_test(pair.a_addr, pair.a_keys.public())
+                    .expect("room");
+                let (a, b, b_addr) = (pair.a.clone(), pair.b.clone(), pair.b_addr);
+                let (client, server) = drive(&pair.time, Duration::from_secs(60), async move {
+                    tokio::join!(a.dial_native_for_test(b_addr, &b_key), async {
+                        let attempt = b.accept().await.expect("an attempt");
+                        assert!(attempt.is_native());
+                        attempt.establish().await
+                    })
+                })
+                .await;
+                (client.expect("client"), server.expect("server"))
+            } else {
+                let (_, client, server) =
+                    pair.transfer(payload(1024), Duration::from_secs(60)).await;
+                (client, server)
+            };
+            assert_eq!(
+                controller_of(&client),
+                name(a_sel),
+                "client, native {native}"
+            );
+            assert_eq!(
+                controller_of(&server),
+                name(b_sel),
+                "server, native {native}"
+            );
+        }
+    })
+}
+
+/// A real FloorGate connection's decisions reach the path report and the
+/// transfer figures: with every 25th datagram the client sends lost, a
+/// transfer at 100% gives FloorGate loss events to decide, the node's
+/// `floor_*` counts receive exactly the change since the report was built
+/// (once, however often it reports), and the figures a transfer reads
+/// (`FiguresSource`, `path/transfer.rs`) carry the same counts and `p0`
+/// reading. `p0` itself stays 0 here: the simulated link is too fast for
+/// FloorGate to judge a round (no empty or busy round is counted, also not
+/// after a 4 MiB lossless transfer), so its rise is covered by the
+/// estimator tests in `recycle/floor_gate/tests.rs`, not this one. At the
+/// end both ends and the report are dropped and both slot pools must return
+/// to empty.
+#[test]
+fn a_lossy_floor_gate_transfer_reports_its_decisions() {
+    use super::path::transfer::FiguresSource;
+    use super::recycle::floor_gate::FLOOR_COUNTS;
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair_with(
+            "quic-floor-report",
+            net.addr(1),
+            net.addr(2),
+            None,
+            floor_settings(100),
+        )
+        .await;
+        let (client, server) = connected(&pair).await;
+        assert_eq!(controller_of(&client), "cubic_floor");
+        let counts = client
+            .inner()
+            .congestion_state()
+            .into_any()
+            .downcast::<super::recycle::CappedCubic>()
+            .expect("the capped controller")
+            .floor_counts()
+            .expect("FloorGate's counts");
+        let at_start = counts.read();
+        let node: &'static crate::transport::metrics::QuicDataCounters =
+            Box::leak(Box::new(crate::transport::metrics::QuicDataCounters::new()));
+        let mut report = super::recycle::PathReport::new(
+            client.inner().clone(),
+            node,
+            0,
+            None,
+            super::recycle::Carrying {
+                now: Arc::default(),
+                at_end: Arc::default(),
+            },
+        );
+        pair.a_lose_every
+            .store(25, std::sync::atomic::Ordering::SeqCst);
+        let (raw_client, raw_server) = (client.inner().clone(), server.inner().clone());
+        let data = payload(2 * MIB);
+        let received = drive(&pair.time, Duration::from_secs(300), async move {
+            let mut send = raw_client.open_uni().await.expect("open");
+            let (_, received) = tokio::join!(
+                async {
+                    send.write_all(&data).await.expect("write");
+                    send.finish().expect("finish");
+                },
+                async {
+                    let mut recv = raw_server.accept_uni().await.expect("accept");
+                    recv.read_to_end(4 * MIB).await.expect("read")
+                }
+            );
+            received
+        })
+        .await;
+        pair.a_lose_every
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(received.len(), 2 * MIB);
+        assert!(
+            client.inner().stats().path.lost_packets > 0,
+            "premise: loss"
+        );
+        let now = counts.read();
+        let delta: [u64; FLOOR_COUNTS] = std::array::from_fn(|i| now[i] - at_start[i]);
+        assert!(
+            delta[..4].iter().sum::<u64>() > 0,
+            "FloorGate decided loss events: {delta:?}"
+        );
+        report.report(Some(1));
+        report.report(Some(2));
+        assert_eq!(
+            node.snapshot(false).floor_loss,
+            delta.to_vec(),
+            "the node counts the change, once"
+        );
+        let figures = FiguresSource::of(&client).figures().expect("figures");
+        assert_eq!(figures.controller, "cubic_floor");
+        assert_eq!(figures.floor, Some((counts.read(), counts.p0_ppm())));
+        drop(report);
+        // Nothing the transfer path or the report held may keep a slot: with
+        // the report gone and both ends dropped, both pools are empty.
+        drop((figures, client, server));
+        slots_settle(
+            &pair.time,
+            pair.a.floor.slots.clone(),
+            pair.b.floor.slots.clone(),
+            (0, 0),
+        )
+        .await;
     })
 }
 
@@ -784,6 +1318,8 @@ async fn attempt(
                             ServerTls::Shared(tls) => tls,
                             ServerTls::Pinned => unreachable!("matched above"),
                         };
+                        let peer_stats =
+                            crate::transport::TRANSPORT_METRICS.track_peer(incoming.source());
                         let connection =
                             super::socket::with_poller_holds(&incoming.cap_holds, || {
                                 incoming.incoming.accept_with(Arc::new(config))
@@ -796,6 +1332,7 @@ async fn attempt(
                             incoming.peer,
                             incoming.health,
                             incoming.cap_holds,
+                            peer_stats,
                         ))
                     }
                 }
@@ -1846,6 +2383,19 @@ fn tls_configs_pin_every_value() {
         format!("{:?}", client.crypto_provider().cipher_suites),
         ring
     );
+    // Key exchange groups, in preference order: the hybrid post-quantum
+    // X25519MLKEM768 (0x11EC) first, then ring's classical groups, so a peer
+    // on an older release (ring's list only) still negotiates X25519.
+    let offered = [
+        rustls::NamedGroup::X25519MLKEM768,
+        rustls::NamedGroup::X25519,
+        rustls::NamedGroup::secp256r1,
+        rustls::NamedGroup::secp384r1,
+    ];
+    for provider in [server.crypto_provider(), client.crypto_provider()] {
+        let groups: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(groups, offered);
+    }
     assert_eq!(server.alpn_protocols, vec![ALPN.to_vec()]);
     assert_eq!(server.max_early_data_size, 0);
     assert_eq!(server.send_tls13_tickets, 0);
@@ -1867,6 +2417,468 @@ fn tls_configs_pin_every_value() {
     assert!(identity.refusing_server_tls().is_ok());
 }
 
+/// A rustls client configuration like [`config::rustls_client_config`] but
+/// over `provider` (an older release's, or one restricted to some groups).
+fn rustls_client_config_over(
+    provider: rustls::crypto::CryptoProvider,
+    key: Arc<rustls::sign::CertifiedKey>,
+    server: &PeerKey,
+) -> rustls::ClientConfig {
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PinnedServerKey::new(server)))
+        .with_client_cert_resolver(Arc::new(
+            rustls::client::AlwaysResolvesClientRawPublicKeys::new(key),
+        ));
+    config.alpn_protocols = vec![ALPN.to_vec()];
+    config.enable_sni = false;
+    config.resumption = rustls::client::Resumption::disabled();
+    config
+}
+
+/// A rustls server configuration like [`config::rustls_server_config`] but
+/// over `provider`.
+fn rustls_server_config_over(
+    provider: rustls::crypto::CryptoProvider,
+    key: Arc<rustls::sign::CertifiedKey>,
+    client: &PeerKey,
+) -> rustls::ServerConfig {
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_client_cert_verifier(Arc::new(PinnedClientKey::new(client)))
+        .with_cert_resolver(Arc::new(
+            rustls::server::AlwaysResolvesServerRawPublicKeys::new(key),
+        ));
+    config.alpn_protocols = vec![ALPN.to_vec()];
+    config.send_tls13_tickets = 0;
+    config
+}
+
+/// The provider of a release before the hybrid group: ring's groups only.
+fn classical_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+/// A provider offering only X25519MLKEM768, so a completed handshake proves
+/// the hybrid group was negotiated.
+fn hybrid_only_provider() -> rustls::crypto::CryptoProvider {
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.kx_groups = vec![super::hybrid_kx::X25519MLKEM768];
+    provider
+}
+
+/// Run a TLS 1.3 handshake between `client` and `server` in memory and
+/// return the group each side negotiated and the client's handshake kind
+/// (a HelloRetryRequest shows as `FullWithHelloRetryRequest`).
+fn tls_handshake(
+    client: rustls::ClientConfig,
+    server: rustls::ServerConfig,
+) -> (
+    rustls::NamedGroup,
+    rustls::NamedGroup,
+    rustls::HandshakeKind,
+) {
+    tls_handshake_result(client, server).expect("the handshake completes")
+}
+
+/// [`tls_handshake`], returning the first error either side reports.
+fn tls_handshake_result(
+    client: rustls::ClientConfig,
+    server: rustls::ServerConfig,
+) -> Result<
+    (
+        rustls::NamedGroup,
+        rustls::NamedGroup,
+        rustls::HandshakeKind,
+    ),
+    rustls::Error,
+> {
+    let mut client = rustls::ClientConnection::new(
+        Arc::new(client),
+        rustls::pki_types::ServerName::try_from("peer").unwrap(),
+    )
+    .unwrap();
+    let mut server = rustls::ServerConnection::new(Arc::new(server)).unwrap();
+    for _ in 0..10 {
+        let mut flight = Vec::new();
+        while client.wants_write() {
+            client.write_tls(&mut flight).unwrap();
+        }
+        server.read_tls(&mut &flight[..]).unwrap();
+        server.process_new_packets()?;
+        let mut flight = Vec::new();
+        while server.wants_write() {
+            server.write_tls(&mut flight).unwrap();
+        }
+        client.read_tls(&mut &flight[..]).unwrap();
+        client.process_new_packets()?;
+        if !client.is_handshaking() && !server.is_handshaking() {
+            return Ok((
+                client.negotiated_key_exchange_group().unwrap().name(),
+                server.negotiated_key_exchange_group().unwrap().name(),
+                client.handshake_kind().unwrap(),
+            ));
+        }
+    }
+    panic!("the handshake did not complete");
+}
+
+/// X25519MLKEM768 with one byte of the key share it sends flipped, at
+/// `client` in a client's share or at `server` in a server's (`None`: sent
+/// as made, the control).
+#[derive(Debug)]
+struct CorruptShare {
+    client: Option<usize>,
+    server: Option<usize>,
+}
+
+impl rustls::crypto::SupportedKxGroup for CorruptShare {
+    fn start(&self) -> Result<Box<dyn rustls::crypto::ActiveKeyExchange>, rustls::Error> {
+        let inner = super::hybrid_kx::X25519MLKEM768.start()?;
+        let mut share = inner.pub_key().to_vec();
+        if let Some(at) = self.client {
+            share[at] ^= 1;
+        }
+        Ok(Box::new(CorruptClientShare { inner, share }))
+    }
+
+    fn start_and_complete(
+        &self,
+        client_share: &[u8],
+    ) -> Result<rustls::crypto::CompletedKeyExchange, rustls::Error> {
+        let mut completed = super::hybrid_kx::X25519MLKEM768.start_and_complete(client_share)?;
+        if let Some(at) = self.server {
+            completed.pub_key[at] ^= 1;
+        }
+        Ok(completed)
+    }
+
+    fn ffdhe_group(&self) -> Option<rustls::ffdhe_groups::FfdheGroup<'static>> {
+        None
+    }
+
+    fn name(&self) -> rustls::NamedGroup {
+        super::hybrid_kx::X25519MLKEM768.name()
+    }
+
+    fn usable_for_version(&self, version: rustls::ProtocolVersion) -> bool {
+        super::hybrid_kx::X25519MLKEM768.usable_for_version(version)
+    }
+}
+
+/// Our client key exchange, sending `share` instead of its own.
+struct CorruptClientShare {
+    inner: Box<dyn rustls::crypto::ActiveKeyExchange>,
+    share: Vec<u8>,
+}
+
+impl rustls::crypto::ActiveKeyExchange for CorruptClientShare {
+    fn complete(
+        self: Box<Self>,
+        peer: &[u8],
+    ) -> Result<rustls::crypto::SharedSecret, rustls::Error> {
+        self.inner.complete(peer)
+    }
+
+    fn pub_key(&self) -> &[u8] {
+        &self.share
+    }
+
+    fn ffdhe_group(&self) -> Option<rustls::ffdhe_groups::FfdheGroup<'static>> {
+        None
+    }
+
+    fn group(&self) -> rustls::NamedGroup {
+        self.inner.group()
+    }
+}
+
+/// A key share corrupted in transit, in either half and from either side,
+/// fails the handshake: the two sides derive different secrets (ML-KEM's
+/// implicit rejection gives the decapsulator a pseudorandom one, X25519 a
+/// different point's), so neither can read the other's encrypted flight. The
+/// same wrapper sending its share unchanged completes, so the failure is the
+/// corruption's.
+#[test]
+fn a_corrupted_hybrid_key_share_fails_the_handshake() {
+    use super::hybrid_kx::{CLIENT_SHARE_LEN, SERVER_SHARE_LEN};
+    static CONTROL: CorruptShare = CorruptShare {
+        client: None,
+        server: None,
+    };
+    static CLIENT_MLKEM: CorruptShare = CorruptShare {
+        client: Some(0),
+        server: None,
+    };
+    static CLIENT_X25519: CorruptShare = CorruptShare {
+        client: Some(CLIENT_SHARE_LEN - 1),
+        server: None,
+    };
+    static SERVER_MLKEM: CorruptShare = CorruptShare {
+        client: None,
+        server: Some(0),
+    };
+    static SERVER_X25519: CorruptShare = CorruptShare {
+        client: None,
+        server: Some(SERVER_SHARE_LEN - 1),
+    };
+    let _seed = GlobalRng::seed_guard(SEED);
+    let (a, b) = (TransportKeypair::new(), TransportKeypair::new());
+    let (a_id, b_id) = (
+        QuicIdentity::new(&a).unwrap(),
+        QuicIdentity::new(&b).unwrap(),
+    );
+    let (a_key, b_key) = (
+        PeerKey::of(a.public()).unwrap(),
+        PeerKey::of(b.public()).unwrap(),
+    );
+    let over = |group: &'static CorruptShare| {
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider.kx_groups = vec![group];
+        provider
+    };
+    let handshake = |group: &'static CorruptShare| {
+        tls_handshake_result(
+            rustls_client_config_over(over(group), a_id.certified_key(), &b_key),
+            rustls_server_config_over(over(group), b_id.certified_key(), &a_key),
+        )
+    };
+    assert_eq!(
+        handshake(&CONTROL).expect("the control completes"),
+        (
+            rustls::NamedGroup::X25519MLKEM768,
+            rustls::NamedGroup::X25519MLKEM768,
+            rustls::HandshakeKind::Full
+        )
+    );
+    for (name, group) in [
+        ("client ML-KEM", &CLIENT_MLKEM),
+        ("client X25519", &CLIENT_X25519),
+        ("server ML-KEM", &SERVER_MLKEM),
+        ("server X25519", &SERVER_X25519),
+    ] {
+        let result = handshake(group);
+        assert!(result.is_err(), "{name}: {result:?}");
+    }
+}
+
+/// Two current nodes negotiate the hybrid post-quantum group, in one round
+/// trip, with the configurations the node builds.
+#[test]
+fn two_current_nodes_negotiate_x25519mlkem768() {
+    let _seed = GlobalRng::seed_guard(SEED);
+    let (a, b) = (TransportKeypair::new(), TransportKeypair::new());
+    let (a_id, b_id) = (
+        QuicIdentity::new(&a).unwrap(),
+        QuicIdentity::new(&b).unwrap(),
+    );
+    let (a_key, b_key) = (
+        PeerKey::of(a.public()).unwrap(),
+        PeerKey::of(b.public()).unwrap(),
+    );
+    let client =
+        config::rustls_client_config(a_id.certified_key(), Arc::new(PinnedServerKey::new(&b_key)))
+            .unwrap();
+    let server =
+        config::rustls_server_config(b_id.certified_key(), Arc::new(PinnedClientKey::new(&a_key)))
+            .unwrap();
+    assert_eq!(
+        tls_handshake(client, server),
+        (
+            rustls::NamedGroup::X25519MLKEM768,
+            rustls::NamedGroup::X25519MLKEM768,
+            rustls::HandshakeKind::Full
+        )
+    );
+}
+
+/// A peer on a release before the hybrid group (ring's groups only) still
+/// negotiates X25519 with a current node, either way round and with no
+/// HelloRetryRequest: as a client it sends an X25519 share, and as a server
+/// it picks the X25519 share a current client sends beside the hybrid one.
+#[test]
+fn a_peer_offering_only_classical_groups_negotiates_x25519() {
+    let _seed = GlobalRng::seed_guard(SEED);
+    let (a, b) = (TransportKeypair::new(), TransportKeypair::new());
+    let (a_id, b_id) = (
+        QuicIdentity::new(&a).unwrap(),
+        QuicIdentity::new(&b).unwrap(),
+    );
+    let (a_key, b_key) = (
+        PeerKey::of(a.public()).unwrap(),
+        PeerKey::of(b.public()).unwrap(),
+    );
+    let expected = (
+        rustls::NamedGroup::X25519,
+        rustls::NamedGroup::X25519,
+        rustls::HandshakeKind::Full,
+    );
+    // An older client, a current server.
+    let client = rustls_client_config_over(classical_provider(), a_id.certified_key(), &b_key);
+    let server =
+        config::rustls_server_config(b_id.certified_key(), Arc::new(PinnedClientKey::new(&a_key)))
+            .unwrap();
+    assert_eq!(tls_handshake(client, server), expected, "older client");
+    // A current client, an older server.
+    let client =
+        config::rustls_client_config(a_id.certified_key(), Arc::new(PinnedServerKey::new(&b_key)))
+            .unwrap();
+    let server = rustls_server_config_over(classical_provider(), b_id.certified_key(), &a_key);
+    assert_eq!(tls_handshake(client, server), expected, "older server");
+}
+
+/// Over QUIC on the simulated network: a node's client connects to a server
+/// that offers ONLY X25519MLKEM768, so the handshake completing proves the
+/// hybrid group was used end to end. Its ClientHello (about 1.5 KB with the
+/// 1216-byte hybrid share and the 32-byte X25519 share) no longer fits one
+/// 1200-byte Initial datagram, so this also shows a ClientHello spanning
+/// several Initials completes over the node's own socket path.
+#[test]
+fn a_quic_handshake_with_only_the_hybrid_group_completes() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-hybrid-kx", net.addr(1), net.addr(2), None).await;
+        let _permit = pair
+            .b
+            .allow_peer(pair.a_addr, pair.a_keys.public())
+            .unwrap();
+        let server_tls = rustls_server_config_over(
+            hybrid_only_provider(),
+            pair.b.identity.certified_key(),
+            &PeerKey::of(pair.a_keys.public()).unwrap(),
+        );
+        let (client_conn, server_conn) = attempt(
+            &pair.time,
+            &pair.a,
+            &pair.b,
+            pair.b_addr,
+            pinned_client_config(&pair.a, pair.b_keys.public()),
+            ServerTls::Custom(Box::new(server_tls)),
+        )
+        .await;
+        client_conn.unwrap();
+        server_conn.unwrap();
+        // The client's datagrams before the server's first reply carry its
+        // ClientHello: two Initial packets, each padded to exactly 1200 bytes.
+        let first_flight = client_first_flight(&pair.log.lock().unwrap(), pair.a_addr, pair.b_addr);
+        assert_eq!(
+            first_flight,
+            [1200, 1200],
+            "the hybrid ClientHello's Initials"
+        );
+    })
+}
+
+/// The size of each datagram `client` sent before `server` first replied,
+/// asserting each starts with a long-header QUIC v1 Initial packet (first
+/// byte 0b1100_xxxx: long header, fixed bit, type Initial). The first byte
+/// cannot show whether another packet is coalesced after that Initial; a
+/// count of two means two Initials here only because, before the server's
+/// first reply, the client holds Initial keys and nothing else, so it has no
+/// other packet to coalesce.
+fn client_first_flight(log: &[Sent], client: SocketAddr, server: SocketAddr) -> Vec<usize> {
+    let first_reply = log
+        .iter()
+        .position(|sent| sent.from == server)
+        .expect("the server replied");
+    log[..first_reply]
+        .iter()
+        .filter(|sent| sent.from == client)
+        .map(|sent| {
+            assert_eq!(
+                sent.bytes[0] & 0xF0,
+                0xC0,
+                "an Initial: {:#04x}",
+                sent.bytes[0]
+            );
+            assert_eq!(&sent.bytes[1..5], &[0, 0, 0, 1], "QUIC version 1");
+            sent.bytes.len()
+        })
+        .collect()
+}
+
+/// Over QUIC on the simulated network: a client offering only ring's
+/// classical groups (a release before the hybrid group) still connects to a
+/// node's own server.
+#[test]
+fn a_quic_peer_offering_only_classical_groups_still_connects() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-classical-kx", net.addr(1), net.addr(2), None).await;
+        let _permit = pair
+            .b
+            .allow_peer(pair.a_addr, pair.a_keys.public())
+            .unwrap();
+        let server_key = PeerKey::of(pair.b_keys.public()).unwrap();
+        let tls = rustls_client_config_over(
+            classical_provider(),
+            pair.a.identity.certified_key(),
+            &server_key,
+        );
+        let tls = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls)).unwrap();
+        let client_config = pair.a.client_config(Arc::new(tls));
+        let (client_conn, server_conn) = attempt(
+            &pair.time,
+            &pair.a,
+            &pair.b,
+            pair.b_addr,
+            (client_config, server_key),
+            ServerTls::Pinned,
+        )
+        .await;
+        client_conn.unwrap();
+        server_conn.unwrap();
+        // Without the hybrid share the ClientHello fits one Initial: the
+        // control for the two the hybrid one takes.
+        let first_flight = client_first_flight(&pair.log.lock().unwrap(), pair.a_addr, pair.b_addr);
+        assert_eq!(first_flight, [1200], "the classical ClientHello's Initial");
+    })
+}
+
+/// Over QUIC on the simulated network: a node's own client connects to a
+/// server offering only ring's classical groups (a release before the hybrid
+/// group). The client still sends its two-Initial hybrid ClientHello, and the
+/// server picks the X25519 share beside the hybrid one.
+#[test]
+fn a_quic_client_connects_to_a_server_offering_only_classical_groups() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-classical-server", net.addr(1), net.addr(2), None).await;
+        let _permit = pair
+            .b
+            .allow_peer(pair.a_addr, pair.a_keys.public())
+            .unwrap();
+        let server_tls = rustls_server_config_over(
+            classical_provider(),
+            pair.b.identity.certified_key(),
+            &PeerKey::of(pair.a_keys.public()).unwrap(),
+        );
+        let (client_conn, server_conn) = attempt(
+            &pair.time,
+            &pair.a,
+            &pair.b,
+            pair.b_addr,
+            pinned_client_config(&pair.a, pair.b_keys.public()),
+            ServerTls::Custom(Box::new(server_tls)),
+        )
+        .await;
+        client_conn.unwrap();
+        server_conn.unwrap();
+        let first_flight = client_first_flight(&pair.log.lock().unwrap(), pair.a_addr, pair.b_addr);
+        assert_eq!(
+            first_flight,
+            [1200, 1200],
+            "the hybrid ClientHello's Initials"
+        );
+    })
+}
+
 /// A connection starts at the floor window for the node's memory (128 KiB, or
 /// 64 KiB under 2 GiB) unless the settings name one; a data path's windows then
 /// move within the buffer budget (`budget`).
@@ -1879,6 +2891,9 @@ fn the_initial_window_is_the_floor_for_the_memory() {
             idle_timeout: None,
             initial_window,
             rate_limit: Default::default(),
+            hello_version: None,
+            link_quality: None,
+            floor_gate_percent: 0,
         }
         .window_bytes()
     };
@@ -1896,6 +2911,9 @@ fn the_initial_window_is_the_floor_for_the_memory() {
             idle_timeout: None,
             initial_window,
             rate_limit: Default::default(),
+            hello_version: None,
+            link_quality: None,
+            floor_gate_percent: 0,
         }
         .initial_receive_window()
     };
@@ -1926,6 +2944,9 @@ fn windows_never_exceed_the_reassembly_allowance() {
                 idle_timeout: None,
                 initial_window,
                 rate_limit: Default::default(),
+                hello_version: None,
+                link_quality: None,
+                floor_gate_percent: 0,
             };
             let window = settings.window_bytes();
             assert!(window <= CAP, "{memory_limit} B: window {window} > {CAP}");
@@ -5708,6 +6729,135 @@ fn a_path_report_counts_stream_reads_per_peer_on_ticks_and_cumulative_on_drop() 
     })
 }
 
+/// Regression for #6304: a timed `PathReport::report(Some(now))` tick firing
+/// after `quinn::Connection::close()` must update only cumulative bytes and
+/// must not recreate the peer's entry in `per_peer_stats` (tested against a
+/// private `TransportMetrics` so no global closed fence masks the check).
+#[test]
+fn a_path_report_tick_on_closed_connection_skips_per_peer_table() {
+    use crate::transport::metrics::{QuicCloseCode, TransportMetrics};
+    use crate::transport::quic::path::inbound::ConnRanges;
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let rig = pair("quic-closed-path-report", net.addr(1), net.addr(2), None).await;
+        let (_client, server) = connected(&rig).await;
+        let wire: &'static TransportMetrics = Box::leak(Box::new(TransportMetrics::new()));
+        let node: &'static crate::transport::metrics::QuicDataCounters =
+            Box::leak(Box::new(crate::transport::metrics::QuicDataCounters::new()));
+        let ranges = Arc::new(ConnRanges::new(2000, 64));
+        let mut report = super::recycle::PathReport::new(
+            server.inner().clone(),
+            node,
+            0,
+            None,
+            super::recycle::Carrying {
+                now: Arc::default(),
+                at_end: Arc::default(),
+            },
+        )
+        .with_wire(wire)
+        .with_read(ranges.clone());
+
+        ranges.note_read(1000);
+        report.report(Some(1));
+        assert_eq!(wire.peer_bytes(rig.a_addr), Some((0, 1000)));
+
+        // Close the connection and remove the peer entry, then simulate a
+        // racing timed tick with newly read bytes.
+        server.close(QuicCloseCode::NodeDroppedPeer);
+        wire.remove_peer(rig.a_addr);
+        ranges.note_read(500);
+        report.report(Some(2));
+        assert_eq!(
+            wire.cumulative_bytes_received(),
+            1500,
+            "cumulative counter still counts post-close delta"
+        );
+        assert_eq!(
+            wire.peer_bytes(rig.a_addr),
+            None,
+            "timed PathReport tick on a closed connection must not recreate per-peer entry"
+        );
+    })
+}
+
+/// Regression test for #6304: tearing down a QUIC connection must remove its
+/// per-peer entry from `TRANSPORT_METRICS` on both server and client sides,
+/// prevent late post-teardown sends/reports (simulated explicitly here since
+/// `test_net`'s in-memory socket does not meter `record_packet_sent`) from
+/// recreating it, and let a reconnected QUIC session start fresh.
+#[test]
+fn closed_quic_connection_leaves_no_per_peer_entry_and_reconnect_starts_fresh() {
+    use crate::transport::TRANSPORT_METRICS;
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let rig = pair("quic-teardown-stats", net.addr(1), net.addr(2), None).await;
+        let (client, server) = connected(&rig).await;
+        let a_addr = rig.a_addr;
+        let b_addr = rig.b_addr;
+
+        TRANSPORT_METRICS.record_packet_sent(a_addr, 500);
+        TRANSPORT_METRICS.record_quic_received(Some(a_addr), 700);
+        TRANSPORT_METRICS.record_packet_sent(b_addr, 300);
+        TRANSPORT_METRICS.record_quic_received(Some(b_addr), 400);
+        assert_eq!(TRANSPORT_METRICS.peer_bytes(a_addr), Some((500, 700)));
+        assert_eq!(TRANSPORT_METRICS.peer_bytes(b_addr), Some((300, 400)));
+
+        // Close and drop both ends, then step the virtual clock and yield so
+        // quinn's driver tasks flush async CONNECTION_CLOSE transmits.
+        drop(server);
+        drop(client);
+        for _ in 0..10 {
+            rig.time.advance(Duration::from_millis(50));
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            TRANSPORT_METRICS.peer_bytes(a_addr),
+            None,
+            "dropping server QUIC connection must remove its per-peer stats entry"
+        );
+        assert_eq!(
+            TRANSPORT_METRICS.peer_bytes(b_addr),
+            None,
+            "dropping client QUIC connection must remove its per-peer stats entry"
+        );
+
+        // Simulate late async CONNECTION_CLOSE / in-flight updates after drop.
+        TRANSPORT_METRICS.record_packet_sent(a_addr, 48);
+        TRANSPORT_METRICS.record_quic_received(Some(a_addr), 120);
+        TRANSPORT_METRICS.record_packet_sent(b_addr, 48);
+        assert_eq!(
+            TRANSPORT_METRICS.peer_bytes(a_addr),
+            None,
+            "late post-teardown QUIC updates must not recreate the removed server-side entry"
+        );
+        assert_eq!(
+            TRANSPORT_METRICS.peer_bytes(b_addr),
+            None,
+            "late post-teardown QUIC updates must not recreate the removed client-side entry"
+        );
+
+        // Reconnect to the same peer starts fresh on both sides.
+        let (_client2, _server2) = connected(&rig).await;
+        assert_eq!(TRANSPORT_METRICS.peer_bytes(a_addr), None);
+        assert_eq!(TRANSPORT_METRICS.peer_bytes(b_addr), None);
+        TRANSPORT_METRICS.record_packet_sent(a_addr, 64);
+        TRANSPORT_METRICS.record_packet_sent(b_addr, 96);
+        assert_eq!(
+            TRANSPORT_METRICS.peer_bytes(a_addr),
+            Some((64, 0)),
+            "reconnected QUIC peer must start fresh"
+        );
+        assert_eq!(
+            TRANSPORT_METRICS.peer_bytes(b_addr),
+            Some((96, 0)),
+            "reconnected QUIC client peer must start fresh"
+        );
+    })
+}
+
 /// DATA_BLOCKED and STREAM_DATA_BLOCKED frames this side sent.
 fn blocked_frames(connection: &QuicConnection) -> u64 {
     let tx = connection.inner().stats().frame_tx;
@@ -6526,7 +7676,11 @@ fn an_admitted_join_exchanges_hellos_and_is_closed_at_the_hook() {
                         .await
                         .expect("the client connects");
                     if client_sends_hello {
-                        let own = super::native::setup::own_hello(b_addr, 0);
+                        let own = super::native::setup::own_hello(
+                            b_addr,
+                            0,
+                            crate::transport::connection_handler::native_version::OWN,
+                        );
                         let hello = super::native::exchange::exchange(
                             &connection,
                             &own,
@@ -6612,7 +7766,11 @@ fn a_gateway_hello_lost_at_first_is_retransmitted_before_the_join_closes() {
                     time.sleep(Duration::from_millis(500)).await;
                     muted.store(false, std::sync::atomic::Ordering::SeqCst);
                 };
-                let own = super::native::setup::own_hello(b_addr, 0);
+                let own = super::native::setup::own_hello(
+                    b_addr,
+                    0,
+                    crate::transport::connection_handler::native_version::OWN,
+                );
                 let (hello, ()) = tokio::join!(
                     super::native::exchange::exchange(
                         &connection,
@@ -6812,7 +7970,11 @@ fn a_joiner_is_charged_from_admission_and_released_at_each_exit() {
                         (&connection, exit)
                     {
                         if exit != "hello_failed" {
-                            let own = super::native::setup::own_hello(b_addr, 0);
+                            let own = super::native::setup::own_hello(
+                                b_addr,
+                                0,
+                                crate::transport::connection_handler::native_version::OWN,
+                            );
                             drop(
                                 super::native::exchange::exchange(
                                     connection,
@@ -7179,7 +8341,11 @@ fn a_gateway_listener_with_admission_hands_a_join_to_the_node() {
                 .connect_with(gateway, client_config, server_peer)
                 .await
                 .expect("the gateway admits the join");
-            let own = super::native::setup::own_hello(gateway, 0);
+            let own = super::native::setup::own_hello(
+                gateway,
+                0,
+                crate::transport::connection_handler::native_version::OWN,
+            );
             let hello = super::native::exchange::exchange(
                 &connection,
                 &own,
@@ -7344,6 +8510,123 @@ fn a_native_join_reaches_an_admitting_gateway_whatever_the_key_order() {
         joiner_higher[0], joiner_higher[1],
         "premise: both key orders"
     );
+}
+
+/// Both Hellos of a native join carry the endpoint's `hello_version`, not
+/// `native_version::OWN`: the gateway decodes the joiner's (`join_native`'s
+/// `finish`) and the joiner decodes the gateway's
+/// (`upgrade::driver::establish_gateway_join`).
+#[test]
+fn a_native_join_carries_each_endpoints_hello_version() {
+    use super::native::punch::PunchBudget;
+    use super::native::setup::{NativePeer, join_native};
+    use super::upgrade::driver::establish_gateway_join;
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let (bytes, version) = other_hello_version();
+        let net = crate::transport::test_net::subnet();
+        let pair = pair_with(
+            "quic-native-join-version",
+            net.addr(1),
+            net.addr(2),
+            None,
+            settings_with_hello(bytes),
+        )
+        .await;
+        assert_eq!(pair.a.hello_version(), bytes);
+        assert_eq!(pair.b.hello_version(), bytes);
+        let (joiner, gateway, gateway_addr) = (pair.a.clone(), pair.b.clone(), pair.b_addr);
+        let key = pair.b_keys.public().clone();
+        assert!(enable_admission(&gateway, pair.time.clone()));
+        let time = pair.time.clone();
+        let (joined, admitted) = drive(&pair.time, Duration::from_secs(60), async move {
+            let client = async {
+                let budget = PunchBudget::default();
+                let peer = NativePeer {
+                    addr: gateway_addr,
+                    key: &key,
+                    is_gateway: false,
+                };
+                let deadline = time.now() + Duration::from_secs(20);
+                join_native(&joiner, &budget, peer, 0, &time, deadline).await
+            };
+            let server = async {
+                match gateway.accept_attempt().await {
+                    Some(super::EndpointAttempt::Joiner(joiner)) => {
+                        establish_gateway_join(joiner, &time).await
+                    }
+                    Some(super::EndpointAttempt::Allowed(_)) | None => {
+                        panic!("an admitted joiner")
+                    }
+                }
+            };
+            tokio::join!(client, server)
+        })
+        .await;
+        let joined = joined.expect("the joiner's native join");
+        let admitted = admitted.unwrap_or_else(|outcome| panic!("the gateway's join: {outcome:?}"));
+        assert_eq!(
+            joined.peer.hello.protoc_version, bytes,
+            "the gateway's Hello carries its hello_version"
+        );
+        assert_eq!(joined.peer.version, version);
+        assert_eq!(
+            admitted.version, version,
+            "the joiner's Hello carries its hello_version"
+        );
+    });
+}
+
+/// Production pin: an endpoint built from settings with no `hello_version`
+/// sends `native_version::OWN`; `bind_udp_listener` sets `hello_version` from
+/// the node's advertised-version override (none in production) and leaves it
+/// unset without one.
+#[test]
+fn the_native_hello_version_is_own_unless_the_advertised_version_is_overridden() {
+    use crate::transport::connection_handler::{
+        UdpTransportConfig, bind_udp_listener, native_version,
+    };
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-hello-version-default", net.addr(1), net.addr(2), None).await;
+        assert_eq!(settings().hello_version, None);
+        assert_eq!(pair.a.hello_version(), native_version::OWN);
+        drop(pair);
+
+        let (bytes, version) = other_hello_version();
+        for (port, advertised, expected) in [
+            (5111u16, None, native_version::OWN),
+            (5112, Some(version), bytes),
+        ] {
+            let network = "quic-hello-version-bind";
+            let time = VirtualTime::new();
+            let _clock = Registration::time_source(network, time.clone());
+            let addr = net.addr_port(3, port);
+            let _net = Registration::address(addr, network);
+            let (outbound, _inbound, listener) = bind_udp_listener::<SimulationSocket>(
+                TransportKeypair::new(),
+                addr.ip(),
+                addr.port(),
+                false,
+                UdpTransportConfig {
+                    quic: Some(settings()),
+                    advertised_version_override: advertised,
+                    ..UdpTransportConfig::default()
+                },
+            )
+            .await
+            .unwrap();
+            let endpoint = outbound.quic_endpoint().expect("an endpoint");
+            assert_eq!(
+                endpoint.hello_version(),
+                expected,
+                "advertised override {advertised:?}"
+            );
+            listener.abort();
+            crate::transport::in_memory_socket::clear_quic_endpoint_clocks(network);
+        }
+    })
 }
 
 /// A native join to a gateway that does not admit joins (admission off, or
@@ -8007,7 +9290,7 @@ fn unbiased_selects(file: &str, source: &str) -> (usize, Vec<String>) {
 
 /// The select sites [`every_quic_select_is_biased`] must see, per file.
 const EXPECTED_SELECT_SITES: &[(&str, usize)] = &[
-    ("connection_handler.rs", 2),
+    ("connection_handler.rs", 3),
     ("quic.rs", 2),
     ("quic/native/setup.rs", 4),
     ("quic/path.rs", 9),

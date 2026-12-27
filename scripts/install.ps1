@@ -72,6 +72,73 @@ function Resolve-ValidatedVersion {
     return $norm
 }
 
+# Extract a normalized version string from a GitHub release tag URL
+# (e.g. https://github.com/freenet/freenet-core/releases/tag/v0.2.174 -> 0.2.174).
+# Returns $null if the URL does not point at a strict-semver release tag.
+function Resolve-VersionFromReleaseUrl {
+    param([string]$Url)
+
+    if ([string]::IsNullOrWhiteSpace($Url)) {
+        return $null
+    }
+    $clean = ($Url.Trim() -replace '[\?#].*$', '').TrimEnd('/')
+    if ($clean -cmatch '^https://github\.com/freenet/freenet-core/releases/tag/v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?(?:\+[0-9A-Za-z.-]+)?)$') {
+        return $Matches[1]
+    }
+    return $null
+}
+
+# Ensure TLS 1.2 is enabled on older PowerShell 5.1 (.NET Framework) hosts
+# without overriding SystemDefault (0) on modern runtimes that support TLS 1.3.
+function Enable-Tls12IfLegacy {
+    try {
+        if ([int][System.Net.ServicePointManager]::SecurityProtocol -ne 0) {
+            [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
+        }
+    } catch {
+        # Best-effort on runtimes where ServicePointManager is obsolete/restricted.
+    }
+}
+
+# Resolve the latest Freenet release version via GitHub's web redirect first
+# (avoids unauthenticated api.github.com 60 req/hr IP rate limits), falling
+# back to the REST API if redirect resolution fails.
+function Get-LatestFreenetVersion {
+    param(
+        [string]$LatestUrl = "https://github.com/freenet/freenet-core/releases/latest",
+        [string]$ApiUrl = "https://api.github.com/repos/freenet/freenet-core/releases/latest"
+    )
+
+    Enable-Tls12IfLegacy
+
+    try {
+        $req = [System.Net.HttpWebRequest]::Create($LatestUrl)
+        $req.Method = "HEAD"
+        $req.AllowAutoRedirect = $false
+        $req.UserAgent = "freenet-installer"
+        $req.Timeout = 15000
+        $resp = $req.GetResponse()
+        try {
+            $location = $resp.Headers["Location"]
+            if (-not [string]::IsNullOrWhiteSpace($location)) {
+                $resolvedUrl = ([System.Uri]::new([System.Uri]$LatestUrl, $location)).AbsoluteUri
+                $parsed = Resolve-VersionFromReleaseUrl -Url $resolvedUrl
+                if ($parsed) {
+                    return (Resolve-ValidatedVersion -RawVersion $parsed)
+                }
+            }
+        } finally {
+            $resp.Close()
+        }
+    } catch {
+        # Fall back to the GitHub REST API below.
+    }
+
+    $ProgressPreference = "SilentlyContinue"
+    $release = Invoke-RestMethod -Uri $ApiUrl -Headers @{ "User-Agent" = "freenet-installer" }
+    return (Resolve-ValidatedVersion -RawVersion $release.tag_name)
+}
+
 # Verify SHA256SUMS.txt.sig against $PubkeyHex. Always requires a 64-byte
 # signature file. Returns $true when OpenSSL >= 3.0 cryptographically verified
 # the signature, or $false when OpenSSL >= 3.0 is not installed on PATH.
@@ -248,7 +315,26 @@ function Parse-ChecksumsManifest {
     return $checksums
 }
 
+# Download a URL to a local file with the progress bar suppressed.
+# In Windows PowerShell 5.1, Invoke-WebRequest updates the console progress bar
+# on every buffer chunk unless $ProgressPreference is SilentlyContinue, which
+# slows multi-megabyte downloads by ~10-20x. Assigning $ProgressPreference inside
+# the function keeps it scoped locally so `irm ... | iex` does not mutate the
+# caller's session preference.
+function Invoke-DownloadFile {
+    param(
+        [Parameter(Mandatory=$true)][string]$Uri,
+        [Parameter(Mandatory=$true)][string]$OutFile
+    )
+    $ProgressPreference = "SilentlyContinue"
+    Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing
+}
+
 function Invoke-FreenetInstall {
+# Suppress the PowerShell 5.1 progress bar for downloads and Expand-Archive
+# within this function scope only (does not leak into the caller's session).
+$ProgressPreference = "SilentlyContinue"
+
 # -- Platform check ---------------------------------------------------
 
 if ([System.Environment]::Is64BitOperatingSystem -eq $false) {
@@ -266,8 +352,8 @@ if ($PSVersionTable.PSVersion.Major -lt 5) {
 
 # -- Version resolution -----------------------------------------------
 
+Enable-Tls12IfLegacy
 $target = "x86_64-pc-windows-msvc"
-$githubApi = "https://api.github.com/repos/freenet/freenet-core/releases/latest"
 
 if ($env:FREENET_VERSION) {
     $version = Resolve-ValidatedVersion -RawVersion $env:FREENET_VERSION
@@ -275,8 +361,7 @@ if ($env:FREENET_VERSION) {
 } else {
     Write-Info "Fetching latest version..."
     try {
-        $release = Invoke-RestMethod -Uri $githubApi -Headers @{ "User-Agent" = "freenet-installer" }
-        $version = Resolve-ValidatedVersion -RawVersion $release.tag_name
+        $version = Get-LatestFreenetVersion
     } catch {
         Write-Err "Failed to fetch latest version from GitHub: $_"
     }
@@ -320,7 +405,7 @@ try {
     $checksumsPath = Join-Path $tempDir "SHA256SUMS.txt"
     try {
         Write-Info "Downloading checksums..."
-        Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $checksumsPath -UseBasicParsing
+        Invoke-DownloadFile -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $checksumsPath
     } catch {
         Write-Err "Failed to download SHA256SUMS.txt for version ${version}; refusing to install an unverified release: $_"
     }
@@ -331,7 +416,7 @@ try {
     $sigPath = Join-Path $tempDir "SHA256SUMS.txt.sig"
     try {
         Write-Info "Downloading release signature..."
-        Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt.sig" -OutFile $sigPath -UseBasicParsing
+        Invoke-DownloadFile -Uri "$baseUrl/SHA256SUMS.txt.sig" -OutFile $sigPath
     } catch {
         Write-Err "Failed to download SHA256SUMS.txt.sig for version ${version}; refusing to install an unverified release: $_"
     }
@@ -347,7 +432,7 @@ try {
     }
     $freenetZipPath = Join-Path $tempDir $freenetZip
     Write-Info "Downloading freenet..."
-    Invoke-WebRequest -Uri "$baseUrl/$freenetZip" -OutFile $freenetZipPath -UseBasicParsing
+    Invoke-DownloadFile -Uri "$baseUrl/$freenetZip" -OutFile $freenetZipPath
 
     Write-Info "Verifying freenet checksum..."
     $actual = (Get-FileHash -Path $freenetZipPath -Algorithm SHA256).Hash.ToLower()
@@ -361,7 +446,7 @@ try {
     $fdevZipPath = Join-Path $tempDir $fdevZip
     try {
         Write-Info "Downloading fdev..."
-        Invoke-WebRequest -Uri "$baseUrl/$fdevZip" -OutFile $fdevZipPath -UseBasicParsing
+        Invoke-DownloadFile -Uri "$baseUrl/$fdevZip" -OutFile $fdevZipPath
     } catch {
         Write-Warn "fdev not available for this release. Skipping."
         $fdevZipPath = $null
@@ -429,6 +514,59 @@ try {
         Write-Success "Added to PATH. New terminal windows will have freenet available."
     } else {
         Write-Info "$installDir is already in PATH."
+    }
+
+    # -- Telemetry opt-in ---------------------------------------------
+
+    if ($env:FREENET_TELEMETRY_ENABLED) {
+        if ($env:FREENET_TELEMETRY_ENABLED -match "^(true|1|yes)$") {
+            & $installedFreenet set-telemetry-preference --enabled=true
+            if ($LASTEXITCODE -eq 0) {
+                Write-Info "Telemetry enabled (FREENET_TELEMETRY_ENABLED=$($env:FREENET_TELEMETRY_ENABLED))."
+            } else {
+                Write-Warn "Could not save telemetry preference; you can enable it in the node dashboard or config.toml."
+            }
+        } else {
+            & $installedFreenet set-telemetry-preference --enabled=false
+            if ($LASTEXITCODE -eq 0) {
+                Write-Info "Telemetry kept off (FREENET_TELEMETRY_ENABLED=$($env:FREENET_TELEMETRY_ENABLED))."
+            } else {
+                Write-Warn "Could not save telemetry preference; telemetry remains off by default."
+            }
+        }
+    } elseif ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+        & $installedFreenet set-telemetry-preference --check-prompted 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host ""
+            Write-Host "Freenet can send node telemetry to the public dashboard at https://telemetry.freenet.org to help improve the network."
+            Write-Host "This includes your node's public IP address and port, public key, peer connections, contract keys, OS/architecture, version, and operation timings. Contract content is never sent."
+            $shareTelemetry = ""
+            try {
+                $shareTelemetry = Read-Host "Share node telemetry? [y/N]"
+            } catch {
+                Write-Info "Telemetry is off by default. You can turn it on anytime in the node dashboard or config.toml."
+                $shareTelemetry = $null
+            }
+            if ($null -ne $shareTelemetry) {
+                if ($shareTelemetry -match "^[Yy](es)?$") {
+                    & $installedFreenet set-telemetry-preference --enabled=true
+                    if ($LASTEXITCODE -eq 0) {
+                        Write-Info "Telemetry enabled. You can change this anytime in the node dashboard or config.toml."
+                    } else {
+                        Write-Warn "Could not save telemetry preference; you can enable it in the node dashboard or config.toml."
+                    }
+                } else {
+                    & $installedFreenet set-telemetry-preference --enabled=false
+                    if ($LASTEXITCODE -eq 0) {
+                        Write-Info "Telemetry kept off. You can turn it on anytime in the node dashboard or config.toml."
+                    } else {
+                        Write-Warn "Could not save telemetry preference; telemetry remains off by default."
+                    }
+                }
+            }
+        }
+    } else {
+        Write-Info "Telemetry is off by default. You can turn it on anytime in the node dashboard or config.toml."
     }
 
     # -- Service installation -----------------------------------------

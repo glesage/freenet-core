@@ -44,6 +44,9 @@ pub(crate) enum LiveBandwidthError {
     PersistFailed(String),
 }
 
+/// Callback notified when the live upload bandwidth cap changes.
+pub(crate) type BandwidthLimitListener = Arc<dyn Fn(Option<u64>) + Send + Sync>;
+
 /// Per-node controller for reading and updating the upload bandwidth cap live.
 pub(crate) struct LiveBandwidthControl {
     global_bandwidth: Arc<GlobalBandwidthManager>,
@@ -52,6 +55,10 @@ pub(crate) struct LiveBandwidthControl {
     /// `set_limit`, so `attach_egress_cap` on an async startup task never
     /// blocks on `config.toml` fsync.
     egress_cap: Mutex<Option<Arc<EgressCap>>>,
+    /// Optional listener notified with the normalized live upload cap
+    /// (`Some(bytes_per_sec)` or `None` for unlimited) so `TopologyManager`
+    /// and the unified hosting solver stay in sync with live cap changes (#6636).
+    limit_listener: Mutex<Option<BandwidthLimitListener>>,
     config_path: Option<PathBuf>,
     max_connections: usize,
     min_per_connection: usize,
@@ -70,11 +77,29 @@ impl LiveBandwidthControl {
         Self {
             global_bandwidth,
             egress_cap: Mutex::new(None),
+            limit_listener: Mutex::new(None),
             config_path,
             max_connections,
             min_per_connection,
             persist_lock: Mutex::new(()),
         }
+    }
+
+    /// Attach a callback notified whenever the live upload bandwidth cap is
+    /// updated, and immediately invoke it with the current effective limit so
+    /// downstream controllers (`TopologyManager`, unified hosting solver)
+    /// start in sync (#6636).
+    ///
+    /// Serializes under `persist_lock` against [`Self::set_limit`] so a
+    /// concurrent cap update can never deliver callbacks out of order.
+    pub(crate) fn attach_limit_listener(&self, listener: BandwidthLimitListener) {
+        let _persist_guard = self.persist_lock.lock();
+        let current = self
+            .global_bandwidth
+            .effective_total_limit()
+            .map(|v| v as u64);
+        *self.limit_listener.lock() = Some(Arc::clone(&listener));
+        listener(current);
     }
 
     /// Attach the socket's shared `EgressCap` once the UDP listener binds,
@@ -103,9 +128,11 @@ impl LiveBandwidthControl {
 
     /// Validate, persist to `config.toml`, and apply a new upload cap live.
     ///
-    /// `None` or `Some(0)` removes the cap (unlimited). Callers on async tasks
-    /// should run this via `tokio::task::spawn_blocking` because persisting
-    /// `config.toml` performs blocking fsync + rename I/O.
+    /// `None` or `Some(0)` removes the cap (unlimited) and persists
+    /// `total_bandwidth_limit = 0` so the unlimited choice survives restarts
+    /// instead of falling back to the 1 MB/s peer default (#6045). Callers on
+    /// async tasks should run this via `tokio::task::spawn_blocking` because
+    /// persisting `config.toml` performs blocking fsync + rename I/O.
     pub(crate) fn set_limit(
         &self,
         requested: Option<u64>,
@@ -135,11 +162,16 @@ impl LiveBandwidthControl {
         // `cap.set_rate` (which may wake queued admission wakers).
         let cap = {
             let slot = self.egress_cap.lock();
+            self.global_bandwidth.clear_per_connection_limit();
             self.global_bandwidth.set_total_limit(raw_usize);
             slot.clone()
         };
         if let Some(cap) = cap {
             cap.set_rate(raw_u64);
+        }
+        let listener = self.limit_listener.lock().clone();
+        if let Some(listener) = listener {
+            listener(normalized);
         }
 
         if raw_usize == 0 {
@@ -175,7 +207,7 @@ mod tests {
         let config_path = dir.path().join("config.toml");
         std::fs::write(
             &config_path,
-            "mode = \"network\"\nmax_connections = 64\ntotal-bandwidth-limit = 999999\n",
+            "mode = \"network\"\nmax_connections = 64\nbandwidth-limit = 500000\ntotal-bandwidth-limit = 999999\n",
         )
         .unwrap();
 
@@ -202,6 +234,9 @@ mod tests {
         assert_eq!(parsed["max_connections"].as_integer(), Some(64));
         assert_eq!(parsed["total_bandwidth_limit"].as_integer(), Some(500_000));
         assert!(!parsed.contains_key("total-bandwidth-limit"));
+        assert!(!parsed.contains_key("bandwidth_limit"));
+        assert!(!parsed.contains_key("bandwidth-limit"));
+        assert!(gbm.is_per_connection_limit_cleared());
 
         // Disable cap (Some(0) normalizes to None).
         let state = ctrl.set_limit(Some(0)).unwrap();
@@ -213,7 +248,7 @@ mod tests {
 
         let disk = std::fs::read_to_string(&config_path).unwrap();
         let parsed: toml::Table = toml::from_str(&disk).unwrap();
-        assert!(!parsed.contains_key("total_bandwidth_limit"));
+        assert_eq!(parsed["total_bandwidth_limit"].as_integer(), Some(0));
         assert!(!parsed.contains_key("total-bandwidth-limit"));
         assert_eq!(parsed["max_connections"].as_integer(), Some(64));
     }
@@ -294,8 +329,8 @@ mod tests {
             threads.push(thread::spawn(move || {
                 let seq = [
                     Some(250_000 + tid * 10_000),
-                    None,
                     Some(500_000 + tid * 10_000),
+                    None,
                 ];
                 for i in 0..12 {
                     ctrl.set_limit(seq[i % seq.len()])
@@ -317,13 +352,15 @@ mod tests {
         }
 
         // Disk, GlobalBandwidthManager, and EgressCap must all agree on the
-        // exact same final rate.
+        // exact same final rate, and `total_bandwidth_limit` must be persisted
+        // as an explicit integer (0 when unlimited, never omitted).
         let disk = std::fs::read_to_string(&config_path).unwrap();
         let parsed: toml::Table = toml::from_str(&disk).unwrap();
-        let disk_limit = parsed
+        let raw_disk = parsed
             .get("total_bandwidth_limit")
             .and_then(|v| v.as_integer())
-            .map(|v| v as u64);
+            .expect("total_bandwidth_limit must be persisted as an integer");
+        let disk_limit = (raw_disk > 0).then_some(raw_disk as u64);
         let live_limit = ctrl.snapshot().upload_cap_bytes_per_sec;
         assert_eq!(
             disk_limit, live_limit,
@@ -338,6 +375,78 @@ mod tests {
             cap.is_enabled().then_some(cap.rate_bytes_per_sec()),
             live_limit,
             "EgressCap must match live snapshot"
+        );
+    }
+
+    #[test]
+    fn attach_limit_listener_syncs_initial_cap_skips_failed_persist_and_serializes_concurrent_updates()
+     {
+        use std::sync::Mutex as StdMutex;
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(&config_path, "mode = \"network\"\nmax_connections = 64\n").unwrap();
+
+        // 1. Pre-existing non-zero cap is delivered immediately on attach.
+        let gbm = Arc::new(GlobalBandwidthManager::new(2_000_000, Some(1_000_000)));
+        let ctrl = Arc::new(LiveBandwidthControl::new(
+            gbm.clone(),
+            Some(config_path.clone()),
+            64,
+            1_000_000,
+        ));
+        let seen = Arc::new(StdMutex::new(Vec::<Option<u64>>::new()));
+        let seen_cb = Arc::clone(&seen);
+        ctrl.attach_limit_listener(Arc::new(move |cap| {
+            seen_cb.lock().unwrap().push(cap);
+        }));
+        assert_eq!(*seen.lock().unwrap(), vec![Some(2_000_000)]);
+
+        // 2. Persist failure does NOT notify the listener.
+        let bad_dir = dir.path().join("missing").join("config.toml");
+        let ctrl_bad = LiveBandwidthControl::new(gbm.clone(), Some(bad_dir), 64, 1_000_000);
+        let bad_seen = Arc::new(StdMutex::new(Vec::<Option<u64>>::new()));
+        let bad_cb = Arc::clone(&bad_seen);
+        ctrl_bad.attach_limit_listener(Arc::new(move |cap| {
+            bad_cb.lock().unwrap().push(cap);
+        }));
+        bad_seen.lock().unwrap().clear();
+        assert!(ctrl_bad.set_limit(Some(500_000)).is_err());
+        assert!(bad_seen.lock().unwrap().is_empty());
+
+        // 3. Concurrent `set_limit` + `attach_limit_listener` finish with the
+        //    listener's last observed value matching the live snapshot.
+        let final_seen = Arc::new(StdMutex::new(None::<Option<u64>>));
+        let mut threads = Vec::new();
+        for tid in 0..4 {
+            let ctrl = Arc::clone(&ctrl);
+            threads.push(std::thread::spawn(move || {
+                let seq = if tid % 2 == 0 {
+                    [Some(600_000), None, Some(900_000)]
+                } else {
+                    [None, Some(750_000), Some(1_200_000)]
+                };
+                for i in 0..9 {
+                    ctrl.set_limit(seq[i % seq.len()]).expect("set_limit ok");
+                }
+            }));
+        }
+        {
+            let ctrl = Arc::clone(&ctrl);
+            let final_seen = Arc::clone(&final_seen);
+            threads.push(std::thread::spawn(move || {
+                ctrl.attach_limit_listener(Arc::new(move |cap| {
+                    *final_seen.lock().unwrap() = Some(cap);
+                }));
+            }));
+        }
+        for t in threads {
+            t.join().expect("thread ok");
+        }
+        let live_limit = ctrl.snapshot().upload_cap_bytes_per_sec;
+        assert_eq!(
+            *final_seen.lock().unwrap(),
+            Some(live_limit),
+            "listener's final observed cap must match the live snapshot"
         );
     }
 }

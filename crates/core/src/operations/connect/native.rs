@@ -631,14 +631,28 @@ pub(crate) enum SetupAdmissionRefusal {
     NoAddress,
 }
 
+impl SetupAdmissionRefusal {
+    /// The label the simulation trace counts this refusal under.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::SourceFull => "source_full",
+            Self::NoAddress => "no_address",
+        }
+    }
+}
+
 /// The native setups this node decided as acceptor and has not yet seen end
 /// ([`NativeConnectState::admit_acceptor_setup`]), by joiner address: the
 /// unit the node's native setups, allow-set slots and dial coalescing all
 /// use. A `Native` decision holds a native setup slot and an allow-set slot
 /// for up to the server's window, so the acceptor admits a setup before
 /// deciding `Native` rather than finding the slots taken when its setup
-/// starts. A joiner that was refused is decided `Udp` at once: it never waits
-/// out the native fallback because the acceptor had no room.
+/// starts. While UDP exists a joiner that was refused is decided `Udp` at
+/// once, so it never waits out the native fallback because the acceptor had
+/// no room; without UDP any refusal makes the acceptor decline the joiner
+/// instead (`RelayState::plan_acceptance`, #6615).
 #[derive(Debug)]
 pub(crate) struct NativeSetupAdmission {
     /// By joiner address: its source and how many tickets hold it (CONNECTs
@@ -716,9 +730,9 @@ impl NativeSetupAdmission {
 /// Residuals: the cap bounds distinct pending joiner ADDRESSES, not
 /// decisions (CONNECTs to one address share an entry); the node's own native
 /// dials as joiner take setup slots uncapped (the other half is left for
-/// them, not reserved); and once UDP is removed (phase D), "refused, so
-/// decide UDP" no longer has a UDP to decide, so a refusal will need another
-/// answer (a `Rejected`).
+/// them, not reserved). Without UDP every refusal is answered by declining
+/// the joiner (#6615); `NoAddress` does not occur there in practice, since
+/// a node plans only once the joiner's address is known.
 pub(crate) struct SetupTicket {
     /// `None` for a ticket a test made with no admission behind it.
     admission: Option<std::sync::Arc<parking_lot::Mutex<NativeSetupAdmission>>>,
@@ -1020,9 +1034,10 @@ impl NativeConnectState {
     }
 
     /// Admits a native setup with the joiner at `addr` before this node, as
-    /// acceptor, decides `Native` for it; on a refusal it decides `Udp`,
-    /// which is counted. The ticket holds the admission until it is dropped,
-    /// at the acceptor's native dial deadline.
+    /// acceptor, decides `Native` for it; a refusal is counted, and the
+    /// caller decides `Udp` or, without UDP, declines the joiner
+    /// (`RelayState::plan_acceptance`, #6615). The ticket holds the admission
+    /// until it is dropped at the acceptor's native dial deadline.
     pub(crate) fn admit_acceptor_setup(
         &self,
         addr: Option<std::net::SocketAddr>,
@@ -1035,11 +1050,7 @@ impl NativeConnectState {
             }),
             Err(refusal) => {
                 TRANSPORT_METRICS.record_connect_native_admission_refused();
-                tracing::debug!(
-                    ?addr,
-                    ?refusal,
-                    "QUIC-native setup not admitted; deciding UDP"
-                );
+                tracing::debug!(?addr, ?refusal, "QUIC-native setup not admitted");
                 Err(refusal)
             }
         }
@@ -2017,7 +2028,12 @@ mod tests {
         let start = SOURCE
             .find("fn remove_connection(&mut self, addr: SocketAddr)")
             .expect("remove_connection renamed");
-        let body = &SOURCE[start..start + 900];
+        // The whole function: from its signature to the first line that
+        // closes a method body at this indentation.
+        let len = SOURCE[start..]
+            .find("\n    }\n")
+            .expect("remove_connection has an end");
+        let body = &SOURCE[start..start + len];
         let body: String = body.split_whitespace().collect();
         assert!(
             body.contains(

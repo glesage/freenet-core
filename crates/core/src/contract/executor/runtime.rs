@@ -3,6 +3,8 @@ mod contract_ops;
 mod delegate_hop_context_tests;
 mod delegates;
 mod executor_impl;
+#[cfg(test)]
+mod local_disconnect_tests;
 mod pool;
 mod reapply_probe;
 mod subscriptions;
@@ -18,8 +20,10 @@ use crate::wasm_runtime::default_wasmtime_cache_size_bytes_for_dir;
 pub(crate) use contract_ops::ReclaimOutcome;
 pub(in crate::contract::executor) use delegates::resolve_message_origin;
 #[cfg(test)]
-pub(in crate::contract::executor) use executor_impl::LocalVerdict;
+pub(in crate::contract::executor) use executor_impl::{LocalVerdict, fanout_warning_threshold};
 pub use pool::RuntimePool;
+#[cfg(all(test, feature = "trace"))]
+pub(in crate::contract::executor) use pool::remove_shared_client;
 pub(crate) use pool::{ExportAdmission, ExportDone, MAX_CONCURRENT_EXPORTS};
 #[cfg(test)]
 pub(crate) use reapply_probe::{IdenticalIsNoOp, REAPPLY_PROBE_TIME_BUDGET};
@@ -234,8 +238,7 @@ use tokio::sync::Semaphore;
 // Type alias for shared notification storage.
 // Uses DashMap for fine-grained per-key locking: concurrent reads to different
 // contracts proceed in parallel, and writes only block the affected shard.
-type SharedNotifications =
-    Arc<DashMap<ContractInstanceId, Vec<(ClientId, tokio::sync::mpsc::Sender<HostResult>)>>>;
+type SharedNotifications = Arc<DashMap<ContractInstanceId, Vec<super::SubscriberEntry>>>;
 
 // Type alias for shared subscriber summaries.
 type SharedSummaries =
@@ -275,6 +278,10 @@ fn synthetic_key(instance_id: ContractInstanceId) -> ContractKey {
 // ============================================================================
 
 impl ContractExecutor for Executor<Runtime> {
+    fn memory_profile(&self) -> crate::config::MemoryProfile {
+        self.memory_profile
+    }
+
     fn lookup_key(&self, instance_id: &ContractInstanceId) -> Option<ContractKey> {
         self.bridged_lookup_key(instance_id)
     }
@@ -321,6 +328,24 @@ impl ContractExecutor for Executor<Runtime> {
             .await
     }
 
+    async fn upsert_contract_state_with_policy(
+        &mut self,
+        key: ContractKey,
+        update: Either<WrappedState, StateDelta<'static>>,
+        related_contracts: RelatedContracts<'static>,
+        code: Option<ContractContainer>,
+        broadcast_policy: super::UpsertBroadcastPolicy,
+    ) -> Result<UpsertResult, ExecutorError> {
+        self.bridged_upsert_contract_state_with_policy(
+            key,
+            update,
+            related_contracts,
+            code,
+            broadcast_policy,
+        )
+        .await
+    }
+
     async fn upsert_contract_state_deferrable(
         &mut self,
         key: ContractKey,
@@ -329,8 +354,36 @@ impl ContractExecutor for Executor<Runtime> {
         code: Option<ContractContainer>,
     ) -> Result<UpsertOutcome, ExecutorError> {
         bridged_upsert_outcome(
-            self.bridged_upsert_contract_state_inner(key, update, related_contracts, code, true)
-                .await,
+            self.bridged_upsert_contract_state_inner(
+                key,
+                update,
+                related_contracts,
+                code,
+                true,
+                super::UpsertBroadcastPolicy::Always,
+            )
+            .await,
+        )
+    }
+
+    async fn upsert_contract_state_deferrable_with_policy(
+        &mut self,
+        key: ContractKey,
+        update: Either<WrappedState, StateDelta<'static>>,
+        related_contracts: RelatedContracts<'static>,
+        code: Option<ContractContainer>,
+        broadcast_policy: super::UpsertBroadcastPolicy,
+    ) -> Result<UpsertOutcome, ExecutorError> {
+        bridged_upsert_outcome(
+            self.bridged_upsert_contract_state_inner(
+                key,
+                update,
+                related_contracts,
+                code,
+                true,
+                broadcast_policy,
+            )
+            .await,
         )
     }
 
@@ -338,10 +391,23 @@ impl ContractExecutor for Executor<Runtime> {
         &mut self,
         instance_id: ContractInstanceId,
         cli_id: ClientId,
-        notification_ch: tokio::sync::mpsc::Sender<HostResult>,
+        notification_ch: tokio::sync::mpsc::Sender<crate::client_events::HostNotification>,
         summary: Option<StateSummary<'_>>,
+        user: Option<crate::wasm_runtime::UserId>,
     ) -> Result<(), Box<RequestError>> {
-        self.bridged_register_contract_notifier(instance_id, cli_id, notification_ch, summary)
+        self.bridged_register_contract_notifier(instance_id, cli_id, notification_ch, summary, user)
+    }
+
+    fn remove_client(&mut self, client_id: ClientId) {
+        self.bridged_remove_client(client_id)
+    }
+
+    fn remove_client_subscription(
+        &mut self,
+        instance_id: ContractInstanceId,
+        client_id: ClientId,
+    ) -> bool {
+        self.bridged_remove_client_subscription(instance_id, client_id)
     }
 
     async fn execute_delegate_request(
@@ -381,6 +447,14 @@ impl ContractExecutor for Executor<Runtime> {
 
     fn hosted_mode(&self) -> bool {
         self.hosted_mode
+    }
+
+    fn inherited_origins_of(&self, key: &DelegateKey) -> Vec<ContractInstanceId> {
+        self.runtime
+            .inherited_origins
+            .get(key)
+            .map(|entry| entry.origins.clone())
+            .unwrap_or_default()
     }
 
     fn take_delegate_context(
@@ -452,6 +526,11 @@ impl ContractExecutor for Executor<Runtime> {
 impl Executor<Runtime> {
     /// Create an Executor for local-only mode (no network operations).
     /// Use this from the binary for local mode execution.
+    ///
+    /// Note: single-executor local mode runs both contracts and delegates on one
+    /// shared `Bounded` (256 MiB / 64 KiB) wasmtime `Engine`; only `RuntimePool`
+    /// (`PooledDelegateRunner`, network and hosted modes) uses the separate
+    /// 4 GiB guard-elided delegate engine (#6690).
     pub async fn from_config_local(config: Arc<Config>) -> anyhow::Result<Self> {
         Self::from_config(config, None).await
     }
@@ -464,10 +543,51 @@ impl Executor<Runtime> {
     ) -> anyhow::Result<Self> {
         let (contract_store, delegate_store, secret_store, state_store) =
             Self::get_stores(&config).await?;
-        let mut rt = Runtime::build(contract_store, delegate_store, secret_store, false).unwrap();
+        let store_arena_budget = crate::wasm_runtime::store_arena_budget_for(
+            config.effective_memory_limit_bytes(
+                crate::wasm_runtime::STORE_ARENA_FALLBACK_TOTAL_RAM_BYTES,
+            ),
+            1,
+        );
+        let runtime_config = RuntimeConfig {
+            module_cache_budget_bytes: config.module_cache_budget_bytes,
+            store_arena_budget_bytes: Some(store_arena_budget),
+            delegate_context_memory_limit_bytes: Some(config.effective_memory_limit_bytes(
+                crate::wasm_runtime::DELEGATE_CONTEXT_FALLBACK_TOTAL_RAM_BYTES,
+            )),
+            ..RuntimeConfig::default()
+        };
+        let mut rt = Runtime::build_with_config(
+            contract_store,
+            delegate_store,
+            secret_store,
+            false,
+            runtime_config,
+        )?;
         // Backs the read-only `local_contract_state` delegate host function.
         rt.set_state_store_db(state_store.storage());
         let hosted_mode = config.ws_api.hosted_mode;
+        let memory_profile = config.memory_profile();
+        let effective_ram =
+            config.effective_memory_limit_bytes(super::SUMMARY_CACHE_FALLBACK_TOTAL_RAM_BYTES);
+        let (summary_gauges, delta_gauges) = match op_manager.as_ref() {
+            Some(om) => {
+                let metrics = om.ring.contract_exec_metrics();
+                (
+                    Some(metrics.summary_cache_gauges().clone()),
+                    Some(metrics.delta_cache_gauges().clone()),
+                )
+            }
+            None => (None, None),
+        };
+        let summary_cache = super::new_summary_cache(
+            super::summary_budget_for(effective_ram, 1),
+            super::summary_budget_for(effective_ram, 1),
+            summary_gauges,
+        );
+        if let Some(om) = op_manager.as_ref() {
+            om.set_summary_cache(summary_cache.clone());
+        }
         let mut executor = Executor::new(
             state_store,
             move || {
@@ -481,7 +601,16 @@ impl Executor<Runtime> {
             op_manager,
         )
         .await?;
+        executor.set_shared_fast_path_caches(
+            summary_cache,
+            super::new_delta_cache(
+                super::delta_budget_for(effective_ram, 1),
+                super::delta_budget_for(effective_ram, 1),
+                delta_gauges,
+            ),
+        );
         executor.hosted_mode = hosted_mode;
+        executor.memory_profile = memory_profile;
         Ok(executor)
     }
 
@@ -506,6 +635,7 @@ impl Executor<Runtime> {
         inherited_origins: crate::wasm_runtime::SharedInheritedOrigins,
         shared_backend: Option<BackendEngine>,
         shared_stores: SharedStores,
+        pool_size: NonZeroUsize,
     ) -> anyhow::Result<Self> {
         let db = shared_state_store.storage();
         // Pool executors all share ONE contract instance index (#4218), so a
@@ -546,9 +676,16 @@ impl Executor<Runtime> {
                 config.max_hosting_disk,
             )
         });
+        let store_arena_budget = crate::wasm_runtime::store_arena_budget_for(
+            config.effective_memory_limit_bytes(
+                crate::wasm_runtime::STORE_ARENA_FALLBACK_TOTAL_RAM_BYTES,
+            ),
+            pool_size.get(),
+        );
         let runtime_config = RuntimeConfig {
             offload_compilation: production_offload_compilation(),
             module_cache_budget_bytes: config.module_cache_budget_bytes,
+            store_arena_budget_bytes: Some(store_arena_budget),
             // Relocate the wasmtime compile cache onto the data-dir mount and
             // pin its soft-size limit (#4683) so it lives on the mount whose
             // free space sizes the disk budget and is measurable as freenet's
@@ -563,7 +700,8 @@ impl Executor<Runtime> {
             wasmtime_cache_dir: Some(wasmtime_cache_dir),
             wasmtime_cache_size_bytes,
             wasm_backend: config.wasm_backend(),
-            compile_isolation: config.compile_isolation,
+            compile_isolation: config.compile_isolation_mode(),
+            compile_isolation_explicit: config.compile_isolation.is_some(),
             // On a hosted node delegate code is covered like contract code.
             compile_isolation_delegates: config.ws_api.hosted_mode,
             compile_metrics: op_manager
@@ -608,6 +746,7 @@ impl Executor<Runtime> {
         )
         .await?;
         executor.hosted_mode = config.ws_api.hosted_mode;
+        executor.memory_profile = config.memory_profile();
         Ok(executor)
     }
 
@@ -629,6 +768,7 @@ impl Executor<Runtime> {
                 },
                 cli_id,
                 None,
+                None,
             )
             .await
         {
@@ -643,10 +783,10 @@ impl Executor<Runtime> {
         &mut self,
         id: ClientId,
         req: ClientRequest<'_>,
-        updates: Option<mpsc::Sender<Result<HostResponse, WsClientError>>>,
+        updates: Option<mpsc::Sender<crate::client_events::HostNotification>>,
     ) -> Response {
         match req {
-            ClientRequest::ContractOp(op) => self.contract_requests(op, id, updates).await,
+            ClientRequest::ContractOp(op) => self.contract_requests(op, id, updates, None).await,
             // Always single-user (`user_context = None`), so secrets stay
             // `SecretScope::Local`. This entry point is not told which
             // connection a request came from, so it treats every request as
@@ -661,7 +801,10 @@ impl Executor<Runtime> {
             ),
             ClientRequest::Disconnect { cause } => {
                 if let Some(cause) = cause {
-                    tracing::info!("disconnecting cause: {cause}");
+                    tracing::info!(
+                        cause = %crate::util::bounded_debug::StrPreview(&cause),
+                        "disconnecting"
+                    );
                 }
                 Err(RequestError::Disconnect.into())
             }
@@ -669,9 +812,12 @@ impl Executor<Runtime> {
             | ClientRequest::NodeQueries(_)
             | ClientRequest::Close
             | _) => {
+                // Use ClientRequestSummary rather than Debug or raw Display:
+                // Debug dumps auth tokens and StreamChunk bytes (#6601), and
+                // ClientRequest::Display dumps NodeDiagnostics contract_keys (#6653).
                 tracing::warn!(
                     client = %id,
-                    request = ?other,
+                    request = %crate::util::bounded_debug::ClientRequestSummary(&other),
                     "unsupported client request"
                 );
                 Err(ExecutorError::other(anyhow::anyhow!("not supported")))
@@ -684,7 +830,8 @@ impl Executor<Runtime> {
         &mut self,
         req: ContractRequest<'_>,
         cli_id: ClientId,
-        updates: Option<mpsc::Sender<Result<HostResponse, WsClientError>>>,
+        updates: Option<mpsc::Sender<crate::client_events::HostNotification>>,
+        user: Option<crate::wasm_runtime::UserId>,
     ) -> Response {
         tracing::debug!(
             client = %cli_id,
@@ -783,7 +930,7 @@ impl Executor<Runtime> {
                 let updates = updates.ok_or_else(|| {
                     ExecutorError::other(anyhow::anyhow!("missing update channel"))
                 })?;
-                self.register_contract_notifier(instance_id, cli_id, updates, summary)?;
+                self.register_contract_notifier(instance_id, cli_id, updates, summary, user)?;
 
                 // Look up the full key for storage operations
                 let full_key = self.lookup_key(&instance_id).ok_or_else(|| {
@@ -804,12 +951,25 @@ impl Executor<Runtime> {
                 }
                 .into())
             }
-            other => {
-                tracing::warn!(
+            ContractRequest::Unsubscribe { key: instance_id } => {
+                tracing::debug!(
                     client = %cli_id,
-                    request = ?other,
-                    "unsupported contract request"
+                    contract = %instance_id,
+                    "unsubscribing from contract"
                 );
+                // Local mode has no network subscription to tear down; the
+                // client's listener is all there is.
+                let was_subscribed = self.remove_client_subscription(instance_id, cli_id);
+                Ok(ContractResponse::UnsubscribeResponse {
+                    instance_id,
+                    was_subscribed,
+                }
+                .into())
+            }
+            _ => {
+                // Only a future `ContractRequest` variant reaches this arm, and
+                // its contents are unknown, so log none of them (#6601).
+                tracing::warn!(client = %cli_id, "unsupported contract request");
                 Err(ExecutorError::other(anyhow::anyhow!("not supported")))
             }
         };
@@ -1547,6 +1707,23 @@ mod executor_pin_tests {
         assert!(
             body.contains("module_cache_budget_bytes: config.module_cache_budget_bytes"),
             "must thread the operator-configured byte budget into the runtime config"
+        );
+        let live_code = crate::contract::source_pin_util::strip_comments(body)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .replace(",)", ")");
+        assert!(
+            live_code.contains(
+                "letstore_arena_budget=crate::wasm_runtime::store_arena_budget_for(\
+                 config.effective_memory_limit_bytes(\
+                 crate::wasm_runtime::STORE_ARENA_FALLBACK_TOTAL_RAM_BYTES),pool_size.get());"
+            ),
+            "must derive store_arena_budget from config.effective_memory_limit_bytes and pool_size.get()"
+        );
+        assert!(
+            live_code.contains("store_arena_budget_bytes:Some(store_arena_budget)"),
+            "must thread the profile-capped store arena budget into the runtime config"
         );
         // The hardcoded default that previously dropped offload must be gone:
         // the backend engine is now built from `runtime_config`, not a fresh
@@ -2366,6 +2543,101 @@ mod remove_contract_tests {
         assert!(
             !blob.exists(),
             "WASM blob must be deleted from disk after eviction: {blob:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reclaim_contract_storage_clears_corrupted_state_recovery_guard() {
+        let (mut executor, _contracts_dir, _temp) = build_disk_executor("recovery-guard").await;
+        let (container, key) = make_contract(0x51, 0x52);
+        let (_, other_key) = make_contract(0x53, 0x54);
+        let params = container.params();
+        let state = WrappedState::new(b"payload".to_vec());
+
+        executor
+            .runtime
+            .contract_store
+            .store_contract(container)
+            .expect("store contract code");
+        executor
+            .state_store
+            .store(key, state, params)
+            .await
+            .expect("store contract state");
+
+        {
+            let mut guard = executor
+                .recovery_guard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.insert(key);
+            guard.insert(other_key);
+        }
+
+        executor
+            .reclaim_contract_storage(&key)
+            .await
+            .expect("reclaim must succeed");
+
+        let guard = executor
+            .recovery_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(
+            !guard.contains(&key),
+            "reclaim_contract_storage must remove evicted contract from recovery_guard"
+        );
+        assert!(
+            guard.contains(&other_key),
+            "unrelated contract must remain in recovery_guard"
+        );
+    }
+
+    /// Eviction reclaims the instance's own `.wasm` even when the key it is
+    /// handed carries another code hash. `ContractKey` equality ignores the
+    /// code hash, so the hosting cache can hold a key whose code half is not
+    /// the one the instance was stored under; reclaiming by that hash left the
+    /// real blob on disk with no index row referencing it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remove_contract_reclaims_the_indexed_wasm_when_the_key_names_other_code() {
+        let (mut executor, contracts_dir, _temp) = build_disk_executor("mixed-key").await;
+        let (container_a, key_a) = make_contract(0x71, 0x72);
+        let (container_b, key_b) = make_contract(0x73, 0x74);
+        let params_a = container_a.params();
+        for container in [container_a, container_b] {
+            executor
+                .runtime
+                .contract_store
+                .store_contract(container)
+                .expect("store contract code");
+        }
+        executor
+            .state_store
+            .store(key_a, WrappedState::new(b"a".to_vec()), params_a)
+            .await
+            .expect("store contract state");
+
+        let mixed_key = ContractKey::from_id_and_code(*key_a.id(), *key_b.code_hash());
+        let outcome = executor
+            .reclaim_contract_storage(&mixed_key)
+            .await
+            .expect("reclaim must succeed");
+        assert_eq!(outcome, ReclaimOutcome::Full);
+
+        assert!(
+            !wasm_path(&contracts_dir, &key_a).exists(),
+            "the instance's own WASM must be reclaimed, not orphaned"
+        );
+        assert!(
+            wasm_path(&contracts_dir, &key_b).exists(),
+            "the other instance's WASM must be untouched"
+        );
+        assert_eq!(
+            executor
+                .runtime
+                .contract_store
+                .code_hash_from_id(key_b.id()),
+            Some(*key_b.code_hash())
         );
     }
 

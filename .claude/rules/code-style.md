@@ -157,8 +157,9 @@ CPU (WASM execution), and executor time. Per-key caps prevent
 amplification; per-client caps prevent resource spreading attacks.
 
 See: executor.rs constants (MAX_SUBSCRIBERS_PER_CONTRACT,
-SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE, MAX_DELTA_COMPUTATIONS_PER_FANOUT,
-FANOUT_WARNING_THRESHOLD, MAX_SUBSCRIPTIONS_PER_CLIENT)
+MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT, SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE,
+MAX_DELTA_COMPUTATIONS_PER_FANOUT, FANOUT_WARNING_THRESHOLD,
+HOSTED_FANOUT_WARNING_THRESHOLD, MAX_SUBSCRIPTIONS_PER_CLIENT)
 and hosting.rs (MAX_DOWNSTREAM_SUBSCRIBERS_PER_CONTRACT)
 ```
 
@@ -264,7 +265,7 @@ DO NOT hand-roll exponential backoff logic.
   → See also: ConnectionBackoff (ring/), PeerConnectionBackoff (ring/)
 
 TrackedBackoff<K> provides:
-  - Per-key failure counting with record_failure(key) / record_success(key)
+  - Per-key failure counting with record_failure(key) / record_success(key) / record_success_with_decay(key)
   - Automatic exponential delay: base * 2^failures, capped at max
   - LRU eviction when max_entries exceeded
   - remaining_backoff(key) → Option<Duration>
@@ -357,8 +358,11 @@ time" urge in `crates/core/` should still go through `TimeSource`.
 Request state that lives only in the HTTP handlers under
 `crates/core/src/server/client_api/` (the native app grant requests in
 `app_grants.rs`, and the delegate permission prompts in
-`contract/user_input.rs` they mirror) may read `tokio::time::Instant` directly
-instead of `TimeSource`. The simulation harness does not drive these routes,
+`contract/user_input.rs` they mirror) and `crates/core/src/server/custom_domains/`
+(its DNS caches and certificate budget, which only HTTP requests drive), and the
+WebSocket connection state in `crates/core/src/client_events/websocket.rs` and
+`chunk_reassembly.rs`, may read
+`tokio::time::Instant` directly instead of `TimeSource`. The simulation harness does not drive these routes,
 and tokio's clock is what their tests pause and advance
 (`#[tokio::test(start_paused = true)]`, `tokio::time::advance`), so they stay
 deterministic. Say so in a comment where the clock is read. This does not
@@ -438,6 +442,60 @@ underscored key whatever it was seeded with, as long as the field is always
 emitted. **Seed a new field to a NON-DEFAULT value** in
 `config::tests::config_with_every_field_seeded` — an `Option` left `None`
 emits no key and is invisible to both.
+
+### WHEN a release stops writing a default-valued key: bump `config-format`
+
+`config.toml` carries `config-format` (`config::CONFIG_FORMAT`; a file
+without it is `LEGACY_CONFIG_FORMAT`, 1). It exists because releases before it
+wrote every key, so a saved value equal to the old default could not be told
+apart from an operator's choice (format 2 made `compile-isolation` written
+only when chosen, and reads a format-1 `off` as unset; format 3,
+`PRESENCE_CONFIG_FORMAT`, does the same for every key, see the next section).
+
+  - Bump `CONFIG_FORMAT` when a release stops writing a key whose saved value
+    was only the default. Since format 3 no key is written as a default, so
+    this should be rare.
+  - Key the migration on a FIXED bound naming the formats that wrote the
+    ambiguous value (`== LEGACY_CONFIG_FORMAT`, or `< PRESENCE_CONFIG_FORMAT`
+    for "every format that wrote every key"), never on the moving
+    `< CONFIG_FORMAT`: the next bump would otherwise reinterpret files that
+    already tell a choice apart.
+  - A release from before format 2 drops `config-format` when it rewrites the
+    file, so a rollback and re-upgrade reads the file as format 1 again. Say
+    what that does to your migration where you document it.
+
+### WHEN changing a setting's default
+
+From `config::PRESENCE_CONFIG_FORMAT` (3, #6675) `build()` writes a setting to
+`config.toml` only when it was chosen (present in the file, or from the CLI or
+environment with a value other than the default) or the file cannot parse
+without it. A missing setting takes the default of whichever release reads the
+file, so a new default reaches every node whose file was written in format 3
+or later, and a rolled-back release runs its own defaults. You need nothing
+more for those.
+
+  - Files below format 3 (every file a release before it wrote, and every file
+    an older release rewrites after a rollback, since it drops
+    `config-format`) hold every setting. A setting there holding TODAY's
+    default reads as unset and is left out of the rewrite; one holding an OLD
+    default reads as a choice. If your change makes a value such files hold
+    stop being the default, add a `config::STALE_DEFAULTS` entry keyed on
+    `ctx.format < PRESENCE_CONFIG_FORMAT` (and the role, if the old default
+    depended on it).
+  - If the new default depends on the role or on another setting, it is not
+    the serde default: list it in `config::resolved_defaults`.
+    `a_fresh_node_writes_only_required_and_derived_settings` fails until you
+    do, because the node then writes it.
+  - **Rollback-safety exception (privacy/opt-in flips):** if flipping a
+    default from `true` to `false` means a crash-loop rollback to the
+    immediately-previous binary would silently re-enable the old behavior
+    when the key is omitted (e.g. `telemetry-enabled` in 0.2.178, #6516),
+    always write the key in the flip release and list it in
+    `WRITTEN_WITHOUT_A_CHOICE`. That exception can be removed one release
+    later once rollback can no longer restore a default-on binary. Also add
+    a `STALE_DEFAULTS` entry for any pre-format-3 default that should
+    re-derive (e.g. `telemetry-enabled = true` without `telemetry-prompted`,
+    or legacy plain-HTTP `telemetry-endpoint` values).
 
 ### NEVER change the key an EXISTING field is written under
 

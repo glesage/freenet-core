@@ -68,17 +68,18 @@ use crate::transport::TransportPublicKey;
 /// (ANT-2026-N74RDRBN: 4 x 1,000,000 ids cost about 330 MiB).
 ///
 /// Sizing, from what an honest peer can advertise. A node advertises every
-/// contract it hosts, and the hosting cache bounds that count by memory: each
-/// hosted contract is charged at least `HOSTED_ENTRY_BYTES` (8 KiB) against a
-/// resident-overhead budget of 1/8 of the node's RAM. A 2 GiB node therefore
-/// tops out at 32,768 hosted contracts. Measured sets are far smaller: a
-/// `hosting_contract_count` telemetry sample (16,578 readings) had median 417
-/// and max 2,814, and a busy peer was seen hosting about 6,200. 65,536
-/// is twice the 2 GiB ceiling and about 10 times the largest measured set. A
-/// node with more than 16 GiB of RAM can hold more than this, and its
-/// neighbours then stop consulting it as a co-host for the overflow ids. That
-/// is the same best-effort outcome as a dropped announce: freshness of those
-/// contracts falls back to the subscription tree and InterestSync anti-entropy
+/// contract it hosts. Unsubscribed (Tier-0) hosted contracts are bounded by
+/// `DEFAULT_MAX_TIER0_HOSTED_CONTRACTS` (8,192, half of the 16,384-hash
+/// interest digest cap), and resident memory also bounds total hosted count
+/// (`HOSTED_ENTRY_BYTES` = 8 KiB against 1/8 of RAM, i.e., 32,768 on a 2 GiB
+/// node). Measured sets are far smaller: a `hosting_contract_count` telemetry
+/// sample (16,578 readings) had median 417 and max 2,814, and a busy peer was
+/// seen hosting about 6,200. 65,536 is 8x the Tier-0 count bound and twice the
+/// 2 GiB RAM ceiling. A node with more than 16 GiB of RAM and > 57k actively
+/// subscribed contracts can still exceed this, and its neighbours then stop
+/// consulting it as a co-host for the overflow ids. That is the same
+/// best-effort outcome as a dropped announce: freshness of those contracts
+/// falls back to the subscription tree and InterestSync anti-entropy
 /// (hosting-invariants 1), and nothing is evicted or forgotten elsewhere.
 ///
 /// Ids over the cap are not stored and the peer is not told. Saturation is
@@ -239,41 +240,14 @@ impl Default for NeighborHostingManager {
     }
 }
 
-/// Strict total order comparing whether connected neighbor `(peer_loc, peer_pk)`
-/// is strictly closer to `contract_loc` than `(own_loc, own_pub_key)`.
-///
-/// Uses `Distance::cmp` (exact `f64::total_cmp`) rather than `Distance::eq`
-/// (which has an `f64::EPSILON` tolerance) so `<` and `==` share identical
-/// semantics and two peers can never mutually classify each other as strictly
-/// closer (preventing simultaneous mutual eviction across wrap-around or 1-ULP
-/// rounding boundaries).
-pub(crate) fn is_strictly_closer_peer(
-    contract_loc: crate::ring::Location,
-    own_loc: crate::ring::Location,
-    own_pub_key: &TransportPublicKey,
-    peer_loc: crate::ring::Location,
-    peer_pk: &TransportPublicKey,
-) -> bool {
-    if peer_pk == own_pub_key {
-        return false;
-    }
-    let own_dist = own_loc.distance(contract_loc);
-    let peer_dist = peer_loc.distance(contract_loc);
-    match peer_dist.cmp(&own_dist) {
-        std::cmp::Ordering::Less => true,
-        std::cmp::Ordering::Equal => peer_pk.as_bytes() < own_pub_key.as_bytes(),
-        std::cmp::Ordering::Greater => false,
-    }
-}
-
 impl NeighborHostingManager {
     /// Create a new neighbor hosting manager.
     pub fn new() -> Self {
         Self {
-            my_contracts: Arc::new(DashMap::new()),
+            my_contracts: Arc::new(crate::util::compact_dashmap()),
             my_contracts_digest: Mutex::new((0, 0)),
-            neighbor_contracts: DashMap::new(),
-            hosting_request_throttle: Mutex::new(LruCache::new(
+            neighbor_contracts: crate::util::compact_dashmap(),
+            hosting_request_throttle: Mutex::new(LruCache::sparse(
                 // infallible: HOSTING_STATE_THROTTLE_CACHE_SIZE is 1024 (> 0).
                 NonZeroUsize::new(HOSTING_STATE_THROTTLE_CACHE_SIZE)
                     .expect("HOSTING_STATE_THROTTLE_CACHE_SIZE must be > 0"),
@@ -402,7 +376,7 @@ impl NeighborHostingManager {
         };
 
         if inserted {
-            info!(
+            debug!(
                 contract = %contract_key,
                 "NEIGHBOR_HOSTING: Added contract to locally hosted"
             );
@@ -595,10 +569,10 @@ impl NeighborHostingManager {
                 let mut newly_added: Vec<ContractInstanceId> = Vec::new();
                 let mut actually_removed: Vec<ContractInstanceId> = Vec::new();
                 let mut over_cap = 0usize;
-                {
+                let neighbor_contracts: usize = {
                     let removed_set: HashSet<ContractInstanceId> =
                         removed.iter().copied().collect();
-                    let mut apply = |view: &mut NeighborView| {
+                    let mut apply = |view: &mut NeighborView| -> usize {
                         for id in &removed_set {
                             if view.remove(id) {
                                 actually_removed.push(*id);
@@ -616,28 +590,25 @@ impl NeighborHostingManager {
                             view.insert(*id);
                             newly_added.push(*id);
                         }
+                        view.contracts.len()
                     };
                     if let Some(mut entry) = self.neighbor_contracts.get_mut(from) {
-                        apply(&mut entry);
+                        apply(&mut entry)
                     } else if !added.is_empty() {
                         apply(
                             self.neighbor_contracts
                                 .entry(from.clone())
                                 .or_default()
                                 .value_mut(),
-                        );
+                        )
+                    } else {
+                        0
                     }
-                }
+                };
                 self.note_over_cap(from, over_cap);
                 crate::config::GlobalTestMetrics::record_neighbor_hosting_update();
 
-                let neighbor_contracts: usize = self
-                    .neighbor_contracts
-                    .get(from)
-                    .map(|entry| entry.value().contracts.len())
-                    .unwrap_or(0);
-
-                info!(
+                debug!(
                     peer = %from,
                     total_contracts = neighbor_contracts,
                     is_response = is_response,
@@ -825,7 +796,7 @@ impl NeighborHostingManager {
                     .filter(|id| !previously_known.contains(id)) // Only NEW from this peer
                     .collect();
 
-                info!(
+                debug!(
                     peer = %from,
                     contracts = count,
                     overlapping = overlapping.len(),
@@ -967,68 +938,6 @@ impl NeighborHostingManager {
         }
 
         neighbors
-    }
-
-    /// Filter `candidates` to those advertised by at least `min_quorum`
-    /// strictly closer connected peers in `connected_peers`.
-    ///
-    /// Iterates `connected_peers` in the outer loop (at most `P` brief DashMap
-    /// shard read locks total instead of `candidates.len() * P`) and compares
-    /// ring distance via exact `Distance::cmp` with `pub_key` bytes as a
-    /// strict-total-order tiebreak so two peers can never mutually count each
-    /// other as strictly closer.
-    pub(crate) fn contracts_with_closer_co_host_quorum(
-        &self,
-        candidates: &[ContractKey],
-        own_loc: crate::ring::Location,
-        own_pub_key: &TransportPublicKey,
-        connected_peers: &[(crate::ring::Location, TransportPublicKey)],
-        min_quorum: usize,
-    ) -> HashSet<ContractKey> {
-        if candidates.is_empty() || min_quorum == 0 || connected_peers.is_empty() {
-            return HashSet::new();
-        }
-        let candidate_info: Vec<(ContractKey, crate::ring::Location)> = candidates
-            .iter()
-            .map(|key| (*key, crate::ring::Location::from(key)))
-            .collect();
-        let mut counts = vec![0usize; candidate_info.len()];
-        let mut remaining = candidate_info.len();
-
-        for (peer_loc, peer_pk) in connected_peers {
-            if peer_pk == own_pub_key {
-                continue;
-            }
-            let Some(view) = self.neighbor_contracts.get(peer_pk) else {
-                continue;
-            };
-            for (idx, (key, contract_loc)) in candidate_info.iter().enumerate() {
-                if counts[idx] >= min_quorum {
-                    continue;
-                }
-                if is_strictly_closer_peer(*contract_loc, own_loc, own_pub_key, *peer_loc, peer_pk)
-                    && view.contracts.contains(key.id())
-                {
-                    counts[idx] += 1;
-                    if counts[idx] == min_quorum {
-                        remaining -= 1;
-                        if remaining == 0 {
-                            break;
-                        }
-                    }
-                }
-            }
-            drop(view);
-            if remaining == 0 {
-                break;
-            }
-        }
-
-        candidate_info
-            .into_iter()
-            .zip(counts)
-            .filter_map(|((key, _), count)| (count >= min_quorum).then_some(key))
-            .collect()
     }
 
     /// The set of contract instance-ids `pub_key` currently advertises hosting.

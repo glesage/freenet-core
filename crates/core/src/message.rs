@@ -75,6 +75,19 @@ impl Transaction {
         Self::update(ty.0, id, None)
     }
 
+    /// Construct a transaction carrying a caller-chosen ULID millisecond
+    /// timestamp (simulating a remote peer whose wall clock is skewed ahead or
+    /// behind the local host).
+    #[cfg(test)]
+    pub(crate) fn new_with_timestamp_ms_for_test<T: TxType>(timestamp_ms: u64) -> Self {
+        let ty = <T as TxType>::tx_type_id();
+        let id = crate::config::GlobalSimulationTime::new_ulid();
+        const RANDOM_MASK: u128 = 0x0000_0000_0000_FFFF_FFFF_FFFF_FFFF_FFFF;
+        let shifted_ts = ((timestamp_ms as u128) & 0xFFFF_FFFF_FFFF) << 80;
+        let skewed = Ulid(shifted_ts | (id.0 & RANDOM_MASK));
+        Self::update(ty.0, skewed, None)
+    }
+
     /// Creates a child transaction with the specified type, linked to the parent
     /// for atomicity tracking in composite operations.
     pub(crate) fn new_child_of<T: TxType>(parent: &Transaction) -> Self {
@@ -440,7 +453,7 @@ pub struct SubscribeHintMsg {
 ///
 /// This protocol allows neighbors to inform each other which contracts they are hosting,
 /// enabling UPDATE forwarding to hosts who may not be explicitly subscribed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::enum_variant_names)]
 pub enum NeighborHostingMessage {
     /// Announce changes to our hosted contracts.
@@ -476,6 +489,35 @@ pub enum NeighborHostingMessage {
     HostingStateUnchanged,
 }
 
+impl std::fmt::Debug for NeighborHostingMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::SliceCount;
+        match self {
+            Self::HostingAnnounce {
+                added,
+                removed,
+                is_response,
+            } => f
+                .debug_struct("HostingAnnounce")
+                .field("added", &SliceCount(added.len()))
+                .field("removed", &SliceCount(removed.len()))
+                .field("is_response", is_response)
+                .finish(),
+            Self::HostingStateRequest => f.write_str("HostingStateRequest"),
+            Self::HostingStateResponse { contracts } => f
+                .debug_struct("HostingStateResponse")
+                .field("contracts", &SliceCount(contracts.len()))
+                .finish(),
+            Self::HostingStateDigestRequest { digest, count } => f
+                .debug_struct("HostingStateDigestRequest")
+                .field("digest", &format_args!("{digest:#018x}"))
+                .field("count", count)
+                .finish(),
+            Self::HostingStateUnchanged => f.write_str("HostingStateUnchanged"),
+        }
+    }
+}
+
 /// Messages for the delta-based interest synchronization protocol.
 ///
 /// This protocol enables peers to:
@@ -483,7 +525,7 @@ pub enum NeighborHostingMessage {
 /// 2. Exchange state summaries for delta computation
 /// 3. Track interest changes during the connection
 /// 4. Request full state resync when delta application fails
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub enum InterestMessage {
     /// Connection-time interest exchange.
     ///
@@ -620,6 +662,62 @@ pub enum InterestMessage {
     InterestsRequest,
 }
 
+impl std::fmt::Debug for InterestMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::{BytesPreview, SliceCount};
+        match self {
+            Self::Interests { hashes } => f
+                .debug_struct("Interests")
+                .field("hashes", &SliceCount(hashes.len()))
+                .finish(),
+            Self::Summaries { entries, emitter } => {
+                let total_bytes: usize = entries
+                    .iter()
+                    .filter_map(|e| e.summary_bytes.as_ref().map(Vec::len))
+                    .sum();
+                f.debug_struct("Summaries")
+                    .field("entries", &SliceCount(entries.len()))
+                    .field("total_summary_bytes", &total_bytes)
+                    .field("emitter", emitter)
+                    .finish()
+            }
+            Self::ChangeInterests { added, removed } => f
+                .debug_struct("ChangeInterests")
+                .field("added", &SliceCount(added.len()))
+                .field("removed", &SliceCount(removed.len()))
+                .finish(),
+            Self::ResyncRequest { key } => {
+                f.debug_struct("ResyncRequest").field("key", key).finish()
+            }
+            Self::ResyncResponse {
+                key,
+                state_bytes,
+                summary_bytes,
+            } => f
+                .debug_struct("ResyncResponse")
+                .field("key", key)
+                .field("state_bytes", &BytesPreview(state_bytes))
+                .field("summary_bytes", &BytesPreview(summary_bytes))
+                .finish(),
+            Self::SummaryDigests { entries, emitter } => f
+                .debug_struct("SummaryDigests")
+                .field("entries", &SliceCount(entries.len()))
+                .field("emitter", emitter)
+                .finish(),
+            Self::SummaryRequest { hashes } => f
+                .debug_struct("SummaryRequest")
+                .field("hashes", &SliceCount(hashes.len()))
+                .finish(),
+            Self::InterestsDigest { digest, count } => f
+                .debug_struct("InterestsDigest")
+                .field("digest", &format_args!("{digest:#018x}"))
+                .field("count", count)
+                .finish(),
+            Self::InterestsRequest => f.write_str("InterestsRequest"),
+        }
+    }
+}
+
 /// Which code path built an [`InterestMessage::Summaries`] — a NON-WIRE
 /// provenance tag carried alongside the message so the outbound byte census
 /// can attribute it (#5052).
@@ -689,8 +787,9 @@ pub enum SummariesEmitter {
     ///
     /// Corrected 2026-08-12 (#5153 review
     /// F1); this said "also multi-entry" and that was measurably false.
-    /// `operations::broadcast_change_interests` is called with one contract per
-    /// gossip, so the reply built for it carries one entry: mean **1.000**
+    /// `operations::broadcast_change_interests` is called with one ADDED contract
+    /// per gossip (a disconnect batches its removals, but the reply is built
+    /// from `added` only), so the reply built for it carries one entry: mean **1.000**
     /// entries/msg with `max_entries` **1** across 418,476 messages on 1,284
     /// peers in one window. Load-bearing, not trivia — it is why message LENGTH
     /// is not a clean proxy for "this is a notification", which the R4b
@@ -714,6 +813,10 @@ pub enum SummariesEmitter {
     /// per-emitter arms must SUM to `interest_sync_summaries`; an untagged
     /// message would open a gap between the split and the arm it splits.
     SummaryRequest,
+    /// `node::spawn_subscribe_state_check`: one digest entry, sent to the peer
+    /// that answered our SUBSCRIBE (first subscribe and every renewal), so that
+    /// it sends us its state if ours is older (#6841). Digest form only.
+    SubscribeCheck,
     /// Residual: no emitter claimed this message. The `Default`, so it is also
     /// what a decoded inbound message carries.
     ///
@@ -727,12 +830,28 @@ pub enum SummariesEmitter {
 
 /// A summary entry for the Summaries message.
 /// Uses owned bytes for wire serialization.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SummaryEntry {
     /// Fast hash of the contract ID.
     pub hash: u32,
     /// Summary bytes, or None if we're interested but don't have state yet.
     pub summary_bytes: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for SummaryEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            hash,
+            summary_bytes,
+        } = self;
+        f.debug_struct("SummaryEntry")
+            .field("hash", hash)
+            .field(
+                "summary_bytes",
+                &crate::util::bounded_debug::OptBytesPreview(summary_bytes.as_deref()),
+            )
+            .finish()
+    }
 }
 
 impl SummaryEntry {
@@ -815,7 +934,7 @@ impl SummaryDigestEntry {
 /// NOTE: This type provides foundation infrastructure for delta-based updates.
 /// Methods are marked `#[allow(dead_code)]` because they will be used in
 /// follow-up PRs that integrate the full delta sync workflow.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[allow(dead_code)]
 pub enum DeltaOrFullState {
     /// A delta computed from the peer's cached summary.
@@ -831,6 +950,19 @@ pub enum DeltaOrFullState {
     ///
     /// Uses owned bytes for wire serialization.
     FullState(Vec<u8>),
+}
+
+impl std::fmt::Debug for DeltaOrFullState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::BytesPreview;
+        match self {
+            Self::Delta(bytes) => f.debug_tuple("Delta").field(&BytesPreview(bytes)).finish(),
+            Self::FullState(bytes) => f
+                .debug_tuple("FullState")
+                .field(&BytesPreview(bytes))
+                .finish(),
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -933,7 +1065,7 @@ pub(crate) type ConnectResult =
     Result<(SocketAddr, RemainingChecks), Option<crate::transport::NativeSetupOutcome>>;
 
 /// Internal node events emitted to the event loop.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) enum NodeEvent {
     /// Drop the given peer connection by socket address. The reason is
     /// reported on the `disconnect` telemetry event.
@@ -943,6 +1075,25 @@ pub(crate) enum NodeEvent {
     /// this. `done` is signalled either way, so the sender can hold its next
     /// CONNECT until the drop has happened (#5858).
     DropStaleGatewayLink {
+        addr: SocketAddr,
+        done: tokio::sync::mpsc::Sender<()>,
+    },
+    /// Open a transient transport connection to `gateway` solely to learn its
+    /// protocol version during the transport handshake (#3677, #6703), without
+    /// sending a `ConnectMsg::Request` or promoting the link into the ring.
+    /// Replies on `callback` once the handshake finishes (or `Err(None)` if
+    /// skipped or failed).
+    ProbeGatewayVersion {
+        gateway: PeerKeyLocation,
+        tx: Transaction,
+        callback: tokio::sync::mpsc::Sender<ConnectResult>,
+    },
+    /// Drop a non-ring gateway link opened exclusively by a periodic version
+    /// probe (#6703), unless another caller claimed or promoted it, the gateway
+    /// is now in the ring or has a pending ring reservation, a native upgrade
+    /// is held, or another caller is actively dialing or awaiting replies on
+    /// it. `done` is signalled either way.
+    DropProbeGatewayLink {
         addr: SocketAddr,
         done: tokio::sync::mpsc::Sender<()>,
     },
@@ -1073,13 +1224,145 @@ pub(crate) enum NodeEvent {
         new_state: WrappedState,
         target: SocketAddr,
     },
-    /// Nudge the node to consider migrating a contract we host toward a
-    /// closer, non-hosting neighbor (directed-subscribe placement). Emitted
-    /// best-effort when we begin hosting a contract or gain a new neighbor;
-    /// handled in `p2p_protoc` where the connection table and version gate live.
-    ConsiderContractMigration {
-        key: ContractKey,
-    },
+}
+
+impl std::fmt::Debug for NodeEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::{NodeDiagnosticsConfigSummary, SliceCount};
+        match self {
+            Self::DropConnection(addr, reason) => f
+                .debug_tuple("DropConnection")
+                .field(addr)
+                .field(reason)
+                .finish(),
+            Self::DropStaleGatewayLink { addr, done } => f
+                .debug_struct("DropStaleGatewayLink")
+                .field("addr", addr)
+                .field("done", done)
+                .finish(),
+            Self::ProbeGatewayVersion {
+                gateway,
+                tx,
+                callback,
+            } => f
+                .debug_struct("ProbeGatewayVersion")
+                .field("gateway", gateway)
+                .field("tx", tx)
+                .field("callback", callback)
+                .finish(),
+            Self::DropProbeGatewayLink { addr, done } => f
+                .debug_struct("DropProbeGatewayLink")
+                .field("addr", addr)
+                .field("done", done)
+                .finish(),
+            Self::DropAllConnections => f.write_str("DropAllConnections"),
+            Self::ConnectPeer {
+                peer,
+                tx,
+                callback,
+                is_gw,
+                origin,
+                transport,
+            } => f
+                .debug_struct("ConnectPeer")
+                .field("peer", peer)
+                .field("tx", tx)
+                .field("callback", callback)
+                .field("is_gw", is_gw)
+                .field("origin", origin)
+                .field("transport", transport)
+                .finish(),
+            Self::Disconnect { cause } => f
+                .debug_struct("Disconnect")
+                .field(
+                    "cause",
+                    &cause.as_deref().map(crate::util::bounded_debug::StrPreview),
+                )
+                .finish(),
+            Self::QueryConnections { callback } => f
+                .debug_struct("QueryConnections")
+                .field("callback", callback)
+                .finish(),
+            Self::QuerySubscriptions { callback } => f
+                .debug_struct("QuerySubscriptions")
+                .field("callback", callback)
+                .finish(),
+            Self::QueryNodeDiagnostics { config, callback } => f
+                .debug_struct("QueryNodeDiagnostics")
+                .field("config", &NodeDiagnosticsConfigSummary(config))
+                .field("callback", callback)
+                .finish(),
+            Self::TransactionTimedOut(tx) => {
+                f.debug_tuple("TransactionTimedOut").field(tx).finish()
+            }
+            Self::TransactionCompleted(tx) => {
+                f.debug_tuple("TransactionCompleted").field(tx).finish()
+            }
+            Self::TransactionOrphaned { tx, peer } => f
+                .debug_struct("TransactionOrphaned")
+                .field("tx", tx)
+                .field("peer", peer)
+                .finish(),
+            Self::LocalSubscribeComplete {
+                tx,
+                key,
+                subscribed,
+                is_renewal,
+            } => f
+                .debug_struct("LocalSubscribeComplete")
+                .field("tx", tx)
+                .field("key", key)
+                .field("subscribed", subscribed)
+                .field("is_renewal", is_renewal)
+                .finish(),
+            Self::ExpectPeerConnection { addr, peer_key } => f
+                .debug_struct("ExpectPeerConnection")
+                .field("addr", addr)
+                .field("peer_key", peer_key)
+                .finish(),
+            Self::BroadcastHostingUpdate { message } => f
+                .debug_struct("BroadcastHostingUpdate")
+                .field("message", message)
+                .finish(),
+            Self::BroadcastChangeInterests { added, removed } => f
+                .debug_struct("BroadcastChangeInterests")
+                .field("added", &SliceCount(added.len()))
+                .field("removed", &SliceCount(removed.len()))
+                .finish(),
+            Self::SendInterestMessage { target, message } => f
+                .debug_struct("SendInterestMessage")
+                .field("target", target)
+                .field("message", message)
+                .finish(),
+            Self::SendNetMessage { target, msg } => f
+                .debug_struct("SendNetMessage")
+                .field("target", target)
+                .field("msg", msg)
+                .finish(),
+            Self::BroadcastStateChange {
+                key,
+                new_state,
+                is_retry,
+                is_reemit,
+            } => f
+                .debug_struct("BroadcastStateChange")
+                .field("key", key)
+                .field("new_state", new_state)
+                .field("is_retry", is_retry)
+                .field("is_reemit", is_reemit)
+                .finish(),
+            Self::SyncStateToPeer {
+                key,
+                new_state,
+                target,
+            } => f
+                .debug_struct("SyncStateToPeer")
+                .field("key", key)
+                .field("new_state", new_state)
+                .field("target", target)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1089,7 +1372,7 @@ pub struct SubscriptionInfo {
     pub last_update: Option<std::time::SystemTime>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NetworkDebugInfo {
     /// Application-level subscriptions (WebSocket clients subscribed to contracts)
     pub application_subscriptions: Vec<SubscriptionInfo>,
@@ -1099,7 +1382,28 @@ pub struct NetworkDebugInfo {
     pub connected_peers: Vec<PeerKeyLocation>,
 }
 
-#[derive(Debug)]
+impl std::fmt::Debug for NetworkDebugInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::SliceCount;
+        let Self {
+            application_subscriptions,
+            network_subscriptions,
+            connected_peers,
+        } = self;
+        f.debug_struct("NetworkDebugInfo")
+            .field(
+                "application_subscriptions",
+                &SliceCount(application_subscriptions.len()),
+            )
+            .field(
+                "network_subscriptions",
+                &SliceCount(network_subscriptions.len()),
+            )
+            .field("connected_peers", &SliceCount(connected_peers.len()))
+            .finish()
+    }
+}
+
 pub(crate) enum QueryResult {
     Connections(Vec<PeerKeyLocation>),
     GetResult {
@@ -1114,6 +1418,69 @@ pub(crate) enum QueryResult {
     },
     NetworkDebug(NetworkDebugInfo),
     NodeDiagnostics(freenet_stdlib::client_api::NodeDiagnosticsResponse),
+    /// A client's `ContractRequest::Unsubscribe` completed.
+    UnsubscribeResult {
+        instance_id: ContractInstanceId,
+        was_subscribed: bool,
+    },
+}
+
+impl std::fmt::Debug for QueryResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::{
+            HostResultSummary, OptContractContainerSummary, SliceCount,
+        };
+        match self {
+            Self::Connections(peers) => f
+                .debug_tuple("Connections")
+                .field(&SliceCount(peers.len()))
+                .finish(),
+            Self::GetResult {
+                key,
+                state,
+                contract,
+            } => f
+                .debug_struct("GetResult")
+                .field("key", key)
+                .field("state", state)
+                .field("state_bytes", &state.size())
+                .field("contract", &OptContractContainerSummary(contract.as_ref()))
+                .finish(),
+            Self::DelegateResult { key, response } => f
+                .debug_struct("DelegateResult")
+                .field("key", key)
+                .field("response", &HostResultSummary(response))
+                .finish(),
+            Self::NetworkDebug(info) => f.debug_tuple("NetworkDebug").field(info).finish(),
+            Self::UnsubscribeResult {
+                instance_id,
+                was_subscribed,
+            } => f
+                .debug_struct("UnsubscribeResult")
+                .field("instance_id", instance_id)
+                .field("was_subscribed", was_subscribed)
+                .finish(),
+            Self::NodeDiagnostics(freenet_stdlib::client_api::NodeDiagnosticsResponse {
+                node_info,
+                network_info,
+                subscriptions,
+                contract_states,
+                system_metrics,
+                connected_peers_detailed,
+            }) => f
+                .debug_struct("NodeDiagnostics")
+                .field("has_node_info", &node_info.is_some())
+                .field("has_network_info", &network_info.is_some())
+                .field("subscriptions", &SliceCount(subscriptions.len()))
+                .field("contract_states", &SliceCount(contract_states.len()))
+                .field("has_system_metrics", &system_metrics.is_some())
+                .field(
+                    "connected_peers_detailed",
+                    &SliceCount(connected_peers_detailed.len()),
+                )
+                .finish(),
+        }
+    }
 }
 
 impl Display for NodeEvent {
@@ -1125,6 +1492,12 @@ impl Display for NodeEvent {
             NodeEvent::DropStaleGatewayLink { addr, .. } => {
                 write!(f, "DropStaleGatewayLink (from {addr})")
             }
+            NodeEvent::ProbeGatewayVersion { gateway, .. } => {
+                write!(f, "ProbeGatewayVersion (to {gateway})")
+            }
+            NodeEvent::DropProbeGatewayLink { addr, .. } => {
+                write!(f, "DropProbeGatewayLink (from {addr})")
+            }
             NodeEvent::DropAllConnections => {
                 write!(f, "DropAllConnections")
             }
@@ -1132,7 +1505,11 @@ impl Display for NodeEvent {
                 write!(f, "ConnectPeer (to {peer})")
             }
             NodeEvent::Disconnect { cause: Some(cause) } => {
-                write!(f, "Disconnect node, reason: {cause}")
+                write!(
+                    f,
+                    "Disconnect node, reason: {}",
+                    crate::util::bounded_debug::StrPreview(cause)
+                )
             }
             NodeEvent::Disconnect { cause: None } => {
                 write!(f, "Disconnect node, reason: unknown")
@@ -1224,9 +1601,6 @@ impl Display for NodeEvent {
             }
             NodeEvent::SyncStateToPeer { key, target, .. } => {
                 write!(f, "SyncStateToPeer (contract: {key}, target: {target})")
-            }
-            NodeEvent::ConsiderContractMigration { key } => {
-                write!(f, "ConsiderContractMigration (contract: {key})")
             }
         }
     }

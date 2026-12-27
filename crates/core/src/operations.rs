@@ -20,6 +20,7 @@ pub(crate) mod connect;
 #[cfg(any(test, feature = "testing"))]
 pub(crate) mod findability_probe;
 pub(crate) mod get;
+pub(crate) mod not_found_backoff;
 pub(crate) mod op_ctx;
 pub(crate) mod orphan_streams;
 pub(crate) mod put;
@@ -140,6 +141,24 @@ pub(crate) enum OpError {
     /// a timeout.
     #[error("contract {instance_id} is banned on this node; request rejected")]
     ContractBanned { instance_id: ContractInstanceId },
+
+    /// #5809: a relayed merge failed with "missing contract parameters"
+    /// because the contract was evicted after the relay driver's hosting
+    /// check and before the merge ran (the eviction rides the contract
+    /// handler's control lane, which overtakes the relay lane). Decided once,
+    /// in `update::update_contract`, so its log level and the driver's
+    /// handling cannot disagree. Only `ApplyOrigin::NetworkRelay` applies
+    /// return it. A broadcast receive counts it as `RxNotHosted`; a routed
+    /// `RequestUpdate` and a PUT `ProbeReconcile` route the write on toward
+    /// the hosts. The PUT originator's reverse-delta apply is also tagged
+    /// `NetworkRelay` but has no hosting gate; it treats any merge error as
+    /// best-effort, so there the variant only changes the log level.
+    ///
+    /// Hosting state is read after the failure, not captured at the gate, so
+    /// a contract evicted and hosted again before the failure returns is
+    /// reported as the original error (the pre-#5809 behaviour).
+    #[error("contract {key} was evicted before the relayed update could be merged")]
+    RelayedApplyLostContract { key: ContractKey },
 }
 
 impl OpError {
@@ -292,6 +311,184 @@ pub(crate) fn reject_if_contract_banned_on(
     Ok(())
 }
 
+/// Whether a `GetQuery { return_contract_code: true }` reply proves that both
+/// state and contract code are on disk under the exact requested `ContractKey`
+/// (matching both instance ID and code hash, #5782).
+pub(crate) fn stored_state_and_code_match(
+    stored: &Result<crate::contract::ContractHandlerEvent, crate::contract::ContractError>,
+    key: &ContractKey,
+) -> bool {
+    matches!(
+        stored,
+        Ok(crate::contract::ContractHandlerEvent::GetResponse {
+            key: Some(stored_key),
+            response: Ok(crate::contract::StoreResponse {
+                state: Some(_),
+                contract: Some(_),
+            }),
+        }) if stored_key.code_hash() == key.code_hash()
+    )
+}
+
+/// Outcome of running the shared hosting admission chokepoint (#6636).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AdmitHostedOutcome {
+    /// True if the contract is hosted after this call (inserted or refreshed);
+    /// false when an [`crate::ring::AdmissionPolicy::Offer`] was declined.
+    pub admitted: bool,
+    /// True if this call newly inserted the contract into `HostingCache`.
+    pub is_new: bool,
+    /// True if host formation ran (new host with state and code present on disk
+    /// and still hosted after eviction).
+    pub forms_host: bool,
+}
+
+/// Unified hosting admission chokepoint (#4735, #5780, #6636).
+///
+/// Routes GET, PUT, and SUBSCRIBE through ONE admission, teardown, disk
+/// reclamation, and host-formation sequence:
+/// 1. Calls `op_manager.ring.admit_contract(...)`.
+/// 2. Optionally marks `local_client_access` when `mark_local_client` is true.
+/// 3. Replays every `evicted_in_use_teardown` against `InterestManager`,
+///    unregisters local hosting (re-checking `is_hosting_contract` for #5780),
+///    and dispatches `reclaim_evicted_contract`.
+/// 4. When newly hosted with state and code present (checking on-disk code for
+///    re-hosts from existing state, #5782) and still hosted, runs
+///    [`complete_host_formation`]; otherwise broadcasts any `removed_contracts`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn admit_hosted_contract(
+    op_manager: &OpManager,
+    key: ContractKey,
+    size_bytes: u64,
+    access_type: crate::ring::AccessType,
+    cause: crate::ring::HostingCause,
+    origin: crate::ring::DemandOrigin,
+    policy: crate::ring::AdmissionPolicy,
+    mark_local_client: bool,
+    state_persisted_now: bool,
+    verify_code_on_rehost: bool,
+    is_relay: bool,
+) -> AdmitHostedOutcome {
+    let (outcome, pending) = admit_hosted_contract_deferred(
+        op_manager,
+        key,
+        size_bytes,
+        access_type,
+        cause,
+        origin,
+        policy,
+        mark_local_client,
+        state_persisted_now,
+        verify_code_on_rehost,
+        is_relay,
+    )
+    .await;
+    if let Some(removed) = pending {
+        complete_host_formation(op_manager, key, removed).await;
+    }
+    outcome
+}
+
+/// [`admit_hosted_contract`] without the final [`complete_host_formation`]:
+/// the second value is `Some(removed)` when host formation is still to run
+/// (the caller then calls [`complete_host_formation`] with `removed`), so a
+/// caller that must reply first can do so before the network-bound announce.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn admit_hosted_contract_deferred(
+    op_manager: &OpManager,
+    key: ContractKey,
+    size_bytes: u64,
+    access_type: crate::ring::AccessType,
+    cause: crate::ring::HostingCause,
+    origin: crate::ring::DemandOrigin,
+    policy: crate::ring::AdmissionPolicy,
+    mark_local_client: bool,
+    state_persisted_now: bool,
+    verify_code_on_rehost: bool,
+    is_relay: bool,
+) -> (AdmitHostedOutcome, Option<Vec<ContractKey>>) {
+    let access_result =
+        op_manager
+            .ring
+            .admit_contract(key, size_bytes, access_type, cause, origin, policy);
+    if !access_result.admitted {
+        return (
+            AdmitHostedOutcome {
+                admitted: false,
+                is_new: false,
+                forms_host: false,
+            },
+            None,
+        );
+    }
+
+    if mark_local_client {
+        op_manager.ring.mark_local_client_access(&key);
+    }
+
+    for teardown in &access_result.evicted_in_use_teardown {
+        sync_interest_for_evicted_in_use(op_manager, teardown);
+    }
+
+    let mut removed_contracts = Vec::new();
+    for (evicted_key, expected_generation) in &access_result.evicted {
+        // Skip if re-hosted since the eviction decision (#5780).
+        if !op_manager.ring.is_hosting_contract(evicted_key)
+            && op_manager
+                .interest_manager
+                .unregister_local_hosting(evicted_key)
+        {
+            removed_contracts.push(*evicted_key);
+        }
+        reclaim_evicted_contract(op_manager, *evicted_key, *expected_generation);
+    }
+
+    let rehost_has_code = if access_result.is_new
+        && verify_code_on_rehost
+        && !state_persisted_now
+        && op_manager.ring.is_hosting_contract(&key)
+    {
+        let query = crate::contract::ContractHandlerEvent::GetQuery {
+            instance_id: *key.id(),
+            return_contract_code: true,
+        };
+        let stored = if is_relay {
+            op_manager.notify_contract_handler_relay(query).await
+        } else if mark_local_client {
+            op_manager
+                .notify_contract_handler_prioritized(query, crate::contract::Priority::ClientLocal)
+                .await
+        } else {
+            op_manager.notify_contract_handler(query).await
+        };
+        stored_state_and_code_match(&stored, &key)
+    } else {
+        false
+    };
+
+    let forms_host = access_result.is_new
+        && (state_persisted_now || rehost_has_code)
+        && op_manager.ring.is_hosting_contract(&key);
+
+    let pending = if forms_host {
+        Some(removed_contracts)
+    } else {
+        if !removed_contracts.is_empty() {
+            broadcast_change_interests(op_manager, Vec::new(), removed_contracts).await;
+        }
+        None
+    };
+
+    (
+        AdmitHostedOutcome {
+            admitted: true,
+            is_new: access_result.is_new,
+            forms_host,
+        },
+        pending,
+    )
+}
+
 /// Side effects of a contract becoming hosted with its state held locally
 /// (#5780): advertise it to neighbours (so it receives live UPDATE fan-out),
 /// nudge placement, register local hosting (so it joins anti-entropy,
@@ -337,15 +534,6 @@ pub(crate) async fn complete_host_formation(
             broadcast_change_interests(op_manager, Vec::new(), removed).await;
         }
         return;
-    }
-    // Directed-subscribe placement (#4404): best-effort nudge the node to
-    // consider migrating this freshly-hosted contract toward a closer
-    // neighbor. Dropped silently if the event channel is full; the next
-    // hosting/peer event re-triggers consideration.
-    if let Err(err) = op_manager
-        .try_notify_node_event(crate::message::NodeEvent::ConsiderContractMigration { key })
-    {
-        tracing::debug!(%key, %err, "ConsiderContractMigration emit dropped");
     }
     let added = if op_manager.interest_manager.register_local_hosting(&key) {
         vec![key]
@@ -708,7 +896,7 @@ pub(crate) fn sync_interest_for_evicted_in_use(
     op_manager.interest_manager.remove_evicted_in_use(
         &teardown.key,
         &teardown.downstream_peers,
-        teardown.local_client_count,
+        teardown.client_interest_count,
     );
     if teardown.delegate_subscription_count > 0 {
         crate::wasm_runtime::delegate_interest::release_contract_for_node(
@@ -783,6 +971,13 @@ pub(crate) fn reclaim_evicted_contract(
     // skips, so doing it here, before the bytes are (or are not) deleted, is
     // safe. See `crate::ring::applied_payloads`.
     op_manager.ring.applied_payloads.reset(&key);
+    op_manager.broadcast_dedup_cache.remove_contract(&key);
+    if !op_manager.ring.may_merge_relayed_update(&key) {
+        op_manager
+            .ring
+            .outstanding_resync_requests
+            .remove_contract(*key.id());
+    }
 
     // Disk reclamation after hosting-cache eviction is what makes the hosting
     // budget a real disk bound, so it is NOT background-tier: `Background`
@@ -791,13 +986,21 @@ pub(crate) fn reclaim_evicted_contract(
     // hold reclamation back for as long as it kept sending. At relay precedence
     // it still yields the contract loop to client work (#4534) and takes its
     // turn among the relayed writes that caused the eviction.
-    op_manager.notify_contract_handler_fire_and_forget_prioritized(
+    let queued = op_manager.notify_contract_handler_fire_and_forget_prioritized(
         crate::contract::ContractHandlerEvent::EvictContract {
             key,
             expected_generation,
         },
         crate::contract::Priority::NetworkRelay,
     );
+    if !queued {
+        // The control lane is full (#3333), or the node is shutting down. The
+        // hosting-cache entry is already gone, so only the periodic sweep's
+        // retry can still reclaim the disk.
+        op_manager
+            .ring
+            .pending_reclamation_add(key, expected_generation);
+    }
 }
 
 // `complete_piggyback_subscription` and `auto_subscribe_on_get_response` were
@@ -924,6 +1127,8 @@ pub(crate) async fn has_contract(
         | crate::contract::ContractHandlerEvent::UpdateNoChange { .. }
         | crate::contract::ContractHandlerEvent::RegisterSubscriberListener { .. }
         | crate::contract::ContractHandlerEvent::RegisterSubscriberListenerResponse { .. }
+        | crate::contract::ContractHandlerEvent::UnregisterSubscriberListener { .. }
+        | crate::contract::ContractHandlerEvent::UnregisterSubscriberListenerResponse { .. }
         | crate::contract::ContractHandlerEvent::QuerySubscriptions { .. }
         | crate::contract::ContractHandlerEvent::QuerySubscriptionsResponse
         | crate::contract::ContractHandlerEvent::GetSummaryQuery { .. }
@@ -1678,6 +1883,21 @@ mod reclaim_retraction_pin_tests {
         );
     }
 
+    #[test]
+    fn reclaim_evicted_contract_clears_outstanding_resync_requests_when_unhosted() {
+        let src = include_str!("operations.rs");
+        let needle = ["fn ", "reclaim_evicted_contract("].concat();
+        let code = extract_fn_code(src, &needle);
+        assert!(
+            code.contains("outstanding_resync_requests")
+                && code.contains(".remove_contract(*key.id())")
+                && code.contains("!op_manager.ring.may_merge_relayed_update(&key)"),
+            "`reclaim_evicted_contract` must clear `outstanding_resync_requests` for \
+             evicted contracts when `!may_merge_relayed_update(&key)` so in-flight \
+             ResyncResponses arriving post-eviction are dropped cleanly"
+        );
+    }
+
     /// The emission must stay INSIDE the guard. The helper's protection is the
     /// `on_contract_unhosted_unless_rehosted` return value; a refactor that
     /// inlined `try_notify_node_event` at the call site — or emitted a retraction
@@ -2405,6 +2625,7 @@ mod routing_dataset_call_site_pins {
             &[
                 site("drive_client_put_inner", 1, 0, 1, &[]),
                 site("advance_to_next_peer", 1, 0, 1, &[]),
+                site("probe_put_will_finalize_locally", 1, 0, 1, &[]),
                 site("drive_relay_put", 1, 1, 0, &["BootstrapGateway"]),
                 site("drive_relay_put_streaming", 1, 1, 0, &["BootstrapGateway"]),
                 site("drive_relay_probe", 1, 0, 1, &[]),
@@ -2500,6 +2721,26 @@ mod routing_dataset_call_site_pins {
         let resolve = fn_body(&production, "resolve");
         assert!(resolve.contains("put_routing_should_terminate("));
         assert!(resolve.contains("selection.overridden"));
+        // An under-connected relay never claims terminus, and the suppression
+        // is produced here, at the decision.
+        assert!(resolve.contains("stop&&!self.under_connected"));
+        assert!(resolve.contains("stop_suppressed:stop&&self.under_connected"));
+        // Only the two real drivers count it; the probes mirror the routing
+        // without recording.
+        for driver in ["drive_relay_put", "drive_relay_put_streaming"] {
+            let body = fn_body(&production, driver);
+            assert!(
+                body.contains("hop.stop_suppressed")
+                    && body.contains("record_put_underconnected_forward()"),
+                "{driver}: must count a suppressed stop"
+            );
+        }
+        for driver in ["drive_relay_probe", "drive_relay_probe_reconcile"] {
+            assert!(
+                !fn_body(&production, driver).contains("record_put_underconnected_forward"),
+                "{driver}: the probes must not count"
+            );
+        }
         let ring = fn_body(&production_ring(), "descended_closest_potentially_hosting");
         assert!(ring.contains("strictly_closer_candidates("));
         assert!(ring.contains("log.record("));
@@ -2672,5 +2913,115 @@ fn a() {
     #[should_panic(expected = "pin lexer: unbalanced braces")]
     fn the_pin_lexer_fails_closed_on_unbalanced_braces() {
         let _ = production("fn a() { if x { }");
+    }
+}
+
+#[cfg(test)]
+mod admit_hosted_contract_tests {
+    use super::*;
+    use crate::operations::route_attempt::driver_test_support::{
+        op_manager_with_peers_and_store, set_stored_contract,
+    };
+
+    /// #4735 / #5780 / #6636: direct behavioral verification of the shared
+    /// `admit_hosted_contract` chokepoint:
+    /// 1. Declined `Offer` returns `admitted == false` without evicting subscribed
+    ///    incumbents or modifying `InterestManager`.
+    /// 2. `mark_local_client = true` sets `local_client_access` and forms a host.
+    /// 3. Unconditional eviction of a subscribed incumbent runs
+    ///    `evicted_in_use_teardown` against `InterestManager`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn admit_hosted_contract_enforces_offer_local_mark_and_teardown() {
+        let node_id = "admit-chokepoint-behavior";
+        let (op_manager, _rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store(node_id, 1).await;
+        op_manager.ring.set_hosting_budget_for_test(64);
+
+        let sub_c = crate::operations::test_utils::make_test_contract(b"admit-sub-incumbent");
+        let sub_key = sub_c.key();
+        let offer_c = crate::operations::test_utils::make_test_contract(b"admit-offer-newcomer");
+        let offer_key = offer_c.key();
+        let uncond_c = crate::operations::test_utils::make_test_contract(b"admit-uncond-newcomer");
+        let uncond_key = uncond_c.key();
+
+        // 1. Admit `sub_key` with `mark_local_client = true` and a local subscription.
+        let client_id = crate::client_events::ClientId::next();
+        op_manager
+            .ring
+            .add_client_subscription(sub_key.id(), client_id);
+        let first = admit_hosted_contract(
+            &op_manager,
+            sub_key,
+            64,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+            crate::ring::DemandOrigin::ClientGet,
+            crate::ring::AdmissionPolicy::Unconditional,
+            true,
+            true,
+            false,
+            false,
+        )
+        .await;
+        assert!(first.admitted && first.is_new && first.forms_host);
+        assert!(op_manager.ring.is_hosting_contract(&sub_key));
+        assert!(
+            op_manager
+                .ring
+                .hosted_entry_for_test(&sub_key)
+                .unwrap()
+                .local_client_access
+        );
+        assert!(op_manager.interest_manager.has_local_interest(&sub_key));
+
+        // 2. Passive `Offer` cannot displace subscribed `sub_key`.
+        let declined = admit_hosted_contract(
+            &op_manager,
+            offer_key,
+            64,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::TransitGet,
+            crate::ring::DemandOrigin::TransitGet,
+            crate::ring::AdmissionPolicy::Offer,
+            false,
+            true,
+            false,
+            true,
+        )
+        .await;
+        assert!(!declined.admitted);
+        assert!(!declined.is_new);
+        assert!(!declined.forms_host);
+        assert!(op_manager.ring.is_hosting_contract(&sub_key));
+        assert!(!op_manager.ring.is_hosting_contract(&offer_key));
+
+        // 3. `verify_code_on_rehost = true` with code present on disk forms host,
+        //    and unconditional eviction tears down `sub_key` in `InterestManager`.
+        *store.lock() = Some((
+            uncond_key,
+            freenet_stdlib::prelude::WrappedState::new(vec![1u8; 64]),
+        ));
+        set_stored_contract(node_id, Some(uncond_c));
+        let admitted = admit_hosted_contract(
+            &op_manager,
+            uncond_key,
+            64,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+            crate::ring::DemandOrigin::ClientGet,
+            crate::ring::AdmissionPolicy::Unconditional,
+            false,
+            false,
+            true,
+            false,
+        )
+        .await;
+        assert!(admitted.admitted && admitted.is_new && admitted.forms_host);
+        assert!(!op_manager.ring.is_hosting_contract(&sub_key));
+        assert!(
+            !op_manager.interest_manager.has_local_interest(&sub_key),
+            "evicted subscribed incumbent must have local interest torn down"
+        );
+        assert!(op_manager.ring.is_hosting_contract(&uncond_key));
     }
 }

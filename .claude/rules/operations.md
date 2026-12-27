@@ -24,28 +24,35 @@ locals. Drivers publish their own `HostResult` via `result_router_tx`
 and own routing/retry state in task locals. `OpManager` carries no
 per-op state DashMaps; the only `Transaction`-keyed registries are the
 RAII-guarded handoffs between a client retry loop and its own
-originator-loopback relay (`stream_progress_registry`, `attempt_hop_registry`),
-whose entries are removed by the loop's guard on every exit.
+originator-loopback relay (`stream_progress_registry`, `attempt_hop_registry`)
+and the RAII-guarded `outbound_target_peers` handoff (`register_target_peer` /
+`peek_target_peer` / `unregister_target_peer`) used by `ClientConnectKind::Bootstrap`
+so unconnected cached-peer fast-reconnects resolve their target key,
+whose entries are removed by the guard on every exit (and by `completed`).
 
 Driver entry points:
 
 | Op | Entry points |
 |----|--------------|
-| CONNECT | `connect/op_ctx_task.rs::start_client_connect`, `start_relay_connect` |
-| GET | `get/op_ctx_task.rs::start_client_get`, `start_relay_get`, `start_sub_op_get`, `start_targeted_sub_op_get` |
-| PUT | `put/op_ctx_task.rs::start_client_put`, `start_relay_put`, `start_relay_put_streaming` |
+| CONNECT | `connect/op_ctx_task.rs::start_client_connect` (`ClientConnectKind::{Standard, LatticeProbe, Bootstrap}`), `start_client_connect_counted`, `start_relay_connect`; `connect.rs::gateway_version_probe` uses `NodeEvent::ProbeGatewayVersion` (handshake-only transient dial) |
+| GET | `get/op_ctx_task.rs::start_client_get`, `start_relay_get`, `start_sub_op_get`, `start_delegate_sub_op_get`, `start_targeted_sub_op_get`, `start_targeted_sub_op_get_with_outcome`, `start_pinned_sub_op_get` |
+| PUT | `put/op_ctx_task.rs::start_client_put`, `start_relay_put`, `start_relay_put_streaming`; `put/delegate_put.rs::start_delegate_put` (bounded queue in front of the client driver, #6409) |
 | UPDATE | `update/op_ctx_task.rs::start_client_update`, `start_relay_request_update`, `start_relay_broadcast_to`, `start_relay_request_update_streaming`, `start_relay_broadcast_to_streaming` |
-| SUBSCRIBE | `subscribe/op_ctx_task.rs::start_client_subscribe`, `start_directed_subscribe` (SubscribeHint placement nudge, #4404 — the inbound-hint receive arm in `node.rs` now refuses it above the module-cache INTERESTED-occupancy ceiling via `migration_admission_decision`, #4534), `run_executor_subscribe`, `run_renewal_subscribe`, `start_relay_subscribe`; `subscribe.rs::handle_unsubscribe_inbound` for `Unsubscribe` |
+| SUBSCRIBE | `subscribe/op_ctx_task.rs::start_client_subscribe`, `run_executor_subscribe`, `run_renewal_subscribe`, `start_relay_subscribe`; `subscribe.rs::handle_unsubscribe_inbound` for `Unsubscribe` |
 
 The shared retry-loop driver lives in `op_ctx.rs` (`RetryDriver` trait
 + `drive_retry_loop`). UPDATE is fire-and-forget (no retry loop, no
-upstream reply); GET/PUT/SUBSCRIBE share the retry driver. GET's
+upstream reply), except that a client UPDATE on a node missing the
+contract waits up to `ORIGINATOR_AUTO_FETCH_WAIT` for the originator
+auto-fetch and re-applies (#5809); GET/PUT/SUBSCRIBE share the retry driver. GET's
 client and sub-op drivers enter the loop via
 `get/op_ctx_task.rs::drive_get_with_assembly_retry`, which treats a
 post-terminal stream-assembly failure as a retryable attempt failure
-(#4345) — post-terminal side effects that can fail retryably belong in
-such a wrapper, never inside the loop's Terminal arm (pinned by
-`drive_retry_loop_terminal_arm_does_not_call_advance`).
+(#4345) and grants a bounded stream-recovery budget
+(`MAX_STREAM_ASSEMBLY_RETRIES`, `STREAM_RECOVERY_ROUTING_BUDGET`) plus
+first-hop exclusion for failed streams (#6756): post-terminal side effects
+that can fail retryably belong in such a wrapper, never inside the loop's
+Terminal arm (pinned by `drive_retry_loop_terminal_arm_does_not_call_advance`).
 
 ## Route-outcome labelling (#5657)
 
@@ -74,9 +81,26 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
   → A failed GET stream is labelled per `stream_failure_is_peer_caused`,
     used by the client (claim and assembly), the relay's claim arm and the
     test hook: every assembly failure (a cancellation does not record which
-    side ended it) and a claim timeout blame the hop; a claim waiter dropped
-    on this node does not. The relay's failures after a successful claim
-    label nothing, as before #5657.
+    side ended it) and peer-caused claim failures (`Timeout`, `Refused`,
+    `Disconnected`) blame the hop; a claim waiter dropped on this node
+    (`WaiterCancelled`) or already claimed (`AlreadyClaimed`) does not. Exception on GET relays (#5829): GET relays bound
+    their forward and post-header resolution by an HTL-scaled `relay_deadline`
+    (`relay_get_round_trip_timeout`, 12 s..=57 s, 5 s per hop, 3 s below
+    `OPERATION_TTL`, with `GET_RELAY_MIN_FORWARD_BUDGET = 5 s` and
+    `FETCH_CODE_TIMEOUT = 10 s`). When a relay claim or `FetchCode` wait was
+    shortened below `GET_RELAY_MIN_FORWARD_BUDGET` or capped by
+    `relay_deadline`, skipped because the relay budget expired, or cancelled
+    by `relay_deadline` during relay-side assembly, the peer is not blamed.
+    After a successful claim, a relay labels a downstream `WrongReply` when
+    the streamed body it piped or assembled is unusable (undecodable, for
+    another contract, or failing verification); its other failures after the
+    claim label nothing, as before #5657.
+  → A relay that fully assembled a piped GET stream records a TIMED
+    `Success` for the downstream peer (`relay_stream_route_outcome`, #6643)
+    when the stream has at least `RELAY_SAMPLE_MIN_PAYLOAD` bytes and a
+    measurable arrival span (the stream buffer's `arrival_span`, never
+    claim-to-assembled). Anything smaller, unassembled or unmeasurable keeps
+    `SuccessUntimed`; one sample's rate is capped at `RELAY_SAMPLE_MAX_RATE`.
   → Never treat local evidence or later evidence as proof. This node's own
     (possibly stale) copy, a local completion, or a terminal with no recorded
     hop proves nothing about a remote peer. "The contract exists now" is not
@@ -109,28 +133,69 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
     labelling, so it does not follow the kill switch: with retry diversity
     (#5660) the loopback relay's pick often differs from `current_target`, and
     the stream is registered under the hop it actually came from.
-  → GET retry diversity (#5660): the peers that answered NotFound in this
-    operation are excluded from the originator-loopback relay's own
-    first-hop pick only, handed over through `AttemptHopRegistry`, and are
-    never carried in the forwarded visited bloom. A relay also answers
-    NotFound when its own downstream send fails or its connection drops, so a
-    whole-path exclusion could cut a single-host contract off behind one
-    flapping peer. If the exclusions leave no candidate, the relay ignores
-    them. Once the driver's own guesses run out (rings of three peers or
-    fewer), `advance` chooses each remaining attempt's first hop itself and
-    pins it for the loopback relay (`fallback_target`), so the router's
-    ranking cannot reorder the choice. Every connected peer that failed once
-    without answering NotFound gets its second attempt before any
-    never-asked peer is tried, earliest-asked first: so with two such peers
-    and one attempt left the earlier-asked one wins, and with two such peers
-    a never-asked peer, even one that connected late, can go unasked. The
+  → GET retry diversity (#5660, #6756): the peers that answered NotFound in
+    this operation, as well as first hops whose streamed reply failed assembly
+    or code resolution (`failed_stream_hops`), are included in
+    `first_hop_exclusions()` (omitting an intentionally pinned fallback hop so
+    the relay's pin-not-excluded invariant holds) and handed to the
+    originator-loopback relay through `AttemptHopRegistry`; they are never
+    carried in the forwarded visited bloom. A relay also answers NotFound when
+    its own downstream send fails or its connection drops, so a whole-path
+    exclusion could cut a single-host contract off behind one flapping peer.
+    If the exclusions leave no candidate, the relay ignores them. Once the
+    driver's own guesses run out (rings of `retry_limit` peers or fewer: up to
+    3 for normal GETs, and up to 9 during bounded stream-assembly recovery),
+    `advance` chooses each remaining attempt's first hop itself and pins it
+    for the loopback relay (`fallback_target`), so the router's ranking cannot
+    reorder the choice. `fallback_target` picks in three tiers: (1) connected
+    peers that failed once without answering NotFound and without failing a
+    stream (earliest-asked first), (2) never-asked ring peers (excluding
+    `asked_hops` and `failed_stream_hops`), and (3) transient
+    `failed_stream_hops` (excluding `PayloadInvalid` and `Deserialize`) with
+    fewer than `FALLBACK_MAX_ASKS_PER_PEER` attempts as a last resort. The
     relay honours the pin only while the peer passes `first_hop_candidate`
     (connected and not transient; readiness is not enforced). A peer given
-    `FALLBACK_MAX_ASKS_PER_PEER` attempts is not chosen again and is
-    excluded from the relay's own pick, so after the guesses run out the
-    fallback re-asks each peer at most once. A local infra retry (a
-    callback dropped on this node, within `MAX_INFRA_RETRIES`) does not
-    count as an attempt on the peer; one beyond that budget does.
+    `FALLBACK_MAX_ASKS_PER_PEER` attempts is not chosen again and is excluded
+    from the relay's own pick, so after the guesses run out the fallback
+    re-asks each peer at most once. A local infra retry (a callback dropped on
+    this node, within `MAX_INFRA_RETRIES`) does not count as an attempt on the
+    peer; one beyond that budget does.
+  → A client GET whose first hop's connection was closed for silence while
+    it held an attempt (#6637) does not end when its retries run out.
+    "Closed for silence" is recorded at the prune sites in `ring.rs`
+    (`Ring::prune_connection` / `Ring::prune_replaced_ghost` via
+    `prune_connection_inner`, and `Ring::prune_unpromoted_transport`), from
+    `DisconnectReason::is_peer_silence` (the
+    native dark-path and stall closes, the UDP idle timeout) and read back
+    with `ConnectionManager::closed_for_silence`; a peer that closed the
+    connection itself or that this node dropped is not waited for.
+    `GetRetryDriver::await_lost_route` waits once, sending nothing, until
+    that peer (matched by public key, so a NAT rebinding still matches) is a
+    `first_hop_candidate` again and pins one more attempt to it, unless at
+    its current address it is a first-hop exclusion or has had
+    `FALLBACK_MAX_ASKS_PER_PEER` attempts, in which case it stops waiting
+    for it. If it is not back `LOST_ROUTE_ATTEMPT_RESERVE` before
+    `LOST_ROUTE_WAIT_BUDGET` (four `OPERATION_TTL`s from the GET's start),
+    one attempt goes to the peer `fallback_target` picks (never a peer's
+    third attempt), or the GET ends if there is none. Attempts after the
+    wait time out by the budget (`attempt_timeout`); such a cut-short
+    timeout is not blamed on its hop (`blames_timed_out_hop`), and `advance`
+    (as well as `advance_after_stream_failure`) ends the GET once less than
+    `LOST_ROUTE_MIN_ATTEMPT` is left. Sub-op
+    GETs never wait. This is what lets a GET survive the native dark-path
+    rule closing the path to a silent single host: its other retries go to
+    peers whose paths to that host are closing too, and each answers
+    NotFound once its forward is cut.
+  → A client GET on a node with NO connection answers "not connected"
+    (`ErrorKind::EmptyRing`), never NotFound (#4166). It ends early only when
+    `bootstrap::ConnectionWatch::until_not_connected` resolves: no connection
+    of any kind, and a dial to EVERY configured gateway failed since both the
+    GET's start and the last connection, with no gateway dial running
+    (`OpManager::gateway_dials`, written by the event loop, cleared by any
+    established connection). Keep it failing open: a node that is only slow to
+    connect must go on retrying until one fresh round of dials has failed, so
+    an old failure, or a gateway in backoff, is not evidence. A node with no gateway but itself still answers NotFound,
+    and sub-op GETs are not cut short.
   → Every router label carries its routing-dataset source (#5648): the
     recorder passes its `AttemptOrigin` to the sink, and relay-observed
     events (recorder relay labels, legacy relay `SuccessUntimed`,
@@ -222,9 +287,9 @@ Rules for choosing the class at a send site:
 
   Background   → best-effort node-internal work that must yield to client/relay
                  traffic: the periodic interest-sync summarize
-                 (summary_if_hosted_or_in_use), placement-migration caching,
-                 and renewal. NEVER tag a client- or peer-visible op Background,
-                 nor work that enforces a resource bound (EvictContract).
+                 (summary_if_hosted_or_in_use) and renewal. NEVER tag a client-
+                 or peer-visible op Background, nor work that enforces a
+                 resource bound (EvictContract).
 
 When a shared helper is reached from BOTH a client and a relay path (e.g.
 put_contract, update_contract), thread a `priority` param through rather
@@ -235,6 +300,14 @@ stops sustained ClientLocal load from indefinitely starving NetworkRelay and
 Background. BACKGROUND_STARVATION_FLOOR stops sustained NetworkRelay load (the
 tier remote peers feed) from indefinitely starving Background. Both are
 backstops only: tag each send site with the class it belongs to.
+
+Within a tier the queue shares the loop's TIME, not turns: the loop charges the
+wall time it spent on each event to the event's key (contract, delegate, or the
+shared no-identity key), and pop() serves the key with the least time charged.
+Resumed deferrals are charged to their contract, and delegate notifications,
+park resumes and delegate-lane units to their delegate. Lifecycle runs are bounded by their own
+per-iteration limit and are not charged. Any new path that runs contract or
+delegate WASM on the loop must be charged too (see contracts.md).
 ```
 
 **Outbound GET response budget.** A streamed GET response
@@ -247,6 +320,13 @@ bytes handed to `send_stream` and released when the transport drops them, so the
 memory bound holds whatever the peer does. How long one response is held is
 bounded on QUIC paths only (`QuicPath::stream_deadlines`). A response at or
 below the streaming threshold, and every other outbound send, is not budgeted.
+A body can be over `P` on its own, so a source holding one is refused further
+budgeted replies until it drains. Code-hash requesters therefore ask for the
+code (`FetchCode`) only after the body is in, never while it streams (#6606).
+That covers a response a node ORIGINATES. A relay that pipes a downstream stream
+upstream (`pipe_stream`, for `ResponseStreaming` and, since #6606,
+`ResponseCodeHashStreaming`) does not charge this budget: the bytes are bounded by
+the inbound reassembly allowance of the connection they arrive on.
 On production `RuntimePool` nodes, `OpManager::lookup_local_code` checks the
 shared `contract_code_cache` lock-free and offloads cold `.wasm` disk reads via
 `tokio::task::spawn_blocking`, keeping code-hash resolution off the serial
@@ -255,7 +335,9 @@ shared `contract_code_cache` lock-free and offloads cold `.wasm` disk reads via
 **Admission lanes in front of the fair queue (ANT-2026-K0YQ8CG4).** Events
 reach `contract_handling` over four channels, chosen by `handler::Lane::of`:
 control (`ClientDisconnect`, `EvictContract`, by event type and whatever
-their priority; unbounded, never refused), client (`ClientLocal`, 2048),
+their priority; 65,536, a memory bound far above any expected backlog, and a
+refused `EvictContract` must go to `Ring::pending_reclamation_add`, #3333),
+client (`ClientLocal`, 2048),
 relay (`NetworkRelay`, 1024) and background (`Background`, 256). Every send
 into them is non-blocking (`try_send`); NEVER add a `.send().await` there
 (pinned by `no_send_into_the_lanes_waits`). A full bounded lane answers the
@@ -289,9 +371,11 @@ the handler through `OpManager::notify_contract_handler_relay`
 `update_contract` when called at `Priority::NetworkRelay`). A relay GET or
 SUBSCRIBE whose local query is refused for overload (or times out on the relay
 lane) answers `NotFound` and does NOT forward
-(`check_local_with_interest_gate` / `wait_for_contract_with_timeout_for_relay`
-returns `HandlerOverloaded`); the node's own GET and SUBSCRIBE query on the
-client lane instead. A relay PUT whose permit or local store is refused for
+(`check_local_with_interest_gate` / `wait_for_inflight_put_for_relay` /
+`wait_for_contract_with_timeout_for_relay` returns `HandlerOverloaded`;
+relay SUBSCRIBE uses `wait_for_inflight_put_for_relay` so hops without an
+in-flight local PUT forward immediately without sleeping 2 s, #6513); the
+node's own GET and SUBSCRIBE query on the client lane instead. A relay PUT whose permit or local store is refused for
 overload is NOT forwarded: the relay answers `PUT_RELAY_OVERLOADED_CAUSE`. A
 first hop's answer reaches the originator's client driver directly (the
 loopback relay forwards without waiting), which classifies it `Overloaded` and
@@ -306,21 +390,46 @@ an empty pick. A dropped connection counts as an undelivered attempt (the hop
 may have stored the PUT, but the originator cannot tell), as does a loopback
 dispatch failure (`PUT_FORWARD_UNDELIVERED_CAUSE`, reported instead of the old
 local success of #3465; the hop is cleared, so no peer is blamed or excluded
-for it). Each undelivered attempt raises the advancement cap by one, up to
+for it), as does a payload stream the transport dropped (#6592: the loopback
+streaming branch awaits the transport's `StreamSendOutcome`, capped at
+`STREAMING_ATTEMPT_TIMEOUT_CAP`; on `Dropped` it emits `TransactionOrphaned {
+tx, peer: hop }`, so it reaches the driver as a lost connection and the hop is
+blamed and excluded. `EgressAbandoned`, this node's own uplink deadline, is
+not undelivered: like `Delivered`, the attempt is left to its reply or its
+stall watchdog). When an attempt ended as a lost
+connection (a real one or a `Dropped` stream), no untried peer is left and the
+cap still allows one, the driver asks that hop once more if it is still
+connected (`reask_live_hop`, once per PUT): a stream failure usually leaves the
+connection up, and on a one-peer node that hop is the only retry. A dispatch
+failure clears the hop, so it is never re-asked.
+A code-hash forward (#5707) waits on a transaction of its own, so once the
+loopback relay's `OPERATION_TTL` wait for it elapses nothing can answer the
+attempt: the relay reports `PUT_HOP_TIMED_OUT_CAUSE` and the driver treats it
+as an ambiguous timeout (#3465). A relay path that stops listening for an
+attempt's reply should likewise end the attempt, not leave it to the stall
+watchdog. Not yet done for a code-hash waiter that closes without a reply (a
+local callback drop): that arm still defers to the originator's own timeout.
+Each undelivered attempt raises the advancement cap by one, up to
 `MAX_PEER_ADVANCEMENTS_NON_STREAMING`, and a streaming PUT's retries share one
 `STREAMING_ATTEMPT_TIMEOUT_CAP` wall-clock budget. A timeout alone stays
 ambiguous and never raises the cap (#5458). A `Stored { hop_count: 0 }` or
 `LocalCompletion` after an undelivered attempt means no peer was left, and
 fails the PUT. When the attempts run out, a non-streaming PUT gets an error; a
-streaming PUT ends as `exhausted_attempt_is_local_success` decides, which is
-never a success when the last attempt was undelivered. A relay further along
+client's streaming PUT ends as `exhausted_attempt_is_local_success` decides,
+which is never a success when the last attempt was undelivered. A delegate's
+(`PutCaller::Delegate`, #6409) ends as a failure, which `delegate_put` retries. A relay further along
 that stored and then hears the cause from its next hop reports success
 upstream (it holds a copy), and an overload reply labels no route failure.
 The chain's end answers the same way (`PUT_RELATED_UNAVAILABLE_CAUSE`, handled
 everywhere `PUT_RELAY_OVERLOADED_CAUSE` is, via `is_retryable_put_cause`) when
 the contract needs related state it could not fetch before the driver's
 absolute deadline (taken at driver entry, 40 s): a plain error there would end
-the client's PUT while other hops hold copies.
+the client's PUT while other hops hold copies. Non-terminus transit relays may
+also decline local storage under `AdmissionPolicy::Offer` when the hosting cache
+is full of subscribed incumbents (#4735, #6636); if such an unstored transit
+relay hits a transient downstream forward fault, it answers with the retryable
+`PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE` (also matched by
+`is_retryable_put_cause`) rather than fabricating local success.
 The node's own PUT whose client-lane store is refused fails at once with
 `ContractQueueFull`. No path reports success without a stored copy.
 
@@ -405,6 +514,21 @@ drivers. The source-scrape pin tests
 pin tests should be added if a relay driver in another op grows a
 post-forward contract-handling step.
 
+Exception: the SUBSCRIBE local hit (`drive_relay_subscribe`, a relay that
+already holds the contract's state and code). It runs
+`finalize_host_subscribe_local` BEFORE the `Subscribed` reply: one
+contract-handler query on the relay lane, the hosting-cache admission, and,
+for a new subscriber, the handler read in `flush_pending_broadcast_on_interest`.
+A `Subscribed` reply must mean the requester is registered, and registration
+requires the contract to be hosted, so admission and registration cannot
+follow the reply. Everything else (the interest broadcast and the hosting
+announcement, via `PendingFormation::complete`) still runs after the reply.
+The recovery path (`host_recovered_contract`) fetches, admits and registers
+before its reply for the same reason. The forwarded path does not: it relays
+the downstream's `Subscribed` first and registers after, so a failure there
+heals only on the requester's next renewal. Do not add other contract-handling
+work to the pre-reply part of this arm.
+
 The originator (`drive_client_get_inner`, `drive_client_put_inner`,
 etc.) and sub-op drivers must STILL cache before completing to the
 client — they validate the state for the local client, and skipping
@@ -477,6 +601,15 @@ all use the structural check.
 4. Clean up stream handles on error
 ```
 
+A client PUT of that size first takes one of its client's streaming-PUT
+permits (`client_events/client_put_admission.rs`, #6679): at most 4 run per
+client connection, up to 64 more wait, and the client's GET, UPDATE or
+SUBSCRIBE of a contract with a queued PUT is held until that PUT is admitted
+(not until it is stored). The permit rides on
+the driver's `InflightPutGuard`, so drop that guard before any follow-up
+subscription (pinned by
+`client_put_drops_inflight_guard_before_every_follow_up_subscription`).
+
 ### WHEN implementing streaming
 
 ```
@@ -487,6 +620,18 @@ MUST:
   - Handle stream cancellation gracefully
 
 DON'T:
+  - Make a relay assemble a streamed reply before forwarding it. A GET
+    relay's `relay_deadline` (12 s..=57 s) may bound the stream CLAIM, never
+    the body transfer: a 50 MB state at ~1 MB/s needs ~50 s per hop. The
+    code-hash reply (`ResponseCodeHashStreaming`) was assembled first until
+    #6606, which made every multi-hop 50 MB GET fail as NotFound; it is now
+    piped like `ResponseStreaming` whenever the upstream takes code-hash
+    replies and the relay is not the originator's loopback
+    (`relay_pipes_code_hash_stream`). The relay does not fetch the code
+    first: it fetches it after the body, for its own copy, and its
+    `FetchCode` responder answers the upstream from that same fetch
+    (`get::piped_code`), piping a fork of the code stream. The responder
+    never fetches on a requester's behalf
   - Buffer entire payload in memory (defeats streaming purpose)
   - Forget to claim orphan streams when fragments arrive first
 ```
@@ -621,7 +766,13 @@ at the dispatch site. Do NOT treat as an error.
 ### WHEN awaiting a reply on `pending_op_results[tx]` (#4313)
 
 When a connection is pruned, `handle_orphaned_transactions` wakes each
-parked driver. The cause travels **through the waiter channel itself**:
+parked driver (ghost removals in `p2p_protoc/ghost_sweep.rs` call
+`orphan_transaction` inline on the event-loop task with the same waiter
+semantics so no late `TransactionOrphaned` can wake a reused transaction).
+The PUT originator-loopback relay also emits
+`TransactionOrphaned` for a payload stream the transport dropped (`Dropped`, #6592),
+with the connection usually still up, so `PeerDisconnected` does not prove
+the connection is gone. The cause travels **through the waiter channel itself**:
 the `TransactionOrphaned { tx, peer }` event-loop handler does
 `sender.try_send(WaiterReply::PeerDisconnected { peer })` and *then*
 drops the sender. tokio mpsc delivers a buffered item before the
@@ -653,6 +804,16 @@ PeerDisconnected routes to the generic advance arm in
 Pins (source-scrape, fail the build on regression):
 - `transaction_orphaned_handler_sends_cause_before_dropping_sender` (p2p_protoc.rs)
 - `handle_orphaned_transactions_wakes_parked_drivers` (p2p_protoc.rs)
+
+A message for a waiting transaction reaches the waiter only if it comes from
+a peer this node sent a request awaiting a reply for that transaction to
+(`dispatch::waiter_for_message`, `EventListenerState::reply_sources`). The
+peers are recorded in the `OutboundMessageWithTarget` arm, which every
+outbound message passes, and kept per transaction rather than per waiter, so a
+retry that reuses the transaction for another peer still accepts a late reply
+from an earlier one. A request sent by any path that bypasses that arm would
+have its reply refused: route op requests through `OpCtx` or `P2pBridge::send`.
+Pinned by `event_loop_checks_records_and_sweeps_reply_sources`.
 - behavioural: `parked_driver_always_observes_peer_disconnected_under_churn`,
   `recv_waiter_reply_*` (op_ctx.rs) and
   `orphaned_transaction_wakes_parked_waiter_with_peer_disconnected` (op_state_manager.rs)
@@ -703,7 +864,10 @@ The fields: `client_originated` (a client apply that changed
 state); `sent_delta` / `sent_full` (handed to the bridge); the skips
 `skip_summary_equal`, `skip_cached_converged`, `skip_probe_converged`,
 `skip_empty_delta`, `skip_not_hosted`, `skip_no_address`, `skip_superseded`,
-`skip_evicted`; `budget_deferred` (first deferral of a #5057 per-contract byte
+`skip_evicted`, `skip_pre_enqueue_converged`; `suppressed_fresh_install_broadcast`
+(logged alongside `skip_pre_enqueue_converged` on `summary_broadcast_filter` and
+per-contract `summary_contract_broadcast_filter` lines when non-zero);
+`budget_deferred` (first deferral of a #5057 per-contract byte
 budget pacing episode, logged on its own `summary_budget` line when non-zero);
 `send_failed`; transport `wire_short` (one packet),
 `wire_stream` and its fate `wire_stream_delivered` / `_failed` /
@@ -711,7 +875,10 @@ budget pacing episode, logged on its own `summary_budget` line when non-zero);
 `fanout_event_dropped` / `heal_event_dropped` (`try_notify` refused); `heal_target` (a heal's leg,
 registered when its peer resolves); and the receiver's `rx_dedup`,
 `rx_already_applied`, `rx_backoff`, `rx_not_hosted` (a broadcast for a
-contract this node does not host, skipped before the merge).
+contract this node does not host). `rx_not_hosted` counts both a broadcast
+skipped before the merge and one whose contract was evicted after that
+check, so the merge failed for missing parameters (#5809). Neither records a
+receiver terminal outcome.
 
 `send_failed` is a leg the bridge refused (the send or stream dispatch
 returned `Err`, or the payload did not serialize); that leg has no `sent_*`.
@@ -739,8 +906,8 @@ analysis there. Diagnose from the INFO line and telemetry instead:
   without recording anything while its (contract, peer) pair is busy (a
   stream keeps it busy for up to `stream_completion_timeout`) or while it
   waits for the large lane's permits (held up to 120 s each).
-- All legs of a client update skipped as converged (`skip_summary_equal` and
-  the like) is suspect: the update changed this node's state, so no peer can
+- All legs of a client update skipped as converged (`skip_summary_equal`,
+  `skip_pre_enqueue_converged`, and the like) is suspect: the update changed this node's state, so no peer can
   already hold it, and the skip means this node's belief about the peer is
   stale. Exception: a contract with a lossy summary (two states can share
   one) can legitimately match. (The #6143 root cause was transport stream ids,
@@ -799,6 +966,17 @@ The INFO summary's per-contract lines are the top 8 by update activity, so a
 contract can fall into the "...and N others" rollup behind busier ones; the
 node-wide line and the `prop_*` telemetry fields still count it.
 
+### State check after a subscribe (`node::spawn_subscribe_state_check`)
+
+`Subscribed` carries no state, so `finalize_originator_subscribe` ends every
+subscribe and renewal answered over the ring by sending the upstream one digest
+of our summary (#6841). The upstream's `SummaryDigests` arm does the rest: equal
+digests send nothing, and a subscriber found behind gets the targeted heal. Keep
+it digest-only (a full-bytes fallback would ship a summary on every ~6 min
+renewal), spawned (it must not delay the subscribe's completion), and never
+replace it with an unconditional state send. A relay that forwarded a subscribe
+sends none: it fetches the state from the responder.
+
 ## Plumtree broadcast-tree pruning (`operations/update/broadcast_tree.rs`)
 
 Co-hosts discovered through `NeighborHostingManager` start eager. When a
@@ -811,8 +989,10 @@ modifying `NeighborHostingManager` or `advertised_cohost_pub_keys`.
 
 Key invariants:
 - `CoveredPeers` (#5147) in `handle_broadcast_state_change` is built from
-  `eager_targets` only; lazy targets are excluded because they only receive a
-  delayed `OfferState` (`IHAVE`) rather than the payload.
+  `eager_targets` only, BEFORE `filter_converged_eager_targets` runs so
+  already-converged eager peers stay covered and are not relayed back; lazy
+  targets are excluded because they only receive a delayed `OfferState`
+  (`IHAVE`) rather than the payload.
 - Do not auto-promote a lazy peer inside `partition_targets` when
   `eager_targets` is empty (normal for a leaf in a cycle once the inbound
   sender is excluded). Enforce `MIN_EAGER_PEERS = 1` over the full connected

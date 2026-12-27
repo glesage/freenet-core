@@ -33,13 +33,13 @@ use super::{
 
 /// Identifier that also serves as the plist filename and launchd label.
 #[allow(dead_code)]
-const LAUNCH_AT_LOGIN_LABEL: &str = "org.freenet.Freenet";
+pub(super) const LAUNCH_AT_LOGIN_LABEL: &str = "org.freenet.Freenet";
 
 /// Legacy plist label written by the old `install.sh` / `freenet service
 /// install` path. We log a warning when we detect it so users know to
 /// clean up the duplicate before it races for port 7509.
 #[allow(dead_code)]
-const LEGACY_SERVICE_LAUNCHD_LABEL: &str = "org.freenet.node";
+pub(super) const LEGACY_SERVICE_LAUNCHD_LABEL: &str = "org.freenet.node";
 
 /// Absolute path of the user LaunchAgent plist, if `$HOME` is resolvable.
 #[allow(dead_code)]
@@ -483,9 +483,10 @@ pub(super) fn legacy_launchd_agent_present() -> bool {
 // disk (`~/.local/bin/freenet` by default, `/usr/local/bin/freenet`, etc.).
 //
 // When such a user installs the signed DMG, both auto-starts race for port
-// 7509 on every login: launchd respawns the legacy backend, the DMG wrapper's
-// `kill_stale_freenet_processes` pkills it, launchd respawns it again, and the
-// new wrapper's backend loses the port race and exits 43.
+// 7509 on every login: launchd keeps the legacy wrapper and backend running
+// (and `kill_stale_freenet_processes` only reaps PPID==1 orphans, sparing the
+// legacy wrapper's live child), so the new wrapper's backend loses the port
+// race and exits 43 unless the legacy migration boots out the old agent.
 //
 // On first DMG launch we migrate by removing the legacy plist (after booting
 // out its launchd agent) and the legacy CLI binaries, then letting the normal

@@ -29,6 +29,86 @@ pub use freenet::transport::{
 /// The service wrapper catches this and runs `freenet update` before restarting.
 pub const EXIT_CODE_UPDATE_NEEDED: i32 = 42;
 
+/// Exit code when the node's update-check task ended without asking for an
+/// update, which means it panicked (#5974).
+///
+/// The other node and updater codes: 0 clean stop, 1 any other error, 2
+/// `EXIT_CODE_ALREADY_UP_TO_DATE` (updater), 42 [`EXIT_CODE_UPDATE_NEEDED`]
+/// (also the fatal-listener and QUIC-restart exit), 43
+/// `EXIT_CODE_ALREADY_RUNNING`, 44 `EXIT_CODE_BUNDLE_UPDATE_STAGED` (updater),
+/// 45 the fast-crash code (`p2p_impl`), 46 [`EXIT_CODE_UPDATE_TASK_ENDED`],
+/// 47 [`EXIT_CODE_PORT_IN_USE`].
+///
+/// It has its own code for two reasons:
+/// - It must restart the node under every supervisor, with an update path.
+///   Exit 0 did not: launchd reads 0 as a deliberate stop, as the macOS and
+///   Windows wrappers did before #5228, and those wrappers never try an update
+///   after a 0. None of the systemd unit, the macOS wrapper script, the in-process
+///   wrapper, the Docker or the nix wrapper gives 46 a branch of its own, so it
+///   takes their generic failure path: restart with backoff. Whether
+///   `freenet update` runs first depends on the supervisor. The systemd unit's
+///   `ExecStopPost`, the macOS wrapper script and the nix wrapper run it after
+///   every 46, and the Docker wrapper does unless auto-update is disabled
+///   there. The in-process wrapper (Windows, the macOS app) runs it only while
+///   the release is on post-update probation, or at 3, 6, 12, 24 and 48
+///   consecutive failures (`service::wrapper::crash_update_due`); a run of
+///   300 s or more resets that count.
+/// - It must not count as a crash for the post-update rollback
+///   (`rollback::classify_stop` lists it as not a crash). A panic here can come
+///   from the environment, such as a malformed GitHub response or a corrupt
+///   state file, and would then recur on every start of a good release, so
+///   counting it could roll back and pin that release on every affected node.
+///
+/// The cost of the second point falls on the in-process wrapper. A release
+/// whose OWN update code panics at every start, with no newer release to
+/// install, is restarted there with backoff (10 s doubling to 300 s) about 50
+/// times, roughly 4 hours, and then the wrapper gives up and the node stays
+/// down. Before #5974 such a node went down at once (exit 0); with exit 1 the
+/// rollback would have restored the previous release if the three crashes fell
+/// inside probation. Under the other supervisors the node keeps restarting and
+/// runs `freenet update` each time, within their own crash-loop limits.
+///
+/// If the panic comes only after 300 s or more of runtime, every run resets
+/// the in-process wrapper's failure count, so the count never reaches 3: the
+/// wrapper never gives up, restarts the node after its initial backoff each
+/// time, and runs `freenet update` for a 46 only while an unexpired
+/// probation marker exists.
+///
+/// Not in the systemd unit's `SuccessExitStatus`, so the journal shows a
+/// failure; that list does not change the start limit, which counts every
+/// start.
+pub const EXIT_CODE_UPDATE_TASK_ENDED: i32 = 46;
+
+/// Exit code when the WS/dashboard API port is held by a **non-Freenet**
+/// process (or a client API bind conflict occurs on either the primary or
+/// dual-stack companion address).
+///
+/// Distinct from `EXIT_CODE_ALREADY_RUNNING` (43) and generic crash (1):
+/// - Interactive users see a non-zero exit with an actionable `--ws-api-port`
+///   message instead of a false "already running" notice.
+/// - `rollback::classify_stop` treats 47 as `NotCrash` so an external program
+///   holding the port during post-update probation never rolls back and pins a
+///   good Freenet release.
+/// - systemd skips `ExecStopPost` (`0|43|47`), keeps 47 out of
+///   `SuccessExitStatus` (so conflicts surface as non-success), and leaves 47
+///   out of `RestartPreventExitStatus` so a brief transient port holder gets
+///   ~5 retries under `StartLimitBurst=5` / `StartLimitIntervalSec=120` (~1-2 min)
+///   before stopping cleanly without triggering rollback.
+/// - The macOS launchd script and the in-process wrapper never run
+///   `pkill` / `kill_stale_freenet_processes` or `freenet update` on 47; they
+///   back off with a message pointing at the conflicting non-Freenet program.
+/// - The Nix and Docker wrappers skip `freenet update` and exit 47.
+/// - The runit `finish` script (service/runit.rs), the OpenRC supervisor
+///   script (service/openrc.rs) and install.sh's hand-run loop are the
+///   exception: before they give up on 47 (runit and OpenRC at their
+///   failure cap, the loop at once) they run `freenet update` once with
+///   `FREENET_POST_STOP_EXIT_CODE` set but empty, and restart only if it
+///   installed a release. A release
+///   can cause a 47 itself (#6842), and a node that gives up never checks
+///   for the fix. A 47 in that variable makes the updater skip the check
+///   (`rollback::PostStopOutcome::PortInUse`).
+pub const EXIT_CODE_PORT_IN_USE: i32 = 47;
+
 /// Environment variable set by every Freenet supervisor (systemd unit, macOS
 /// launchd wrapper script, and the Windows/Linux in-process `service
 /// run-wrapper` loop) on the `freenet network` child it spawns. Its presence is
@@ -129,7 +209,243 @@ const UPDATE_LOCKOUT_COOLDOWN: Duration = Duration::from_secs(24 * 3600);
 /// When a locked-out node last spent its retry, as Unix seconds. Written by the
 /// NODE, before it asks GitHub, so the spacing does not depend on the updater
 /// managing to record its failure. Older binaries ignore it.
-const LOCKOUT_RETRY_FILE: &str = "update_lockout_retry";
+pub(crate) const LOCKOUT_RETRY_FILE: &str = "update_lockout_retry";
+
+/// The install-failure lockout counter (#3934).
+pub(crate) const UPDATE_FAILURES_FILE: &str = "update_failures";
+
+/// The record of which binaries' nodes were last started with auto-update
+/// disabled (#6664), in [`state_dir`]. `--disable-auto-update` reaches only
+/// `freenet network`; the `freenet update` every supervisor runs after the
+/// node exits never sees it, so this is how that run learns the operator
+/// opted out.
+///
+/// It holds a SET of binaries, so two installations sharing a state directory
+/// keep separate opt-outs. Its lifecycle, from `freenet_main` and
+/// `run_network` in `bin/freenet.rs`:
+///
+/// - **Removed early.** Before argument parsing, any start of a node (`network`,
+///   `local`, or no subcommand) whose arguments do not contain
+///   `--disable-auto-update` removes this binary's entry. A start that then
+///   fails, even one clap rejects, can never leave a stale opt-out behind.
+///   Two starts are not recognised this early (a macOS app launch, which
+///   Finder gives its own arguments, and a flag value that spells a
+///   subcommand); their node reconciles late like every node, so one of them
+///   that fails before holding its port leaves the entry in place.
+/// - **Written late.** Only once a network node has bound its client API port,
+///   so a second start that loses to a running node (exit 43) never writes.
+///   Written when auto-update is disabled for the node
+///   (`auto_update_is_disabled`: the flag or a dirty build), removed otherwise.
+///
+/// Readers honour it only for their own binary. Anything else, including an
+/// absent, unreadable or corrupt record, means NOT opted out: this record can
+/// only ever hold an update back, so every doubt resolves towards updating.
+/// To clear a stale one by hand, delete the file.
+pub(crate) const AUTO_UPDATE_OPT_OUT_FILE: &str = "auto_update_opt_out.json";
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct AutoUpdateOptOut {
+    /// The binaries opted out, each canonicalised.
+    exes: Vec<PathBuf>,
+}
+
+/// `exe` canonicalised, or as given when that fails (a deleted or moved
+/// binary): the comparison then falls back to the literal path.
+fn canonical_exe(exe: &std::path::Path) -> PathBuf {
+    fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf())
+}
+
+/// The record in `dir`: `None` when there is none, `Some(Err)` when there is
+/// one that cannot be read or parsed.
+fn read_opt_out_at(dir: &std::path::Path) -> Option<Result<AutoUpdateOptOut>> {
+    let raw = match fs::read(dir.join(AUTO_UPDATE_OPT_OUT_FILE)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => return Some(Err(e.into())),
+        Ok(raw) => raw,
+    };
+    Some(serde_json::from_slice(&raw).map_err(Into::into))
+}
+
+/// Whether the node running as `exe` last started with auto-update disabled,
+/// per the record in `dir`. False unless a well-formed record lists `exe`.
+pub(crate) fn auto_update_opted_out_at(dir: &std::path::Path, exe: &std::path::Path) -> bool {
+    let Some(Ok(record)) = read_opt_out_at(dir) else {
+        return false;
+    };
+    let exe = canonical_exe(exe);
+    record
+        .exes
+        .iter()
+        .any(|listed| !listed.as_os_str().is_empty() && canonical_exe(listed) == exe)
+}
+
+/// Whether this binary's node last started with auto-update disabled. False
+/// when there is no state directory or the running binary cannot be found.
+pub(crate) fn auto_update_opted_out() -> bool {
+    match (state_dir(), std::env::current_exe()) {
+        (Some(dir), Ok(exe)) => auto_update_opted_out_at(&dir, &exe),
+        _ => false,
+    }
+}
+
+/// Add `exe` to the record in `dir` when `disabled`, otherwise take it out,
+/// leaving other binaries' entries alone. A record that cannot be read or
+/// parsed lists nothing anyone may rely on, so it is replaced (or, when
+/// removing, deleted). Run under the record lock, so two nodes starting at
+/// once cannot lose each other's entries.
+pub(crate) fn record_auto_update_opt_out_at(
+    dir: &std::path::Path,
+    exe: &std::path::Path,
+    disabled: bool,
+) -> Result<()> {
+    // Clearing a record that is not there is the common case (every flagless
+    // start, before argument parsing), so it touches no lock and creates no
+    // directory. Anything at the path, even a dangling link or a directory,
+    // goes through the locked removal below.
+    if !disabled
+        && matches!(
+            fs::symlink_metadata(dir.join(AUTO_UPDATE_OPT_OUT_FILE)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        )
+    {
+        return Ok(());
+    }
+    super::rollback::with_record_lock(dir, || {
+        let path = dir.join(AUTO_UPDATE_OPT_OUT_FILE);
+        let exe = canonical_exe(exe);
+        let mut record = match read_opt_out_at(dir) {
+            None if !disabled => return Ok(()),
+            None => AutoUpdateOptOut::default(),
+            Some(Ok(record)) => record,
+            Some(Err(_)) if disabled => AutoUpdateOptOut::default(),
+            Some(Err(_)) => return remove_record_path(&path),
+        };
+        let before = record.exes.len();
+        record
+            .exes
+            .retain(|listed| !listed.as_os_str().is_empty() && canonical_exe(listed) != exe);
+        if disabled {
+            record.exes.push(exe);
+        } else if record.exes.len() == before {
+            return Ok(());
+        }
+        if record.exes.is_empty() {
+            return remove_record_path(&path);
+        }
+        super::rollback::atomic_write_record(&path, &serde_json::to_vec(&record)?)
+    })
+}
+
+/// Remove whatever is at `path`, including a directory in its place, since
+/// anything left there is a record a reader must not trust.
+fn remove_record_path(path: &std::path::Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) if path.is_dir() => Ok(fs::remove_dir_all(path)?),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// [`record_auto_update_opt_out_at`] for this binary. Best-effort: a failure
+/// goes to stderr, which every supervisor captures, because the early removal
+/// runs before the logger exists. Failing to WRITE the record only means the
+/// post-exit update does not honour the opt-out (the behaviour before #6664).
+/// Failing to REMOVE one is the case that could hold back a node that has not
+/// opted out, so it says so plainly.
+///
+/// Returns whether the record now says what was asked. The node logs the
+/// result once its logger exists, so the log file does not report success
+/// for a write that failed.
+pub(crate) fn record_auto_update_opt_out(disabled: bool) -> bool {
+    let Some(dir) = state_dir() else {
+        if disabled {
+            eprintln!(
+                "freenet: no updater state directory, so the post-exit update cannot see that \
+                 auto-update is disabled (#6664)"
+            );
+        }
+        return false;
+    };
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            eprintln!("freenet: cannot locate this binary to record the auto-update opt-out: {e}");
+            return false;
+        }
+    };
+    let result = record_auto_update_opt_out_at(&dir, &exe, disabled);
+    if let Err(e) = &result {
+        if disabled {
+            eprintln!(
+                "freenet: could not record the auto-update opt-out in {} ({e:#}); the update a \
+                 supervisor runs after this node exits will not honour it (#6664)",
+                dir.display()
+            );
+        } else {
+            eprintln!(
+                "freenet: ERROR: could not remove this binary from the auto-update opt-out \
+                 record {} ({e:#}); until it is removed, the update a supervisor runs after this \
+                 node exits will not install releases. Delete the file by hand (#6664)",
+                dir.join(AUTO_UPDATE_OPT_OUT_FILE).display()
+            );
+        }
+    }
+    result.is_ok()
+}
+
+/// Whether `args` (the full argv, program name first) start a node without
+/// `--disable-auto-update`, decided BEFORE argument parsing so that a start
+/// clap rejects still clears this binary's opt-out (#6664). `subcommands` is
+/// every subcommand name and alias the CLI defines.
+///
+/// Deliberately coarse, and wrong only in the direction of clearing the
+/// opt-out, which can never stop an update. Only the arguments before a `--`
+/// are looked at, since `--` ends option parsing; then:
+/// - the exact token `--disable-auto-update` means not a flagless start. Any
+///   other spelling (`--disable-auto-update=false`, which clap rejects because
+///   the flag takes no value) does not, so such a start still clears, and a
+///   node that really is opted out writes its entry back once it runs;
+/// - the help flags (`-h`, `--help`) start no node anywhere, so they leave
+///   the record alone. The version flags (`-v`, `--version`) do so only when
+///   no subcommand follows them: `freenet -v` and `freenet network -v` print
+///   the version, but `freenet -v network` runs a node, because the `network`
+///   and `local` arms use their own arguments and drop the top-level ones;
+/// - otherwise the FIRST argument that names a subcommand decides: `network`
+///   or `local` start a node, any other (`update`, `service`, `help`, ...)
+///   does not, and none at all is the bare `freenet` node start. A flag value
+///   that happens to spell a subcommand (`--id update network`) therefore
+///   reads as not a node start; the node still reconciles the record once it
+///   holds its port.
+pub(crate) fn is_node_start_without_opt_out(
+    args: &[std::ffi::OsString],
+    subcommands: &[String],
+) -> bool {
+    let args: Vec<std::borrow::Cow<'_, str>> = args
+        .iter()
+        .skip(1)
+        .map(|a| a.to_string_lossy())
+        .take_while(|a| a.as_ref() != "--")
+        .collect();
+    let names_subcommand = |a: &str| a == "help" || subcommands.iter().any(|s| s == a);
+    let first_subcommand = args.iter().position(|a| names_subcommand(a));
+    let opt_out_or_info = |at: usize, a: &str| match a {
+        "--disable-auto-update" | "-h" | "--help" => true,
+        "-v" | "--version" => !matches!(first_subcommand, Some(sub) if sub > at),
+        _ => false,
+    };
+    if args
+        .iter()
+        .enumerate()
+        .any(|(at, a)| opt_out_or_info(at, a))
+    {
+        return false;
+    }
+    match first_subcommand {
+        None => true,
+        Some(sub) => matches!(args[sub].as_ref(), "network" | "local"),
+    }
+}
 
 /// Non-API "latest release" URL (#5102).
 ///
@@ -1321,9 +1637,10 @@ pub(crate) fn get_update_failure_count() -> u32 {
 ///
 /// * Reading MAX keeps the gate shut while the file is damaged, and heals by
 ///   itself because the gate re-reads every time.
-/// * Writing `1` bounds the damage. `fs::write` is not atomic, so a power cut
-///   during [`record_update_failure_at`] can leave a truncated — hence
-///   unparseable — counter. Persisting `MAX + 1` for that would turn one
+/// * Writing `1` bounds the damage. The counter used to be written in place
+///   (`fs::write`, not atomic), so a power cut during an older binary's
+///   record could leave a truncated, hence unparseable, counter, and a manual
+///   edit can still produce one. Persisting `MAX + 1` for that would turn one
 ///   ill-timed crash into a PERMANENT auto-update lockout needing manual file
 ///   deletion, which is the failure this whole subsystem exists to avoid.
 ///   Rewriting it as `1` costs at most two extra attempts before the gate
@@ -1336,7 +1653,7 @@ pub(crate) fn get_update_failure_count() -> u32 {
 /// does not need any of this — it writes `0`. Corruption alone only ever shuts
 /// the gate.
 pub(crate) fn get_update_failure_count_at(dir: &std::path::Path) -> u32 {
-    match fs::read_to_string(dir.join("update_failures")) {
+    match fs::read_to_string(dir.join(UPDATE_FAILURES_FILE)) {
         Ok(s) => s.trim().parse().unwrap_or(MAX_UPDATE_FAILURES),
         // Genuinely absent: no failures yet.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
@@ -1468,9 +1785,28 @@ fn next_failure_count(existing: std::io::Result<String>) -> Option<u32> {
 
 pub(crate) fn record_update_failure_at(dir: &std::path::Path) {
     let _mkdir = fs::create_dir_all(dir);
-    let path = dir.join("update_failures");
+    let path = dir.join(UPDATE_FAILURES_FILE);
     if let Some(count) = next_failure_count(fs::read_to_string(&path)) {
-        let _write = fs::write(&path, count.to_string());
+        let raw = count.to_string();
+        // Replaced through a temporary and a rename, so a read-only or
+        // foreign-owned counter in a writable directory still counts (#5763).
+        // If that fails, the in-place write is still tried: it is all that
+        // was tried before, so this never records less than it used to.
+        //
+        // The in-place fallback serves a directory the temporary cannot be
+        // created in (read-only or not ours) that still holds a counter this
+        // process may write, which is all the old code could record. A
+        // foreign-owned counter in a sticky directory (for example /tmp) is
+        // still not recordable: the rename is refused and so is the write.
+        let recorded = super::rollback::atomic_write_record(&path, raw.as_bytes()).is_ok()
+            || fs::write(&path, &raw).is_ok();
+        if !recorded {
+            tracing::warn!(
+                path = %path.display(),
+                "Could not record the update failure count: the lockout cannot \
+                 engage until the counter file is writable"
+            );
+        }
     }
 }
 
@@ -1487,7 +1823,7 @@ pub fn clear_update_failures() {
 /// Testable variant of [`clear_update_failures`] that operates on an
 /// explicit directory.
 pub(crate) fn clear_update_failures_at(dir: &std::path::Path) {
-    let _rm = fs::remove_file(dir.join("update_failures"));
+    let _rm = fs::remove_file(dir.join(UPDATE_FAILURES_FILE));
     let _rm = fs::remove_file(dir.join(LOCKOUT_RETRY_FILE));
 }
 
@@ -1522,7 +1858,10 @@ pub(crate) fn clear_update_failures_at(dir: &std::path::Path) {
 //     token refills within ~10 min.
 //   * A runaway loop is bounded to ~1 token per [`GITHUB_POLL_REFILL_SECS`] once
 //     the initial capacity drains, i.e. ~6 GitHub calls/hour/node PER PATH
-//     regardless of restart rate. (The per-target-version install-failure gate
+//     regardless of restart rate, except across a backwards clock step of more
+//     than [`GITHUB_POLL_REFILL_SECS`] (600 s): a stamp further ahead than that
+//     is dropped and the bucket starts full (#5974), see
+//     `try_consume_github_poll_at`. (The per-target-version install-failure gate
 //     normally stops the failed-install loop well before then.)
 
 /// Maximum number of GitHub release polls (per path) in a burst before the
@@ -1587,7 +1926,13 @@ fn github_poll_bucket_step(
     // rewound timestamp and grant refill credit for time that already elapsed
     // before the rewind. Anchoring on `max(now, prev)` makes the bucket measure
     // elapsed only from the highest timestamp ever seen, so a clock that dips and
-    // recovers yields zero net credit.
+    // recovers yields zero net credit. That holds only for a dip of up to 600 s:
+    // `try_consume_github_poll_at` drops a stamp more than 600 s ahead of `now`
+    // before this step runs (#5974), so a clock more than 600 s behind the
+    // stored stamp (including a reboot that comes up that far behind) gets a
+    // fresh full bucket. So the bound "at most capacity at the step plus
+    // capacity on return" holds per backward step of more than 600 s; a clock
+    // that oscillates repeatedly gets a fresh bucket on each backward step.
     let stored_unix = match prev {
         Some(s) => now_unix.max(s.updated_unix),
         None => now_unix,
@@ -1655,6 +2000,22 @@ fn write_github_poll_bucket_at(
 /// Returns `true` if a poll is permitted (token spent), `false` if rate-limited.
 pub(crate) fn try_consume_github_poll_at(dir: &std::path::Path, file: &str, now_unix: u64) -> bool {
     let prev = match read_github_poll_bucket_at(dir, file) {
+        // A stamp more than one refill interval ahead is not a clock that is
+        // a little off: refilling from it could take years (#5974). Treat it
+        // as absent, which grants nothing deleting the file would not. The
+        // cooldown and budget records apply the same idea, but with their own
+        // thresholds (their caps), not this 600 s one.
+        BucketRead::Present(s)
+            if s.updated_unix > now_unix.saturating_add(GITHUB_POLL_REFILL_SECS as u64) =>
+        {
+            tracing::info!(
+                file,
+                stored_unix = s.updated_unix,
+                now_unix,
+                "GitHub-poll bucket is dated in the future; starting it afresh"
+            );
+            None
+        }
         BucketRead::Present(s) => Some(s),
         BucketRead::Missing => None,
         BucketRead::Corrupt => {
@@ -1894,7 +2255,7 @@ fn should_attempt_update_at_time(dir: &std::path::Path, now: SystemTime) -> bool
 /// When the lockout was last touched: the counter's mtime (the last recorded
 /// failure) and the last claimed retry, whichever exist.
 fn lockout_events(dir: &std::path::Path) -> Vec<SystemTime> {
-    let counter = dir.join("update_failures");
+    let counter = dir.join(UPDATE_FAILURES_FILE);
     let mut events = Vec::new();
     if fs::read_to_string(&counter).is_ok() {
         if let Ok(mtime) = fs::metadata(&counter).and_then(|m| m.modified()) {
@@ -2137,7 +2498,7 @@ fn lockout_claim_decision_at(
     dir: &std::path::Path,
     now: SystemTime,
 ) -> Result<ClaimNeeds, ClaimRefused> {
-    match fs::read_to_string(dir.join("update_failures")) {
+    match fs::read_to_string(dir.join(UPDATE_FAILURES_FILE)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             return Err(ClaimRefused::CounterUnreadable);
         }
@@ -2185,12 +2546,24 @@ fn record_lockout_retry(
     let Ok(since_epoch) = now.duration_since(SystemTime::UNIX_EPOCH) else {
         return Err(ClaimRefused::NotRecordable);
     };
-    if fs::write(
-        dir.join(LOCKOUT_RETRY_FILE),
-        since_epoch.as_secs().to_string(),
-    )
-    .is_err()
-    {
+    // Replaced through a temporary and a rename, as the counter is: an old
+    // stamp that cannot be overwritten in place (read-only, or owned by
+    // another user) would otherwise refuse every claim and strand a
+    // locked-out node for good (#5763). The in-place write stays as the
+    // fallback, so this never refuses a claim the old code allowed.
+    //
+    // The in-place fallback serves a directory the temporary cannot be
+    // created in that still holds a stamp this process may write. A
+    // foreign-owned stamp in a sticky directory is still not recordable.
+    let raw = since_epoch.as_secs().to_string();
+    let path = dir.join(LOCKOUT_RETRY_FILE);
+    let recorded = super::rollback::atomic_write_record(&path, raw.as_bytes()).is_ok()
+        || fs::write(&path, &raw).is_ok();
+    if !recorded {
+        tracing::warn!(
+            path = %path.display(),
+            "Could not record the lockout retry, so this attempt is refused"
+        );
         return Err(ClaimRefused::NotRecordable);
     }
     tracing::warn!(
@@ -2585,7 +2958,7 @@ mod tests {
     #[test]
     fn an_unreadable_failure_counter_does_not_reset_the_lockout() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("update_failures")).unwrap();
+        std::fs::create_dir(dir.path().join(UPDATE_FAILURES_FILE)).unwrap();
 
         assert_eq!(
             super::get_update_failure_count_at(dir.path()),
@@ -2619,14 +2992,15 @@ mod tests {
     /// put the lockout back. Without that, "resets to 1" really would be a way
     /// to get unlimited attempts out of a corrupted file.
     ///
-    /// `fs::write` is not atomic, so the truncated counter this covers is
-    /// reachable from an ordinary power cut mid-write, not only from tampering
+    /// The counter used to be written in place (`fs::write`, not atomic), so
+    /// the truncated counter this covers is still reachable from an older
+    /// binary's power cut mid-write or a manual edit, not only from tampering
     /// — which is why persisting `MAX + 1` here would be the worse choice: it
     /// would turn one ill-timed crash into a permanent lockout.
     #[test]
     fn a_corrupt_counter_shuts_the_gate_and_reopens_it_only_boundedly() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("update_failures");
+        let path = dir.path().join(UPDATE_FAILURES_FILE);
 
         // A truncated write is the realistic corruption; an empty file does
         // not parse as a u32.
@@ -2671,7 +3045,13 @@ mod tests {
         set_open_connection_count, signal_version_mismatch, version_mismatch_generation,
     };
 
+    // Both tests below touch the process-wide version-mismatch flag. Under
+    // plain `cargo test` they share one process, so a signal from one could
+    // land between the other's clear and its "not set" check (#6810).
+    // `serial(version_mismatch)` keeps them apart; any new test that signals
+    // or clears the flag needs the same key.
     #[test]
+    #[serial_test::serial(version_mismatch)]
     fn test_version_mismatch_flag() {
         // Clear any previous state
         clear_version_mismatch();
@@ -2687,6 +3067,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(version_mismatch)]
     fn test_mismatch_generation_increments() {
         let gen_before = version_mismatch_generation();
         signal_version_mismatch();
@@ -3052,7 +3433,7 @@ mod tests {
             assert_eq!(probation.new_version, "0.2.200");
             record_update_failure();
             assert_eq!(get_update_failure_count(), 1);
-            assert!(expected.join("update_failures").is_file());
+            assert!(expected.join(UPDATE_FAILURES_FILE).is_file());
             return;
         }
 
@@ -3085,7 +3466,7 @@ mod tests {
             stdout.contains("1 passed"),
             "the child must actually have run {CHILD_TEST}.\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
-        assert!(systemd.join("update_failures").is_file());
+        assert!(systemd.join(UPDATE_FAILURES_FILE).is_file());
     }
 
     /// Lock `dir` out and return the counter file's own mtime, the instant the
@@ -3094,7 +3475,7 @@ mod tests {
         for _ in 0..MAX_UPDATE_FAILURES {
             record_update_failure_at(dir);
         }
-        std::fs::metadata(dir.join("update_failures"))
+        std::fs::metadata(dir.join(UPDATE_FAILURES_FILE))
             .unwrap()
             .modified()
             .unwrap()
@@ -3164,6 +3545,219 @@ mod tests {
         );
     }
 
+    /// Make `path` a read-only file holding `contents` in a writable
+    /// directory: the shape a foreign-owned or `chmod`ed file leaves (#5763).
+    /// `false` when the file can still be written in place (running as root),
+    /// so the caller can skip rather than pass without exercising anything.
+    /// Under `CI` a skip panics instead, so a root runner cannot make these
+    /// tests vacuous.
+    #[cfg(unix)]
+    fn read_only_file(path: &std::path::Path, contents: &str) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, contents).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        can_refuse_writes(path)
+    }
+
+    /// Whether this process is subject to file permissions (not root).
+    #[cfg(unix)]
+    fn can_refuse_writes(path: &std::path::Path) -> bool {
+        let refused = std::fs::OpenOptions::new().write(true).open(path).is_err();
+        if !refused {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "{} is still writable (running as root?): this test would pass without \
+                 exercising anything, which CI must not allow",
+                path.display()
+            );
+            eprintln!("skipped: {} is still writable (root?)", path.display());
+        }
+        refused
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_failure_counter_in_a_writable_dir_still_counts() {
+        // #5763: before, an in-place write into a read-only counter failed
+        // silently, so the count never reached MAX_UPDATE_FAILURES and the
+        // node never locked out. The directory is writable, so the counter
+        // is replaced instead.
+        let tmp = tempfile::tempdir().unwrap();
+        let counter = tmp.path().join(UPDATE_FAILURES_FILE);
+        if !read_only_file(&counter, "1") {
+            return;
+        }
+        record_update_failure_at(tmp.path());
+        assert_eq!(std::fs::read_to_string(&counter).unwrap(), "2");
+    }
+
+    /// A directory that cannot hold a temporary, around a counter that can
+    /// still be written in place. Restores the mode so the tempdir can go.
+    #[cfg(unix)]
+    struct ReadOnlyDir<'a>(&'a std::path::Path);
+
+    #[cfg(unix)]
+    impl<'a> ReadOnlyDir<'a> {
+        fn new(dir: &'a std::path::Path) -> Option<Self> {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let guard = Self(dir);
+            let probe = dir.join("probe");
+            if std::fs::File::create(&probe).is_ok() {
+                let _rm = std::fs::remove_file(&probe);
+                drop(guard);
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "a 0555 directory is still writable (running as root?)"
+                );
+                eprintln!("skipped: {} is still writable (root?)", dir.display());
+                return None;
+            }
+            Some(guard)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ReadOnlyDir<'_> {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755)).ok();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_in_place_fallback_still_counts_when_no_temp_can_be_made() {
+        // The fallback is the old behaviour: a directory the temporary cannot
+        // be created in, around a counter this process can still write.
+        let tmp = tempfile::tempdir().unwrap();
+        let counter = tmp.path().join(UPDATE_FAILURES_FILE);
+        std::fs::write(&counter, "1").unwrap();
+        let Some(_ro) = ReadOnlyDir::new(tmp.path()) else {
+            return;
+        };
+        record_update_failure_at(tmp.path());
+        assert_eq!(std::fs::read_to_string(&counter).unwrap(), "2");
+    }
+
+    /// Both writes refused: a read-only counter in a read-only directory.
+    /// A no-panic smoke test: recording must not panic and must leave the
+    /// counter as it was. (No temporary can be created in a read-only
+    /// directory, so the listing check below cannot catch a leaked one;
+    /// `a_failed_atomic_write_leaves_no_temp_file` covers that.)
+    #[cfg(unix)]
+    #[test]
+    fn an_unwritable_counter_in_an_unwritable_dir_is_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let counter = tmp.path().join(UPDATE_FAILURES_FILE);
+        if !read_only_file(&counter, "1") {
+            return;
+        }
+        let Some(_ro) = ReadOnlyDir::new(tmp.path()) else {
+            return;
+        };
+        record_update_failure_at(tmp.path());
+        assert_eq!(std::fs::read_to_string(&counter).unwrap(), "1");
+        assert_eq!(
+            dir_names(tmp.path()),
+            vec![UPDATE_FAILURES_FILE.to_string()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unwritable_retry_stamp_in_an_unwritable_dir_is_not_recordable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stamp = lock_out(tmp.path());
+        let retry = tmp.path().join(LOCKOUT_RETRY_FILE);
+        if !read_only_file(&retry, "0") {
+            return;
+        }
+        let Some(_ro) = ReadOnlyDir::new(tmp.path()) else {
+            return;
+        };
+        assert_eq!(
+            claim_update_attempt_at(tmp.path(), stamp + UPDATE_LOCKOUT_COOLDOWN).unwrap_err(),
+            ClaimRefused::NotRecordable
+        );
+        assert_eq!(std::fs::read_to_string(&retry).unwrap(), "0");
+        assert!(
+            dir_names(tmp.path()).iter().all(|n| !n.ends_with(".tmp")),
+            "a temporary was left behind"
+        );
+    }
+
+    #[cfg(unix)]
+    fn dir_names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_in_place_fallback_still_records_the_retry_stamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stamp = lock_out(tmp.path());
+        let retry = tmp.path().join(LOCKOUT_RETRY_FILE);
+        std::fs::write(&retry, "0").unwrap();
+        let Some(_ro) = ReadOnlyDir::new(tmp.path()) else {
+            return;
+        };
+        let now = stamp + UPDATE_LOCKOUT_COOLDOWN;
+        assert!(claim_update_attempt_at(tmp.path(), now).is_ok());
+        let secs = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(std::fs::read_to_string(&retry).unwrap(), secs.to_string());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_failure_counter_stays_readable_under_a_private_umask() {
+        // `sudo -E freenet update` with umask 077 must not leave the user's
+        // node a counter it cannot read: an unreadable counter is a lockout.
+        use std::os::unix::fs::PermissionsExt;
+        let _umask = crate::tests::ScopedUmask::new(0o077);
+        let tmp = tempfile::tempdir().unwrap();
+        record_update_failure_at(tmp.path());
+        let mode = std::fs::metadata(tmp.path().join(UPDATE_FAILURES_FILE))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o644);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_retry_stamp_does_not_strand_a_locked_out_node() {
+        // #5763: a locked-out node may only retry after recording the retry.
+        // If an old stamp file could not be overwritten in place, every claim
+        // was refused as NotRecordable and the node never updated again.
+        let tmp = tempfile::tempdir().unwrap();
+        let stamp = lock_out(tmp.path());
+        let retry = tmp.path().join(LOCKOUT_RETRY_FILE);
+        if !read_only_file(&retry, "0") {
+            return;
+        }
+        let now = stamp + UPDATE_LOCKOUT_COOLDOWN;
+        assert!(claim_update_attempt_at(tmp.path(), now).is_ok());
+        let secs = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(std::fs::read_to_string(&retry).unwrap(), secs.to_string());
+        // The recorded retry is spent: the next claim waits a cooldown.
+        assert_eq!(
+            claim_update_attempt_at(tmp.path(), now).unwrap_err(),
+            ClaimRefused::CoolingDown
+        );
+    }
+
     #[test]
     fn claiming_writes_nothing_for_a_node_that_is_not_locked_out() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3178,7 +3772,7 @@ mod tests {
         let stamp = lock_out(tmp.path());
         assert!(claim_update_attempt_at(tmp.path(), stamp + UPDATE_LOCKOUT_COOLDOWN).is_ok());
         clear_update_failures_at(tmp.path());
-        assert!(!tmp.path().join("update_failures").exists());
+        assert!(!tmp.path().join(UPDATE_FAILURES_FILE).exists());
         assert!(!tmp.path().join(LOCKOUT_RETRY_FILE).exists());
     }
 
@@ -3187,7 +3781,7 @@ mod tests {
         // A directory in place of the counter reads as fully failed, and its
         // timestamps are not evidence of anything.
         let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir(tmp.path().join("update_failures")).unwrap();
+        std::fs::create_dir(tmp.path().join(UPDATE_FAILURES_FILE)).unwrap();
         let far_future = SystemTime::now() + UPDATE_LOCKOUT_COOLDOWN * 30;
         assert!(!should_attempt_update_at_time(tmp.path(), far_future));
         assert_eq!(
@@ -3325,7 +3919,7 @@ mod tests {
             .as_secs();
         std::fs::File::options()
             .write(true)
-            .open(state.path().join("update_failures"))
+            .open(state.path().join(UPDATE_FAILURES_FILE))
             .unwrap()
             .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(stamp))
             .unwrap();
@@ -3517,7 +4111,7 @@ mod tests {
         record_update_failure_at(dir);
         record_update_failure_at(dir);
 
-        let on_disk = std::fs::read_to_string(dir.join("update_failures"))
+        let on_disk = std::fs::read_to_string(dir.join(UPDATE_FAILURES_FILE))
             .expect("failure counter file should exist after recording");
         assert_eq!(on_disk.trim(), "2");
     }
@@ -3534,17 +4128,17 @@ mod tests {
         let dir = tmp.path();
 
         // Non-numeric content: simulates corruption.
-        std::fs::write(dir.join("update_failures"), "garbage").unwrap();
+        std::fs::write(dir.join(UPDATE_FAILURES_FILE), "garbage").unwrap();
         assert_eq!(get_update_failure_count_at(dir), MAX_UPDATE_FAILURES);
         assert!(!should_attempt_update_at(dir));
 
         // Empty content: simulates truncated write.
-        std::fs::write(dir.join("update_failures"), "").unwrap();
+        std::fs::write(dir.join(UPDATE_FAILURES_FILE), "").unwrap();
         assert_eq!(get_update_failure_count_at(dir), MAX_UPDATE_FAILURES);
         assert!(!should_attempt_update_at(dir));
 
         // Negative/overflow: parse failure → MAX.
-        std::fs::write(dir.join("update_failures"), "-1").unwrap();
+        std::fs::write(dir.join(UPDATE_FAILURES_FILE), "-1").unwrap();
         assert_eq!(get_update_failure_count_at(dir), MAX_UPDATE_FAILURES);
 
         // Deleting the file is the explicit user recovery path.
@@ -3930,6 +4524,125 @@ mod tests {
     }
 
     #[test]
+    fn a_poll_bucket_dated_far_in_the_future_reads_as_absent() {
+        // #5974: a bucket stamped more than one refill interval ahead (a clock
+        // that was wrong when it was written, or stepped back since) used to
+        // refill nothing until the wall clock caught up, which could be years.
+        // It now reads as absent, i.e. full, which is what deleting it gives.
+        // Both buckets go through the same code; check both.
+        let refill = GITHUB_POLL_REFILL_SECS as u64;
+        for file in [NODE_POLL_BUCKET_FILE, INSTALL_POLL_BUCKET_FILE] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let now = 20_000_000u64;
+            write_github_poll_bucket_at(
+                dir,
+                file,
+                &GithubPollBucket {
+                    tokens: 0.0,
+                    updated_unix: now + refill * 1000,
+                },
+            )
+            .unwrap();
+            assert!(
+                try_consume_github_poll_at(dir, file, now),
+                "{file}: a far-future bucket must not block polling"
+            );
+            // The replacement is dated now, so the limit applies again from
+            // here: a full bucket's worth, then denied.
+            for _ in 1..GITHUB_POLL_BUCKET_CAPACITY as u64 {
+                assert!(try_consume_github_poll_at(dir, file, now));
+            }
+            assert!(!try_consume_github_poll_at(dir, file, now), "{file}");
+        }
+    }
+
+    #[test]
+    fn a_poll_bucket_just_over_one_refill_ahead_is_reset() {
+        // One second past the threshold: reset to a full bucket dated now.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let now = 31_000_000u64;
+        let refill = GITHUB_POLL_REFILL_SECS as u64;
+        write_github_poll_bucket_at(
+            dir,
+            NODE_POLL_BUCKET_FILE,
+            &GithubPollBucket {
+                tokens: 0.0,
+                updated_unix: now + refill + 1,
+            },
+        )
+        .unwrap();
+        assert!(try_consume_github_poll_at(dir, NODE_POLL_BUCKET_FILE, now));
+        assert_eq!(
+            read_github_poll_bucket_at(dir, NODE_POLL_BUCKET_FILE),
+            BucketRead::Present(GithubPollBucket {
+                tokens: GITHUB_POLL_BUCKET_CAPACITY - 1.0,
+                updated_unix: now,
+            })
+        );
+    }
+
+    #[test]
+    fn a_dip_of_more_than_one_refill_then_recovery_allows_at_most_two_bursts() {
+        // Documents the allowance #5974 adds: a backwards step of more than 600 s
+        // resets the bucket (up to capacity polls at the dip), and the return to
+        // the original time adds at most the refill for the dip's width, capped
+        // at capacity. Never more than 2 * capacity in total for this one
+        // backward step (each further step of more than 600 s grants a fresh
+        // bucket), and the limit holds again right after.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let t = 40_000_000u64;
+        let cap = GITHUB_POLL_BUCKET_CAPACITY as u64;
+        let refill = GITHUB_POLL_REFILL_SECS as u64;
+        for _ in 0..cap {
+            assert!(try_consume_github_poll_at(dir, NODE_POLL_BUCKET_FILE, t));
+        }
+        assert!(!try_consume_github_poll_at(dir, NODE_POLL_BUCKET_FILE, t));
+
+        // Dip by far more than one refill: a fresh bucket's worth is allowed.
+        let dip = t - 100 * refill;
+        let mut allowed = 0;
+        while try_consume_github_poll_at(dir, NODE_POLL_BUCKET_FILE, dip) {
+            allowed += 1;
+            assert!(allowed <= cap, "more than capacity at the dip");
+        }
+        assert_eq!(allowed, cap);
+
+        // Return to t: the bucket is dated `dip`, so the 100 refills of elapsed
+        // time cap out at capacity.
+        let mut back = 0;
+        while try_consume_github_poll_at(dir, NODE_POLL_BUCKET_FILE, t) {
+            back += 1;
+            assert!(back <= cap, "more than capacity on return");
+        }
+        assert_eq!(back, cap);
+        assert!(!try_consume_github_poll_at(dir, NODE_POLL_BUCKET_FILE, t));
+    }
+
+    #[test]
+    fn a_poll_bucket_at_most_one_refill_ahead_is_still_trusted() {
+        // The boundary: a stamp exactly one refill interval ahead is a clock
+        // that is a little off, not a bogus one. It is kept, and an empty
+        // bucket stays empty, so a small backwards step grants nothing.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let now = 30_000_000u64;
+        let refill = GITHUB_POLL_REFILL_SECS as u64;
+        write_github_poll_bucket_at(
+            dir,
+            NODE_POLL_BUCKET_FILE,
+            &GithubPollBucket {
+                tokens: 0.0,
+                updated_unix: now + refill,
+            },
+        )
+        .unwrap();
+        assert!(!try_consume_github_poll_at(dir, NODE_POLL_BUCKET_FILE, now));
+    }
+
+    #[test]
     fn test_github_poll_bucket_missing_is_full_not_denied() {
         // Regression guard: a legitimately-absent bucket (first boot) must NOT be
         // treated like a corrupt one — the first real poll has to go through, or
@@ -4020,6 +4733,27 @@ mod tests {
         assert!(
             !rl_code.contains("record_check_time(") && !rl_code.contains("increase_backoff("),
             "the RateLimited arm must not record a check time or grow backoff"
+        );
+    }
+
+    /// The compile worker is this binary re-run with a hidden argument, so
+    /// `run_compile_worker_if_requested()` must be the first statement of
+    /// `main`, before logging or any config build: it is also what records that
+    /// this binary can serve as a worker, and without it the default
+    /// `compile-isolation` mode silently runs as `off` (see `compile_worker.rs`).
+    /// Comment lines are skipped, so commenting the call out fails this pin.
+    #[test]
+    fn compile_worker_entry_point_is_the_first_statement_of_main() {
+        let src = include_str!("../freenet.rs").replace("\r\n", "\n");
+        let body = fn_body(&src, "fn main() {");
+        let first = body
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with("//"))
+            .expect("main has a statement");
+        assert_eq!(
+            first, "freenet::run_compile_worker_if_requested();",
+            "the first statement of main must be the compile worker entry point"
         );
     }
 
@@ -6008,6 +6742,277 @@ mod update_state_summary_tests {
                 summary[key].as_str().unwrap().chars().count(),
                 SUMMARY_TEXT_MAX_CHARS,
                 "{key}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod auto_update_opt_out_tests {
+    //! #6664: the record that tells a supervisor-run `freenet update` the
+    //! node was started with auto-update disabled. It can only ever hold an
+    //! update back, so everything short of a well-formed record listing this
+    //! binary must read as NOT opted out.
+    use super::*;
+    use std::ffi::OsString;
+    use std::path::Path;
+
+    fn record(dir: &Path) -> PathBuf {
+        dir.join(AUTO_UPDATE_OPT_OUT_FILE)
+    }
+
+    fn binary(dir: &Path, name: &str) -> PathBuf {
+        let exe = dir.join(name);
+        fs::write(&exe, b"bin").unwrap();
+        exe
+    }
+
+    #[test]
+    fn a_start_with_auto_update_off_records_it_and_one_with_it_on_clears_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let exe = binary(dir, "freenet");
+        assert!(!auto_update_opted_out_at(dir, &exe), "nothing recorded yet");
+
+        record_auto_update_opt_out_at(dir, &exe, true).unwrap();
+        assert!(auto_update_opted_out_at(dir, &exe));
+        // Refreshed on every start: writing again neither fails nor duplicates.
+        record_auto_update_opt_out_at(dir, &exe, true).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&fs::read(record(dir)).unwrap()).unwrap();
+        assert_eq!(raw["exes"].as_array().map(Vec::len), Some(1));
+
+        record_auto_update_opt_out_at(dir, &exe, false).unwrap();
+        assert!(!record(dir).exists(), "the last entry gone, the file goes");
+        assert!(!auto_update_opted_out_at(dir, &exe));
+        record_auto_update_opt_out_at(dir, &exe, false).unwrap();
+        assert!(!record(dir).exists(), "clearing nothing creates nothing");
+    }
+
+    /// Clearing when there is no record does no I/O: no lock file and no
+    /// state directory appear.
+    #[test]
+    fn clearing_nothing_creates_no_directory_or_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("not-yet-created");
+        let exe = binary(tmp.path(), "freenet");
+        record_auto_update_opt_out_at(&dir, &exe, false).unwrap();
+        assert!(
+            !dir.exists(),
+            "clearing nothing must not create the state dir"
+        );
+        let empty = tmp.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        record_auto_update_opt_out_at(&empty, &exe, false).unwrap();
+        assert_eq!(
+            fs::read_dir(&empty).unwrap().count(),
+            0,
+            "clearing nothing must not take the record lock"
+        );
+    }
+
+    /// A start the pre-parse scan does not recognise skips the early clear;
+    /// the running node's late write with the flag off must then clear it.
+    #[test]
+    fn the_late_write_clears_what_the_early_scan_missed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let exe = binary(dir, "freenet");
+        record_auto_update_opt_out_at(dir, &exe, true).unwrap();
+        let start = argv(&["--id", "update", "network"]);
+        assert!(
+            !is_node_start_without_opt_out(&start, &subs()),
+            "this start is one the early scan misses"
+        );
+        assert!(
+            auto_update_opted_out_at(dir, &exe),
+            "so nothing cleared yet"
+        );
+        record_auto_update_opt_out_at(dir, &exe, false).unwrap();
+        assert!(!auto_update_opted_out_at(dir, &exe));
+    }
+
+    #[test]
+    fn two_installations_sharing_a_state_directory_keep_separate_opt_outs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let a = binary(dir, "freenet-a");
+        let b = binary(dir, "freenet-b");
+        record_auto_update_opt_out_at(dir, &a, true).unwrap();
+        record_auto_update_opt_out_at(dir, &b, true).unwrap();
+        assert!(auto_update_opted_out_at(dir, &a));
+        assert!(auto_update_opted_out_at(dir, &b));
+
+        record_auto_update_opt_out_at(dir, &a, false).unwrap();
+        assert!(
+            !auto_update_opted_out_at(dir, &a),
+            "a cleared its own entry"
+        );
+        assert!(auto_update_opted_out_at(dir, &b), "b's entry survives");
+
+        // A binary that never opted out clears nothing of b's.
+        let c = binary(dir, "freenet-c");
+        record_auto_update_opt_out_at(dir, &c, false).unwrap();
+        assert!(auto_update_opted_out_at(dir, &b));
+        assert!(!auto_update_opted_out_at(dir, &c));
+    }
+
+    #[test]
+    fn the_record_matches_the_binary_however_it_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let exe = binary(dir, "freenet");
+        record_auto_update_opt_out_at(dir, &exe, true).unwrap();
+        assert!(auto_update_opted_out_at(
+            dir,
+            &dir.join(".").join("freenet")
+        ));
+        #[cfg(unix)]
+        {
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&exe, &link).unwrap();
+            assert!(auto_update_opted_out_at(dir, &link));
+            // And removal through the link removes the same entry.
+            record_auto_update_opt_out_at(dir, &link, false).unwrap();
+            assert!(!auto_update_opted_out_at(dir, &exe));
+        }
+    }
+
+    #[test]
+    fn anything_but_a_well_formed_record_listing_this_binary_is_not_opted_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let exe = binary(dir, "freenet");
+        let exe_json = serde_json::to_string(&canonical_exe(&exe)).unwrap();
+        for body in [
+            String::new(),
+            "disable-auto-update".into(),
+            "{}".into(),
+            "null".into(),
+            r#"{"exes":[]}"#.into(),
+            r#"{"exes":[""]}"#.into(),
+            r#"{"exes":7}"#.into(),
+            r#"{"exes":["/nonexistent/other/freenet"]}"#.into(),
+            // The shape before the set: one binary, a different key.
+            format!(r#"{{"exe":{exe_json}}}"#),
+            "\u{0}\u{1}garbage".into(),
+        ] {
+            fs::write(record(dir), &body).unwrap();
+            assert!(!auto_update_opted_out_at(dir, &exe), "{body:?}");
+        }
+        fs::remove_file(record(dir)).unwrap();
+        fs::create_dir(record(dir)).unwrap();
+        assert!(!auto_update_opted_out_at(dir, &exe), "unreadable");
+        let empty = tempfile::tempdir().unwrap();
+        assert!(!auto_update_opted_out_at(empty.path(), &exe), "absent");
+        // Control: the same binary IS opted out by a well-formed record.
+        fs::remove_dir(record(dir)).unwrap();
+        fs::write(record(dir), format!(r#"{{"exes":[{exe_json}]}}"#)).unwrap();
+        assert!(auto_update_opted_out_at(dir, &exe), "control");
+    }
+
+    #[test]
+    fn clearing_removes_a_corrupt_or_unreadable_record_and_writing_replaces_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let exe = binary(dir, "freenet");
+        fs::write(record(dir), "garbage").unwrap();
+        record_auto_update_opt_out_at(dir, &exe, false).unwrap();
+        assert!(!record(dir).exists(), "corrupt record");
+        fs::create_dir(record(dir)).unwrap();
+        record_auto_update_opt_out_at(dir, &exe, false).unwrap();
+        assert!(!record(dir).exists(), "directory in its place");
+        fs::write(record(dir), "garbage").unwrap();
+        record_auto_update_opt_out_at(dir, &exe, true).unwrap();
+        assert!(
+            auto_update_opted_out_at(dir, &exe),
+            "rewritten over garbage"
+        );
+    }
+
+    fn argv(args: &[&str]) -> Vec<OsString> {
+        std::iter::once("freenet")
+            .chain(args.iter().copied())
+            .map(OsString::from)
+            .collect()
+    }
+
+    fn subs() -> Vec<String> {
+        [
+            "network",
+            "local",
+            "service",
+            "update",
+            "uninstall",
+            "open",
+            "secrets",
+            "verify-release",
+            "build-info",
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    #[test]
+    fn node_starts_without_the_flag_are_recognised_before_parsing() {
+        for args in [
+            &[][..],
+            &["network"],
+            &["local"],
+            &["network", "--an-option-only-a-newer-release-knows"],
+            &["--config-dir", "/x", "network"],
+            &["--is-gateway"],
+            // Not clearly another subcommand, so a node start.
+            &["networkk"],
+            // Not the flag: clap rejects a value on it, and the start clears.
+            &["network", "--disable-auto-update=false"],
+            &["network", "--disable-auto-update=true"],
+            // After `--` nothing is an option.
+            &["network", "--", "--disable-auto-update"],
+            &["--", "--version"],
+            // A version flag before the subcommand is dropped: a node runs.
+            &["-v", "network"],
+            &["--version", "network"],
+            &["-v", "local"],
+            // `-V` is not this CLI's version flag.
+            &["network", "-V"],
+        ] {
+            assert!(
+                is_node_start_without_opt_out(&argv(args), &subs()),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn opt_outs_info_flags_and_other_subcommands_are_not() {
+        for args in [
+            &["network", "--disable-auto-update"][..],
+            &["--disable-auto-update", "network"],
+            &["--disable-auto-update"],
+            &["--version"],
+            &["-v"],
+            &["network", "-v"],
+            &["--help"],
+            &["network", "-h"],
+            // Help is honoured wherever it appears.
+            &["-h", "network"],
+            &["--help", "local"],
+            &["network", "--version"],
+            &["update"],
+            &["update", "--force"],
+            &["service", "install"],
+            &["help"],
+            &["help", "network"],
+            &["secrets", "status"],
+            &["--config-dir", "/x", "uninstall"],
+            // A flag value spelled as a subcommand reads as that subcommand.
+            &["--config-dir", "update", "network"],
+            &["--id", "update", "network"],
+        ] {
+            assert!(
+                !is_node_start_without_opt_out(&argv(args), &subs()),
+                "{args:?}"
             );
         }
     }

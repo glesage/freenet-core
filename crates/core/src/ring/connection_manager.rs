@@ -1,11 +1,20 @@
 //! # Lock Ordering
 //!
-//! To prevent deadlocks, all `RwLock`-protected fields in [`ConnectionManager`] **must** be
+//! To prevent deadlocks, nested locks in [`ConnectionManager`] **must** be
 //! acquired in the following order whenever multiple locks are held simultaneously:
 //!
+//! 0. `unreachable_joiners` (`Mutex`, nested above `location_for_peer`,
+//!    `connections_by_location`, and `pending_reservations` in
+//!    `should_accept_first_hop_fallback`; never acquired while holding any of
+//!    those locks)
 //! 1. `location_for_peer`
 //! 2. `connections_by_location`
 //! 3. `pending_reservations`
+//! 4. Leaf per-peer state (`own_addr`, `ready_peers`, `connected_since`,
+//!    `peer_health`, `preseeded`), nested under `connections_by_location` in
+//!    `apply_observed_address`, `add_connection_detailed`, and
+//!    `prune_connection` -> `forget_pruned_peer`; none of these ever acquire
+//!    any lock above.
 //!
 //! Acquiring locks in any other order risks an ABBA deadlock. This ordering was established
 //! after a deadlock introduced in PR #3091 (fixed in PR #3095), where
@@ -19,7 +28,7 @@
 //! - `acceptor_reliability` (`parking_lot::RwLock<BTreeMap<SocketAddr, AcceptorStats>>`)
 //! - `recently_failed_addrs` (`parking_lot::Mutex<TrackedBackoff<SocketAddr>>`)
 
-use dashmap::{DashMap, DashSet};
+use dashmap::DashMap;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::net::SocketAddr;
@@ -46,11 +55,12 @@ pub(crate) struct TransientEntry {
     /// (`ConnectionManager::hold_transient`). Such an entry is exempt from
     /// age expiry: it is given back only when the connection is promoted
     /// (`drop_transient`, `add_connection`) or closed
-    /// (`Ring::prune_connection`, which every teardown path calls). Its life
+    /// (`Ring::prune_connection` or `Ring::prune_unpromoted_transport`, one of
+    /// which every teardown path calls). Its life
     /// is bounded ONLY by its connection closing, through the zombie sweep or
     /// the transport idle timeout; nothing guarantees that a connection held
-    /// open indefinitely is ever closed, which is the known gap in #5922 (no
-    /// time bound on such a connection yet). Eviction at the budget
+    /// open indefinitely is ever closed, a known gap: peer connections have no
+    /// time bound (#5922 bounded only client WebSockets). Eviction at the budget
     /// (`oldest_held_transient`) limits how many slots such entries can take.
     pub held: bool,
     /// Distinguishes this entry from earlier and later ones at the same
@@ -101,6 +111,61 @@ const PENDING_RESERVATION_TTL: Duration = Duration::from_secs(60);
 /// avoid blocking initial bootstrap. With fewer than 3 connections the gap
 /// score is too noisy to be useful.
 const KLEINBERG_FILTER_MIN_CONNECTIONS: usize = 3;
+
+/// The share of `max_connections`, as numerator over
+/// [`UNREACHABLE_JOINER_FILL_DENOMINATOR`], up to which a first hop admits a
+/// stranded joiner (#6247 `ConnectFailed`, #6735 `Rejected`,
+/// [`ConnectionManager::should_accept_first_hop_fallback`]), counting open
+/// connections and pending reservations. The rest stays for connections chosen
+/// by the topology filter. Three quarters, not a half: the gateway in #6247
+/// held about 100 of its 200 connections when it left the joiner stranded, so
+/// a half would have refused it.
+const UNREACHABLE_JOINER_FILL_NUMERATOR: usize = 3;
+const UNREACHABLE_JOINER_FILL_DENOMINATOR: usize = 4;
+
+/// How many live ring connections or pending reservations from one source (an
+/// IPv4 address, or an IPv6 /48) a first hop may hold, AND how many fallback
+/// admissions that source may take within [`UNREACHABLE_JOINER_REPORT_WINDOW`],
+/// for the first-hop fallback to still admit another joiner from that source
+/// (#6247, #6735). Users behind one carrier-grade NAT share an address, so the
+/// bound is above one, but one host cannot take more than this many slots or
+/// burn more than this many rate-window admissions by cycling connections. IPv6
+/// is grouped by /48, not by the /64 of the transient budget, because one
+/// subscriber is commonly delegated a /56 or a /48 and so holds hundreds of
+/// /64s; peer locations mask IPv6 to /48 for the same reason.
+const UNREACHABLE_JOINER_PER_SOURCE: usize = 2;
+
+/// Failure reports (`ConnectFailed` under #6247, or failed downstream-rejected
+/// transactions under #6735) for one joiner, within
+/// [`UNREACHABLE_JOINER_REPORT_WINDOW`], after which a first hop takes the
+/// joiner itself.
+///
+/// Three, because a stranded joiner produces few reports. The 2026-12-07
+/// joiner's CONNECT went through its gateway about 5 times before the gateway
+/// dropped its transient connection, and the regression simulation's
+/// partitioned node sends 5 reports in 600 s; a threshold above that never
+/// fires for the case it exists for. Ordinary joiners also see some punch
+/// failures or rejections; what bounds the gateway's cost of admitting them is
+/// the fill ceiling, the per-source bound and the admission rate, not this
+/// count.
+pub(crate) const UNREACHABLE_JOINER_MIN_REPORTS: u32 = 3;
+
+/// How long a first hop keeps a joiner's fallback failure reports
+/// ([`UNREACHABLE_JOINER_MIN_REPORTS`]) counted from its most recent report.
+const UNREACHABLE_JOINER_REPORT_WINDOW: Duration = Duration::from_secs(600);
+
+/// How many joiners a first hop keeps fallback failure reports for. At the
+/// bound, expired entries are pruned first and then the oldest entry of the
+/// largest non-loopback source is dropped, so one address cycling ports cannot
+/// evict honest joiners' reports or grow memory past the cap.
+const UNREACHABLE_JOINER_MAX_TRACKED: usize = 1024;
+
+/// How many joiners the first-hop fallback may admit per
+/// [`UNREACHABLE_JOINER_REPORT_WINDOW`], as a divisor of `max_connections`
+/// (at least one): 20 per 10 minutes for a 200-connection gateway. The fill
+/// ceiling bounds how many such joiners a first hop holds; this bounds how
+/// fast it can reach it.
+const UNREACHABLE_JOINER_ADMISSIONS_DIVISOR: usize = 10;
 
 // ---------------------------------------------------------------------------
 // Nearest-neighbor ring lattice (successor + predecessor base edges)
@@ -206,6 +271,33 @@ pub(crate) fn nn_lattice_enabled() -> bool {
     }
 }
 
+/// Atomic outcome of [`ConnectionManager::add_connection_detailed`] (#6707).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RingAddOutcome {
+    /// Connection was rejected (e.g. own address or capacity cap).
+    Rejected,
+    /// Address was not in the ring; inserted as a new ring peer.
+    AddedNew,
+    /// Address was in the ring under a different public key; replaced with the
+    /// new peer identity.
+    ReplacedKey,
+    /// Address was already in the ring under the same public key (idempotent
+    /// re-add or location relocation).
+    UpdatedSamePeer,
+}
+
+impl RingAddOutcome {
+    pub(crate) fn is_added(self) -> bool {
+        !matches!(self, Self::Rejected)
+    }
+
+    /// True when the ring gained a new peer identity (`AddedNew` or
+    /// `ReplacedKey`), false for same-peer relocation/re-add or rejection.
+    pub(crate) fn is_new_peer(self) -> bool {
+        matches!(self, Self::AddedNew | Self::ReplacedKey)
+    }
+}
+
 /// Minimum CONFIGURED `max_connections` at which the nearest-neighbor ring
 /// lattice (mechanisms 1-4) activates. Below this floor the feature disables
 /// itself. Anchored to [`Ring::DEFAULT_MIN_CONNECTIONS`].
@@ -214,7 +306,7 @@ pub(crate) fn nn_lattice_enabled() -> bool {
 /// default for regular peers via `DEFAULT_MAX_CONNECTIONS`, 200 for gateways
 /// via `DEFAULT_GATEWAY_MAX_CONNECTIONS`), NOT the live
 /// connection count. While a node may carry QUIC data, that limit is lowered
-/// to the QUIC connection cap (`NetworkApiConfig::connection_limit`), but never
+/// to the QUIC connection cap (`Config::connection_limit`), but never
 /// below min-number-of-connections (default 25, this floor), so on defaults
 /// every production node stays at or above the floor and the feature is
 /// active. The exception: an operator who set min-number-of-connections below
@@ -232,8 +324,8 @@ pub(crate) fn nn_lattice_enabled() -> bool {
 /// structure, so it should not run the lattice.
 ///
 /// Setting the floor at `DEFAULT_MIN_CONNECTIONS` also keeps the WHOLE sparse
-/// simulation suite at its pre-lattice baseline: sim configs top out at
-/// `max_connections = 16` (with a handful of production-scale max=200 tests that
+/// simulation suite at its pre-lattice baseline: sim configs stay below
+/// `max_connections = 25` (with a handful of production-scale max=200 tests that
 /// DO exercise the lattice and pass), so a floor of 25 disables the feature for
 /// every sparse sim test — they run exactly as they did before this feature
 /// existed. A lower floor (e.g. 15) was evaluated but rejected: the sim's DEFAULT
@@ -494,19 +586,209 @@ impl PeerHealthTracker {
 /// Result of [`ConnectionManager::apply_observed_address`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ObservedAddrOutcome {
-    /// A private observation was refused because a public address is held.
+    /// Observation was refused (invalid/remote address, private or CGNAT
+    /// downgrade against a public address, or a differing location while live
+    /// ring connections exist or location/address is statically configured).
     Ignored,
     /// `own_addr` was replaced. `location_changed` is false when the ring
-    /// location was left as it was (configured, or already set).
+    /// location was left as it was (configured, or same-prefix rebind).
     Applied { location_changed: bool },
 }
+
+/// Provenance of [`ConnectionManager::own_addr`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnAddrState {
+    /// No address known yet.
+    Unset,
+    /// Local listener fallback installed by [`ConnectionManager::try_set_own_addr`]
+    /// before any peer observation arrived.
+    Fallback(SocketAddr),
+    /// Learned from peer `ObservedAddress` (or test-only setters).
+    Observed(SocketAddr),
+    /// Statically configured in [`NodeConfig::own_addr`] (gateways and static
+    /// nodes). Never overwritten by peer observations.
+    Configured(SocketAddr),
+}
+
+impl OwnAddrState {
+    fn addr(self) -> Option<SocketAddr> {
+        match self {
+            Self::Unset => None,
+            Self::Fallback(addr) | Self::Observed(addr) | Self::Configured(addr) => Some(addr),
+        }
+    }
+}
+
+/// Returns true for RFC 6598 Shared Address Space (`100.64.0.0/10`, used by
+/// ISP CGNAT and Tailscale), including unnormalized IPv4-mapped IPv6 forms.
+fn is_ipv4_cgnat(ip: &std::net::IpAddr) -> bool {
+    let v4 = match ip {
+        std::net::IpAddr::V4(v4) => Some(*v4),
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+    };
+    v4.is_some_and(|v4| {
+        let [a, b, ..] = v4.octets();
+        a == 100 && (b & 0b1100_0000) == 64
+    })
+}
+
+/// Non-global addresses for `ObservedAddress` tiering: RFC 1918 / loopback /
+/// link-local / ULA (`crate::server::is_private_ip`) plus RFC 6598 CGNAT
+/// (`100.64.0.0/10`). Defined here rather than by widening
+/// `server::is_private_ip`, which the HTTP/WS API allowlist shares. Used for
+/// `ObservedAddress` tiering and by the CONNECT relay's address-scope rule
+/// (`operations::connect::ScopeFilter`, #6378).
+pub(crate) fn is_non_global_observed_ip(ip: &std::net::IpAddr) -> bool {
+    crate::server::is_private_ip(ip) || is_ipv4_cgnat(ip)
+}
+
+/// Rejects non-unicast and unroutable/reserved addresses in `ObservedAddress`
+/// after IPv4-mapped IPv6 normalization. TEST-NET (`192.0.2.0/24`,
+/// `198.51.100.0/24`, `203.0.113.0/24`) and `2001:db8::/32` remain permitted
+/// because unit and simulation tests use them as mock public addresses.
+fn is_invalid_observed_addr(addr: &SocketAddr) -> bool {
+    if addr.port() == 0 || addr.ip().is_unspecified() || addr.ip().is_multicast() {
+        return true;
+    }
+    match addr.ip() {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            v4.is_broadcast()
+                || a == 0 // 0.0.0.0/8 ("this network")
+                || a >= 240 // 240.0.0.0/4 (reserved Class E + broadcast)
+                || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 (IETF protocol assignments)
+                || (a == 198 && (b & 0xfe) == 18) // 198.18.0.0/15 (benchmarking)
+        }
+        std::net::IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            // Reject 0000:0000:0000::/48 except ::1 (prevents deprecated ::a.b.c.d
+            // or ::2 from being accepted as public and hashing ports in Location::deterministic_loc).
+            (!v6.is_loopback() && segs[0] == 0 && segs[1] == 0 && segs[2] == 0)
+                || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0) // 100::/64 discard-only
+                || (segs[0] & 0xffc0) == 0xfec0 // fec0::/10 deprecated site-local
+        }
+    }
+}
+
+/// Entry in `ConnectionManager::pending_reservations`: advertised location,
+/// creation timestamp, and monotonic ownership token.
+type PendingReservationEntry = (Location, Instant, u64);
+
+/// The source unit of the first-hop fallback per-source bound
+/// ([`UNREACHABLE_JOINER_PER_SOURCE`]): an IPv4 address (IPv4-mapped IPv6
+/// included) or an IPv6 /48.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum JoinerSource {
+    V4(u32),
+    V6Prefix48(u64),
+}
+
+impl JoinerSource {
+    fn of(addr: SocketAddr) -> Self {
+        match addr.ip() {
+            std::net::IpAddr::V4(v4) => JoinerSource::V4(u32::from(v4)),
+            std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => JoinerSource::V4(u32::from(v4)),
+                None => JoinerSource::V6Prefix48((u128::from(v6) >> 80) as u64),
+            },
+        }
+    }
+}
+
+/// Which failure path triggered a first-hop fallback admission (#6247, #6735).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FirstHopFallbackCause {
+    /// Repeated `ConnectMsg::ConnectFailed` reports for relayed acceptors (#6247).
+    UnreachableAcceptor,
+    /// Repeated failed CONNECT transactions with downstream `ConnectMsg::Rejected` (#6735).
+    RepeatedRejected,
+}
+
+/// Outcome counts of the first-hop fallback admission (#6247, #6735),
+/// cumulative since start, so how often each path fires and which bound
+/// refuses can be read from the log line every decision emits.
+///
+/// Both paths share one per-joiner report counter, so `admitted_unreachable`
+/// and `admitted_rejected` reflect the threshold-crossing event that triggered
+/// admission.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UnreachableJoinerCounts {
+    pub admitted: u64,
+    pub admitted_unreachable: u64,
+    pub admitted_rejected: u64,
+    pub refused_known: u64,
+    pub refused_ceiling: u64,
+    pub refused_source: u64,
+    pub refused_rate: u64,
+}
+
+/// Which bound decided a first-hop fallback admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnreachableVerdict {
+    Admitted,
+    Known,
+    Ceiling,
+    Source,
+    Rate,
+}
+
+#[derive(Default)]
+struct UnreachableJoiners {
+    /// Joiner address -> (failure reports, time of the last report).
+    reports: std::collections::HashMap<SocketAddr, (u32, Instant)>,
+    /// Start of the current admission rate window and total admissions in it.
+    rate_window: Option<(Instant, usize)>,
+    /// Admissions in the current `rate_window` attributed to
+    /// [`FirstHopFallbackCause::RepeatedRejected`] (#6735). Capped at
+    /// `(rate_cap / 2).max(1)` so saturation waves cannot starve
+    /// `#6247` (`UnreachableAcceptor`) joiners of the shared window.
+    rejected_admitted_in_window: usize,
+    /// Per-source admissions in the current `rate_window` (non-loopback only;
+    /// cleared when `rate_window` rolls over). Stops one IPv4 or IPv6 /48 from
+    /// burning the gateway's entire global rate cap by repeatedly admitting and
+    /// dropping its own slot. Bounded by `rate_cap` entries.
+    source_admissions: std::collections::HashMap<JoinerSource, usize>,
+    counts: UnreachableJoinerCounts,
+}
+
+/// The most silence closes [`ConnectionManager`] remembers (#6637). Read
+/// only by a GET just woken by the close, so a few recent entries suffice.
+const SILENT_CLOSES_MAX: usize = 256;
+
+/// How long a recorded silence close counts (#6637). A GET reads it as soon
+/// as the close orphans its attempt, so this only has to cover the event
+/// loop delivering that.
+const SILENT_CLOSE_FRESH: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub(crate) struct ConnectionManager {
     /// Pending connection reservations, keyed by socket address.
-    /// Each entry records the advertised location and the time the reservation was created,
-    /// allowing stale entries to be expired via `PENDING_RESERVATION_TTL`.
-    pending_reservations: Arc<RwLock<BTreeMap<SocketAddr, (Location, Instant)>>>,
+    /// Each entry records the advertised location, creation timestamp, and a
+    /// monotonic ownership token so an exiting attempt can release only its
+    /// own reservation without wiping a newer one.
+    pending_reservations: Arc<RwLock<BTreeMap<SocketAddr, PendingReservationEntry>>>,
+    /// Failure reports per joiner and the admission rate window for the
+    /// first-hop fallback admission (#6247, #6735). Bounded by
+    /// [`UNREACHABLE_JOINER_MAX_TRACKED`]; entries expire after
+    /// [`UNREACHABLE_JOINER_REPORT_WINDOW`].
+    unreachable_joiners: Arc<Mutex<UnreachableJoiners>>,
+    /// Monotonic token allocator for `pending_reservations` entries.
+    next_reservation_token: Arc<AtomicU64>,
+    /// Peers whose connection was recently closed because they went silent
+    /// ([`crate::tracing::DisconnectReason::is_peer_silence`]), with when
+    /// (#6637). Read by a client GET whose first hop dropped, to tell a peer
+    /// cut off for silence (worth waiting for) from one that left or that
+    /// this node dropped. Bounded: at most [`SILENT_CLOSES_MAX`] entries,
+    /// oldest replaced first, and an entry older than [`SILENT_CLOSE_FRESH`]
+    /// is ignored.
+    silent_closes: Arc<Mutex<std::collections::VecDeque<(SocketAddr, tokio::time::Instant)>>>,
+    /// Addresses whose ring entry a simulation injected with no transport
+    /// (`apply_preseeded_connections`, #4233), so the ghost sweep leaves them
+    /// for the transport made on first use (#6666). Written only by the
+    /// simulation harness, and compiled only into test and simulation
+    /// builds. Cleared when the entry is pruned.
+    #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+    preseeded: Arc<DashMap<SocketAddr, ()>>,
     /// Mapping from socket address to location for established and in-progress connections.
     /// Entries are added by `add_connection` (established) and `record_pending_location`
     /// (speculative, during `should_accept`). Removed by `prune_connection` and
@@ -517,8 +799,9 @@ pub(crate) struct ConnectionManager {
     /// Interim connections ongoing handshake or successfully open connections
     /// Is important to keep track of this so no more connections are accepted prematurely.
     own_location: Arc<AtomicU64>,
-    /// Our own socket address, set once we know it (e.g., from gateway observation).
-    own_addr: Arc<Mutex<Option<SocketAddr>>>,
+    /// Our own socket address and its provenance (unset, startup fallback,
+    /// peer-observed, or statically configured).
+    own_addr: Arc<Mutex<OwnAddrState>>,
     /// Mirror of `own_addr` that telemetry emitters read at emit time (see
     /// `TelemetryPeerId`). Written under the `own_addr` lock at every write of
     /// `own_addr`. Per node, shared with that node's `NodeConfig`.
@@ -527,11 +810,6 @@ pub(crate) struct ConnectionManager {
     /// configuration (#6378).
     location_from_observation: Arc<std::sync::atomic::AtomicBool>,
     is_gateway: bool,
-    /// Test-only override for the placement-migration version floor. `None` in
-    /// production (the real `SUBSCRIBE_HINT_MIN_VERSION` applies); `Some(floor)`
-    /// only in a sim test that opted into the migration cascade via
-    /// `SimNetwork::enable_placement_migration`. See `NodeConfig`.
-    subscribe_hint_floor_override: Option<(u8, u8, u16)>,
     /// Mirror of `P2pConnManager.connections[addr].remote_version`, kept on
     /// `ConnectionManager` so op drivers (`operations::put::op_ctx_task`,
     /// reached via `op_manager.ring.connection_manager`) can gate emission of
@@ -627,13 +905,6 @@ pub(crate) struct ConnectionManager {
     /// Test-only override for the streamed large broadcast delta version floor.
     /// `None` in production (`STREAM_DELTA_MIN_VERSION`).
     stream_delta_floor_override: Option<(u8, u8, u16)>,
-    /// Rotating start offset for the per-new-peer migration scan. The scan
-    /// examines at most `MIGRATION_SCAN_CAP_PER_NEW_PEER` hosted contracts per
-    /// event; advancing this cursor each event makes successive events cover
-    /// different windows of the hosting set, so a node hosting more contracts
-    /// than the cap doesn't repeatedly examine the same prefix (which would
-    /// starve the rest of new-peer-triggered migration).
-    migration_scan_cursor: Arc<AtomicUsize>,
     /// Transient connections keyed by socket address.
     transient_connections: Arc<DashMap<SocketAddr, TransientEntry>>,
     /// Addresses of the transports the network bridge holds open, whether or
@@ -641,7 +912,7 @@ pub(crate) struct ConnectionManager {
     /// transient entry expires while its transport can stay open). Written by
     /// the bridge's `ConnectionMap::insert` / `remove`, the only ways that
     /// map's keys change, so it holds exactly those keys; bounded by it.
-    open_transports: Arc<dashmap::DashSet<SocketAddr>>,
+    open_transports: Arc<crate::util::CompactDashSet<SocketAddr>>,
     /// Configured remote gateway addresses (excluding this node's own public
     /// key). Used by `apply_observed_address` to reject peer-reported external
     /// addresses that collide with a configured remote gateway.
@@ -656,6 +927,18 @@ pub(crate) struct ConnectionManager {
     transient_source_share: usize,
     transient_source_refusals: Arc<AtomicU64>,
     transient_evictions: Arc<AtomicU64>,
+    /// Transient evictions per victim address, for tests that bound how often
+    /// one joiner is evicted.
+    #[cfg(test)]
+    transient_evictions_by_victim: Arc<DashMap<SocketAddr, u64>>,
+    /// `should_accept` refusals made because open connections, pending
+    /// reservations and the candidate together reach `max_connections` (and
+    /// no lattice exemption admitted it), for tests that must tell a
+    /// saturated ring from one with room (#6744). Other gates that refuse
+    /// near the cap (the first-hop fallback ceiling, promotion at the cap) are
+    /// not counted.
+    #[cfg(test)]
+    refused_at_max_connections: Arc<AtomicU64>,
     /// Transient entries in registration order, as `(addr, generation)`;
     /// entries no longer in the map are skipped and dropped lazily.
     transient_order: Arc<Mutex<std::collections::VecDeque<(SocketAddr, u64)>>>,
@@ -679,7 +962,7 @@ pub(crate) struct ConnectionManager {
     /// `retry_after` instant, so consecutive reads are always consistent.
     recently_failed_addrs: Arc<parking_lot::Mutex<TrackedBackoff<SocketAddr>>>,
     /// Peers that have advertised readiness to accept non-CONNECT operations.
-    ready_peers: Arc<DashSet<SocketAddr>>,
+    ready_peers: Arc<crate::util::CompactDashSet<SocketAddr>>,
     /// Minimum connections before this peer advertises readiness.
     /// 0 means readiness gating is disabled (all peers treated as ready).
     pub min_ready_connections: usize,
@@ -698,7 +981,8 @@ pub(crate) struct ConnectionManager {
     connect_jitter_failures: Arc<parking_lot::Mutex<(u32, Option<Instant>)>>,
     /// Per-peer CONNECT acceptor reliability. Tracks success/attempt counts
     /// to estimate the probability that a peer can successfully accept a
-    /// connection (primarily: NAT hole-punch success rate).
+    /// connection (primarily: NAT hole-punch success rate). Bounded to
+    /// [`Self::ACCEPTOR_STATS_MAX_ENTRIES`] entries between periodic sweeps.
     ///
     /// Key: peer socket address
     /// Value: AcceptorStats (successes, attempts, last_updated)
@@ -738,6 +1022,35 @@ pub(crate) struct VersionGateRefusalStats {
     pub hash_first_declined_pre_floor: u64,
     pub summary_first_put_declined_unknown_version: u64,
     pub summary_first_put_declined_pre_floor: u64,
+}
+
+/// `ceil(min(min_connections, max_connections) / PUT_TERMINUS_MIN_CONNECTIONS_DIVISOR)`.
+///
+/// Measured against "well below the connectivity this node is configured to
+/// reach": a node configured with a `max_connections` below its
+/// `min_connections` cannot reach the latter, so the smaller of the two is the
+/// target. Production is unchanged (min 25 is below max 64 or 200, floor 9).
+/// An operator who sets max below min therefore lowers the floor
+/// proportionally. The field data is in absolute counts (the split is at 8
+/// connections), so that scaling is an assumption.
+pub(crate) fn put_terminus_floor(min_connections: usize, max_connections: usize) -> usize {
+    min_connections
+        .min(max_connections)
+        .div_ceil(ConnectionManager::PUT_TERMINUS_MIN_CONNECTIONS_DIVISOR)
+}
+
+/// The PUT under-connected decision on plain numbers (see
+/// [`ConnectionManager::is_underconnected_for_put_terminus`]).
+/// `min_ready_connections == 0` disables the joining half, as for
+/// `is_self_ready`.
+pub(crate) fn put_is_underconnected(
+    established_connections: usize,
+    min_connections: usize,
+    max_connections: usize,
+    min_ready_connections: usize,
+) -> bool {
+    established_connections < put_terminus_floor(min_connections, max_connections)
+        || (min_ready_connections != 0 && established_connections < min_ready_connections)
 }
 
 impl ConnectionManager {
@@ -807,11 +1120,9 @@ impl ConnectionManager {
             min_ready_connections,
         );
         // Set after init (rather than threading through init's many call sites):
-        // None for all the test-helper constructions, Some(floor) only when a
-        // sim opted into the migration cascade.
+        // None for test-helper constructions, Some(floor) when a sim opts in.
         cm.telemetry_learned_addr = config.telemetry_learned_addr.clone();
         *cm.telemetry_learned_addr.write() = config.own_addr;
-        cm.subscribe_hint_floor_override = config.subscribe_hint_floor_override;
         cm.summary_first_put_floor_override = config.summary_first_put_floor_override;
         cm.hash_first_summaries_floor_override = config.hash_first_summaries_floor_override;
         cm.native_wire = crate::operations::connect::native::NativeWire::new(
@@ -875,14 +1186,19 @@ impl ConnectionManager {
             connections_by_location: Arc::new(RwLock::new(BTreeMap::new())),
             location_for_peer: Arc::new(RwLock::new(BTreeMap::new())),
             pending_reservations: Arc::new(RwLock::new(BTreeMap::new())),
+            unreachable_joiners: Arc::new(Mutex::new(UnreachableJoiners::default())),
+            #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+            preseeded: Arc::new(crate::util::compact_dashmap()),
+            next_reservation_token: Arc::new(AtomicU64::new(1)),
+            silent_closes: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             topology_manager,
             own_location: own_location.into(),
-            own_addr: Arc::new(Mutex::new(own_addr)),
+            own_addr: Arc::new(Mutex::new(
+                own_addr.map_or(OwnAddrState::Unset, OwnAddrState::Configured),
+            )),
             telemetry_learned_addr: Arc::new(parking_lot::RwLock::new(own_addr)),
             location_from_observation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             is_gateway,
-            // Default off; `new(config)` overrides from config after init.
-            subscribe_hint_floor_override: None,
             remote_version: Arc::new(RwLock::new(BTreeMap::new())),
             // Default off; `new(config)` overrides from config after init.
             summary_first_put_floor_override: None,
@@ -901,19 +1217,22 @@ impl ConnectionManager {
             code_hash_first_floor_override: None,
             plumtree_floor_override: None,
             stream_delta_floor_override: None,
-            migration_scan_cursor: Arc::new(AtomicUsize::new(0)),
-            transient_connections: Arc::new(DashMap::new()),
-            open_transports: Arc::new(dashmap::DashSet::new()),
+            transient_connections: Arc::new(crate::util::compact_dashmap()),
+            open_transports: Arc::new(crate::util::CompactDashSet::new()),
             remote_gateway_addrs: Arc::new(HashSet::new()),
             transient_in_use: Arc::new(AtomicUsize::new(0)),
             transient_budget,
-            transient_per_source: Arc::new(DashMap::new()),
+            transient_per_source: Arc::new(crate::util::compact_dashmap()),
             transient_source_share: transient_source_share(transient_budget),
             transient_source_refusals: Arc::new(AtomicU64::new(0)),
             transient_evictions: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            transient_evictions_by_victim: Arc::default(),
+            #[cfg(test)]
+            refused_at_max_connections: Arc::new(AtomicU64::new(0)),
             transient_order: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             transient_generation: Arc::new(AtomicU64::new(0)),
-            transient_promoted_within_ttl: Arc::new(DashMap::new()),
+            transient_promoted_within_ttl: Arc::new(crate::util::compact_dashmap()),
             transient_ttl,
             min_connections,
             max_connections,
@@ -929,7 +1248,7 @@ impl ConnectionManager {
                 ExponentialBackoff::new(FAILED_ADDR_BASE_TTL, FAILED_ADDR_MAX_TTL),
                 FAILED_ADDR_MAX_ENTRIES,
             ))),
-            ready_peers: Arc::new(DashSet::new()),
+            ready_peers: Arc::new(crate::util::CompactDashSet::new()),
             min_ready_connections,
             connected_since: Arc::new(RwLock::new(BTreeMap::new())),
             peer_health: Arc::new(Mutex::new(PeerHealthTracker::new())),
@@ -971,6 +1290,14 @@ impl ConnectionManager {
     /// that needs the own location guards `get_stored_location()` and falls
     /// through to a location-independent decision.
     pub fn should_accept(&self, location: Location, addr: SocketAddr) -> bool {
+        self.should_accept_with_token(location, addr).is_some()
+    }
+
+    /// Like [`Self::should_accept`], returning the exact monotonic reservation
+    /// token allocated on acceptance so callers can release only their own
+    /// reservation via [`Self::release_pending_reservation_if_token`] without
+    /// a separate lookup race.
+    pub fn should_accept_with_token(&self, location: Location, addr: SocketAddr) -> Option<u64> {
         // Don't accept connections from ourselves
         if let Some(own_addr) = self.get_own_addr() {
             if own_addr == addr {
@@ -979,7 +1306,7 @@ impl ConnectionManager {
                     peer_location = %location,
                     "should_accept: rejecting self-connection attempt"
                 );
-                return false;
+                return None;
             }
         }
         let open = self.connection_count();
@@ -988,7 +1315,7 @@ impl ConnectionManager {
             .pending_reservations
             .read()
             .iter()
-            .filter(|(_, (_, created))| now.duration_since(*created) <= PENDING_RESERVATION_TTL)
+            .filter(|(_, (_, created, _))| now.duration_since(*created) <= PENDING_RESERVATION_TTL)
             .count();
 
         tracing::debug!(
@@ -1023,12 +1350,15 @@ impl ConnectionManager {
                 peer_location = %location,
                 "Peer already pending/connected; rejecting to route uphill for diversity"
             );
-            return false;
+            return None;
         }
 
+        let token = self
+            .next_reservation_token
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         {
             let mut pending = self.pending_reservations.write();
-            pending.insert(addr, (location, Instant::now()));
+            pending.insert(addr, (location, Instant::now(), token));
         }
 
         let total_conn = match reserved_before
@@ -1045,7 +1375,7 @@ impl ConnectionManager {
                     "connection counters would overflow; rejecting connection"
                 );
                 self.pending_reservations.write().remove(&addr);
-                return false;
+                return None;
             }
         };
 
@@ -1055,7 +1385,7 @@ impl ConnectionManager {
                 peer_location = %location,
                 "should_accept: first connection -> accepting"
             );
-            return true;
+            return Some(token);
         }
 
         // Nearest-neighbor lattice clause (mechanism 3). BEFORE the Kleinberg
@@ -1256,7 +1586,13 @@ impl ConnectionManager {
             "should_accept: final decision"
         );
         if !accepted {
+            #[cfg(test)]
+            if total_conn >= self.max_connections {
+                self.refused_at_max_connections
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             self.pending_reservations.write().remove(&addr);
+            None
         } else {
             tracing::debug!(
                 addr = %addr,
@@ -1265,8 +1601,297 @@ impl ConnectionManager {
                 "should_accept: accepted (reserving spot)"
             );
             self.record_pending_location(addr, location);
+            Some(token)
         }
-        accepted
+    }
+
+    /// Records a first-hop fallback failure report for the joiner at `addr`
+    /// (`ConnectFailed` for a relayed acceptor under #6247, or a failed
+    /// transaction that saw a real downstream `Rejected` under #6735), and
+    /// returns the joiner's reports within [`UNREACHABLE_JOINER_REPORT_WINDOW`]
+    /// including this one. Kept across the joiner's CONNECT transactions: a
+    /// stranded joiner starts a new transaction after each one ends, so one
+    /// transaction rarely sees more than one failure.
+    pub fn record_unreachable_joiner_report(&self, addr: SocketAddr) -> u32 {
+        // A joiner that is already a ring peer of this node is not stranded:
+        // its maintenance CONNECTs fail punches like anyone's, and counting
+        // them would only send it through an admission that refuses it.
+        if self.location_for_peer.read().contains_key(&addr) {
+            return 0;
+        }
+        let now = Instant::now();
+        let mut state = self.unreachable_joiners.lock();
+        let reports = &mut state.reports;
+        if let Some((count, last)) = reports.get_mut(&addr) {
+            // The window runs from the LAST report, so a joiner retrying
+            // every few minutes keeps its count.
+            let within = now.duration_since(*last) <= UNREACHABLE_JOINER_REPORT_WINDOW;
+            *count = if within { count.saturating_add(1) } else { 1 };
+            *last = now;
+            return *count;
+        }
+        if reports.len() >= UNREACHABLE_JOINER_MAX_TRACKED {
+            reports.retain(|_, (_, last)| {
+                now.duration_since(*last) <= UNREACHABLE_JOINER_REPORT_WINDOW
+            });
+        }
+        if reports.len() >= UNREACHABLE_JOINER_MAX_TRACKED {
+            // Prefer evicting the oldest entry from the largest non-loopback
+            // source (when any source holds multiple entries) so one host
+            // cycling ephemeral ports cannot evict honest joiners' reports.
+            // Uses a BTreeMap (ordered by JoinerSource) and breaks ties by
+            // oldest entry timestamp for deterministic eviction.
+            let mut per_source: BTreeMap<JoinerSource, (usize, Instant)> = BTreeMap::new();
+            for (addr, (_, last)) in reports.iter() {
+                if !addr.ip().to_canonical().is_loopback() {
+                    per_source
+                        .entry(JoinerSource::of(*addr))
+                        .and_modify(|(count, oldest)| {
+                            *count += 1;
+                            if *last < *oldest {
+                                *oldest = *last;
+                            }
+                        })
+                        .or_insert((1, *last));
+                }
+            }
+            let dominant_source = per_source
+                .into_iter()
+                .filter(|(_, (count, _))| *count > 1)
+                .max_by(|(_, (c1, old1)), (_, (c2, old2))| c1.cmp(c2).then_with(|| old2.cmp(old1)))
+                .map(|(src, _)| src);
+            let victim = match dominant_source {
+                Some(src) => reports
+                    .iter()
+                    .filter(|(a, _)| {
+                        !a.ip().to_canonical().is_loopback() && JoinerSource::of(**a) == src
+                    })
+                    .min_by_key(|(a, (_, last))| (*last, *a))
+                    .map(|(a, _)| *a),
+                None => reports
+                    .iter()
+                    .min_by_key(|(a, (_, last))| (*last, *a))
+                    .map(|(a, _)| *a),
+            };
+            if let Some(victim) = victim {
+                reports.remove(&victim);
+            }
+        }
+        reports.insert(addr, (1, now));
+        1
+    }
+
+    /// Cumulative outcome counts of [`Self::should_accept_first_hop_fallback`].
+    #[cfg(test)]
+    pub fn unreachable_joiner_counts(&self) -> UnreachableJoinerCounts {
+        self.unreachable_joiners.lock().counts
+    }
+
+    /// Test convenience wrapper for [`Self::should_accept_first_hop_fallback`]
+    /// with [`FirstHopFallbackCause::UnreachableAcceptor`] (#6247).
+    #[cfg(test)]
+    pub fn should_accept_unreachable_joiner(&self, location: Location, addr: SocketAddr) -> bool {
+        self.should_accept_first_hop_fallback(
+            location,
+            addr,
+            FirstHopFallbackCause::UnreachableAcceptor,
+        )
+    }
+
+    /// Admission for a joiner this node can reach directly that no acceptor
+    /// could reach (#6247) or whose downstream relays repeatedly rejected it
+    /// (#6735), checked by the first hop of a CONNECT once the joiner has
+    /// [`UNREACHABLE_JOINER_MIN_REPORTS`] failure reports
+    /// ([`Self::record_unreachable_joiner_report`]). Reserves a slot like
+    /// [`Self::should_accept_with_token`] on success.
+    ///
+    /// It skips the topology filter (Kleinberg score, evaluator), whose refusal
+    /// is what left such joiners with no ring connection at all, and keeps hard
+    /// limits: never self, never an address already connected or pending, never
+    /// above [`UNREACHABLE_JOINER_FILL_NUMERATOR`] /
+    /// [`UNREACHABLE_JOINER_FILL_DENOMINATOR`] of `max_connections` counting
+    /// pending reservations, never more than [`UNREACHABLE_JOINER_PER_SOURCE`]
+    /// live ring connections/reservations OR admissions per window from the
+    /// joiner's source, and at most `max_connections /
+    /// UNREACHABLE_JOINER_ADMISSIONS_DIVISOR` total admissions per window,
+    /// with [`FirstHopFallbackCause::RepeatedRejected`] further capped at
+    /// `(rate_cap / 2).max(1)` so saturation waves reserve half of `rate_cap`
+    /// for [`FirstHopFallbackCause::UnreachableAcceptor`] (#6247).
+    /// Loopback sources are exempt from the per-source bound: every peer of a
+    /// loopback network shares the address.
+    ///
+    /// Admissions by this path are serialized by the `unreachable_joiners`
+    /// lock, which nothing takes while holding another lock, so two of them
+    /// cannot both pass the per-source or capacity check. A concurrent
+    /// [`Self::should_accept_with_token`] for the same address is refused by
+    /// the pending check made under the reservation guard.
+    pub(crate) fn should_accept_first_hop_fallback(
+        &self,
+        location: Location,
+        addr: SocketAddr,
+        cause: FirstHopFallbackCause,
+    ) -> bool {
+        if self.get_own_addr() == Some(addr) {
+            return false;
+        }
+        let now = Instant::now();
+        let ceiling = self.max_connections * UNREACHABLE_JOINER_FILL_NUMERATOR
+            / UNREACHABLE_JOINER_FILL_DENOMINATOR;
+        let rate_cap = (self.max_connections / UNREACHABLE_JOINER_ADMISSIONS_DIVISOR).max(1);
+        // Reserve half of `rate_cap` for #6247 (`UnreachableAcceptor`) whenever
+        // `rate_cap >= 2` so #6735 (`RepeatedRejected`) saturation waves cannot
+        // starve strict-NAT joiners of the shared window.
+        let rejected_rate_cap = (rate_cap / 2).max(1);
+        let source = JoinerSource::of(addr);
+        let loopback = addr.ip().to_canonical().is_loopback();
+
+        let mut state = self.unreachable_joiners.lock();
+        let (already_known, mut same_source_addrs) = {
+            let locations = self.location_for_peer.read();
+            let same: std::collections::HashSet<SocketAddr> = if loopback {
+                Default::default()
+            } else {
+                locations
+                    .keys()
+                    .filter(|a| JoinerSource::of(**a) == source)
+                    .copied()
+                    .collect()
+            };
+            (locations.contains_key(&addr), same)
+        };
+        let window_active = state.rate_window.is_some_and(|(start, _)| {
+            now.duration_since(start) <= UNREACHABLE_JOINER_REPORT_WINDOW
+        });
+        let admitted_in_window = if window_active {
+            state.rate_window.map_or(0, |(_, n)| n)
+        } else {
+            0
+        };
+        let rejected_admitted_in_window = if window_active {
+            state.rejected_admitted_in_window
+        } else {
+            0
+        };
+        let source_admitted_in_window = if !loopback && window_active {
+            state.source_admissions.get(&source).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        let open = self.connection_count();
+        let token = self
+            .next_reservation_token
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (verdict, total, same_source) = {
+            let mut pending = self.pending_reservations.write();
+            let reserved = pending
+                .iter()
+                .filter(|(_, (_, created, _))| {
+                    now.duration_since(*created) <= PENDING_RESERVATION_TTL
+                })
+                .count();
+            let total = open + reserved;
+            // Count pending reservations from the source too: an admission
+            // records its peer location only after this lock is released.
+            if !loopback {
+                same_source_addrs.extend(
+                    pending
+                        .keys()
+                        .filter(|a| JoinerSource::of(**a) == source)
+                        .copied(),
+                );
+            }
+            let same_source = same_source_addrs.len();
+            let verdict = if already_known || pending.contains_key(&addr) {
+                UnreachableVerdict::Known
+            } else if total >= ceiling {
+                UnreachableVerdict::Ceiling
+            } else if same_source >= UNREACHABLE_JOINER_PER_SOURCE
+                || source_admitted_in_window >= UNREACHABLE_JOINER_PER_SOURCE
+            {
+                UnreachableVerdict::Source
+            } else if admitted_in_window >= rate_cap
+                || (cause == FirstHopFallbackCause::RepeatedRejected
+                    && rejected_admitted_in_window >= rejected_rate_cap)
+            {
+                UnreachableVerdict::Rate
+            } else {
+                pending.insert(addr, (location, now, token));
+                UnreachableVerdict::Admitted
+            };
+            (verdict, total, same_source)
+        };
+        match verdict {
+            UnreachableVerdict::Admitted => {
+                state.counts.admitted += 1;
+                match cause {
+                    FirstHopFallbackCause::UnreachableAcceptor => {
+                        state.counts.admitted_unreachable += 1;
+                    }
+                    FirstHopFallbackCause::RepeatedRejected => {
+                        state.counts.admitted_rejected += 1;
+                    }
+                }
+                state.reports.remove(&addr);
+                if window_active {
+                    if let Some((start, n)) = state.rate_window {
+                        state.rate_window = Some((start, n + 1));
+                    }
+                } else {
+                    state.source_admissions.clear();
+                    state.rejected_admitted_in_window = 0;
+                    state.rate_window = Some((now, 1));
+                }
+                if cause == FirstHopFallbackCause::RepeatedRejected {
+                    state.rejected_admitted_in_window += 1;
+                }
+                if !loopback {
+                    *state.source_admissions.entry(source).or_insert(0) += 1;
+                }
+            }
+            UnreachableVerdict::Known => state.counts.refused_known += 1,
+            UnreachableVerdict::Ceiling => state.counts.refused_ceiling += 1,
+            UnreachableVerdict::Source => state.counts.refused_source += 1,
+            UnreachableVerdict::Rate => state.counts.refused_rate += 1,
+        }
+        let counts = state.counts;
+        drop(state);
+        let admitted = verdict == UnreachableVerdict::Admitted;
+        macro_rules! log_verdict {
+            ($level:ident) => {
+                tracing::$level!(
+            %addr,
+            peer_location = %location,
+            ?cause,
+            ?verdict,
+            total,
+            ceiling,
+            same_source,
+            source_admitted_in_window,
+            admitted_in_window,
+            rate_cap,
+            rejected_admitted_in_window,
+            rejected_rate_cap,
+            max_connections = self.max_connections,
+            admitted_total = counts.admitted,
+            admitted_unreachable_total = counts.admitted_unreachable,
+            admitted_rejected_total = counts.admitted_rejected,
+            refused_known_total = counts.refused_known,
+            refused_ceiling_total = counts.refused_ceiling,
+            refused_source_total = counts.refused_source,
+            refused_rate_total = counts.refused_rate,
+            "First-hop fallback admission (#6247, #6735)"
+                )
+            };
+        }
+        if admitted {
+            log_verdict!(info);
+        } else {
+            log_verdict!(debug);
+        }
+        if admitted {
+            self.record_pending_location(addr, location);
+        }
+        admitted
     }
 
     /// Compute the Kleinberg gap score for a candidate connection.
@@ -1680,7 +2305,7 @@ impl ConnectionManager {
             .pending_reservations
             .read()
             .values()
-            .filter(|(_, created)| now.duration_since(*created) <= PENDING_RESERVATION_TTL)
+            .filter(|(_, created, _)| now.duration_since(*created) <= PENDING_RESERVATION_TTL)
             .count();
         established + pending < self.max_connections + LATTICE_OVERMAX_SLACK
     }
@@ -1726,40 +2351,38 @@ impl ConnectionManager {
     /// This preserves configured locations (set during initialization) while allowing
     /// peers behind NAT to learn their location from the observed address.
     pub fn update_location(&self, loc: Option<Location>) {
-        if let Some(loc) = loc {
-            // Only update if current location is unset (-1.0)
-            let current_bits = self.own_location.load(std::sync::atomic::Ordering::Acquire);
-            let current_val = f64::from_le_bytes(current_bits.to_le_bytes());
-            if current_val >= 0.0 {
-                // Location already set (e.g., from config), don't overwrite
-                tracing::debug!(
-                    current_location = current_val,
-                    new_location = loc.as_f64(),
-                    "update_location: preserving existing location"
-                );
-                return;
+        let unset_bits = u64::from_le_bytes((-1f64).to_le_bytes());
+        let preserved = {
+            // Serialize with `apply_observed_address` under `own_addr` (lock #4)
+            // so `own_location` and `location_from_observation` stay atomic.
+            let _own_addr = self.own_addr.lock();
+            if let Some(loc) = loc {
+                // Only update if current location is unset (-1.0).
+                let new_bits = u64::from_le_bytes(loc.as_f64().to_le_bytes());
+                self.own_location
+                    .compare_exchange(
+                        unset_bits,
+                        new_bits,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    )
+                    .err()
+                    .map(|bits| (f64::from_le_bytes(bits.to_le_bytes()), loc.as_f64()))
+            } else {
+                self.own_location
+                    .store(unset_bits, std::sync::atomic::Ordering::Release);
+                self.location_from_observation
+                    .store(false, std::sync::atomic::Ordering::Release);
+                None
             }
-            self.own_location.store(
-                u64::from_le_bytes(loc.as_f64().to_le_bytes()),
-                std::sync::atomic::Ordering::Release,
+        };
+        if let Some((current_location, new_location)) = preserved {
+            tracing::debug!(
+                current_location,
+                new_location,
+                "update_location: preserving existing location"
             );
-        } else {
-            self.own_location.store(
-                u64::from_le_bytes((-1f64).to_le_bytes()),
-                std::sync::atomic::Ordering::Release,
-            )
         }
-    }
-
-    /// Returns this node's PeerKeyLocation.
-    ///
-    /// If the node's external address is not yet known (e.g., peer behind NAT
-    /// that hasn't received ObservedAddress yet), returns a PeerKeyLocation
-    /// with PeerAddr::Unknown.
-    /// Test-only placement-migration version-floor override (`None` in
-    /// production). See `NodeConfig::subscribe_hint_floor_override`.
-    pub(crate) fn subscribe_hint_floor_override(&self) -> Option<(u8, u8, u16)> {
-        self.subscribe_hint_floor_override
     }
 
     /// How this node encodes and decodes the QUIC-native connect variants.
@@ -2045,16 +2668,6 @@ impl ConnectionManager {
         crate::node::version_supports_stream_delta(self.remote_version(addr), floor)
     }
 
-    /// Reserve the next `window`-sized slice of the hosting set for a migration
-    /// scan and advance the rotating cursor by `window`. Returns the start
-    /// offset (callers should take it modulo the current hosting-set size). Over
-    /// successive new-peer events this rotates coverage across all hosted
-    /// contracts rather than repeatedly scanning the same prefix.
-    pub(crate) fn next_migration_scan_offset(&self, window: usize) -> usize {
-        self.migration_scan_cursor
-            .fetch_add(window, Ordering::Relaxed)
-    }
-
     pub fn own_location(&self) -> PeerKeyLocation {
         match self.get_own_addr() {
             Some(addr) => PeerKeyLocation::new((*self.pub_key).clone(), addr),
@@ -2073,7 +2686,7 @@ impl ConnectionManager {
 
     /// Returns our own socket address if set.
     pub fn get_own_addr(&self) -> Option<SocketAddr> {
-        *self.own_addr.lock()
+        self.own_addr.lock().addr()
     }
 
     /// Returns our own socket address, or `RingError::PeerNotJoined` if not yet established.
@@ -2214,7 +2827,7 @@ impl ConnectionManager {
             MapEntry::Vacant(vacant) => {
                 let reserve_slot = || {
                     self.transient_in_use
-                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
                             (current < self.transient_budget).then_some(current + 1)
                         })
                         .is_ok()
@@ -2339,6 +2952,13 @@ impl ConnectionManager {
     pub(crate) fn record_transient_eviction(&self, victim: SocketAddr) {
         crate::node::network_status::record_transient_evicted();
         let evicted = self.transient_evictions.fetch_add(1, Ordering::Relaxed) + 1;
+        #[cfg(test)]
+        {
+            *self
+                .transient_evictions_by_victim
+                .entry(victim)
+                .or_insert(0) += 1;
+        }
         if evicted.is_power_of_two() {
             tracing::info!(
                 %victim,
@@ -2449,6 +3069,22 @@ impl ConnectionManager {
         self.transient_evictions.load(Ordering::Relaxed)
     }
 
+    /// See the `refused_at_max_connections` field.
+    #[cfg(test)]
+    pub fn refused_at_max_connections(&self) -> u64 {
+        self.refused_at_max_connections.load(Ordering::Relaxed)
+    }
+
+    /// The most transient evictions any one victim address took.
+    #[cfg(test)]
+    pub fn max_transient_evictions_of_one_victim(&self) -> u64 {
+        self.transient_evictions_by_victim
+            .iter()
+            .map(|e| *e.value())
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Most transient slots one source may hold.
     #[cfg(test)]
     pub fn transient_source_share(&self) -> usize {
@@ -2463,6 +3099,33 @@ impl ConnectionManager {
         if let Some(mut entry) = self.transient_connections.get_mut(&addr) {
             entry.held = true;
         }
+    }
+
+    /// Record why the connection to `addr` was closed: for the peer's
+    /// silence or not (#6637). A close for another reason clears an earlier
+    /// silence record, so a later close at the same address is read as what
+    /// it was. See the `silent_closes` field.
+    pub(crate) fn record_close(&self, addr: SocketAddr, for_silence: bool) {
+        let mut closes = self.silent_closes.lock();
+        closes.retain(|(seen, _)| *seen != addr);
+        if !for_silence {
+            return;
+        }
+        if closes.len() >= SILENT_CLOSES_MAX {
+            closes.pop_front();
+        }
+        // tokio's clock, like the GET driver that reads this: paused and
+        // advanced by the simulation runtime, so deterministic there.
+        closes.push_back((addr, tokio::time::Instant::now()));
+    }
+
+    /// Whether the connection to `addr` was closed for silence within the
+    /// last [`SILENT_CLOSE_FRESH`] (#6637).
+    pub(crate) fn closed_for_silence(&self, addr: SocketAddr) -> bool {
+        self.silent_closes
+            .lock()
+            .iter()
+            .any(|(seen, at)| *seen == addr && at.elapsed() <= SILENT_CLOSE_FRESH)
     }
 
     /// Drops a transient connection and returns its metadata, if it existed.
@@ -2511,6 +3174,20 @@ impl ConnectionManager {
         self.transient_connections.contains_key(&addr)
     }
 
+    /// Number of tracked transient connections to configured remote gateways
+    /// (addresses compared in IPv4-mapped-normalised form).
+    /// Counted by one pass over the transient map with one predicate, not by
+    /// subtracting collections (#6813).
+    pub fn transient_gateway_count(&self) -> usize {
+        self.transient_connections
+            .iter()
+            .filter(|e| {
+                self.remote_gateway_addrs
+                    .contains(&crate::transport::normalize_mapped_addr(*e.key()))
+            })
+            .count()
+    }
+
     /// Current number of tracked transient connections.
     pub fn transient_count(&self) -> usize {
         self.transient_in_use.load(Ordering::Acquire)
@@ -2529,8 +3206,15 @@ impl ConnectionManager {
     /// Sets the own address if it is not already set, or returns the current address.
     pub fn try_set_own_addr(&self, addr: SocketAddr) -> Option<SocketAddr> {
         let mut own_addr = self.own_addr.lock();
-        if own_addr.is_none() {
-            *own_addr = Some(addr);
+        if let Some(existing) = own_addr.addr() {
+            tracing::debug!(
+                existing = ?existing,
+                attempted = %addr,
+                "try_set_own_addr: address already set, keeping existing"
+            );
+            Some(existing)
+        } else {
+            *own_addr = OwnAddrState::Fallback(addr);
             *self.telemetry_learned_addr.write() = Some(addr);
             crate::node::network_status::set_external_address(addr);
             tracing::info!(
@@ -2538,13 +3222,6 @@ impl ConnectionManager {
                 "try_set_own_addr: initialized own address"
             );
             None
-        } else {
-            tracing::debug!(
-                existing = ?*own_addr,
-                attempted = %addr,
-                "try_set_own_addr: address already set, keeping existing"
-            );
-            *own_addr
         }
     }
 
@@ -2572,8 +3249,8 @@ impl ConnectionManager {
         // silently re-introduce the #4172 TOCTOU.
         let old_addr = {
             let mut own_addr = self.own_addr.lock();
-            let old = *own_addr;
-            *own_addr = Some(addr);
+            let old = own_addr.addr();
+            *own_addr = OwnAddrState::Observed(addr);
             *self.telemetry_learned_addr.write() = Some(addr);
             crate::node::network_status::set_external_address(addr);
             old
@@ -2587,62 +3264,61 @@ impl ConnectionManager {
         );
     }
 
-    /// Applies an address a gateway observed for us (`ObservedAddress`) to
-    /// `own_addr` and the ring location, unless that would replace a public
-    /// address with a private one.
+    /// Applies an address a peer observed for us (`ObservedAddress`) to
+    /// `own_addr` and the ring location.
     ///
-    /// A joiner behind the same NAT as a gateway is told its LAN-side address
-    /// (e.g. `192.168.1.1:60454`) by that gateway, and its public address by
-    /// every other gateway. A private or loopback observation is therefore
-    /// accepted only while no public address is known; otherwise `own_addr`
-    /// and the location would flip with whichever gateway answered last
-    /// (#6378). All-LAN and loopback networks never see a public address, so
-    /// they still adopt the private one.
+    /// Rules enforced atomically under `connections_by_location.read()` and
+    /// `own_addr.lock()`:
     ///
-    /// Known limit: a node that moves from a public network to a LAN-only one
-    /// keeps its public `own_addr` until restart. A time-based switch was
-    /// rejected because public observations only arrive with a direct join
-    /// through a gateway's first hop, so a stable public node would see none
-    /// for long stretches and then flip on its next same-NAT join.
-    ///
-    /// When the address changes between private and public (either way), a
-    /// location that an observation set follows it. A configured location, or
-    /// one set by an earlier observation of the same kind, is left alone (as
-    /// `update_location` always did).
-    ///
-    /// "Public" means "not [`crate::server::is_private_ip`]". That treats
-    /// CGNAT (100.64/10) as public, and does not compare an IPv4 with an IPv6
-    /// public address, so two differing public observations (CGNAT vs the
-    /// real public address, v4 vs v6) still replace each other in arrival
-    /// order, as before #6378. `is_private_ip` is shared with other callers
-    /// and is not widened here.
-    ///
-    /// Observations are canonicalized via [`crate::transport::normalize_mapped_addr`]
-    /// and ignored if they are non-unicast/invalid (port 0, unspecified,
-    /// multicast, or IPv4 broadcast) or match a known remote address
-    /// (connected peer, pending peer location/reservation, transient
-    /// connection, open transport, or configured remote gateway).
+    /// 1. **Reject invalid / remote addresses**: canonicalizes IPv4-mapped IPv6
+    ///    via [`crate::transport::normalize_mapped_addr`] and ignores non-unicast
+    ///    or unroutable/reserved addresses (port 0, unspecified, multicast,
+    ///    broadcast, `0.0.0.0/8`, `240.0.0.0/4`, `192.0.0.0/24`, `198.18.0.0/15`,
+    ///    `0000:0000:0000::/48` except `::1`, `100::/64`, `fec0::/10`) or any
+    ///    address matching a connected peer, pending location/reservation,
+    ///    transient connection, open transport, or configured remote gateway.
+    /// 2. **Keep statically configured addresses pinned (#6515)**: when
+    ///    `own_addr` was configured in `NodeConfig` (`OwnAddrState::Configured`),
+    ///    gateways ignore all peer observations, and non-gateway configured
+    ///    nodes ignore every observation that changes the IP or ring location
+    ///    while still allowing same-IP NAT port rebinds (`location_changed:
+    ///    false`, keeping `OwnAddrState::Configured`). Startup's local fallback
+    ///    (`try_set_own_addr`, `OwnAddrState::Fallback`) is replaced by the
+    ///    first valid peer observation unless it already holds a public address
+    ///    and the observation is non-global (#6378).
+    /// 3. **Never downgrade from public to non-global (#6378, #6515)**:
+    ///    non-global means [`crate::server::is_private_ip`] or RFC 6598 CGNAT
+    ///    (`100.64.0.0/10`, kept local so `is_private_ip` is not widened for the
+    ///    HTTP/WS API allowlist). Non-global observations are accepted only while
+    ///    no public address is known; once a public address is known, private or
+    ///    CGNAT observations are ignored. All-LAN, loopback, and CGNAT-only
+    ///    networks still adopt their observed address, and upgrade to a public
+    ///    address if one later arrives.
+    /// 4. **No location drift while connected (#6515)**: once `own_addr` is
+    ///    observed, a same-tier observation with a different IP (or loopback port
+    ///    with a different location) is ignored while active ring connections
+    ///    exist or when `own_location` was statically configured. Same-IP port
+    ///    rebinds (`prev.ip() == addr.ip()` with identical ring location) remain
+    ///    allowed with `location_changed: false`.
+    /// 5. **Synchronized roam at 0 connections (#6515)**: when a non-configured
+    ///    node has 0 active ring connections (genuine network roam), a differing
+    ///    same-tier observation updates both `own_addr` and `own_location`
+    ///    together (`location_changed: true`) so `own_location().location()` and
+    ///    `get_stored_location()` never split-brain. A statically configured
+    ///    location never moves.
     pub fn apply_observed_address(&self, addr: SocketAddr) -> ObservedAddrOutcome {
         let addr = crate::transport::normalize_mapped_addr(addr);
-        let is_broadcast = match addr.ip() {
-            std::net::IpAddr::V4(v4) => v4.is_broadcast(),
-            std::net::IpAddr::V6(_) => false,
-        };
-        if addr.port() == 0
-            || addr.ip().is_unspecified()
-            || addr.ip().is_multicast()
-            || is_broadcast
-        {
+        if is_invalid_observed_addr(&addr) {
             tracing::warn!(
                 observed_address = %addr,
-                "ignoring invalid ObservedAddress (port 0, unspecified, multicast, or broadcast)"
+                "ignoring invalid ObservedAddress (port 0, unspecified, multicast, broadcast, or reserved)"
             );
             return ObservedAddrOutcome::Ignored;
         }
         // Reject any peer-reported address matching a connected ring peer,
         // pending location/reservation, transient connection, open transport,
-        // or configured remote gateway before taking `own_addr.lock()`
-        // (preserving lock ordering).
+        // or configured remote gateway before taking `connections_by_location`
+        // and `own_addr` (preserving lock ordering).
         let is_known_remote = self.get_peer_by_addr(addr).is_some()
             || self.location_for_peer.read().contains_key(&addr)
             || self.pending_reservations.read().contains_key(&addr)
@@ -2657,39 +3333,121 @@ impl ConnectionManager {
             );
             return ObservedAddrOutcome::Ignored;
         }
-        let is_public = |a: &SocketAddr| !crate::server::is_private_ip(&a.ip());
-        let mut own_addr = self.own_addr.lock();
-        let previous = *own_addr;
-        if !is_public(&addr) && previous.as_ref().is_some_and(is_public) {
-            return ObservedAddrOutcome::Ignored;
-        }
-        // Same atomicity discipline as `set_own_addr`: hold the lock across
-        // the mirror write.
-        *own_addr = Some(addr);
-        *self.telemetry_learned_addr.write() = Some(addr);
-        crate::node::network_status::set_external_address(addr);
-        let before = self.get_stored_location();
-        let new_location = Location::from_address(&addr);
-        // Only a location that an observation set may follow a change between
-        // public and private; a configured location never moves, and a second
-        // observation of the same kind keeps the first location
-        // (`update_location`).
-        let crossed = previous.is_some_and(|p| is_public(&p) != is_public(&addr));
-        if crossed && self.location_from_observation.load(Ordering::Acquire) {
-            self.own_location.store(
-                u64::from_le_bytes(new_location.as_f64().to_le_bytes()),
-                Ordering::Release,
-            );
-        } else {
-            self.update_location(Some(new_location));
-            if before.is_none() && self.get_stored_location().is_some() {
-                self.location_from_observation
-                    .store(true, Ordering::Release);
+        // Hold `connections_by_location.read()` across `own_addr.lock()`
+        // (matching lock ordering: `connections_by_location` -> `own_addr`)
+        // so a concurrent `add_connection` cannot promote a ring peer between
+        // reading active connections and updating `own_addr` / `own_location`.
+        let connections = self.connections_by_location.read();
+        let mut has_active_ring_conns = false;
+        let mut matches_connected_peer = false;
+        for conns in connections.values() {
+            if !conns.is_empty() {
+                has_active_ring_conns = true;
+                if conns.iter().any(|c| {
+                    c.location
+                        .socket_addr()
+                        .map(crate::transport::normalize_mapped_addr)
+                        == Some(addr)
+                }) {
+                    matches_connected_peer = true;
+                    break;
+                }
             }
         }
-        ObservedAddrOutcome::Applied {
-            location_changed: self.get_stored_location() != before,
+        if matches_connected_peer {
+            drop(connections);
+            tracing::warn!(
+                observed_address = %addr,
+                "ignoring ObservedAddress matching a concurrently added ring peer"
+            );
+            return ObservedAddrOutcome::Ignored;
         }
+        let is_public = |a: &SocketAddr| !is_non_global_observed_ip(&a.ip());
+        let mut own_addr = self.own_addr.lock();
+        let state = *own_addr;
+        let before = self.get_stored_location();
+        let new_location = Location::from_address(&addr);
+        let location_from_obs = self.location_from_observation.load(Ordering::Acquire);
+        let new_public = is_public(&addr);
+
+        let next_state = match state {
+            OwnAddrState::Configured(prev) => {
+                // Gateways have a fixed listening IP and port: never alter
+                // either from peer observations. Non-gateway statically
+                // configured nodes keep their configured IP and ring location
+                // permanently pinned, while still adopting same-IP NAT port
+                // rebinds with identical location (keeping `Configured`).
+                let same_ip_same_location =
+                    prev.ip() == addr.ip() && Location::from_address(&prev) == new_location;
+                if self.is_gateway || !same_ip_same_location {
+                    return ObservedAddrOutcome::Ignored;
+                }
+                OwnAddrState::Configured(addr)
+            }
+            OwnAddrState::Unset => OwnAddrState::Observed(addr),
+            OwnAddrState::Fallback(prev) => {
+                // Preserve #6378: if startup's fallback already holds a public
+                // address (e.g. `--public-network-address` without a fixed port
+                // or binding directly to a public NIC), never downgrade it to a
+                // private or CGNAT observation.
+                if is_public(&prev) && !new_public {
+                    return ObservedAddrOutcome::Ignored;
+                }
+                OwnAddrState::Observed(addr)
+            }
+            OwnAddrState::Observed(prev) => {
+                let prev_public = is_public(&prev);
+                if prev_public && !new_public {
+                    return ObservedAddrOutcome::Ignored;
+                }
+                let is_upgrade = !prev_public && new_public;
+                let same_ip_same_location =
+                    prev.ip() == addr.ip() && Location::from_address(&prev) == new_location;
+
+                if !is_upgrade
+                    && !same_ip_same_location
+                    && (has_active_ring_conns || (!location_from_obs && before.is_some()))
+                {
+                    return ObservedAddrOutcome::Ignored;
+                }
+                OwnAddrState::Observed(addr)
+            }
+        };
+
+        // Same atomicity discipline as `set_own_addr`: hold the lock across
+        // the mirror writes.
+        *own_addr = next_state;
+        *self.telemetry_learned_addr.write() = Some(addr);
+        crate::node::network_status::set_external_address(addr);
+
+        // Keep `own_location` synchronized with `own_addr` for observed
+        // locations (initial discovery, non-global -> public upgrade, and
+        // 0-connection roam). A statically configured location never moves.
+        let unset_bits = u64::from_le_bytes((-1f64).to_le_bytes());
+        let new_bits = u64::from_le_bytes(new_location.as_f64().to_le_bytes());
+        let location_changed = if before.is_none() {
+            if self
+                .own_location
+                .compare_exchange(unset_bits, new_bits, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.location_from_observation
+                    .store(true, Ordering::Release);
+                true
+            } else {
+                false
+            }
+        } else if location_from_obs && before != Some(new_location) {
+            self.own_location.store(new_bits, Ordering::Release);
+            true
+        } else {
+            false
+        };
+        if location_changed {
+            crate::node::network_status::set_own_location(new_location.as_f64());
+        }
+
+        ObservedAddrOutcome::Applied { location_changed }
     }
 
     /// Outbound requests the topology manager recorded for `peer`. Test-only.
@@ -2718,14 +3476,14 @@ impl ConnectionManager {
     /// previously raced use this helper and not the mirroring setter.
     #[cfg(test)]
     pub(crate) fn set_own_addr_local_for_test(&self, addr: SocketAddr) {
-        *self.own_addr.lock() = Some(addr);
+        *self.own_addr.lock() = OwnAddrState::Observed(addr);
         *self.telemetry_learned_addr.write() = Some(addr);
     }
 
     /// Forgets this node's address, as for a fresh joiner (test-only).
     #[cfg(test)]
     pub(crate) fn clear_own_addr_for_test(&self) {
-        *self.own_addr.lock() = None;
+        *self.own_addr.lock() = OwnAddrState::Unset;
         *self.telemetry_learned_addr.write() = None;
     }
 
@@ -2735,6 +3493,38 @@ impl ConnectionManager {
 
     pub fn prune_in_transit_connection(&self, addr: SocketAddr) -> Option<Location> {
         self.prune_connection(addr, false)
+    }
+
+    /// Remove `location_for_peer` entries for `addrs` that are NOT backed by
+    /// an established connection in `connections_by_location` or a fresh
+    /// entry in `pending_reservations`.
+    ///
+    /// Lock ordering: `location_for_peer(W)` (#1) then
+    /// `connections_by_location(R)` (#2) then `pending_reservations(R)` (#3).
+    fn clear_unestablished_location_for_peers(&self, addrs: &[SocketAddr]) {
+        if addrs.is_empty() {
+            return;
+        }
+        let mut location_for_peer = self.location_for_peer.write();
+        let connections = self.connections_by_location.read();
+        let pending = self.pending_reservations.read();
+        for addr in addrs {
+            let established = location_for_peer.get(addr).is_some_and(|loc| {
+                connections.get(loc).is_some_and(|conns| {
+                    conns
+                        .iter()
+                        .any(|c| c.location.socket_addr() == Some(*addr))
+                })
+            });
+            if established || pending.contains_key(addr) {
+                continue;
+            }
+            location_for_peer.remove(addr);
+            tracing::debug!(
+                addr = %addr,
+                "Cleared stale pending reservation for isolated peer recovery"
+            );
+        }
     }
 
     /// Clear pending reservations for specific addresses.
@@ -2747,10 +3537,10 @@ impl ConnectionManager {
     /// Uses two-phase locking to respect the documented lock ordering
     /// (`location_for_peer` before `pending_reservations`). See module-level
     /// comment for the ordering rationale.
-    pub fn clear_pending_reservations_for(&self, addrs: &[SocketAddr]) {
+    pub fn clear_pending_reservations_for(&self, addrs: &[SocketAddr]) -> usize {
         // Phase 1: Remove from pending_reservations, collect which were actually removed.
         // Release this lock before acquiring location_for_peer to avoid ABBA deadlock
-        // with prune_connection (which acquires location_for_peer → pending_reservations).
+        // with prune_connection (which acquires location_for_peer -> pending_reservations).
         let removed: Vec<SocketAddr> = {
             let mut pending = self.pending_reservations.write();
             addrs
@@ -2760,37 +3550,63 @@ impl ConnectionManager {
                 .collect()
         }; // pending_reservations lock released
 
-        // Phase 2: Remove corresponding location_for_peer entries so
-        // has_connection_or_pending() returns false for these addresses. A
-        // reservation can be promoted to an established connection between the
-        // two phases (overlapping bootstrap rounds, #5858); that peer's mapping
-        // is ACTUAL state now and must stay. Checked under location_for_peer
-        // (#1) then connections_by_location (#2), the documented order. This
-        // narrows the race but cannot close it: an add can still land between
-        // its own two locks after this check. `prune_connection` removes the
-        // ghost such an interleaving leaves (an established entry with no
-        // mapping), which closes the residue.
-        if !removed.is_empty() {
-            let mut location_for_peer = self.location_for_peer.write();
-            let connections = self.connections_by_location.read();
-            for addr in &removed {
-                let established = location_for_peer.get(addr).is_some_and(|loc| {
-                    connections.get(loc).is_some_and(|conns| {
-                        conns
-                            .iter()
-                            .any(|c| c.location.socket_addr() == Some(*addr))
-                    })
-                });
-                if established {
-                    continue;
+        // Phase 2: Remove corresponding location_for_peer entries unless
+        // promoted to an established connection between the two phases.
+        self.clear_unestablished_location_for_peers(&removed);
+        removed.len()
+    }
+
+    /// Return the current monotonic ownership token for a pending reservation
+    /// at `addr`, if one exists.
+    #[cfg(test)]
+    pub fn pending_reservation_token(&self, addr: SocketAddr) -> Option<u64> {
+        self.pending_reservations
+            .read()
+            .get(&addr)
+            .map(|(_, _, token)| *token)
+    }
+
+    /// Release a pending reservation for `addr` only if it still holds `token`.
+    /// Never removes an established ring connection or a fresher reservation
+    /// inserted after `token`, and never logs a warning if absent.
+    pub fn release_pending_reservation_if_token(&self, addr: SocketAddr, token: u64) -> bool {
+        let removed = {
+            let mut pending = self.pending_reservations.write();
+            match pending.get(&addr) {
+                Some((_, _, current)) if *current == token => {
+                    pending.remove(&addr);
+                    true
                 }
-                location_for_peer.remove(addr);
-                tracing::debug!(
-                    addr = %addr,
-                    "Cleared stale pending reservation for isolated peer recovery"
-                );
+                _ => false,
             }
+        };
+        if !removed {
+            return false;
         }
+        self.clear_unestablished_location_for_peers(&[addr]);
+        true
+    }
+
+    /// Silently consume a pending reservation for `addr`, returning its
+    /// reserved `Location` if present. Cleans up any unestablished
+    /// `location_for_peer` entry without touching an established ring
+    /// connection and without warning when absent.
+    pub fn take_pending_reservation(&self, addr: SocketAddr) -> Option<Location> {
+        let loc = {
+            let mut pending = self.pending_reservations.write();
+            pending.remove(&addr).map(|(loc, _, _)| loc)
+        };
+        if loc.is_some() {
+            self.clear_unestablished_location_for_peers(&[addr]);
+        }
+        loc
+    }
+
+    /// Release a pending reservation for `addr` without touching an established
+    /// ring connection or logging a warning when no reservation exists.
+    /// Returns `true` if a pending reservation was removed.
+    pub fn release_pending_reservation(&self, addr: SocketAddr) -> bool {
+        self.clear_pending_reservations_for(&[addr]) > 0
     }
 
     /// Clears the pending reservations a bootstrap round made: for each
@@ -2804,7 +3620,7 @@ impl ConnectionManager {
             owned
                 .iter()
                 .filter(|(addr, sent)| {
-                    pending.get(addr).is_some_and(|(_, created)| {
+                    pending.get(addr).is_some_and(|(_, created, _)| {
                         *created >= *sent
                             && created.duration_since(*sent) <= Self::OWNED_RESERVATION_WINDOW
                     })
@@ -2868,6 +3684,20 @@ impl ConnectionManager {
         pub_key: TransportPublicKey,
         was_reserved: bool,
     ) -> bool {
+        self.add_connection_detailed(loc, addr, pub_key, was_reserved)
+            .is_added()
+    }
+
+    /// Add a connection to the ring topology, atomically reporting whether the
+    /// peer is newly added, replaced an existing entry under a different public
+    /// key at `addr`, updated/relocated the same peer, or was rejected (#6707).
+    pub(crate) fn add_connection_detailed(
+        &self,
+        loc: Location,
+        addr: SocketAddr,
+        pub_key: TransportPublicKey,
+        was_reserved: bool,
+    ) -> RingAddOutcome {
         tracing::info!(
             addr = %addr,
             peer_location = %loc,
@@ -2890,7 +3720,7 @@ impl ConnectionManager {
             if was_reserved {
                 self.pending_reservations.write().remove(&addr);
             }
-            return false;
+            return RingAddOutcome::Rejected;
         }
         if was_reserved {
             self.pending_reservations.write().remove(&addr);
@@ -2935,7 +3765,7 @@ impl ConnectionManager {
         // same addr would over-count, never under-count — a spurious retryable
         // reject at worst, never a ceiling breach; on the real over-cap lattice
         // path `was_reserved` is reliably true.)
-        let count_after = {
+        let (count_after, outcome) = {
             let mut cbl = self.connections_by_location.write();
 
             // Relocation removal FIRST, tracking whether an established entry was
@@ -2948,7 +3778,7 @@ impl ConnectionManager {
             // removal before the count-check is what makes the ceiling hold on the
             // relocation path too — otherwise a `previous_location`-Some insert
             // skipped the cap entirely and could overshoot under concurrent adds.
-            let mut removed_established = false;
+            let mut removed_established: Option<(Location, Connection)> = None;
             if let Some(prev_loc) = previous_location {
                 tracing::debug!(
                     addr = %addr,
@@ -2961,11 +3791,40 @@ impl ConnectionManager {
                         .iter()
                         .position(|c| c.location.socket_addr() == Some(addr))
                     {
-                        prev_list.swap_remove(pos);
-                        removed_established = true;
+                        let prev_conn = prev_list.swap_remove(pos);
+                        removed_established = Some((prev_loc, prev_conn));
                     }
                     if prev_list.is_empty() {
                         cbl.remove(&prev_loc);
+                    }
+                }
+            }
+            // Fallback when `location_for_peer` was missing or pointed to a
+            // stale bucket (mirrors `prune_connection` below, #6686 item 9):
+            // an established entry may still exist in `connections_by_location`.
+            // Extract it so a same-address relocation is treated as net-zero at
+            // `max_connections` instead of being rejected, and never inserts a
+            // duplicate `SocketAddr` below the cap.
+            if removed_established.is_none() {
+                let existing = cbl.iter().find_map(|(bucket_loc, conns)| {
+                    conns
+                        .iter()
+                        .position(|c| c.location.socket_addr() == Some(addr))
+                        .map(|pos| (*bucket_loc, pos))
+                });
+                if let Some((found_loc, pos)) = existing {
+                    tracing::warn!(
+                        addr = %addr,
+                        found_location = %found_loc,
+                        new_location = %loc,
+                        "add_connection: relocating an established connection with missing or stale location mapping"
+                    );
+                    if let Some(bucket) = cbl.get_mut(&found_loc) {
+                        let prev_conn = bucket.swap_remove(pos);
+                        removed_established = Some((found_loc, prev_conn));
+                        if bucket.is_empty() {
+                            cbl.remove(&found_loc);
+                        }
                     }
                 }
             }
@@ -2974,7 +3833,7 @@ impl ConnectionManager {
             // not already an established ring connection) must respect the cap; a
             // true relocation (net-zero) does not change the count and is exempt.
             let current: usize = cbl.values().map(|conns| conns.len()).sum();
-            if !removed_established && current >= self.max_connections {
+            if removed_established.is_none() && current >= self.max_connections {
                 // Admit a strictly-closer per-side nearest (tighten OR fill) within
                 // the over-cap ceiling; the over-max prune sheds a non-lattice long
                 // link next tick and the superseded former-nearest demotes into the
@@ -3004,13 +3863,41 @@ impl ConnectionManager {
                     if was_reserved {
                         self.pending_reservations.write().remove(&addr);
                     }
-                    return false;
+                    return RingAddOutcome::Rejected;
                 }
             }
 
-            cbl.entry(loc)
-                .or_default()
-                .push(Connection::new(PeerKeyLocation::new(pub_key, addr)));
+            let mut conn = Connection::new(PeerKeyLocation::new(pub_key, addr));
+            // Preserve accumulated connection age and byte baseline on an
+            // idempotent re-add of the exact same (location, addr, pub_key)
+            // peer (using exact `Location::cmp` to match BTreeMap / Distance),
+            // while resetting age on a true ring relocation or peer key change.
+            let outcome = match removed_established {
+                None => RingAddOutcome::AddedNew,
+                Some((prev_loc, prev_conn)) => {
+                    if prev_conn.location.pub_key() == conn.location.pub_key() {
+                        if prev_loc.cmp(&loc) == std::cmp::Ordering::Equal {
+                            conn.connected_at = prev_conn.connected_at;
+                            conn.bytes_at_connect = prev_conn.bytes_at_connect;
+                        }
+                        RingAddOutcome::UpdatedSamePeer
+                    } else {
+                        // A different peer key now owns this address; do not
+                        // inherit stale readiness from the replaced peer.
+                        self.ready_peers.remove(&addr);
+                        RingAddOutcome::ReplacedKey
+                    }
+                }
+            };
+            cbl.entry(loc).or_default().push(conn);
+
+            // Track connection time and initialize health while still holding
+            // the `connections_by_location` write lock so a concurrent
+            // `prune_connection` (which also holds `connections_by_location`
+            // across `forget_pruned_peer`) cannot interleave and leave
+            // orphaned `connected_since` or `peer_health` entries.
+            self.connected_since.write().insert(addr, Instant::now());
+            self.peer_health.lock().init_peer(addr);
 
             // Count AFTER the insert, still under the same write guard. Because the
             // count-check above and this insert are now atomic, the ceiling holds
@@ -3025,7 +3912,7 @@ impl ConnectionManager {
                  region was bypassed (e.g. a new add site that inserts without it)",
                 self.max_connections,
             );
-            count_after
+            (count_after, outcome)
         };
 
         // Verify the insertion actually persisted — detect silent state corruption.
@@ -3064,22 +3951,24 @@ impl ConnectionManager {
             self.note_transient_promoted(&entry);
         }
 
-        // Track connection time for optimistic readiness timeout.
-        self.connected_since.write().insert(addr, Instant::now());
-
-        // Initialize health tracking for the new peer.
-        self.peer_health.lock().init_peer(addr);
-
-        true
+        outcome
     }
 
     fn prune_connection(&self, addr: SocketAddr, is_alive: bool) -> Option<Location> {
         let connection_type = if is_alive { "active" } else { "in transit" };
-        tracing::info!(
-            addr = %addr,
-            connection_type,
-            "Pruning connection from ring topology"
-        );
+        if is_alive {
+            tracing::info!(
+                addr = %addr,
+                connection_type,
+                "Pruning connection from ring topology"
+            );
+        } else {
+            tracing::debug!(
+                addr = %addr,
+                connection_type,
+                "Pruning connection from ring topology"
+            );
+        }
 
         let mut locations_for_peer = self.location_for_peer.write();
 
@@ -3107,16 +3996,19 @@ impl ConnectionManager {
                             cbl.remove(&loc);
                         }
                     }
-                    drop(locations_for_peer);
                     self.forget_pruned_peer(addr);
                     return Some(loc);
                 }
+                // Even when no ring entry existed (e.g. a transient link that
+                // delivered `ReadyState` before disconnecting), clear any
+                // stale per-peer readiness/health/timestamp entries.
+                self.forget_pruned_peer(addr);
                 tracing::debug!("no location found for peer, skip pruning");
                 return None;
             } else {
                 let removed = self.pending_reservations.write().remove(&addr).is_some();
                 if !removed {
-                    tracing::warn!(
+                    tracing::debug!(
                         addr = %addr,
                         "prune_connection: no pending reservation to release for in-transit peer"
                     );
@@ -3125,6 +4017,8 @@ impl ConnectionManager {
             return None;
         };
 
+        let mut removed_established = false;
+        let mut removed_loc = loc;
         let cbl = &mut *self.connections_by_location.write();
         if let Some(bucket) = cbl.get_mut(&loc) {
             if let Some(pos) = bucket
@@ -3132,24 +4026,60 @@ impl ConnectionManager {
                 .position(|c| c.location.socket_addr() == Some(addr))
             {
                 bucket.swap_remove(pos);
+                removed_established = true;
                 if bucket.is_empty() {
                     cbl.remove(&loc);
                 }
             }
         }
+        // Fallback when `location_for_peer` pointed to a stale bucket (e.g. a
+        // pending reservation recorded after a lost mapping, #6686): scan
+        // `connections_by_location` so an established ghost at another bucket
+        // is actually removed rather than left behind while reporting pruned.
+        if is_alive && !removed_established {
+            let existing = cbl.iter().find_map(|(bucket_loc, conns)| {
+                conns
+                    .iter()
+                    .position(|c| c.location.socket_addr() == Some(addr))
+                    .map(|pos| (*bucket_loc, pos))
+            });
+            if let Some((found_loc, pos)) = existing {
+                tracing::warn!(
+                    addr = %addr,
+                    mapped_location = %loc,
+                    found_location = %found_loc,
+                    "prune_connection: removing an established connection whose location mapping pointed to a stale bucket"
+                );
+                if let Some(bucket) = cbl.get_mut(&found_loc) {
+                    bucket.swap_remove(pos);
+                    if bucket.is_empty() {
+                        cbl.remove(&found_loc);
+                    }
+                }
+                removed_loc = found_loc;
+            }
+        }
 
         if !is_alive {
+            if removed_established {
+                tracing::warn!(
+                    addr = %addr,
+                    location = %loc,
+                    "prune_connection: in-transit prune removed an established ring connection"
+                );
+            }
             self.pending_reservations.write().remove(&addr);
         }
 
         self.forget_pruned_peer(addr);
 
-        Some(loc)
+        Some(removed_loc)
     }
 
-    /// Per-peer state every prune of an established connection clears,
-    /// shared by the normal path and the no-mapping (ghost) path so they
-    /// cannot drift apart.
+    /// Per-peer state cleared on prune, shared by the normal path, the
+    /// no-mapping (ghost) path, and the no-ring-entry alive path (e.g. a
+    /// transient connection that delivered `ReadyState` before closing) so
+    /// they cannot drift apart.
     fn forget_pruned_peer(&self, addr: SocketAddr) {
         #[cfg(any(test, feature = "testing"))]
         if let Some(own) = self.get_own_addr() {
@@ -3167,6 +4097,10 @@ impl ConnectionManager {
         self.connected_since.write().remove(&addr);
         // Health tracking
         self.peer_health.lock().remove_peer(addr);
+        // A simulation's preseed mark belongs to the entry just pruned, not
+        // to whatever is connected at this address next (#6666).
+        #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+        self.preseeded.remove(&addr);
     }
 
     /// Test-only: push a raw [`Connection`] straight into
@@ -3233,11 +4167,12 @@ impl ConnectionManager {
         // We release the pending_reservations lock before phase 2 to avoid deadlock:
         // prune_connection acquires location_for_peer(W) → pending_reservations(W),
         // so we must not hold pending_reservations while acquiring location_for_peer.
-        let (stale_reservations, valid_pending_addrs) = {
+        let (stale_reservations, valid_pending_addrs, expired_addrs) = {
             let now = Instant::now();
             let mut pending = self.pending_reservations.write();
             let before = pending.len();
-            pending.retain(|addr, (_loc, created)| {
+            let mut expired = HashSet::new();
+            pending.retain(|addr, (_loc, created, _token)| {
                 let age = now.duration_since(*created);
                 if age > PENDING_RESERVATION_TTL {
                     tracing::warn!(
@@ -3245,6 +4180,7 @@ impl ConnectionManager {
                         age_secs = age.as_secs(),
                         "Removing stale pending reservation"
                     );
+                    expired.insert(*addr);
                     false
                 } else {
                     true
@@ -3252,7 +4188,7 @@ impl ConnectionManager {
             });
             let stale = before - pending.len();
             let valid: Vec<SocketAddr> = pending.keys().copied().collect();
-            (stale, valid)
+            (stale, valid, expired)
         }; // pending_reservations lock released
 
         // Phase 2: Clean orphaned location_for_peer entries — addresses with no
@@ -3278,11 +4214,19 @@ impl ConnectionManager {
                 if valid_pending_addrs.contains(addr) {
                     return true;
                 }
-                tracing::warn!(
-                    addr = %addr,
-                    location = %loc,
-                    "Removing orphaned location_for_peer entry (no connection or reservation)"
-                );
+                if expired_addrs.contains(addr) {
+                    tracing::debug!(
+                        addr = %addr,
+                        location = %loc,
+                        "Removing location_for_peer entry for expired reservation"
+                    );
+                } else {
+                    tracing::warn!(
+                        addr = %addr,
+                        location = %loc,
+                        "Removing orphaned location_for_peer entry (no connection or reservation)"
+                    );
+                }
                 false
             });
             before - locations.len()
@@ -3343,6 +4287,17 @@ impl ConnectionManager {
             .any(|conns| conns.iter().any(|c| c.location.socket_addr() == Some(addr)))
     }
 
+    /// The public key recorded on the established ring entry at exactly `addr`,
+    /// if one exists. No location or /24 fallback, and does not clone the map.
+    pub(crate) fn ring_key_at(&self, addr: SocketAddr) -> Option<TransportPublicKey> {
+        let connections = self.connections_by_location.read();
+        connections
+            .values()
+            .flatten()
+            .find(|c| c.location.socket_addr() == Some(addr))
+            .map(|c| c.location.pub_key().clone())
+    }
+
     pub fn has_connection_or_pending(&self, addr: SocketAddr) -> bool {
         // Drop the location_for_peer read-lock before acquiring connections_by_location
         // to avoid holding two read-locks across the dependent lookup (clippy:
@@ -3366,10 +4321,36 @@ impl ConnectionManager {
             // cleanup_stale_reservations().
         }
         let pending = self.pending_reservations.read();
-        if let Some((_loc, created)) = pending.get(&addr) {
+        if let Some((_loc, created, _token)) = pending.get(&addr) {
             return Instant::now().duration_since(*created) <= PENDING_RESERVATION_TTL;
         }
         false
+    }
+
+    /// Record that a simulation injected the ring entry at `addr` with no
+    /// transport (#4233). Simulation harness only.
+    #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+    pub(crate) fn mark_preseeded(&self, addr: SocketAddr) {
+        self.preseeded.insert(addr, ());
+    }
+
+    /// Whether [`Self::mark_preseeded`] recorded `addr`.
+    #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+    pub(crate) fn is_preseeded(&self, addr: SocketAddr) -> bool {
+        self.preseeded.contains_key(&addr)
+    }
+
+    /// Whether a CONNECT holds a pending reservation for exactly `addr` that
+    /// is younger than `PENDING_RESERVATION_TTL`. Unlike
+    /// [`Self::has_connection_or_pending`] it ignores established entries, so
+    /// the ghost sweep can ask about an address that has one (#6666).
+    pub(crate) fn has_fresh_pending_reservation(&self, addr: SocketAddr) -> bool {
+        self.pending_reservations
+            .read()
+            .get(&addr)
+            .is_some_and(|(_loc, created, _token)| {
+                Instant::now().duration_since(*created) <= PENDING_RESERVATION_TTL
+            })
     }
 
     pub(crate) fn inject_reservation(
@@ -3378,34 +4359,16 @@ impl ConnectionManager {
         location: Location,
         created: Instant,
     ) {
+        let token = self
+            .next_reservation_token
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.pending_reservations
             .write()
-            .insert(addr, (location, created));
+            .insert(addr, (location, created, token));
     }
 
     pub(crate) fn get_connections_by_location(&self) -> BTreeMap<Location, Vec<Connection>> {
         self.connections_by_location.read().clone()
-    }
-
-    /// Snapshot `(Location, TransportPublicKey)` for all currently ring-connected
-    /// peers, deduplicated by public key and excluding self.
-    ///
-    /// Takes a single brief read lock on `connections_by_location` so callers
-    /// can evaluate ring proximity without holding any `ConnectionManager` lock
-    /// across downstream locks (such as `hosting_cache.write()`).
-    pub(crate) fn connected_peer_locations_and_keys(&self) -> Vec<(Location, TransportPublicKey)> {
-        let conns = self.connections_by_location.read();
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for (loc, list) in conns.iter() {
-            for conn in list {
-                let pk = conn.location.pub_key();
-                if pk != self.pub_key.as_ref() && seen.insert(pk.clone()) {
-                    out.push((*loc, pk.clone()));
-                }
-            }
-        }
-        out
     }
 
     /// Route an op to the most optimal target.
@@ -3665,20 +4628,41 @@ impl ConnectionManager {
     /// After this period the peer reverts to the unknown-reliability prior (0.5).
     const ACCEPTOR_STATS_TTL: Duration = Duration::from_secs(30 * 60);
 
+    /// Upper bound on tracked acceptor reliability entries between periodic sweeps.
+    const ACCEPTOR_STATS_MAX_ENTRIES: usize = 1024;
+
     /// Record the outcome of a CONNECT attempt where `addr` was the acceptor.
     /// Increments the attempt count and, if `success`, the success count.
     pub fn record_acceptor_outcome(&self, addr: SocketAddr, success: bool, now: Instant) {
         let mut map = self.acceptor_reliability.write();
+        if !map.contains_key(&addr) && map.len() >= Self::ACCEPTOR_STATS_MAX_ENTRIES {
+            map.retain(|_, stats| {
+                now.duration_since(stats.last_updated) < Self::ACCEPTOR_STATS_TTL
+            });
+            if map.len() >= Self::ACCEPTOR_STATS_MAX_ENTRIES {
+                if let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, stats)| stats.last_updated)
+                    .map(|(a, _)| *a)
+                {
+                    map.remove(&oldest);
+                }
+            }
+        }
         let entry = map.entry(addr).or_insert(AcceptorStats {
             successes: 0,
             attempts: 0,
             last_updated: now,
         });
+        if now.duration_since(entry.last_updated) >= Self::ACCEPTOR_STATS_TTL {
+            entry.successes = 0;
+            entry.attempts = 0;
+        }
         entry.attempts = entry.attempts.saturating_add(1);
         if success {
             entry.successes = entry.successes.saturating_add(1);
         }
-        entry.last_updated = now;
+        entry.last_updated = entry.last_updated.max(now);
     }
 
     /// Return the estimated reliability of `addr` as a CONNECT acceptor.
@@ -3760,6 +4744,35 @@ impl ConnectionManager {
             }
         }
         false
+    }
+
+    /// Divisor of the connectivity target (`min(min_connections,
+    /// max_connections)`) below which a PUT relay is under-connected.
+    ///
+    /// Measured at the default `min_connections` (25): weather-harness PUTs
+    /// (n=124, 2026-12-01..02) were found by later GETs 86.7% of the time when
+    /// they ended at a peer with <= 8 connections, 97.9% at 9-24 and 98.2% at
+    /// 25+. `ceil(25 / 3)` = 9 puts the floor at that boundary. Scaling it as a
+    /// third of the target for any other configuration is an ASSUMPTION,
+    /// not a measurement.
+    pub(crate) const PUT_TERMINUS_MIN_CONNECTIONS_DIVISOR: usize = 3;
+
+    /// True when this relay has too few ESTABLISHED ring connections (pending
+    /// reservations and transient connections do not count) for "no connected
+    /// peer is strictly closer" to say anything about the network, or has not
+    /// yet reached its readiness threshold (still joining). Such a relay never
+    /// claims PUT terminus via the stop rule; it forwards to the router's pick.
+    ///
+    /// At the production defaults the joining half is subsumed by the derived
+    /// floor (`relay_ready_connections` is 3, the floor is 9). It only adds
+    /// something when `min_ready_connections` exceeds the floor.
+    pub(crate) fn is_underconnected_for_put_terminus(&self) -> bool {
+        put_is_underconnected(
+            self.connection_count(),
+            self.min_connections,
+            self.max_connections,
+            self.min_ready_connections,
+        )
     }
 
     /// Check if *this* node has crossed the readiness threshold.
@@ -3950,9 +4963,9 @@ mod tests {
     }
 
     /// A configured location is never overwritten, including when a public
-    /// observation replaces a private `own_addr`. `update_location` keeps the
-    /// first location set, so a second differing PUBLIC observation also
-    /// changes the address but not the location.
+    /// observation replaces a private `own_addr`. Once the configured node has
+    /// a public address, a differing public observation is ignored even at 0
+    /// connections so `own_addr` does not drift away from the configured state.
     #[test]
     fn observed_addresses_keep_a_configured_or_existing_location() {
         let (public, private) = (v4(136, 62, 52, 28), v4(192, 168, 1, 1));
@@ -3975,52 +4988,519 @@ mod tests {
         );
         assert_eq!(cm.get_own_addr(), Some(public));
         assert_eq!(cm.get_stored_location(), Some(configured));
+        // Configured node ignores a second differing public observation.
+        assert_eq!(observe(&cm, other_public), ObservedAddrOutcome::Ignored);
+        assert_eq!(cm.get_own_addr(), Some(public));
+        assert_eq!(cm.get_stored_location(), Some(configured));
 
-        // public -> a different public: the address follows the latest
-        // observation (unchanged behaviour), the location keeps the first.
+        // Non-configured node at 0 connections: public -> different public
+        // updates both `own_addr` and `own_location` atomically (#6515).
         let cm = ConnectionManager::test_default();
         observe(&cm, public);
         assert_eq!(
             observe(&cm, other_public),
             ObservedAddrOutcome::Applied {
-                location_changed: false
+                location_changed: true
             }
         );
         assert_eq!(cm.get_own_addr(), Some(other_public));
-        assert_eq!(cm.get_stored_location(), loc(&public));
+        assert_eq!(cm.get_stored_location(), loc(&other_public));
+        assert_eq!(cm.own_location().location(), loc(&other_public));
     }
 
-    /// Documents what the guard does NOT cover (#6378 follow-up): CGNAT
-    /// (100.64/10) and an IPv6 address count as "public" for
-    /// `is_private_ip`, so they replace one another and a real public
-    /// address in arrival order, as before the fix.
+    /// #6515: CGNAT (`100.64.0.0/10`) is treated as non-global and never
+    /// displaces a real public address, while dual-stack IPv4 vs IPv6 roams
+    /// atomically at 0 connections.
     #[test]
-    fn public_vs_public_observations_still_replace_each_other() {
+    fn public_vs_cgnat_and_v6_observations_respect_tier_and_roam() {
         let cgnat = v4(100, 64, 1, 2);
         let public = v4(136, 62, 52, 28);
         let public_v6 = SocketAddr::new("2001:db8::7".parse().unwrap(), 60454);
         let cm = ConnectionManager::test_default();
-        observe(&cm, public);
-        observe(&cm, cgnat);
-        assert_eq!(cm.get_own_addr(), Some(cgnat));
-        observe(&cm, public_v6);
-        assert_eq!(cm.get_own_addr(), Some(public_v6));
-        observe(&cm, public);
+        assert_eq!(observe(&cm, public), APPLIED_MOVED);
+        assert_eq!(observe(&cm, cgnat), ObservedAddrOutcome::Ignored);
         assert_eq!(cm.get_own_addr(), Some(public));
+        // At 0 connections, v6 roam moves own_addr and own_location together.
+        assert_eq!(observe(&cm, public_v6), APPLIED_MOVED);
+        assert_eq!(cm.get_own_addr(), Some(public_v6));
+        assert_eq!(cm.get_stored_location(), loc(&public_v6));
+        assert_eq!(observe(&cm, cgnat), ObservedAddrOutcome::Ignored);
+        assert_eq!(observe(&cm, public), APPLIED_MOVED);
+        assert_eq!(cm.get_own_addr(), Some(public));
+        assert_eq!(cm.get_stored_location(), loc(&public));
+    }
+
+    /// #6515: statically configured `own_addr` keeps its IP and location pinned
+    /// (gateways ignore all observations including port rebinds; non-gateway
+    /// configured nodes still adopt same-IP NAT port rebinds without drifting
+    /// IP/location), while startup's local fallback (`try_set_own_addr`) is
+    /// replaced by the first compatible `ObservedAddress` even with active
+    /// connections or a statically configured `--location`.
+    #[test]
+    fn configured_addrs_stay_pinned_and_startup_fallback_adopts_observation() {
+        let public = v4(136, 62, 52, 28);
+        let public_rebind = SocketAddr::from(([136, 62, 52, 28], 61000));
+        let same_prefix_other_host = SocketAddr::from(([136, 62, 52, 99], 61000));
+        let other_public = v4(8, 8, 8, 8);
+
+        // Statically configured gateway ignores all observations, including
+        // same-IP port rebinds.
+        let gw = make_connection_manager(Some(public), 1, 10, true);
+        assert_eq!(observe(&gw, other_public), ObservedAddrOutcome::Ignored);
+        assert_eq!(observe(&gw, public_rebind), ObservedAddrOutcome::Ignored);
+        assert_eq!(gw.get_own_addr(), Some(public));
+        assert_eq!(gw.get_stored_location(), loc(&public));
+
+        // Statically configured non-gateway peer ignores differing IPs (even
+        // same-/24) and adopts same-IP NAT port rebinds while keeping its IP
+        // permanently pinned as `Configured`.
+        let cm = make_connection_manager(Some(public), 1, 10, false);
+        assert_eq!(observe(&cm, other_public), ObservedAddrOutcome::Ignored);
+        assert_eq!(
+            observe(&cm, same_prefix_other_host),
+            ObservedAddrOutcome::Ignored
+        );
+        assert_eq!(
+            observe(&cm, public_rebind),
+            ObservedAddrOutcome::Applied {
+                location_changed: false,
+            }
+        );
+        assert_eq!(cm.get_own_addr(), Some(public_rebind));
+        assert_eq!(cm.get_stored_location(), loc(&public));
+        assert_eq!(observe(&cm, other_public), ObservedAddrOutcome::Ignored);
+        assert_eq!(cm.get_own_addr(), Some(public_rebind));
+
+        // Statically configured private or CGNAT `own_addr` (gateway or peer)
+        // must never be overwritten by a public observation either.
+        for is_gw in [true, false] {
+            for static_non_global in [v4(10, 0, 0, 5), v4(100, 64, 1, 5)] {
+                let cm = make_connection_manager(Some(static_non_global), 1, 10, is_gw);
+                assert_eq!(observe(&cm, public), ObservedAddrOutcome::Ignored);
+                assert_eq!(cm.get_own_addr(), Some(static_non_global));
+                assert_eq!(cm.get_stored_location(), loc(&static_non_global));
+            }
+        }
+
+        // Startup fallback (`try_set_own_addr(127.0.0.1:...)` before any
+        // location is stored): first observed LAN address still applies even
+        // when a ring connection is already open.
+        let cm = ConnectionManager::test_default();
+        let fallback = SocketAddr::from(([127, 0, 0, 1], 60454));
+        let lan_obs = v4(192, 168, 1, 50);
+        {
+            let _global = crate::node::network_status::TEST_GLOBAL_STATE_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            cm.try_set_own_addr(fallback);
+        }
+        assert_eq!(cm.get_stored_location(), None);
+        let kp = crate::transport::TransportKeypair::new();
+        assert!(cm.add_connection(
+            Location::new(0.25),
+            v4(198, 51, 100, 12),
+            kp.public().clone(),
+            false,
+        ));
+        assert_eq!(observe(&cm, lan_obs), APPLIED_MOVED);
+        assert_eq!(cm.get_own_addr(), Some(lan_obs));
+        assert_eq!(cm.get_stored_location(), loc(&lan_obs));
+
+        // `--location X` with `own_addr = None` plus startup `try_set_own_addr`:
+        // first LAN observation replaces loopback fallback while keeping the
+        // configured location pinned.
+        let cm = ConnectionManager::test_default();
+        let configured_loc = Location::new(0.321);
+        cm.update_location(Some(configured_loc));
+        {
+            let _global = crate::node::network_status::TEST_GLOBAL_STATE_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            cm.try_set_own_addr(fallback);
+        }
+        assert_eq!(
+            observe(&cm, lan_obs),
+            ObservedAddrOutcome::Applied {
+                location_changed: false,
+            }
+        );
+        assert_eq!(cm.get_own_addr(), Some(lan_obs));
+        assert_eq!(cm.get_stored_location(), Some(configured_loc));
+
+        // Public startup fallback (e.g. `--public-network-address` without a
+        // fixed port or binding directly to a public NIC) must not be
+        // downgraded to a private or CGNAT observation (#6378).
+        let cm = ConnectionManager::test_default();
+        {
+            let _global = crate::node::network_status::TEST_GLOBAL_STATE_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            cm.try_set_own_addr(public);
+        }
+        assert_eq!(observe(&cm, lan_obs), ObservedAddrOutcome::Ignored);
+        assert_eq!(
+            observe(&cm, v4(100, 64, 1, 2)),
+            ObservedAddrOutcome::Ignored
+        );
+        assert_eq!(cm.get_own_addr(), Some(public));
+        assert_eq!(observe(&cm, public_rebind), APPLIED_MOVED);
+        assert_eq!(cm.get_own_addr(), Some(public_rebind));
+        assert_eq!(cm.get_stored_location(), loc(&public_rebind));
+    }
+
+    /// #6515: RFC 6598 CGNAT (`100.64.0.0/10`) boundary addresses (including
+    /// IPv4-mapped IPv6) are classified as non-global and never displace a real
+    /// public `own_addr`, while adjacent public ranges (`100.63.255.255`,
+    /// `100.128.0.0`) remain public.
+    #[test]
+    fn cgnat_observed_address_boundaries_and_upgrades() {
+        let public = v4(136, 62, 52, 28);
+        assert!(!is_ipv4_cgnat(&v4(100, 63, 255, 255).ip()));
+        assert!(is_ipv4_cgnat(&v4(100, 64, 0, 0).ip()));
+        assert!(is_ipv4_cgnat(&v4(100, 127, 255, 255).ip()));
+        assert!(!is_ipv4_cgnat(&v4(100, 128, 0, 0).ip()));
+        let mapped_cgnat: SocketAddr = "[::ffff:100.64.1.2]:60454".parse().unwrap();
+        assert!(is_ipv4_cgnat(&mapped_cgnat.ip()));
+
+        for cgnat in [
+            v4(100, 64, 0, 0),
+            v4(100, 64, 0, 1),
+            v4(100, 100, 50, 1),
+            v4(100, 127, 255, 254),
+            v4(100, 127, 255, 255),
+            mapped_cgnat,
+        ] {
+            let cm = ConnectionManager::test_default();
+            assert_eq!(observe(&cm, public), APPLIED_MOVED);
+            assert_eq!(observe(&cm, cgnat), ObservedAddrOutcome::Ignored);
+            assert_eq!(cm.get_own_addr(), Some(public));
+            assert_eq!(cm.get_stored_location(), loc(&public));
+            assert_eq!(cm.own_location().location(), loc(&public));
+
+            // CGNAT first, then public upgrades both addr and stored location.
+            let cm = ConnectionManager::test_default();
+            assert_eq!(observe(&cm, cgnat), APPLIED_MOVED);
+            assert_eq!(
+                cm.get_own_addr(),
+                Some(crate::transport::normalize_mapped_addr(cgnat))
+            );
+            assert_eq!(observe(&cm, public), APPLIED_MOVED);
+            assert_eq!(cm.get_own_addr(), Some(public));
+            assert_eq!(cm.get_stored_location(), loc(&public));
+            assert_eq!(cm.own_location().location(), loc(&public));
+        }
+
+        // Adjacent non-CGNAT public addresses can still upgrade a private addr.
+        for adjacent_public in [v4(100, 63, 255, 255), v4(100, 128, 0, 0)] {
+            let cm = ConnectionManager::test_default();
+            assert_eq!(observe(&cm, v4(100, 64, 1, 2)), APPLIED_MOVED);
+            assert_eq!(observe(&cm, adjacent_public), APPLIED_MOVED);
+            assert_eq!(cm.get_own_addr(), Some(adjacent_public));
+        }
+    }
+
+    /// #6515: an established peer with active ring connections must ignore
+    /// differing public (IPv4 or IPv6), different-host same-/24, and differing
+    /// private `ObservedAddress` reports so it cannot drift while neighbors
+    /// route to its existing address. Same-IP port rebinds remain allowed.
+    #[test]
+    fn connected_peer_ignores_differing_ips_and_allows_same_ip_port_rebind() {
+        let public = v4(136, 62, 52, 28);
+        let same_ip_rebind = SocketAddr::from(([136, 62, 52, 28], 61000));
+        let same_prefix_other_host = SocketAddr::from(([136, 62, 52, 99], 61000));
+        let other_public = v4(8, 8, 8, 8);
+        let public_v6 = SocketAddr::new("2001:db8::7".parse().unwrap(), 60454);
+
+        let cm = ConnectionManager::test_default();
+        assert_eq!(observe(&cm, public), APPLIED_MOVED);
+
+        // Add an active ring neighbor.
+        let kp = crate::transport::TransportKeypair::new();
+        let peer_addr = v4(198, 51, 100, 10);
+        assert!(cm.add_connection(Location::new(0.25), peer_addr, kp.public().clone(), false));
+        assert_eq!(cm.connection_count(), 1);
+
+        // Differing public IPv4, same-/24 different host, and IPv6 are ignored while connected.
+        assert_eq!(observe(&cm, other_public), ObservedAddrOutcome::Ignored);
+        assert_eq!(observe(&cm, public_v6), ObservedAddrOutcome::Ignored);
+        assert_eq!(
+            Location::from_address(&public),
+            Location::from_address(&same_prefix_other_host)
+        );
+        assert_eq!(
+            observe(&cm, same_prefix_other_host),
+            ObservedAddrOutcome::Ignored,
+            "a different host in the same /24 must not hijack own_addr while connected"
+        );
+        assert_eq!(cm.get_own_addr(), Some(public));
+        assert_eq!(cm.get_stored_location(), loc(&public));
+        assert_eq!(cm.own_location().location(), loc(&public));
+
+        // Same-IP NAT port rebind (identical IP and ring location) is still applied.
+        assert_eq!(
+            observe(&cm, same_ip_rebind),
+            ObservedAddrOutcome::Applied {
+                location_changed: false,
+            }
+        );
+        assert_eq!(cm.get_own_addr(), Some(same_ip_rebind));
+        assert_eq!(cm.get_stored_location(), loc(&public));
+
+        // Once the last ring connection is pruned (0 connections), a genuine
+        // roam updates both `own_addr` and `own_location` atomically.
+        assert!(cm.prune_alive_connection(peer_addr).is_some());
+        assert_eq!(cm.connection_count(), 0);
+        assert_eq!(observe(&cm, other_public), APPLIED_MOVED);
+        assert_eq!(cm.get_own_addr(), Some(other_public));
+        assert_eq!(cm.get_stored_location(), loc(&other_public));
+        assert_eq!(cm.own_location().location(), loc(&other_public));
+
+        // Private-to-different-private is also anchored while connected and
+        // roams atomically after dropping to 0 connections.
+        let cm_lan = ConnectionManager::test_default();
+        let lan_a = v4(192, 168, 1, 10);
+        let lan_b = v4(10, 0, 0, 10);
+        assert_eq!(observe(&cm_lan, lan_a), APPLIED_MOVED);
+        assert!(cm_lan.add_connection(Location::new(0.4), peer_addr, kp.public().clone(), false));
+        assert_eq!(observe(&cm_lan, lan_b), ObservedAddrOutcome::Ignored);
+        assert_eq!(cm_lan.get_own_addr(), Some(lan_a));
+        assert!(cm_lan.prune_alive_connection(peer_addr).is_some());
+        assert_eq!(observe(&cm_lan, lan_b), APPLIED_MOVED);
+        assert_eq!(cm_lan.get_own_addr(), Some(lan_b));
+        assert_eq!(cm_lan.get_stored_location(), loc(&lan_b));
+
+        // Loopback hashes the port into its ring location (`Location::deterministic_loc`),
+        // so a port change on `127.0.0.1` changes location and must be ignored
+        // while connected, then roam atomically at 0 connections.
+        let cm_lo = ConnectionManager::test_default();
+        let lo_a = SocketAddr::from(([127, 0, 0, 1], 60454));
+        let lo_b = SocketAddr::from(([127, 0, 0, 1], 60455));
+        assert_ne!(Location::from_address(&lo_a), Location::from_address(&lo_b));
+        assert_eq!(observe(&cm_lo, lo_a), APPLIED_MOVED);
+        assert!(cm_lo.add_connection(Location::new(0.5), peer_addr, kp.public().clone(), false));
+        assert_eq!(observe(&cm_lo, lo_b), ObservedAddrOutcome::Ignored);
+        assert_eq!(cm_lo.get_own_addr(), Some(lo_a));
+        assert!(cm_lo.prune_alive_connection(peer_addr).is_some());
+        assert_eq!(observe(&cm_lo, lo_b), APPLIED_MOVED);
+        assert_eq!(cm_lo.get_own_addr(), Some(lo_b));
+        assert_eq!(cm_lo.get_stored_location(), loc(&lo_b));
+    }
+
+    /// #6515: boundary tests for `is_invalid_observed_addr` covering both
+    /// sides of every rejected IPv4 and IPv6 range (including `::1` allowed).
+    #[test]
+    fn is_invalid_observed_addr_boundaries() {
+        let parse = |s: &str| s.parse::<SocketAddr>().unwrap();
+        for rejected in [
+            "203.0.113.5:0",
+            "0.0.0.0:31337",
+            "0.255.255.255:31337",
+            "192.0.0.0:31337",
+            "192.0.0.255:31337",
+            "198.18.0.0:31337",
+            "198.19.255.255:31337",
+            "224.0.0.0:31337",
+            "239.255.255.255:31337",
+            "240.0.0.0:31337",
+            "255.255.255.255:31337",
+            "[::]:31337",
+            "[::2]:31337",
+            "[0:0:0:ffff::1]:31337",
+            "[100::]:31337",
+            "[100::ffff:ffff:ffff:ffff]:31337",
+            "[fec0::1]:31337",
+            "[feff::1]:31337",
+            "[ff00::1]:31337",
+        ] {
+            assert!(
+                is_invalid_observed_addr(&parse(rejected)),
+                "expected {rejected} to be rejected"
+            );
+        }
+        for allowed in [
+            "1.0.0.0:31337",
+            "192.0.1.1:31337",
+            "198.17.255.255:31337",
+            "198.20.0.0:31337",
+            "223.255.255.255:31337",
+            "[::1]:31337",
+            "[0:0:1::1]:31337",
+            "[100:0:0:1::1]:31337",
+            "[febf::1]:31337",
+            "[2001:db8::1]:31337",
+        ] {
+            assert!(
+                !is_invalid_observed_addr(&parse(allowed)),
+                "expected {allowed} to be allowed"
+            );
+        }
+    }
+
+    /// #6515: concurrent `add_connection` / `prune_alive_connection` racing
+    /// `apply_observed_address` must be deadlock-free under the
+    /// `connections_by_location` -> `own_addr` lock order and preserve
+    /// atomicity between `own_addr` and `own_location`.
+    #[test]
+    fn concurrent_add_connection_and_apply_observed_address_is_atomic_and_deadlock_free() {
+        let _global = crate::node::network_status::TEST_GLOBAL_STATE_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let initial_public = v4(136, 62, 52, 28);
+        let other_public = v4(8, 8, 8, 8);
+        let third_public = v4(9, 9, 9, 9);
+        let peer_addr = v4(198, 51, 100, 40);
+
+        for _ in 0..64 {
+            let cm = ConnectionManager::test_default();
+            // GLOBAL-ADDR-WRITE-OK: main thread holds TEST_GLOBAL_STATE_LOCK (#4918).
+            assert_eq!(cm.apply_observed_address(initial_public), APPLIED_MOVED);
+            let kp = TransportKeypair::new();
+            let barrier = std::sync::Barrier::new(2);
+
+            let (added, race_outcome, post_connect_outcome) = std::thread::scope(|s| {
+                let h_conn = s.spawn(|| {
+                    barrier.wait();
+                    let added = cm.add_connection(
+                        Location::new(0.25),
+                        peer_addr,
+                        kp.public().clone(),
+                        false,
+                    );
+                    // Once connected, any differing public observation must be ignored.
+                    // GLOBAL-ADDR-WRITE-OK: main thread holds TEST_GLOBAL_STATE_LOCK (#4918).
+                    let post = cm.apply_observed_address(third_public);
+                    (added, post)
+                });
+                let h_obs = s.spawn(|| {
+                    barrier.wait();
+                    // GLOBAL-ADDR-WRITE-OK: main thread holds TEST_GLOBAL_STATE_LOCK (#4918).
+                    cm.apply_observed_address(other_public)
+                });
+                let (added, post) = h_conn.join().expect("conn thread panicked");
+                let race_outcome = h_obs.join().expect("obs thread panicked");
+                (added, race_outcome, post)
+            });
+
+            assert!(added);
+            assert_eq!(post_connect_outcome, ObservedAddrOutcome::Ignored);
+            match race_outcome {
+                ObservedAddrOutcome::Applied {
+                    location_changed: true,
+                } => {
+                    assert_eq!(cm.get_own_addr(), Some(other_public));
+                    assert_eq!(cm.get_stored_location(), loc(&other_public));
+                }
+                ObservedAddrOutcome::Ignored => {
+                    assert_eq!(cm.get_own_addr(), Some(initial_public));
+                    assert_eq!(cm.get_stored_location(), loc(&initial_public));
+                }
+                other => panic!("unexpected race outcome: {other:?}"),
+            }
+            assert_eq!(cm.own_location().location(), cm.get_stored_location());
+        }
+
+        // Sustained add/prune churn racing observed-address updates must never
+        // deadlock or split-brain `own_location()` vs `get_stored_location()`.
+        // Candidates stay disjoint from `peer_addr` so a 0-connection roam
+        // between prune and re-add cannot legitimately adopt `peer_addr` and
+        // make the subsequent `add_connection` self-reject.
+        let cm = ConnectionManager::test_default();
+        // GLOBAL-ADDR-WRITE-OK: main thread holds TEST_GLOBAL_STATE_LOCK (#4918).
+        assert_eq!(cm.apply_observed_address(initial_public), APPLIED_MOVED);
+        let kp = TransportKeypair::new();
+        std::thread::scope(|s| {
+            let h_churn = s.spawn(|| {
+                for _ in 0..200 {
+                    assert!(cm.add_connection(
+                        Location::new(0.35),
+                        peer_addr,
+                        kp.public().clone(),
+                        false,
+                    ));
+                    assert!(cm.prune_alive_connection(peer_addr).is_some());
+                }
+            });
+            let h_obs = s.spawn(|| {
+                for i in 0..200u8 {
+                    let candidate = match i % 3 {
+                        0 => third_public,
+                        1 => other_public,
+                        _ => initial_public,
+                    };
+                    // GLOBAL-ADDR-WRITE-OK: main thread holds TEST_GLOBAL_STATE_LOCK (#4918).
+                    let _ = cm.apply_observed_address(candidate);
+                }
+            });
+            h_churn.join().expect("churn thread panicked");
+            h_obs.join().expect("obs thread panicked");
+        });
+        assert!(matches!(
+            cm.get_own_addr(),
+            Some(a) if a == initial_public || a == other_public || a == third_public
+        ));
+        assert_eq!(cm.own_location().location(), cm.get_stored_location());
+    }
+
+    /// #6515: when a non-configured peer has 0 ring connections (genuine
+    /// network roam), a differing public observation must update BOTH `own_addr`
+    /// and `own_location` atomically so `own_location().location()` and
+    /// `get_stored_location()` never split-brain.
+    #[test]
+    fn disconnected_peer_roam_updates_own_addr_and_stored_location_together() {
+        let public = v4(136, 62, 52, 28);
+        let other_public = v4(8, 8, 8, 8);
+        let public_v6 = SocketAddr::new("2001:db8::7".parse().unwrap(), 60454);
+
+        let cm = ConnectionManager::test_default();
+        assert_eq!(observe(&cm, public), APPLIED_MOVED);
+        assert_eq!(cm.connection_count(), 0);
+
+        assert_eq!(observe(&cm, other_public), APPLIED_MOVED);
+        assert_eq!(cm.get_own_addr(), Some(other_public));
+        assert_eq!(cm.get_stored_location(), loc(&other_public));
+        assert_eq!(cm.own_location().location(), loc(&other_public));
+
+        assert_eq!(observe(&cm, public_v6), APPLIED_MOVED);
+        assert_eq!(cm.get_own_addr(), Some(public_v6));
+        assert_eq!(cm.get_stored_location(), loc(&public_v6));
+        assert_eq!(cm.own_location().location(), loc(&public_v6));
+    }
+
+    /// #6515 + #6378: even with an active connection (e.g. same-NAT gateway),
+    /// upgrading from private or CGNAT to a real public address must succeed
+    /// and move `own_location` to the public address.
+    #[test]
+    fn connected_peer_still_upgrades_private_or_cgnat_to_public() {
+        let public = v4(136, 62, 52, 28);
+        for initial in [v4(192, 168, 1, 1), v4(100, 64, 1, 2)] {
+            let cm = ConnectionManager::test_default();
+            assert_eq!(observe(&cm, initial), APPLIED_MOVED);
+            let kp = crate::transport::TransportKeypair::new();
+            assert!(cm.add_connection(
+                Location::new(0.25),
+                v4(198, 51, 100, 11),
+                kp.public().clone(),
+                false,
+            ));
+            assert_eq!(observe(&cm, public), APPLIED_MOVED);
+            assert_eq!(cm.get_own_addr(), Some(public));
+            assert_eq!(cm.get_stored_location(), loc(&public));
+            assert_eq!(cm.own_location().location(), loc(&public));
+        }
     }
 
     /// `apply_observed_address` must ignore any address that matches a
-    /// connected ring peer, a transient connection, or an open transport so a
-    /// remote peer cannot set this node's `own_addr` to its own socket address.
+    /// connected ring peer, a transient connection, or an open transport even
+    /// while `own_addr` is still unset (so the connected-peer drift guard does
+    /// not shadow the `is_known_remote` check).
     #[test]
     fn observed_address_matching_peer_transient_or_open_transport_is_ignored() {
-        let initial_public = v4(136, 62, 52, 28);
         let peer_addr = v4(198, 51, 100, 10);
         let transient_addr = v4(198, 51, 100, 11);
         let open_transport_addr = v4(198, 51, 100, 12);
 
         let cm = ConnectionManager::test_default();
-        assert_eq!(observe(&cm, initial_public), APPLIED_MOVED);
+        assert_eq!(cm.get_own_addr(), None);
 
         let kp1 = TransportKeypair::new();
         assert!(cm.add_connection(Location::new(0.4), peer_addr, kp1.public().clone(), false));
@@ -4035,8 +5515,8 @@ mod tests {
         );
         assert_eq!(
             cm.get_own_addr(),
-            Some(initial_public),
-            "own_addr must remain unchanged after ignoring remote peer addresses"
+            None,
+            "own_addr must remain unset after ignoring remote peer addresses"
         );
     }
 
@@ -4113,13 +5593,21 @@ mod tests {
 
         let cm = ConnectionManager::test_default();
 
-        // Even while own_addr is unset, invalid addresses must be ignored.
-        let invalid_addrs: [SocketAddr; 6] = [
+        // Even while own_addr is unset, invalid and reserved/unroutable
+        // addresses must be ignored.
+        let invalid_addrs: [SocketAddr; 13] = [
             SocketAddr::new("203.0.113.5".parse().unwrap(), 0),
             "0.0.0.0:31337".parse().unwrap(),
+            "0.1.2.3:31337".parse().unwrap(),
             "[::]:31337".parse().unwrap(),
+            "[::2]:31337".parse().unwrap(),
+            "[100::1]:31337".parse().unwrap(),
+            "[fec0::1]:31337".parse().unwrap(),
+            "192.0.0.1:31337".parse().unwrap(),
+            "198.18.0.1:31337".parse().unwrap(),
             "224.0.0.1:31337".parse().unwrap(),
             "[ff02::1]:31337".parse().unwrap(),
+            "240.0.0.1:31337".parse().unwrap(),
             "255.255.255.255:31337".parse().unwrap(),
         ];
         for bad in invalid_addrs {
@@ -4131,24 +5619,9 @@ mod tests {
         }
         assert_eq!(cm.get_own_addr(), None);
 
-        // A valid IPv4-mapped IPv6 observation is canonicalized to plain IPv4.
-        let mapped_initial: SocketAddr = "[::ffff:136.62.52.28]:60454".parse().unwrap();
-        assert_eq!(observe(&cm, mapped_initial), APPLIED_MOVED);
-        assert_eq!(cm.get_own_addr(), Some(initial_public));
-
-        // Invalid addresses (including multicast/broadcast/port 0) must not
-        // overwrite an established public own_addr either.
-        for bad in invalid_addrs {
-            assert_eq!(
-                observe(&cm, bad),
-                ObservedAddrOutcome::Ignored,
-                "invalid address {bad} must not overwrite public own_addr"
-            );
-        }
-        assert_eq!(cm.get_own_addr(), Some(initial_public));
-
         // Connected peer (via IPv4-mapped IPv6), pending reservation, and
-        // pending location must all be ignored.
+        // pending location must all be ignored even while own_addr is unset
+        // (ensuring the connected-peer drift guard cannot shadow `is_known_remote`).
         let kp = TransportKeypair::new();
         assert!(cm.add_connection(Location::new(0.4), peer_addr, kp.public().clone(), false));
         cm.inject_reservation(reserved_addr, Location::new(0.5), Instant::now());
@@ -4158,6 +5631,22 @@ mod tests {
         assert_eq!(observe(&cm, mapped_peer), ObservedAddrOutcome::Ignored);
         assert_eq!(observe(&cm, reserved_addr), ObservedAddrOutcome::Ignored);
         assert_eq!(observe(&cm, pending_loc_addr), ObservedAddrOutcome::Ignored);
+        assert_eq!(cm.get_own_addr(), None);
+
+        // A valid IPv4-mapped IPv6 observation is canonicalized to plain IPv4.
+        let mapped_initial: SocketAddr = "[::ffff:136.62.52.28]:60454".parse().unwrap();
+        assert_eq!(observe(&cm, mapped_initial), APPLIED_MOVED);
+        assert_eq!(cm.get_own_addr(), Some(initial_public));
+
+        // Invalid addresses (including multicast/broadcast/reserved/port 0) must not
+        // overwrite an established public own_addr either.
+        for bad in invalid_addrs {
+            assert_eq!(
+                observe(&cm, bad),
+                ObservedAddrOutcome::Ignored,
+                "invalid address {bad} must not overwrite public own_addr"
+            );
+        }
         assert_eq!(cm.get_own_addr(), Some(initial_public));
 
         // `add_connection` matching `own_addr` must fail cleanly without
@@ -4196,6 +5685,31 @@ mod tests {
             Duration::from_secs(60),
             0,
         )
+    }
+
+    /// `transient_gateway_count` counts only transients at configured remote
+    /// gateway addresses, including a gateway registered in its IPv4-mapped
+    /// IPv6 form (#6813).
+    #[test]
+    fn transient_gateway_count_counts_only_gateway_addrs() {
+        let mut cm = make_connection_manager_with_transient_budget(64);
+        let gw1 = SocketAddr::from(([203, 0, 113, 1], 31337));
+        let gw2 = SocketAddr::from(([203, 0, 113, 2], 31337));
+        let gw2_mapped = SocketAddr::new(
+            std::net::IpAddr::V6(std::net::Ipv4Addr::new(203, 0, 113, 2).to_ipv6_mapped()),
+            31337,
+        );
+        let other = SocketAddr::from(([198, 51, 100, 7], 4000));
+        let own = SocketAddr::from(([192, 0, 2, 99], 4001));
+        cm.remote_gateway_addrs = Arc::new([gw1, gw2].into_iter().collect());
+        assert_eq!(cm.transient_gateway_count(), 0);
+        for a in [gw1, gw2_mapped, other, own] {
+            assert!(cm.try_register_transient(a, None));
+        }
+        assert_eq!(cm.transient_count(), 4);
+        assert_eq!(cm.transient_gateway_count(), 2);
+        let _dropped = cm.drop_transient(gw1);
+        assert_eq!(cm.transient_gateway_count(), 1);
     }
 
     /// Concurrent registrations, many of them of the same addresses, take
@@ -4414,7 +5928,7 @@ mod tests {
         assert!(cm.add_connection(loc, addr, TransportKeypair::new().public().clone(), false));
         cm.pending_reservations
             .write()
-            .insert(addr, (loc, Instant::now()));
+            .insert(addr, (loc, Instant::now(), 999_999));
         cm.clear_pending_reservations_for(&[addr]);
         assert!(cm.is_in_ring(addr));
         assert!(
@@ -5677,6 +7191,62 @@ mod tests {
         assert_eq!(cm.transient_count(), 0);
     }
 
+    // ============ Silence-close record (#6637) ============
+
+    /// A silence close is read back within `SILENT_CLOSE_FRESH`, inclusive,
+    /// and not a moment after.
+    #[tokio::test(start_paused = true)]
+    async fn a_silence_close_is_fresh_for_exactly_its_window() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 5, 20, false);
+        let addr = make_addr(9001);
+        cm.record_close(addr, true);
+        tokio::time::advance(SILENT_CLOSE_FRESH).await;
+        assert!(cm.closed_for_silence(addr), "fresh at the window's end");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(!cm.closed_for_silence(addr), "stale past the window");
+        assert!(!cm.closed_for_silence(make_addr(9002)), "never closed");
+    }
+
+    /// A close for another reason clears an earlier silence record at the
+    /// same address, and a repeated record replaces the earlier entry.
+    #[tokio::test(start_paused = true)]
+    async fn a_later_close_replaces_the_silence_record_at_its_address() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 5, 20, false);
+        let addr = make_addr(9001);
+        cm.record_close(addr, true);
+        cm.record_close(addr, false);
+        assert!(
+            !cm.closed_for_silence(addr),
+            "a later non-silence close wins"
+        );
+        cm.record_close(addr, true);
+        tokio::time::advance(SILENT_CLOSE_FRESH).await;
+        cm.record_close(addr, true);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(
+            cm.closed_for_silence(addr),
+            "re-recording restarts the window"
+        );
+        assert_eq!(cm.silent_closes.lock().len(), 1, "one entry per address");
+    }
+
+    /// The record holds at most `SILENT_CLOSES_MAX` entries, dropping the
+    /// oldest first.
+    #[tokio::test(start_paused = true)]
+    async fn the_silence_record_is_bounded_oldest_out_first() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 5, 20, false);
+        let addrs: Vec<_> = (0..=SILENT_CLOSES_MAX)
+            .map(|i| make_addr(10_000 + i as u16))
+            .collect();
+        for addr in &addrs {
+            cm.record_close(*addr, true);
+        }
+        assert_eq!(cm.silent_closes.lock().len(), SILENT_CLOSES_MAX);
+        assert!(!cm.closed_for_silence(addrs[0]), "the oldest is dropped");
+        assert!(cm.closed_for_silence(addrs[1]));
+        assert!(cm.closed_for_silence(addrs[SILENT_CLOSES_MAX]));
+    }
+
     // ============ Basic ConnectionManager tests ============
 
     #[test]
@@ -5959,13 +7529,31 @@ mod tests {
         let production = &source[..source
             .find("#[cfg(test)]\nmod tests {")
             .expect("the test module")];
-        let start = production
+        let wrapper_start = production
             .find("pub fn should_accept(&self, location: Location, addr: SocketAddr)")
             .expect("should_accept");
+        let wrapper_end = wrapper_start
+            + production[wrapper_start..]
+                .find("\n    }\n")
+                .expect("the end of should_accept");
+        let wrapper_code: String = production[wrapper_start..wrapper_end]
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .split_whitespace()
+            .collect();
+        assert!(
+            wrapper_code.contains("self.should_accept_with_token(location,addr).is_some()"),
+            "should_accept must delegate directly to should_accept_with_token"
+        );
+        let start = production
+            .find("pub fn should_accept_with_token(&self, location: Location, addr: SocketAddr)")
+            .expect("should_accept_with_token");
         let end = start
             + production[start..]
                 .find("\n    }\n")
-                .expect("the end of should_accept");
+                .expect("the end of should_accept_with_token");
         let code: String = production[start..end]
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"))
@@ -5975,7 +7563,7 @@ mod tests {
             .collect();
         assert!(
             code.contains(".evaluate_new_connection_with_score(addr,score,"),
-            "should_accept passes the candidate's address to the evaluator"
+            "should_accept_with_token passes the candidate's address to the evaluator"
         );
     }
 
@@ -6554,7 +8142,7 @@ mod tests {
         // keeps its headroom.
         {
             let mut pending = cm.pending_reservations.write();
-            pending.insert(make_addr(8420), (Location::new(0.10), Instant::now()));
+            pending.insert(make_addr(8420), (Location::new(0.10), Instant::now(), 101));
         }
         assert!(
             cm.admits_lattice_edge_over_cap(tighten),
@@ -6567,7 +8155,7 @@ mod tests {
         // reservation-TTL window rather than firing once per fresh-address request.
         {
             let mut pending = cm.pending_reservations.write();
-            pending.insert(make_addr(8421), (Location::new(0.15), Instant::now()));
+            pending.insert(make_addr(8421), (Location::new(0.15), Instant::now(), 102));
         }
         assert_eq!(LATTICE_OVERMAX_SLACK, 2, "test assumes SLACK == 2");
         assert!(
@@ -6651,6 +8239,663 @@ mod tests {
             1,
             "throttled candidate's reservation was cleaned up (only the first remains)"
         );
+    }
+
+    fn public_addr(a: u8, b: u8, port: u16) -> SocketAddr {
+        SocketAddr::from(([203, 0, a, b], port))
+    }
+
+    /// #6247: the unreachable-joiner admission stops at three quarters of
+    /// `max_connections`, counting pending reservations, so such joiners can
+    /// never fill a gateway.
+    #[test]
+    fn unreachable_joiner_admission_stops_at_three_quarters_of_max() {
+        let cm = make_connection_manager(Some(make_addr(9000)), 1, 8, true);
+        let kp = TransportKeypair::new();
+        for i in 0..5u8 {
+            let addr = public_addr(1, i + 1, 1000);
+            cm.add_connection(
+                Location::from_address(&addr),
+                addr,
+                kp.public().clone(),
+                false,
+            );
+        }
+        assert_eq!(cm.connection_count(), 5);
+        // Ceiling 8 * 3 / 4 = 6: five open + none pending leaves one slot.
+        let first = public_addr(2, 1, 1000);
+        assert!(cm.should_accept_unreachable_joiner(Location::from_address(&first), first));
+        assert_eq!(
+            cm.get_reserved_connections(),
+            1,
+            "an admission reserves its slot"
+        );
+        // Five open + one pending reaches the ceiling.
+        let second = public_addr(2, 2, 1000);
+        assert!(!cm.should_accept_unreachable_joiner(Location::from_address(&second), second));
+        assert_eq!(
+            cm.get_reserved_connections(),
+            1,
+            "a refusal reserves nothing"
+        );
+    }
+
+    /// #6247: at most `UNREACHABLE_JOINER_PER_SOURCE` ring connections or
+    /// reservations from one source, so one host (or one carrier-grade NAT) cannot take the gateway
+    /// by this path; another source is unaffected.
+    #[test]
+    fn unreachable_joiner_admission_bounds_one_source() {
+        assert_eq!(UNREACHABLE_JOINER_PER_SOURCE, 2, "test assumes 2");
+        let cm = make_connection_manager(Some(make_addr(9100)), 1, 40, true);
+        let kp = TransportKeypair::new();
+        for port in [1000, 1001] {
+            let addr = public_addr(3, 7, port);
+            cm.add_connection(
+                Location::from_address(&addr),
+                addr,
+                kp.public().clone(),
+                false,
+            );
+        }
+        let same_source = public_addr(3, 7, 1002);
+        assert!(
+            !cm.should_accept_unreachable_joiner(Location::from_address(&same_source), same_source),
+            "a third connection from one source is refused"
+        );
+        let other_source = public_addr(3, 8, 1000);
+        assert!(
+            cm.should_accept_unreachable_joiner(
+                Location::from_address(&other_source),
+                other_source
+            )
+        );
+        // A pending admission counts toward its source too.
+        let other_again = public_addr(3, 8, 1001);
+        assert!(
+            cm.should_accept_unreachable_joiner(Location::from_address(&other_again), other_again)
+        );
+        let other_third = public_addr(3, 8, 1002);
+        assert!(
+            !cm.should_accept_unreachable_joiner(Location::from_address(&other_third), other_third),
+            "pending admissions count toward the source bound"
+        );
+    }
+
+    /// #6247: loopback peers all share one address, so the per-source bound
+    /// does not apply to them (a local test network); every other limit does.
+    #[test]
+    fn unreachable_joiner_admission_exempts_loopback_from_the_source_bound() {
+        let own = make_addr(9200);
+        let cm = make_connection_manager(Some(own), 1, 40, true);
+        let kp = TransportKeypair::new();
+        for port in [9201, 9202, 9203] {
+            let addr = make_addr(port);
+            cm.add_connection(
+                Location::from_address(&addr),
+                addr,
+                kp.public().clone(),
+                false,
+            );
+        }
+        let joiner = make_addr(9204);
+        assert!(cm.should_accept_unreachable_joiner(Location::from_address(&joiner), joiner));
+        assert!(
+            !cm.should_accept_unreachable_joiner(Location::from_address(&own), own),
+            "never admits itself"
+        );
+    }
+
+    /// #6247: an address already connected or pending is refused, as in
+    /// `should_accept`, so a repeated admission cannot double-count.
+    #[test]
+    fn unreachable_joiner_admission_refuses_a_known_address() {
+        let cm = make_connection_manager(Some(make_addr(9300)), 1, 40, true);
+        let kp = TransportKeypair::new();
+        let connected = public_addr(4, 1, 1000);
+        cm.add_connection(
+            Location::from_address(&connected),
+            connected,
+            kp.public().clone(),
+            false,
+        );
+        assert!(
+            !cm.should_accept_unreachable_joiner(Location::from_address(&connected), connected)
+        );
+        let joiner = public_addr(4, 2, 1000);
+        assert!(cm.should_accept_unreachable_joiner(Location::from_address(&joiner), joiner));
+        assert!(
+            !cm.should_accept_unreachable_joiner(Location::from_address(&joiner), joiner),
+            "a pending joiner is not admitted twice"
+        );
+        assert_eq!(cm.get_reserved_connections(), 1);
+    }
+
+    /// #6247: refusals are counted under the bound that made them.
+    #[test]
+    fn unreachable_joiner_admission_counts_each_refusal_by_cause() {
+        let cm = make_connection_manager(Some(make_addr(9400)), 1, 8, true);
+        let kp = TransportKeypair::new();
+        for i in 0..5u8 {
+            let addr = public_addr(5, i + 1, 1000);
+            cm.add_connection(
+                Location::from_address(&addr),
+                addr,
+                kp.public().clone(),
+                false,
+            );
+        }
+        let known = public_addr(5, 1, 1000);
+        assert!(!cm.should_accept_unreachable_joiner(Location::from_address(&known), known));
+        let first = public_addr(6, 1, 1000);
+        assert!(cm.should_accept_unreachable_joiner(Location::from_address(&first), first));
+        let second = public_addr(6, 2, 1000);
+        assert!(!cm.should_accept_unreachable_joiner(Location::from_address(&second), second));
+        assert_eq!(
+            cm.unreachable_joiner_counts(),
+            UnreachableJoinerCounts {
+                admitted: 1,
+                admitted_unreachable: 1,
+                admitted_rejected: 0,
+                refused_known: 1,
+                refused_ceiling: 1,
+                refused_source: 0,
+                refused_rate: 0,
+            }
+        );
+    }
+
+    /// #6247: IPv6 joiners are grouped by /48 for the source bound (one
+    /// subscriber commonly holds a whole /48 or /56), and an IPv4-mapped IPv6
+    /// address counts as its IPv4 address.
+    #[test]
+    fn unreachable_joiner_source_groups_ipv6_by_48_and_maps_ipv4() {
+        let v6 = |s: &str| -> SocketAddr { format!("[{s}]:1000").parse().unwrap() };
+        assert_eq!(
+            JoinerSource::of(v6("2001:db8:1:aaaa::1")),
+            JoinerSource::of(v6("2001:db8:1:bbbb::2")),
+            "two /64s of one /48 are one source"
+        );
+        assert_ne!(
+            JoinerSource::of(v6("2001:db8:1::1")),
+            JoinerSource::of(v6("2001:db8:2::1")),
+            "two /48s are two sources"
+        );
+        assert_eq!(
+            JoinerSource::of(v6("::ffff:203.0.3.7")),
+            JoinerSource::of(public_addr(3, 7, 1000)),
+            "an IPv4-mapped address is its IPv4 source"
+        );
+
+        let cm = make_connection_manager(Some(make_addr(9500)), 1, 40, true);
+        let kp = TransportKeypair::new();
+        for addr in [v6("2001:db8:1:aaaa::1"), v6("2001:db8:1:bbbb::2")] {
+            cm.add_connection(
+                Location::from_address(&addr),
+                addr,
+                kp.public().clone(),
+                false,
+            );
+        }
+        let same_48 = v6("2001:db8:1:cccc::3");
+        assert!(!cm.should_accept_unreachable_joiner(Location::from_address(&same_48), same_48));
+        let other_48 = v6("2001:db8:2::1");
+        assert!(cm.should_accept_unreachable_joiner(Location::from_address(&other_48), other_48));
+        assert_eq!(cm.unreachable_joiner_counts().refused_source, 1);
+    }
+
+    /// #6247: an IPv4-mapped loopback address is loopback, so it is exempt
+    /// from the per-source bound like a plain loopback address.
+    #[test]
+    fn unreachable_joiner_admission_treats_mapped_loopback_as_loopback() {
+        let cm = make_connection_manager(Some(make_addr(9600)), 1, 40, true);
+        let kp = TransportKeypair::new();
+        let mapped =
+            |port: u16| -> SocketAddr { format!("[::ffff:127.0.0.1]:{port}").parse().unwrap() };
+        for port in [9601, 9602, 9603] {
+            let addr = mapped(port);
+            cm.add_connection(
+                Location::from_address(&addr),
+                addr,
+                kp.public().clone(),
+                false,
+            );
+        }
+        let joiner = mapped(9604);
+        assert!(cm.should_accept_unreachable_joiner(Location::from_address(&joiner), joiner));
+    }
+
+    /// #6247: at most `max_connections / UNREACHABLE_JOINER_ADMISSIONS_DIVISOR`
+    /// admissions per window; the next window admits again.
+    #[tokio::test(start_paused = true)]
+    async fn unreachable_joiner_admission_is_rate_limited_per_window() {
+        let cm = make_connection_manager(Some(make_addr(9700)), 1, 20, true);
+        assert_eq!(
+            20 / UNREACHABLE_JOINER_ADMISSIONS_DIVISOR,
+            2,
+            "test assumes 2"
+        );
+        for b in 1..=2u8 {
+            let addr = public_addr(7, b, 1000);
+            assert!(cm.should_accept_unreachable_joiner(Location::from_address(&addr), addr));
+        }
+        let third = public_addr(7, 3, 1000);
+        assert!(!cm.should_accept_unreachable_joiner(Location::from_address(&third), third));
+        assert_eq!(cm.unreachable_joiner_counts().refused_rate, 1);
+        tokio::time::advance(UNREACHABLE_JOINER_REPORT_WINDOW + Duration::from_secs(1)).await;
+        assert!(
+            cm.should_accept_unreachable_joiner(Location::from_address(&third), third),
+            "a new window admits again"
+        );
+    }
+
+    /// #6247: a reservation older than `PENDING_RESERVATION_TTL` does not
+    /// count toward the fill ceiling.
+    #[tokio::test(start_paused = true)]
+    async fn unreachable_joiner_admission_ignores_stale_reservations() {
+        let cm = make_connection_manager(Some(make_addr(9800)), 1, 8, true);
+        let kp = TransportKeypair::new();
+        for i in 0..5u8 {
+            let addr = public_addr(8, i + 1, 1000);
+            cm.add_connection(
+                Location::from_address(&addr),
+                addr,
+                kp.public().clone(),
+                false,
+            );
+        }
+        // Ceiling 6: five open plus this reservation reach it while it is live.
+        let stale = public_addr(9, 1, 1000);
+        cm.inject_reservation(stale, Location::from_address(&stale), Instant::now());
+        let joiner = public_addr(9, 2, 1000);
+        assert!(!cm.should_accept_unreachable_joiner(Location::from_address(&joiner), joiner));
+        tokio::time::advance(PENDING_RESERVATION_TTL + Duration::from_secs(1)).await;
+        assert!(
+            cm.should_accept_unreachable_joiner(Location::from_address(&joiner), joiner),
+            "a stale reservation still counted toward the ceiling"
+        );
+    }
+
+    /// #6247: reports accumulate within the window, restart after it, and a
+    /// flood of addresses cannot grow the table past its bound.
+    #[tokio::test(start_paused = true)]
+    async fn unreachable_joiner_reports_expire_and_stay_bounded() {
+        let cm = make_connection_manager(Some(make_addr(9900)), 1, 40, true);
+        let joiner = public_addr(10, 1, 1000);
+        for n in 1..=UNREACHABLE_JOINER_MIN_REPORTS {
+            assert_eq!(cm.record_unreachable_joiner_report(joiner), n);
+        }
+        tokio::time::advance(UNREACHABLE_JOINER_REPORT_WINDOW + Duration::from_secs(1)).await;
+        assert_eq!(
+            cm.record_unreachable_joiner_report(joiner),
+            1,
+            "reports older than the window are forgotten"
+        );
+        for i in 0..(UNREACHABLE_JOINER_MAX_TRACKED as u32 + 10) {
+            let addr = SocketAddr::from((std::net::Ipv4Addr::from(0xC633_0000 + i), 1000));
+            cm.record_unreachable_joiner_report(addr);
+        }
+        assert!(cm.unreachable_joiners.lock().reports.len() <= UNREACHABLE_JOINER_MAX_TRACKED);
+    }
+
+    /// #6247: an admission clears the joiner's reports, so a later relapse
+    /// starts counting from zero.
+    #[test]
+    fn unreachable_joiner_admission_clears_reports() {
+        let cm = make_connection_manager(Some(make_addr(9950)), 1, 40, true);
+        let joiner = public_addr(11, 1, 1000);
+        for _ in 0..UNREACHABLE_JOINER_MIN_REPORTS {
+            cm.record_unreachable_joiner_report(joiner);
+        }
+        assert!(cm.should_accept_unreachable_joiner(Location::from_address(&joiner), joiner));
+        assert!(
+            !cm.unreachable_joiners.lock().reports.contains_key(&joiner),
+            "an admission must clear the joiner's reports"
+        );
+        // Now a pending ring peer, so further reports are not counted at all.
+        assert_eq!(cm.record_unreachable_joiner_report(joiner), 0);
+    }
+
+    /// #6247: a joiner that is already a ring peer of this node is not
+    /// stranded, so its failed punches are not counted.
+    #[test]
+    fn unreachable_joiner_reports_skip_existing_ring_peers() {
+        let cm = make_connection_manager(Some(make_addr(9960)), 1, 40, true);
+        let peer = public_addr(12, 1, 1000);
+        cm.add_connection(
+            Location::from_address(&peer),
+            peer,
+            TransportKeypair::new().public().clone(),
+            false,
+        );
+        assert_eq!(cm.record_unreachable_joiner_report(peer), 0);
+        assert!(!cm.unreachable_joiners.lock().reports.contains_key(&peer));
+    }
+
+    /// #6247: the report window runs from the most recent report, so a joiner
+    /// that retries every few minutes keeps accumulating.
+    #[tokio::test(start_paused = true)]
+    async fn unreachable_joiner_report_window_slides() {
+        let cm = make_connection_manager(Some(make_addr(9970)), 1, 40, true);
+        let joiner = public_addr(12, 2, 1000);
+        let step = UNREACHABLE_JOINER_REPORT_WINDOW * 2 / 3;
+        assert_eq!(cm.record_unreachable_joiner_report(joiner), 1);
+        tokio::time::advance(step).await;
+        assert_eq!(cm.record_unreachable_joiner_report(joiner), 2);
+        tokio::time::advance(step).await;
+        assert_eq!(
+            cm.record_unreachable_joiner_report(joiner),
+            3,
+            "reports less than a window apart must keep counting"
+        );
+    }
+
+    /// #6247: a reservation whose peer location is not recorded yet (an
+    /// admission between its reservation and `record_pending_location`, or a
+    /// normal-path reservation) still counts toward its source.
+    #[test]
+    fn unreachable_joiner_source_bound_counts_bare_reservations() {
+        let cm = make_connection_manager(Some(make_addr(9980)), 1, 40, true);
+        for port in [1000, 1001] {
+            let addr = public_addr(12, 3, port);
+            cm.inject_reservation(addr, Location::from_address(&addr), Instant::now());
+        }
+        let joiner = public_addr(12, 3, 1002);
+        assert!(
+            !cm.should_accept_unreachable_joiner(Location::from_address(&joiner), joiner),
+            "two reservations from one source must fill its bound"
+        );
+        assert_eq!(cm.unreachable_joiner_counts().refused_source, 1);
+    }
+
+    /// #6735: one non-loopback source cannot exhaust the global fallback rate
+    /// window by repeatedly admitting and dropping its own connection: it is
+    /// capped at `UNREACHABLE_JOINER_PER_SOURCE` admissions per window across
+    /// both causes even when its live connection count returns to zero, leaving
+    /// the rest of the gateway's window open for honest sources.
+    #[tokio::test(start_paused = true)]
+    async fn unreachable_joiner_source_rate_cap_survives_disconnect_cycling() {
+        // max_connections = 60 -> ceiling = 45, global rate_cap = 6,
+        // rejected_rate_cap = 3 (> UNREACHABLE_JOINER_PER_SOURCE = 2, so the
+        // per-source cap is strictly decoupled from the RepeatedRejected sub-cap).
+        let cm = make_connection_manager(Some(make_addr(9985)), 1, 60, true);
+        for port in [1000u16, 1001] {
+            let addr = public_addr(13, 1, port);
+            assert!(cm.should_accept_first_hop_fallback(
+                Location::from_address(&addr),
+                addr,
+                FirstHopFallbackCause::RepeatedRejected,
+            ));
+            // Drop immediately so live + pending for this source returns to 0.
+            cm.clear_pending_reservations_for(&[addr]);
+            cm.location_for_peer.write().remove(&addr);
+        }
+        // 3rd attempt from the SAME source in the same window must be refused
+        // for BOTH RepeatedRejected and UnreachableAcceptor (cross-cause source
+        // accounting), even though live + pending for that source is 0.
+        let third_same_source = public_addr(13, 1, 1002);
+        assert!(
+            !cm.should_accept_first_hop_fallback(
+                Location::from_address(&third_same_source),
+                third_same_source,
+                FirstHopFallbackCause::RepeatedRejected,
+            ),
+            "one source must not burn more than UNREACHABLE_JOINER_PER_SOURCE admissions per window"
+        );
+        assert!(
+            !cm.should_accept_first_hop_fallback(
+                Location::from_address(&third_same_source),
+                third_same_source,
+                FirstHopFallbackCause::UnreachableAcceptor,
+            ),
+            "source_admissions cap must apply across both fallback causes"
+        );
+        assert_eq!(cm.unreachable_joiner_counts().refused_source, 2);
+        // Another honest source still has room in the global rate window (2/6 used).
+        let honest = public_addr(13, 2, 1000);
+        assert!(cm.should_accept_first_hop_fallback(
+            Location::from_address(&honest),
+            honest,
+            FirstHopFallbackCause::UnreachableAcceptor,
+        ));
+        assert_eq!(cm.unreachable_joiner_counts().admitted, 3);
+        assert_eq!(cm.unreachable_joiner_counts().admitted_rejected, 2);
+        assert_eq!(cm.unreachable_joiner_counts().admitted_unreachable, 1);
+
+        // After the 10-minute window rolls over, source_admissions must be
+        // cleared so the source gets a full fresh UNREACHABLE_JOINER_PER_SOURCE
+        // (2) quota, not just 1 call while !window_active, and is capped again
+        // on the 3rd attempt.
+        tokio::time::advance(UNREACHABLE_JOINER_REPORT_WINDOW + Duration::from_secs(1)).await;
+        for port in [1002u16, 1003] {
+            let addr = public_addr(13, 1, port);
+            assert!(
+                cm.should_accept_first_hop_fallback(
+                    Location::from_address(&addr),
+                    addr,
+                    FirstHopFallbackCause::RepeatedRejected,
+                ),
+                "post-rollover admission on port {port} must succeed (proves source_admissions cleared)"
+            );
+            cm.clear_pending_reservations_for(&[addr]);
+            cm.location_for_peer.write().remove(&addr);
+        }
+        let rollover_third = public_addr(13, 1, 1004);
+        assert!(
+            !cm.should_accept_first_hop_fallback(
+                Location::from_address(&rollover_third),
+                rollover_third,
+                FirstHopFallbackCause::RepeatedRejected,
+            ),
+            "3rd admission from the same source in the new window must be refused again"
+        );
+        assert_eq!(cm.unreachable_joiner_counts().refused_source, 3);
+    }
+
+    /// #6735: one source cycling ephemeral ports past `UNREACHABLE_JOINER_MAX_TRACKED`
+    /// evicts its own oldest entries first and cannot evict an honest joiner's
+    /// (or 2-peer CGNAT source's) accumulated reports; equal-count sources break
+    /// ties by oldest entry timestamp, and equal-timestamp victims break ties
+    /// deterministically by `SocketAddr`.
+    #[tokio::test(start_paused = true)]
+    async fn unreachable_joiner_reports_evict_largest_source_first() {
+        let cm = make_connection_manager(Some(make_addr(9990)), 1, 40, true);
+        // Two honest peers sharing one CGNAT IPv4 (count = 2 > 1) so the
+        // `count > 1` comparator must genuinely choose the larger flooding
+        // source over the smaller honest multi-peer source.
+        let honest_a = public_addr(14, 1, 1000);
+        let honest_b = public_addr(14, 1, 1001);
+        assert_eq!(cm.record_unreachable_joiner_report(honest_a), 1);
+        assert_eq!(cm.record_unreachable_joiner_report(honest_a), 2);
+        assert_eq!(cm.record_unreachable_joiner_report(honest_b), 1);
+        assert_eq!(cm.record_unreachable_joiner_report(honest_b), 2);
+        tokio::time::advance(Duration::from_secs(5)).await;
+
+        // One noisy IPv4 cycles UNREACHABLE_JOINER_MAX_TRACKED + 50 ports.
+        for port in 1000u16..(1000 + UNREACHABLE_JOINER_MAX_TRACKED as u16 + 50) {
+            let noisy = public_addr(14, 2, port);
+            cm.record_unreachable_joiner_report(noisy);
+        }
+        assert!(cm.unreachable_joiners.lock().reports.len() <= UNREACHABLE_JOINER_MAX_TRACKED);
+        // Both honest CGNAT peers' 2 prior reports survived, so their next reports reach 3.
+        assert_eq!(
+            cm.record_unreachable_joiner_report(honest_a),
+            UNREACHABLE_JOINER_MIN_REPORTS,
+            "port-cycling flood from a larger source must not evict a smaller multi-peer source's reports"
+        );
+        assert_eq!(
+            cm.record_unreachable_joiner_report(honest_b),
+            UNREACHABLE_JOINER_MIN_REPORTS,
+            "second peer of the honest CGNAT source must also survive eviction"
+        );
+
+        // Equal-count tie-breaker: two sources with equal entry counts (512 each)
+        // must evict the older source first, and within the same timestamp pick
+        // the lexicographically smallest SocketAddr deterministically.
+        let cm_tie = make_connection_manager(Some(make_addr(9989)), 1, 40, true);
+        let half = UNREACHABLE_JOINER_MAX_TRACKED / 2;
+        for port in 2000u16..(2000 + half as u16) {
+            cm_tie.record_unreachable_joiner_report(public_addr(14, 3, port));
+        }
+        tokio::time::advance(Duration::from_secs(5)).await;
+        for port in 2000u16..(2000 + half as u16) {
+            cm_tie.record_unreachable_joiner_report(public_addr(14, 4, port));
+        }
+        tokio::time::advance(Duration::from_secs(5)).await;
+        // Trigger one eviction with a fresh 3rd source: older source (14, 3)
+        // must lose its lexicographically smallest equal-timestamp entry (port 2000),
+        // while newer equal-count source (14, 4) loses nothing.
+        cm_tie.record_unreachable_joiner_report(public_addr(14, 5, 2000));
+        {
+            let guard = cm_tie.unreachable_joiners.lock();
+            assert!(
+                !guard.reports.contains_key(&public_addr(14, 3, 2000)),
+                "older equal-count source must lose its smallest equal-timestamp SocketAddr first"
+            );
+            assert!(
+                guard.reports.contains_key(&public_addr(14, 3, 2001)),
+                "non-victim entry of older equal-count source must remain"
+            );
+            assert!(
+                guard.reports.contains_key(&public_addr(14, 4, 2000)),
+                "newer equal-count source must not be evicted before the older source"
+            );
+        }
+
+        // Same fair eviction across IPv6 /64s within one /48 prefix.
+        let cm_v6 = make_connection_manager(Some(make_addr(9991)), 1, 40, true);
+        let honest_v6: SocketAddr = "[2001:db8:a:1::1]:1000".parse().unwrap();
+        assert_eq!(cm_v6.record_unreachable_joiner_report(honest_v6), 1);
+        assert_eq!(cm_v6.record_unreachable_joiner_report(honest_v6), 2);
+        tokio::time::advance(Duration::from_secs(5)).await;
+        for subnet in 0..(UNREACHABLE_JOINER_MAX_TRACKED + 20) {
+            let noisy_v6: SocketAddr = format!("[2001:db8:b:{subnet:x}::1]:1000").parse().unwrap();
+            cm_v6.record_unreachable_joiner_report(noisy_v6);
+        }
+        assert_eq!(
+            cm_v6.record_unreachable_joiner_report(honest_v6),
+            UNREACHABLE_JOINER_MIN_REPORTS,
+            "IPv6 /48 cycling /64s must not evict another /48's reports"
+        );
+    }
+
+    /// #6735: loopback and IPv4-mapped loopback stay exempt from `source_admissions`
+    /// past `UNREACHABLE_JOINER_PER_SOURCE` (so multi-node loopback sims work),
+    /// while an IPv6 /48 cycling disconnects across distinct /64s is capped at 2.
+    #[tokio::test(start_paused = true)]
+    async fn unreachable_joiner_source_rate_cap_exempts_loopback_and_groups_ipv6_48() {
+        // max_connections = 60 -> ceiling = 45, global rate_cap = 6, rejected_rate_cap = 3.
+        let cm = make_connection_manager(Some(make_addr(9992)), 1, 60, true);
+        for port in [1001u16, 1002, 1003] {
+            let addr = make_addr(port);
+            assert!(
+                cm.should_accept_first_hop_fallback(
+                    Location::from_address(&addr),
+                    addr,
+                    FirstHopFallbackCause::RepeatedRejected,
+                ),
+                "loopback admission #{port} must be exempt from per-source window cap"
+            );
+        }
+        // IPv4-mapped loopback also stays exempt past UNREACHABLE_JOINER_PER_SOURCE.
+        for port in [2001u16, 2002, 2003] {
+            let addr: SocketAddr = format!("[::ffff:127.0.0.1]:{port}").parse().unwrap();
+            assert!(
+                cm.should_accept_first_hop_fallback(
+                    Location::from_address(&addr),
+                    addr,
+                    FirstHopFallbackCause::UnreachableAcceptor,
+                ),
+                "IPv4-mapped loopback admission #{port} must be exempt from per-source window cap"
+            );
+        }
+
+        // IPv6 /48 cycling disconnects across distinct /64s is capped at 2 per window.
+        let cm_v6 = make_connection_manager(Some(make_addr(9993)), 1, 60, true);
+        for s in [1u16, 2] {
+            let addr: SocketAddr = format!("[2001:db8:42:{s}::1]:1000").parse().unwrap();
+            assert!(cm_v6.should_accept_first_hop_fallback(
+                Location::from_address(&addr),
+                addr,
+                FirstHopFallbackCause::RepeatedRejected,
+            ));
+            cm_v6.clear_pending_reservations_for(&[addr]);
+            cm_v6.location_for_peer.write().remove(&addr);
+        }
+        let third_v6: SocketAddr = "[2001:db8:42:3::1]:1000".parse().unwrap();
+        assert!(!cm_v6.should_accept_first_hop_fallback(
+            Location::from_address(&third_v6),
+            third_v6,
+            FirstHopFallbackCause::RepeatedRejected,
+        ));
+        assert_eq!(cm_v6.unreachable_joiner_counts().refused_source, 1);
+    }
+
+    /// #6735: `RepeatedRejected` is capped at `(rate_cap / 2).max(1)` per
+    /// window so saturation traffic cannot starve #6247 (`UnreachableAcceptor`)
+    /// joiners of the shared window.
+    #[tokio::test(start_paused = true)]
+    async fn first_hop_fallback_reserves_half_of_rate_cap_for_unreachable_acceptors() {
+        // max_connections = 40 -> global rate_cap = 4, rejected_rate_cap = 2.
+        let cm = make_connection_manager(Some(make_addr(9994)), 1, 40, true);
+        for i in 1u8..=2 {
+            let addr = public_addr(15, i, 1000);
+            assert!(cm.should_accept_first_hop_fallback(
+                Location::from_address(&addr),
+                addr,
+                FirstHopFallbackCause::RepeatedRejected,
+            ));
+        }
+        // 3rd RepeatedRejected from a fresh source must hit the sub-cap.
+        let third_rej = public_addr(15, 3, 1000);
+        assert!(!cm.should_accept_first_hop_fallback(
+            Location::from_address(&third_rej),
+            third_rej,
+            FirstHopFallbackCause::RepeatedRejected,
+        ));
+        assert_eq!(cm.unreachable_joiner_counts().refused_rate, 1);
+
+        // #6247 UnreachableAcceptor still has the remaining 2 slots of rate_cap = 4.
+        for i in 4u8..=5 {
+            let addr = public_addr(15, i, 1000);
+            assert!(cm.should_accept_first_hop_fallback(
+                Location::from_address(&addr),
+                addr,
+                FirstHopFallbackCause::UnreachableAcceptor,
+            ));
+        }
+        // 5th total admission hits the global rate_cap.
+        let sixth = public_addr(15, 6, 1000);
+        assert!(!cm.should_accept_first_hop_fallback(
+            Location::from_address(&sixth),
+            sixth,
+            FirstHopFallbackCause::UnreachableAcceptor,
+        ));
+        assert_eq!(cm.unreachable_joiner_counts().refused_rate, 2);
+
+        // Window rollover resets rejected_admitted_in_window so the full
+        // rejected_rate_cap (2) is available in the new window (not just 1 call
+        // while !window_active) and the 3rd RepeatedRejected is refused again.
+        tokio::time::advance(UNREACHABLE_JOINER_REPORT_WINDOW + Duration::from_secs(1)).await;
+        for addr in [third_rej, public_addr(15, 7, 1000)] {
+            assert!(
+                cm.should_accept_first_hop_fallback(
+                    Location::from_address(&addr),
+                    addr,
+                    FirstHopFallbackCause::RepeatedRejected,
+                ),
+                "post-rollover RepeatedRejected admission for {addr} must succeed"
+            );
+        }
+        let rollover_third_rej = public_addr(15, 8, 1000);
+        assert!(
+            !cm.should_accept_first_hop_fallback(
+                Location::from_address(&rollover_third_rej),
+                rollover_third_rej,
+                FirstHopFallbackCause::RepeatedRejected,
+            ),
+            "3rd RepeatedRejected in the new window must hit the sub-cap again"
+        );
+        assert_eq!(cm.unreachable_joiner_counts().refused_rate, 3);
     }
 
     /// Regression for the `add_connection` atomicity refactor's cap-bypass
@@ -6803,8 +9048,9 @@ mod tests {
         let promote = fn_body(LIFECYCLE_SRC, "async fn promote_existing_connection(");
         let successful = fn_body(LIFECYCLE_SRC, "async fn handle_successful_connection(");
         assert!(
-            // Without `self`: rustfmt may break the call before the dot.
-            code_calls(connect_peer, ".promote_existing_connection(peer_addr"),
+            // Without `self` or arguments: rustfmt may wrap before the dot or
+            // after the opening paren.
+            code_calls(connect_peer, ".promote_existing_connection("),
             "handle_connect_peer must promote an existing connection through \
              promote_existing_connection, which holds the transient-promotion gate"
         );
@@ -8116,6 +10362,43 @@ mod tests {
         );
     }
 
+    /// #6227: releasing the pending reservation leaves the ring entry, its
+    /// location mapping and its connection time alone.
+    #[test]
+    fn test_release_pending_reservation_keeps_established_entry() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 5, 20, false);
+        let keypair = TransportKeypair::new();
+        let addr = make_addr(8001);
+        let loc = Location::new(0.1);
+        cm.add_connection(loc, addr, keypair.public().clone(), false);
+        cm.pending_reservations
+            .write()
+            .insert(addr, (loc, Instant::now(), 0));
+
+        cm.release_pending_reservation(addr);
+
+        assert!(!cm.pending_reservations.read().contains_key(&addr));
+        assert!(cm.is_in_ring(addr), "ring entry kept");
+        assert!(cm.get_connection_duration_ms(addr).is_some());
+        assert_eq!(cm.location_for_peer.read().get(&addr), Some(&loc));
+        assert_eq!(cm.connection_count(), 1);
+    }
+
+    /// #6227: it releases nothing but the reservation, so another address's
+    /// state is untouched.
+    #[test]
+    fn test_release_pending_reservation_touches_only_that_address() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 5, 20, false);
+        let (a, b) = (make_addr(8001), make_addr(8002));
+        assert!(cm.should_accept(Location::new(0.5), a));
+        assert!(cm.should_accept(Location::new(0.6), b));
+
+        cm.release_pending_reservation(a);
+
+        assert!(!cm.pending_reservations.read().contains_key(&a));
+        assert!(cm.pending_reservations.read().contains_key(&b));
+    }
+
     // ============ Readiness gating tests ============
 
     fn make_connection_manager_with_readiness(
@@ -8199,6 +10482,83 @@ mod tests {
         let cm = make_connection_manager_with_readiness(Some(make_addr(8000)), 1, 10, false, 0);
         // With min_ready_connections=0, always ready
         assert!(cm.is_self_ready());
+    }
+
+    /// `ceil(min(min, max) / 3)`: 25 -> 9 (the measured boundary: <= 8
+    /// connections is under-connected), 24 -> 8, and tiny configs round up.
+    /// A `max_connections` below `min_connections` lowers the target; a max of
+    /// 0 makes the floor 0, so nothing is under-connected by the floor.
+    #[test]
+    fn put_terminus_floor_derives_from_the_connectivity_target() {
+        // min < max (production: 25 below 64 and 200).
+        assert_eq!(put_terminus_floor(25, 64), 9);
+        assert_eq!(put_terminus_floor(25, 200), 9);
+        assert_eq!(put_terminus_floor(24, 64), 8);
+        assert_eq!(put_terminus_floor(10, 64), 4);
+        assert_eq!(put_terminus_floor(3, 64), 1);
+        assert_eq!(put_terminus_floor(1, 64), 1);
+        assert_eq!(put_terminus_floor(0, 64), 0);
+        // min > max: the node cannot reach min, so max is the target (a sim
+        // regular node: default min 25, max 7).
+        assert_eq!(put_terminus_floor(25, 7), 3);
+        assert_eq!(put_terminus_floor(25, 6), 2);
+        assert_eq!(put_terminus_floor(13, 4), 2);
+        // min == max.
+        assert_eq!(put_terminus_floor(9, 9), 3);
+        // max 0.
+        assert_eq!(put_terminus_floor(25, 0), 0);
+    }
+
+    #[test]
+    fn put_underconnected_boundaries_at_the_derived_floor() {
+        // min 25, max 64, readiness gate disabled: floor is 9.
+        assert!(put_is_underconnected(0, 25, 64, 0), "zero connections");
+        assert!(put_is_underconnected(8, 25, 64, 0), "one below the floor");
+        assert!(!put_is_underconnected(9, 25, 64, 0), "at the floor");
+        assert!(!put_is_underconnected(10, 25, 64, 0), "one above the floor");
+        assert!(!put_is_underconnected(64, 25, 64, 0));
+        // min 1: only a node with no connection at all.
+        assert!(put_is_underconnected(0, 1, 64, 0));
+        assert!(!put_is_underconnected(1, 1, 64, 0));
+        // A sim regular node (min 25, max 7): floor 3, so a converged node with
+        // 3 or more connections is NOT under-connected.
+        assert!(put_is_underconnected(2, 25, 7, 0));
+        assert!(!put_is_underconnected(3, 25, 7, 0));
+        assert!(!put_is_underconnected(7, 25, 7, 0));
+        // max 0: the floor half never fires.
+        assert!(!put_is_underconnected(0, 25, 0, 0));
+    }
+
+    /// Still joining: below the readiness threshold counts even when the
+    /// derived floor is satisfied; a disabled gate (0) adds nothing.
+    #[test]
+    fn put_underconnected_includes_still_joining() {
+        // floor(6, 64) = 2; readiness gate 5.
+        assert!(
+            put_is_underconnected(4, 6, 64, 5),
+            "joining, above the floor"
+        );
+        assert!(!put_is_underconnected(5, 6, 64, 5), "ready");
+        assert!(!put_is_underconnected(4, 6, 64, 0), "gate disabled");
+        // Readiness above what max lets the node reach: always joining.
+        assert!(put_is_underconnected(4, 13, 4, 5));
+    }
+
+    /// The live predicate counts established connections (`connection_count`),
+    /// not pending reservations, so a speculative reservation cannot lift a
+    /// node out of the state.
+    #[test]
+    fn is_underconnected_counts_established_connections_only() {
+        // min 6, max 10 -> floor 2.
+        let cm = make_connection_manager_with_readiness(Some(make_addr(8000)), 6, 10, false, 0);
+        assert!(cm.is_underconnected_for_put_terminus(), "no connections");
+        let peer = |port: u16| {
+            PeerKeyLocation::new(TransportKeypair::new().public().clone(), make_addr(port))
+        };
+        cm.insert_raw_connection_for_test(Location::new(0.1), peer(9001));
+        assert!(cm.is_underconnected_for_put_terminus(), "one connection");
+        cm.insert_raw_connection_for_test(Location::new(0.2), peer(9002));
+        assert!(!cm.is_underconnected_for_put_terminus(), "at the floor");
     }
 
     #[test]
@@ -9185,6 +11545,432 @@ mod tests {
         assert!(
             (score - 2.0 / 3.0).abs() < 0.01,
             "fresh entry after cleanup should reflect new data, got {score}"
+        );
+    }
+
+    #[test]
+    fn test_prune_in_transit_logs_debug_not_info_or_warn() {
+        let cm = make_connection_manager(Some(make_addr(8100)), 5, 20, false);
+        let keypair = TransportKeypair::new();
+        let active_addr = make_addr(8101);
+        let absent_addr = make_addr(8102);
+
+        assert!(cm.add_connection(
+            Location::new(0.2),
+            active_addr,
+            keypair.public().clone(),
+            false
+        ));
+
+        let (logs, guard) = crate::util::test_log_capture::install();
+        assert_eq!(cm.prune_in_transit_connection(absent_addr), None);
+        assert!(cm.prune_alive_connection(active_addr).is_some());
+        drop(guard);
+
+        let captured = logs.lock().unwrap();
+        assert!(
+            captured.iter().any(|line| {
+                line.starts_with("DEBUG ")
+                    && line.contains("Pruning connection from ring topology")
+                    && line.contains(&absent_addr.to_string())
+            }),
+            "in-transit prune must log at DEBUG; captured: {captured:?}"
+        );
+        assert!(
+            !captured.iter().any(|line| {
+                line.starts_with("INFO ")
+                    && line.contains("Pruning connection from ring topology")
+                    && line.contains(&absent_addr.to_string())
+            }),
+            "in-transit prune must NOT log at INFO; captured: {captured:?}"
+        );
+        assert!(
+            captured.iter().any(|line| {
+                line.starts_with("DEBUG ")
+                    && line.contains("no pending reservation to release for in-transit peer")
+                    && line.contains(&absent_addr.to_string())
+            }),
+            "missing in-transit reservation must log at DEBUG; captured: {captured:?}"
+        );
+        assert!(
+            !captured.iter().any(|line| {
+                line.starts_with("WARN ")
+                    && line.contains("no pending reservation to release for in-transit peer")
+            }),
+            "missing in-transit reservation must NOT log at WARN; captured: {captured:?}"
+        );
+        assert!(
+            captured.iter().any(|line| {
+                line.starts_with("INFO ")
+                    && line.contains("Pruning connection from ring topology")
+                    && line.contains(&active_addr.to_string())
+            }),
+            "active prune must keep logging at INFO; captured: {captured:?}"
+        );
+    }
+
+    #[test]
+    fn test_cleanup_stale_reservations_warns_once_for_expired_and_warns_for_genuine_orphan() {
+        let cm = make_connection_manager(Some(make_addr(8110)), 5, 20, false);
+        let keypair = TransportKeypair::new();
+        let existing_addr = make_addr(8111);
+        let expired_addr = make_addr(8112);
+        let orphan_addr = make_addr(8113);
+
+        assert!(cm.add_connection(
+            Location::new(0.1),
+            existing_addr,
+            keypair.public().clone(),
+            false
+        ));
+        assert!(cm.should_accept(Location::new(0.4), expired_addr));
+        age_reservation(&cm, expired_addr, Duration::from_secs(120));
+
+        // Genuine orphan: present only in location_for_peer, never in pending_reservations.
+        cm.location_for_peer
+            .write()
+            .insert(orphan_addr, Location::new(0.7));
+
+        let (logs, guard) = crate::util::test_log_capture::install();
+        let removed = cm.cleanup_stale_reservations();
+        drop(guard);
+
+        assert_eq!(
+            removed, 3,
+            "1 expired reservation + 1 companion location + 1 genuine orphan"
+        );
+        assert!(!cm.location_for_peer.read().contains_key(&expired_addr));
+        assert!(!cm.location_for_peer.read().contains_key(&orphan_addr));
+
+        let captured = logs.lock().unwrap();
+        assert!(
+            captured.iter().any(|line| {
+                line.starts_with("WARN ")
+                    && line.contains("Removing stale pending reservation")
+                    && line.contains(&expired_addr.to_string())
+            }),
+            "expired reservation must emit Phase 1 WARN; captured: {captured:?}"
+        );
+        assert!(
+            !captured.iter().any(|line| {
+                line.starts_with("WARN ")
+                    && line.contains("Removing orphaned location_for_peer entry")
+                    && line.contains(&expired_addr.to_string())
+            }),
+            "expired reservation companion location must NOT double-warn; captured: {captured:?}"
+        );
+        assert!(
+            captured.iter().any(|line| {
+                line.starts_with("DEBUG ")
+                    && line.contains("Removing location_for_peer entry for expired reservation")
+                    && line.contains(&expired_addr.to_string())
+            }),
+            "expired reservation companion location must log at DEBUG; captured: {captured:?}"
+        );
+        assert!(
+            captured.iter().any(|line| {
+                line.starts_with("WARN ")
+                    && line.contains("Removing orphaned location_for_peer entry")
+                    && line.contains(&orphan_addr.to_string())
+            }),
+            "genuine orphan location must still emit WARN; captured: {captured:?}"
+        );
+    }
+
+    #[test]
+    fn test_release_pending_reservation_preserves_established_and_silent_when_absent() {
+        let cm = make_connection_manager(Some(make_addr(8120)), 5, 20, false);
+        let keypair = TransportKeypair::new();
+        let established_addr = make_addr(8121);
+        let pending_addr = make_addr(8122);
+        let absent_addr = make_addr(8123);
+
+        assert!(cm.add_connection(
+            Location::new(0.15),
+            established_addr,
+            keypair.public().clone(),
+            false,
+        ));
+        assert!(cm.should_accept(Location::new(0.45), pending_addr));
+        assert!(cm.has_connection_or_pending(pending_addr));
+
+        let (logs, guard) = crate::util::test_log_capture::install();
+        assert!(
+            cm.release_pending_reservation(pending_addr),
+            "releasing an existing pending reservation must return true"
+        );
+        assert!(
+            !cm.has_connection_or_pending(pending_addr),
+            "released pending reservation must clear has_connection_or_pending"
+        );
+        assert!(
+            !cm.release_pending_reservation(absent_addr),
+            "releasing an absent address must return false"
+        );
+        assert!(
+            !cm.release_pending_reservation(established_addr),
+            "releasing an established peer with no reservation must return false"
+        );
+        drop(guard);
+
+        assert!(
+            cm.is_in_ring(established_addr),
+            "release_pending_reservation must NEVER remove an established ring connection"
+        );
+        let captured = logs.lock().unwrap();
+        assert!(
+            captured.iter().any(|line| {
+                line.starts_with("DEBUG ")
+                    && line.contains("Cleared stale pending reservation for isolated peer recovery")
+                    && line.contains(&pending_addr.to_string())
+            }),
+            "releasing a present pending reservation must log DEBUG; captured: {captured:?}"
+        );
+        assert!(
+            !captured.iter().any(|line| line.starts_with("WARN ")),
+            "release_pending_reservation must not emit WARN logs; captured: {captured:?}"
+        );
+
+        // Ownership token guard: a stale token cannot wipe a fresher reservation,
+        // while the matching token releases it cleanly.
+        assert!(cm.should_accept(Location::new(0.65), pending_addr));
+        let token1 = cm
+            .pending_reservation_token(pending_addr)
+            .expect("first token");
+        assert!(
+            !cm.release_pending_reservation_if_token(pending_addr, token1 + 999),
+            "mismatched token must not release reservation"
+        );
+        assert!(
+            cm.has_connection_or_pending(pending_addr),
+            "reservation must remain intact after mismatched token"
+        );
+        assert!(
+            cm.release_pending_reservation_if_token(pending_addr, token1),
+            "matching token must release reservation"
+        );
+        assert!(
+            !cm.has_connection_or_pending(pending_addr),
+            "matching token release must clear has_connection_or_pending"
+        );
+
+        // take_pending_reservation silently consumes a pending reservation and
+        // returns None with zero warnings when absent, never touching established peers.
+        assert!(cm.should_accept(Location::new(0.75), pending_addr));
+        let (take_logs, take_guard) = crate::util::test_log_capture::install();
+        assert_eq!(
+            cm.take_pending_reservation(pending_addr),
+            Some(Location::new(0.75))
+        );
+        assert!(!cm.has_connection_or_pending(pending_addr));
+        assert_eq!(cm.take_pending_reservation(absent_addr), None);
+        assert_eq!(cm.take_pending_reservation(established_addr), None);
+        drop(take_guard);
+        assert!(cm.is_in_ring(established_addr));
+        let take_captured = take_logs.lock().unwrap();
+        assert!(
+            take_captured.iter().any(|line| {
+                line.starts_with("DEBUG ")
+                    && line.contains("Cleared stale pending reservation for isolated peer recovery")
+                    && line.contains(&pending_addr.to_string())
+            }),
+            "take_pending_reservation must log DEBUG when consuming a present reservation; captured: {take_captured:?}"
+        );
+        assert!(
+            !take_captured.iter().any(|line| line.starts_with("WARN ")),
+            "take_pending_reservation must not warn when absent; captured: {take_captured:?}"
+        );
+    }
+
+    #[test]
+    fn test_prune_alive_without_location_cleans_stale_ready_peer() {
+        let cm = make_connection_manager_with_readiness(Some(make_addr(8000)), 1, 10, false, 2);
+        let transient_addr = make_addr(9601);
+
+        // Simulate a ReadyState arriving on an unpromoted/transient link.
+        cm.mark_peer_ready(transient_addr);
+        assert!(cm.is_marked_ready(transient_addr));
+
+        // Tearing down the connection must clear ready_peers even when the peer
+        // never had an entry in location_for_peer.
+        cm.prune_alive_connection(transient_addr);
+        assert!(
+            !cm.is_marked_ready(transient_addr),
+            "prune_alive_connection must clear stale ready_peers entry without location mapping"
+        );
+    }
+
+    #[test]
+    fn test_add_connection_replaced_key_clears_stale_ready_state() {
+        let cm = make_connection_manager_with_readiness(Some(make_addr(8000)), 1, 10, false, 2);
+        let addr = make_addr(9602);
+        let key1 = TransportKeypair::new();
+        let key2 = TransportKeypair::new();
+
+        cm.add_connection(Location::new(0.25), addr, key1.public().clone(), false);
+        cm.mark_peer_ready(addr);
+        assert!(cm.is_marked_ready(addr));
+
+        // A different peer key taking over the same address must not inherit
+        // the replaced peer's readiness.
+        let outcome =
+            cm.add_connection_detailed(Location::new(0.25), addr, key2.public().clone(), false);
+        assert_eq!(outcome, RingAddOutcome::ReplacedKey);
+        assert!(
+            !cm.is_marked_ready(addr),
+            "ReplacedKey must clear stale ready_peers entry"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_acceptor_reliability_resets_expired_counts_on_new_outcome() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 1, 10, false);
+        let acceptor = make_addr(9603);
+        let t0 = Instant::now();
+
+        for _ in 0..5 {
+            cm.record_acceptor_outcome(acceptor, false, t0);
+        }
+
+        // Advance past TTL without running periodic cleanup first.
+        let t1 = t0 + ConnectionManager::ACCEPTOR_STATS_TTL + Duration::from_secs(1);
+        cm.record_acceptor_outcome(acceptor, true, t1);
+
+        // Expected fresh window: (1 + 1) / (1 + 2) = 2/3, not (1 + 1) / (6 + 2) = 2/8.
+        let rel = cm.peer_acceptor_reliability(acceptor, t1);
+        assert!(
+            (rel - (2.0 / 3.0)).abs() < 1e-9,
+            "expired acceptor counts must reset on a new outcome (got {rel})"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_acceptor_reliability_cap_evicts_expired_then_oldest() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 1, 10, false);
+        let cap = ConnectionManager::ACCEPTOR_STATS_MAX_ENTRIES;
+        let t0 = Instant::now();
+        let addr_of = |i: usize| -> SocketAddr {
+            SocketAddr::from(([10, 80, (i / 256) as u8, (i % 256) as u8], 9000))
+        };
+
+        // Record one entry at t0, then advance 10 seconds and fill the rest of
+        // the cap so `addr_of(0)` is the oldest entry.
+        cm.record_acceptor_outcome(addr_of(0), true, t0);
+        let t1 = t0 + Duration::from_secs(10);
+        for i in 1..cap {
+            cm.record_acceptor_outcome(addr_of(i), true, t1);
+        }
+        assert_eq!(cm.acceptor_reliability.read().len(), cap);
+
+        // Updating an already-tracked peer at capacity must not evict anyone.
+        cm.record_acceptor_outcome(addr_of(1), false, t1 + Duration::from_secs(1));
+        assert_eq!(cm.acceptor_reliability.read().len(), cap);
+        assert!(cm.acceptor_reliability.read().contains_key(&addr_of(0)));
+
+        // Inserting a brand-new peer when all entries are fresh evicts the
+        // oldest `last_updated` entry (`addr_of(0)`).
+        let fresh_new = addr_of(cap);
+        let t2 = t1 + Duration::from_secs(2);
+        cm.record_acceptor_outcome(fresh_new, true, t2);
+        {
+            let map = cm.acceptor_reliability.read();
+            assert_eq!(map.len(), cap);
+            assert!(
+                !map.contains_key(&addr_of(0)),
+                "oldest fresh acceptor must be evicted at capacity"
+            );
+            assert!(map.contains_key(&fresh_new));
+            assert!(map.contains_key(&addr_of(1)));
+        }
+
+        // Advance so `addr_of(2..cap)` at t1 expire while `addr_of(1)` and
+        // `fresh_new` remain fresh: inserting another new peer must sweep the
+        // expired entries first and spare the fresh ones.
+        let t3 = t1 + ConnectionManager::ACCEPTOR_STATS_TTL;
+        let another_new = addr_of(cap + 1);
+        cm.record_acceptor_outcome(another_new, true, t3);
+        let map = cm.acceptor_reliability.read();
+        assert_eq!(
+            map.len(),
+            3,
+            "all expired entries must be swept at capacity, leaving only the 3 fresh peers"
+        );
+        assert!(map.contains_key(&addr_of(1)), "fresh peer must survive");
+        assert!(map.contains_key(&fresh_new), "fresh peer must survive");
+        assert!(map.contains_key(&another_new));
+        assert!(
+            !map.contains_key(&addr_of(2)),
+            "expired peers must be swept before evicting fresh ones"
+        );
+        assert!(
+            !map.contains_key(&addr_of(3)),
+            "all expired peers must be swept, not only the smallest key"
+        );
+    }
+
+    #[test]
+    fn test_concurrent_add_and_prune_leaves_no_orphaned_per_peer_state() {
+        use std::sync::Barrier;
+
+        let cm = Arc::new(make_connection_manager(Some(make_addr(8000)), 1, 20, false));
+        let addr = make_addr(9610);
+        let key = TransportKeypair::new();
+        let pub_key = key.public().clone();
+        let mut observed_pruned = 0usize;
+
+        for round in 0..200 {
+            let start = Arc::new(Barrier::new(2));
+            let cm_add = Arc::clone(&cm);
+            let s_add = Arc::clone(&start);
+            let pk = pub_key.clone();
+            let cm_prune = Arc::clone(&cm);
+            let s_prune = Arc::clone(&start);
+            // Alternate spawn order across rounds so neither thread is
+            // systematically biased to release the barrier first on 1-2 vCPU runners.
+            let (t1, t2) = if round % 2 == 0 {
+                (
+                    std::thread::spawn(move || {
+                        s_add.wait();
+                        cm_add.add_connection(Location::new(0.4), addr, pk, false);
+                    }),
+                    std::thread::spawn(move || {
+                        s_prune.wait();
+                        cm_prune.prune_alive_connection(addr);
+                    }),
+                )
+            } else {
+                (
+                    std::thread::spawn(move || {
+                        s_prune.wait();
+                        cm_prune.prune_alive_connection(addr);
+                    }),
+                    std::thread::spawn(move || {
+                        s_add.wait();
+                        cm_add.add_connection(Location::new(0.4), addr, pk, false);
+                    }),
+                )
+            };
+            t1.join().expect("worker 1");
+            t2.join().expect("worker 2");
+
+            // Check invariant directly WITHOUT calling a cleanup prune first:
+            // whenever the peer is not in the ring, neither connected_since nor
+            // peer_health may retain an orphaned entry from a racing add.
+            if !cm.is_in_ring(addr) {
+                observed_pruned += 1;
+                assert!(
+                    cm.connected_since(addr).is_none(),
+                    "orphaned connected_since entry left after racing add + prune"
+                );
+                assert!(
+                    !cm.peer_health.lock().stats.contains_key(&addr),
+                    "orphaned peer_health entry left after racing add + prune"
+                );
+            }
+        }
+        assert!(
+            observed_pruned > 0,
+            "test must observe at least one round ending with peer pruned"
         );
     }
 }

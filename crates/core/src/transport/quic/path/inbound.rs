@@ -64,7 +64,10 @@
 //!   The fragment that completes the buffer is held back until the end of
 //!   the stream is seen, so an overlong stream never looks complete.
 //! - Idle and age eviction use the UDP limits (`streaming_handle_idle_timeout`,
-//!   `inbound_stream_age_limit`) and counters (`EvictedIdle`, `EvictedAge`).
+//!   `inbound_stream_age_limit`) and counters (`EvictedIdle`, `EvictedAge`),
+//!   and so does the progress floor (`streaming::stream_below_floor`,
+//!   `EvictedBelowRate`); a stream ended below its floor while this node's
+//!   budget throttles the path is counted apart, as `ThrottledBelowRate`.
 //!
 //! Differences from the UDP path, and why:
 //! - Eviction is checked by a timer per stream on the path's clock, when the
@@ -185,12 +188,29 @@ impl InboundShort {
 ///
 /// `handle` is the transport-internal `StreamHandle`; the connection wraps it in
 /// a `boundary::IncomingStream` before anything above the transport sees it.
-#[derive(Debug)]
 pub(crate) struct InboundStreamArrival {
     pub(crate) stream_id: StreamId,
     /// The message announcing the stream, if the sender sent one.
     pub(crate) metadata: Option<Bytes>,
     pub(crate) handle: StreamHandle,
+}
+
+impl std::fmt::Debug for InboundStreamArrival {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            stream_id,
+            metadata,
+            handle,
+        } = self;
+        f.debug_struct("InboundStreamArrival")
+            .field("stream_id", stream_id)
+            .field(
+                "metadata",
+                &crate::util::bounded_debug::OptBytesPreview(metadata.as_deref()),
+            )
+            .field("handle", handle)
+            .finish()
+    }
 }
 
 /// Everything the receive task needs, shared by all its stream readers.
@@ -200,6 +220,7 @@ pub(in crate::transport::quic) struct Receiver<T> {
     stats: Arc<QuicPathStats>,
     shorts: mpsc::Sender<InboundShort>,
     streams: mpsc::Sender<InboundStreamArrival>,
+    refused_streams: super::SharedInboundStreamSink,
     controls: mpsc::Sender<Bytes>,
     /// Source of the budget keys short messages are charged under.
     next_short_key: AtomicU32,
@@ -225,6 +246,9 @@ pub(in crate::transport::quic) struct Receiver<T> {
     /// The peer's uni-stream limit, lowered while one-packet Shorts wait for
     /// room ([`StreamLimit`]).
     stream_limit: Arc<StreamLimit>,
+    /// Reads the connection's figures for a large stream's
+    /// `transfer_completed` ([`super::transfer`]); `None` until set.
+    figures: Option<super::transfer::FiguresSource>,
     /// The connection's round trip, for the consumers of the streams it
     /// fills (`StreamHandle::fragment_gap_limit`): set at each stream
     /// admitted and at each tick of the path's acknowledgement watch.
@@ -332,6 +356,51 @@ impl<T: TimeSource> Receiver<T> {
         }
     }
 
+    /// Read the connection's figures from `figures` for large streams'
+    /// `transfer_completed` events. Before any stream is read.
+    pub(in crate::transport::quic) fn set_figures(
+        &mut self,
+        figures: super::transfer::FiguresSource,
+    ) {
+        self.figures = Some(figures);
+    }
+
+    /// Start watching a data stream of `bytes` (wire bytes) for its
+    /// receive-side event; `None` below `QuicTransferDetail::MIN_BYTES`, so
+    /// small streams emit no receive event. `TransferWatch::start` enforces
+    /// that threshold itself; the early return here only saves a small
+    /// stream reading the connection's figures. `started` is when its reader
+    /// began; `header` gives the stream's id and where its body starts.
+    fn watch_transfer(
+        &self,
+        bytes: u64,
+        metadata: Option<&[u8]>,
+        header: &FrameHeader,
+        started: u64,
+    ) -> Option<ReceiveReport> {
+        if bytes < crate::tracing::QuicTransferDetail::MIN_BYTES {
+            return None;
+        }
+        let figures = self.figures.as_ref()?;
+        let watch = super::transfer::TransferWatch::start(
+            figures,
+            figures.figures(),
+            bytes,
+            metadata,
+            crate::tracing::TransferDirection::Receive,
+        )?;
+        Some(ReceiveReport {
+            watch,
+            figures: figures.clone(),
+            stream_id: header.stream_id(),
+            bytes,
+            started,
+            body_start: (HEADER_LEN as u64) + u64::from(header.metadata_len()),
+            announce_wait: 0,
+            reason: None,
+        })
+    }
+
     /// Tell `meter` of every read from now on. Before any stream is read.
     pub(in crate::transport::quic) fn set_meter(&mut self, meter: Arc<ConnMeter>) {
         self.meter = Some(meter);
@@ -365,7 +434,11 @@ impl<T: TimeSource> Receiver<T> {
         closer: super::super::QuicCloser,
         staging_cap: usize,
     ) -> Self {
-        let super::QuicDataSenders { shorts, streams } = data;
+        let super::QuicDataSenders {
+            shorts,
+            streams,
+            refused_streams,
+        } = data;
         let node = stats.node();
         Self {
             time,
@@ -373,6 +446,7 @@ impl<T: TimeSource> Receiver<T> {
             stats,
             shorts,
             streams,
+            refused_streams,
             controls,
             next_short_key: AtomicU32::new(1),
             accept_data,
@@ -389,6 +463,7 @@ impl<T: TimeSource> Receiver<T> {
             meter: None,
             staging: Arc::new(ConnStaging::new(staging_cap, node)),
             stream_limit: Arc::new(StreamLimit::new(None, 0, 0)),
+            figures: None,
             #[cfg(test)]
             panic_on_stream: false,
             #[cfg(test)]
@@ -803,6 +878,15 @@ enum ReadFailure {
     /// The age limit came while the idle timer was paused for our own
     /// throttle ([`BodyReader::read_piece`]).
     ThrottledPastAge,
+    /// No byte for [`THROTTLED_IDLE_PERIODS`] idle periods, while the idle
+    /// timer was paused for our own throttle.
+    ThrottledIdle,
+    /// Below its minimum progress rate ([`BodyReader::below_floor`]).
+    BelowMinimumRate,
+    /// Below its minimum progress rate, after this node's own budget
+    /// throttled the connection at some point in the stream's life, so the
+    /// shortfall may be ours: ended all the same, but not blamed on the peer.
+    ThrottledBelowRate,
     Other,
 }
 
@@ -847,6 +931,10 @@ struct BodyReader<T: TimeSource> {
     /// Start time plus the age limit (the uncharged one until admitted).
     age_deadline: u64,
     last_progress: u64,
+    /// When a byte last arrived. Unlike
+    /// `last_progress`, a throttle pause does not move it, so a paused
+    /// stream that receives nothing still ends ([`THROTTLED_IDLE_PERIODS`]).
+    last_byte: u64,
     timer: Pin<Box<dyn Future<Output = ()> + Send>>,
     /// The deadline `timer` is armed for.
     timer_at: u64,
@@ -881,6 +969,43 @@ struct BodyReader<T: TimeSource> {
     /// ([`Self::set_stream_age`]); `None` before admission and for an
     /// uncharged message.
     age: Option<StreamAge>,
+    /// Bytes read on this stream so far, its header included: the progress
+    /// its floor counts (`Self::below_floor`). The header and metadata are
+    /// at most one fragment, and a body piece read with the header counts.
+    own_read: u64,
+    /// The longest time between two reads that returned bytes, in
+    /// nanoseconds, while the transfer is watched, counted from the watch;
+    /// `None` before the first read after it.
+    longest_gap: Option<u64>,
+    /// Where the current gap began: the watch's start, the last read that
+    /// returned bytes, or the end of an announce wait (a wait of this
+    /// stream's own is not the peer's). `None` while not watched.
+    gap_since: Option<u64>,
+    /// Our throttle was in force during one of the gaps.
+    throttled: bool,
+    /// A watched (large) data stream's report: emitted as completed by
+    /// [`Self::report_completed`], else as failed when the reader drops.
+    report: Option<ReceiveReport>,
+}
+
+/// A watched data stream's receive-side event, held by its reader so that
+/// every way the read ends (completion, a failure, a stop, a refusal, a
+/// dropped task) reports it once.
+struct ReceiveReport {
+    watch: super::transfer::TransferWatch,
+    figures: super::transfer::FiguresSource,
+    stream_id: StreamId,
+    /// Wire bytes declared (`total_len`).
+    bytes: u64,
+    /// When the reader began.
+    started: u64,
+    /// The stream offset where the counted bytes begin (after the header and
+    /// metadata).
+    body_start: u64,
+    /// Nanoseconds spent waiting for room to announce the stream.
+    announce_wait: u64,
+    /// Why the read failed, from the first failure or stop recorded.
+    reason: Option<String>,
 }
 
 /// An admitted stream's age ([`BodyReader::set_stream_age`]).
@@ -891,6 +1016,9 @@ struct StreamAge {
     read_then: u64,
     /// The hard ceiling: admission plus [`STREAM_AGE_LIMIT`].
     ceiling_at: u64,
+    /// The stream's declared length (uncompressed, for a compressed
+    /// stream), which its progress floor is paced on.
+    total: u64,
 }
 
 impl<T: TimeSource> BodyReader<T> {
@@ -917,6 +1045,7 @@ impl<T: TimeSource> BodyReader<T> {
             idle_nanos,
             age_deadline,
             last_progress: now,
+            last_byte: now,
             timer,
             timer_at,
             end: None,
@@ -931,6 +1060,11 @@ impl<T: TimeSource> BodyReader<T> {
             progressed: false,
             ticket: None,
             age: None,
+            own_read: 0,
+            longest_gap: None,
+            gap_since: None,
+            throttled: false,
+            report: None,
         }
     }
 
@@ -944,12 +1078,16 @@ impl<T: TimeSource> BodyReader<T> {
     /// own rate falls with the streams beside it, while the connection's
     /// does not; and a peer that holds streams open must keep its connection
     /// delivering at the floor to keep them.
+    ///
+    /// The stream is also held to a minimum progress rate from then
+    /// ([`Self::below_floor`]).
     fn set_stream_age(&mut self, total: u64) {
         let now = self.time.now_nanos();
         self.age = Some(StreamAge {
             admitted_at: now,
             read_then: self.conn_ranges.read_bytes(),
             ceiling_at: now.saturating_add(nanos(stream_age_limit())),
+            total,
         });
         self.set_age_limit(inbound_stream_age_limit(total).min(stream_age_limit()));
     }
@@ -988,6 +1126,45 @@ impl<T: TimeSource> BodyReader<T> {
         self.last_progress
             .saturating_add(self.idle_nanos)
             .min(self.age_deadline)
+            .min(self.floor_deadline())
+    }
+
+    /// Whether the admitted stream is below its minimum progress rate at
+    /// `now` (`streaming::stream_below_floor`): its bytes read on the wire,
+    /// against its declared length. For a compressed stream
+    /// that is the uncompressed length, the size it is charged for, so a
+    /// small declared compressed length does not lower the floor; such a
+    /// stream is exempt once all its bytes are read. Never once every byte
+    /// is read: what is left waits on this node's consumer, not the peer.
+    fn below_floor(&self, now: u64) -> bool {
+        let Some(age) = &self.age else {
+            return false;
+        };
+        if self.finished || self.all_read() {
+            return false;
+        }
+        crate::transport::peer_connection::streaming::stream_below_floor(
+            age.total,
+            self.own_read,
+            Duration::from_nanos(now.saturating_sub(age.admitted_at)),
+        )
+    }
+
+    /// When the admitted stream would fall below its minimum progress rate
+    /// at the bytes it has now (`now` once it is). `u64::MAX` before
+    /// admission and once every byte is read.
+    fn floor_deadline(&self) -> u64 {
+        let Some(age) = &self.age else {
+            return u64::MAX;
+        };
+        if self.finished || self.all_read() {
+            return u64::MAX;
+        }
+        let limit = crate::transport::peer_connection::streaming::stream_progress_deadline(
+            age.total,
+            self.own_read,
+        );
+        age.admitted_at.saturating_add(nanos(limit))
     }
 
     /// The stream may carry bytes up to `end` (exclusive), counted from its
@@ -1025,7 +1202,12 @@ impl<T: TimeSource> BodyReader<T> {
         match read {
             Ok(Some(chunk)) => {
                 let now = self.time.now_nanos();
+                self.close_gap(now);
+                if self.gap_since.is_some() {
+                    self.gap_since = Some(now);
+                }
                 self.last_progress = now;
+                self.last_byte = now;
                 self.paused = false;
                 self.progressed = true;
                 let start = chunk.offset;
@@ -1035,6 +1217,7 @@ impl<T: TimeSource> BodyReader<T> {
                 }
                 let prefix = self.ranges.prefix();
                 let added = self.ranges.insert(start, stop)?;
+                self.own_read = self.own_read.saturating_add(stop - start);
                 self.conn_ranges.note_read(stop - start);
                 if let Some(meter) = &self.meter {
                     // Every byte read is a credit quinn returns; only bytes that
@@ -1107,16 +1290,38 @@ impl<T: TimeSource> BodyReader<T> {
                         self.paused = false;
                     }
                     // Idle first, as the UDP sweep does.
-                    if now >= self.last_progress.saturating_add(self.idle_nanos)
-                        && !self.pause_for_throttle(now, throttle)
-                    {
-                        return Err(ReadFailure::Idle);
+                    if now >= self.last_progress.saturating_add(self.idle_nanos) {
+                        if !self.pause_for_throttle(now, throttle) {
+                            return Err(ReadFailure::Idle);
+                        }
+                        // Paused: the throttle slows the stream, but a
+                        // stream that got nothing for this long has stopped.
+                        let limit = self
+                            .idle_nanos
+                            .saturating_mul(u64::from(THROTTLED_IDLE_PERIODS));
+                        if now >= self.last_byte.saturating_add(limit) {
+                            return Err(ReadFailure::ThrottledIdle);
+                        }
                     }
                     if now >= self.age_deadline && !self.extend_age(now) {
                         return Err(if self.paused {
                             ReadFailure::ThrottledPastAge
                         } else {
                             ReadFailure::Age
+                        });
+                    }
+                    if self.below_floor(now) {
+                        // Our throttle, in force at the cut, may be holding
+                        // the stream back; one that has ended is not, so the
+                        // peer is blamed, as for the other throttled ends.
+                        let ours = self
+                            .meter
+                            .as_ref()
+                            .is_some_and(|meter| meter.throttled_since(now).is_some());
+                        return Err(if ours {
+                            ReadFailure::ThrottledBelowRate
+                        } else {
+                            ReadFailure::BelowMinimumRate
                         });
                     }
                     self.timer_at = self.deadline();
@@ -1128,8 +1333,9 @@ impl<T: TimeSource> BodyReader<T> {
 
     /// The idle timeout passed at `now`. If the budget is throttling the
     /// connection (since `began`) and this stream was not already idle when
-    /// the throttle began (a byte arrived on it in the idle period before),
-    /// the slowdown is ours, not the peer's: the idle timer is paused
+    /// the throttle began (a byte arrived on it, or an earlier throttle
+    /// paused it, in the idle period before), the slowdown is ours, not the
+    /// peer's: the idle timer is paused
     /// (restarted from now) and true is returned. A stream already silent
     /// then, or one that never received a byte, keeps its idle timer
     /// (buffer-budget design M6). The age limit still applies.
@@ -1137,10 +1343,18 @@ impl<T: TimeSource> BodyReader<T> {
     /// The throttle cannot tell why the connection was held back, so a peer
     /// that sends flat out and fills the window it was given counts as
     /// throttled too (`budget::Evaluation::throttled`), pausing the idle
-    /// timers of its own other streams that were active when it began. That
-    /// gives a peer nothing it could not have by trickling a byte per idle
-    /// period: each stream still ends at its age limit.
+    /// timers of its own other streams that were active when it began. A
+    /// paused stream still needs a byte every [`THROTTLED_IDLE_PERIODS`]
+    /// idle periods, so such a peer can keep a stream open on a quarter of
+    /// the bytes an unthrottled one needs, and each stream still ends at its
+    /// age limit.
     fn pause_for_throttle(&mut self, now: u64, began: Option<u64>) -> bool {
+        // Against `last_progress`, which a pause moves, and not `last_byte`:
+        // a throttle is a run of short holds (`throttle_began` resets when
+        // one lapses before the next), so a slowed stream that was paused in
+        // one hold would otherwise end idle when the next begins. A stream
+        // silent since before the first hold is not paused here; one paused
+        // and then silent is ended by `THROTTLED_IDLE_PERIODS`.
         if !self.progressed || !idle_is_ours(self.last_progress, self.idle_nanos, began) {
             return false;
         }
@@ -1350,6 +1564,7 @@ impl<T: TimeSource> BodyReader<T> {
     /// Stop the stream (STOP_SENDING) with `code`. Harmless if it already
     /// ended. Nothing more is read from it.
     fn stop(&mut self, code: u32) {
+        self.note_failure(|| format!("QUIC receive: stopped with code {code}"));
         self.recv.stop(code.into()).ok();
         if let Some(ticket) = &mut self.ticket {
             ticket.idle();
@@ -1357,9 +1572,120 @@ impl<T: TimeSource> BodyReader<T> {
     }
 }
 
+impl<T: TimeSource> BodyReader<T> {
+    /// Record why a watched stream failed, unless a reason is recorded.
+    fn note_failure(&mut self, reason: impl FnOnce() -> String) {
+        if let Some(report) = &mut self.report
+            && report.reason.is_none()
+        {
+            report.reason = Some(reason());
+        }
+    }
+
+    /// Add `nanos` of waiting for room to announce the stream.
+    fn note_announce_wait(&mut self, nanos: u64) {
+        if let Some(report) = &mut self.report {
+            report.announce_wait = report.announce_wait.saturating_add(nanos);
+            self.gap_since = Some(self.time.now_nanos());
+        }
+    }
+
+    /// Watch this stream (`report` is `Some` for a large one): its gaps are
+    /// counted from now.
+    fn watch(&mut self, report: Option<ReceiveReport>) {
+        self.gap_since = report.as_ref().map(|_| self.time.now_nanos());
+        self.report = report;
+    }
+
+    /// The gap open since `gap_since` ends at `now`: count it, and whether
+    /// our throttle overlapped it. Nothing while not watched.
+    fn close_gap(&mut self, now: u64) {
+        let Some(since) = self.gap_since else {
+            return;
+        };
+        let gap = now.saturating_sub(since);
+        self.longest_gap = Some(self.longest_gap.map_or(gap, |longest| longest.max(gap)));
+        if !self.throttled
+            && self
+                .meter
+                .as_ref()
+                .is_some_and(|meter| meter.throttled_after(since))
+        {
+            self.throttled = true;
+        }
+    }
+
+    fn observations(&self, announce_wait: u64) -> super::transfer::EndObservations {
+        super::transfer::EndObservations::Receive {
+            longest_gap: self.longest_gap.map(Duration::from_nanos),
+            announce_wait: Duration::from_nanos(announce_wait),
+            throttled: self.throttled,
+        }
+    }
+
+    /// The watched stream was read whole: emit its `transfer_completed`.
+    fn report_completed(&mut self) {
+        let Some(report) = self.report.take() else {
+            return;
+        };
+        let at_start = report.watch.at_start();
+        let at_end = report.figures.figures();
+        let elapsed = Duration::from_nanos(self.time.now_nanos().saturating_sub(report.started));
+        let detail = report
+            .watch
+            .finish(at_end, self.observations(report.announce_wait));
+        super::transfer::emit_completed(
+            report.stream_id.0 as u64,
+            report.figures.remote_addr(),
+            report.bytes,
+            elapsed,
+            Some(at_start),
+            at_end,
+            detail,
+            crate::tracing::TransferDirection::Receive,
+        );
+    }
+
+    /// The watched stream ended without being read whole: emit its
+    /// `transfer_failed`. Not during an unwind, since reading the figures
+    /// calls quinn, and nothing run during an unwind may.
+    fn report_failed(&mut self) {
+        let Some(report) = self.report.take() else {
+            return;
+        };
+        if std::thread::panicking() {
+            return;
+        }
+        // The stall that ended the stream is the gap still open: count it.
+        self.close_gap(self.time.now_nanos());
+        let at_end = report.figures.figures();
+        let elapsed = Duration::from_nanos(self.time.now_nanos().saturating_sub(report.started));
+        let received = self.ranges.prefix().saturating_sub(report.body_start);
+        let detail = report
+            .watch
+            .finish(at_end, self.observations(report.announce_wait));
+        super::transfer::emit_failed(
+            report.stream_id.0 as u64,
+            report.figures.remote_addr(),
+            received,
+            report
+                .reason
+                .unwrap_or_else(|| "QUIC receive: ended before it was read whole".into()),
+            elapsed,
+            None,
+            None,
+            false,
+            detail,
+            crate::tracing::TransferDirection::Receive,
+        );
+    }
+}
+
 impl<T: TimeSource> Drop for BodyReader<T> {
     fn drop(&mut self) {
+        self.report_failed();
         let gaps = self.ranges.gaps();
+
         if self.finished || self.reset {
             self.conn_ranges.remove(gaps);
         } else {
@@ -1471,7 +1797,7 @@ impl ConnStaging {
         let cap = self.cap.load(Ordering::Relaxed);
         let added = self
             .held
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
                 held.checked_add(bytes).filter(|after| *after <= cap)
             });
         match added {
@@ -1492,7 +1818,7 @@ impl ConnStaging {
     fn release(&self, bytes: usize) {
         // The closure never refuses, so this cannot fail.
         self.held
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
                 Some(held.saturating_sub(bytes))
             })
             .ok();
@@ -1878,7 +2204,7 @@ impl ConnRanges {
         };
         let before = self
             .held
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
                 Some(apply(held))
             })
             .unwrap_or_else(|held| held);
@@ -2040,6 +2366,18 @@ fn uncharged_age_limit() -> Duration {
 /// per-peer inbound budget (`MAX_INBOUND_STREAM_BYTES_PER_CONNECTION`), and
 /// by the stream limit; there is no node-wide allowance.
 pub(in crate::transport::quic) const STREAM_AGE_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// How many idle periods a stream may receive no byte at all while the
+/// buffer budget throttles its connection, before it ends anyway
+/// (`ReadFailure::ThrottledIdle`). A throttle holds a connection's windows
+/// below what it needs, which slows each stream (quinn shares the connection
+/// with `send_fairness`, and the receive window has a floor) but should not
+/// stop one, so a stream that gets nothing for this long is treated as one
+/// its sender stopped sending. That is an inference, not something the
+/// receiver can observe. The 4 is a judgment, not a measurement: generous
+/// against round-robin delays, and 2 minutes at the 30 s production idle
+/// timeout instead of up to the 2 h age ceiling (#6607).
+pub(in crate::transport::quic) const THROTTLED_IDLE_PERIODS: u32 = 4;
 
 /// [`STREAM_AGE_LIMIT`], or the (longer) simulation idle threshold when it
 /// is on, as `inbound_stream_age_limit` does.
@@ -2238,6 +2576,9 @@ async fn read_one<T: TimeSource>(
                 }
             };
             if let Err(failure) = reader.set_end((HEADER_LEN as u64).saturating_add(body)) {
+                if matches!(header.kind(), FrameKind::Stream | FrameKind::StreamZstd) {
+                    receiver.notify_stream_refused(header.stream_id());
+                }
                 receiver.fail(&mut reader, failure, Charged::No);
                 return;
             }
@@ -2294,11 +2635,14 @@ impl<T: TimeSource> Receiver<T> {
     /// Count a failed read and stop the stream where that tells the sender
     /// something.
     fn fail(&self, reader: &mut BodyReader<T>, failure: ReadFailure, charged: Charged) {
+        reader.note_failure(|| format!("QUIC receive: {failure:?}"));
         if let Some(source) = &reader.source {
             source.end(match failure {
-                ReadFailure::Idle => QuicSourceEnd::Idle,
+                ReadFailure::Idle | ReadFailure::ThrottledIdle => QuicSourceEnd::Idle,
                 // The age limit, reached while a throttle paused the idle timer.
                 ReadFailure::Age | ReadFailure::ThrottledPastAge => QuicSourceEnd::Age,
+                ReadFailure::BelowMinimumRate => QuicSourceEnd::BelowMinimumRate,
+                ReadFailure::ThrottledBelowRate => QuicSourceEnd::ThrottledBelowRate,
                 ReadFailure::Truncated(_)
                 | ReadFailure::Overlong
                 | ReadFailure::Reset
@@ -2337,10 +2681,32 @@ impl<T: TimeSource> Receiver<T> {
                 }
                 reader.stop(stop_code::EVICTED);
             }
+            ReadFailure::BelowMinimumRate => {
+                // Only admitted (charged) streams have a floor.
+                stats.record_shared(InboundStreamOutcome::EvictedBelowRate);
+                reader.stop(stop_code::EVICTED);
+            }
+            ReadFailure::ThrottledBelowRate => {
+                // Our throttle was in force at the cut: counted apart from
+                // `EvictedBelowRate`, and reaches consumers as
+                // `StreamError::ThrottledBelowRate`, which a GET does not
+                // blame on the peer.
+                stats.record(QuicInboundOutcome::ThrottledBelowRate);
+                reader.stop(stop_code::EVICTED);
+            }
             ReadFailure::ThrottledPastAge => {
                 // Not the peer's fault: counted apart from `EvictedIdle` and
                 // `EvictedAge`, so a budget that throttles too hard shows.
                 stats.record(QuicInboundOutcome::ThrottledPastAge);
+                reader.stop(stop_code::EVICTED);
+            }
+            ReadFailure::ThrottledIdle => {
+                // Counted apart from `EvictedIdle` too: it ended under our
+                // throttle, so whether the peer stopped or the throttle
+                // starved it cannot be told apart here. Not split by
+                // `charged`, like `ThrottledPastAge`: the count exists to show
+                // the bound firing at all.
+                stats.record(QuicInboundOutcome::ThrottledIdle);
                 reader.stop(stop_code::EVICTED);
             }
             ReadFailure::TooManyRanges => {
@@ -2408,6 +2774,22 @@ impl<T: TimeSource> Receiver<T> {
         self.stats.record(kind);
         tracing::debug!(?rejection, total, "QUIC path: refusing an inbound stream");
         reader.stop(stop_code::BUDGET_REFUSED);
+    }
+
+    /// Notify the operations-level `InboundStreamRegistry` that `stream_id`
+    /// was refused or failed before announcement so a companion metadata
+    /// waiter fails fast instead of waiting out `STREAM_CLAIM_TIMEOUT`.
+    fn notify_stream_refused(&self, stream_id: StreamId) {
+        // Clone and drop the read guard BEFORE calling into the registry so we
+        // never nest `refused_streams` with `OrphanStreamRegistry`'s locks.
+        let target = self
+            .refused_streams
+            .read()
+            .as_ref()
+            .map(|(peer_addr, registry)| (*peer_addr, Arc::clone(registry)));
+        if let Some((peer_addr, registry)) = target {
+            registry.fail_inbound_stream(peer_addr, stream_id);
+        }
     }
 
     /// A key for a short message's charge that no held charge uses. Short
@@ -2559,6 +2941,7 @@ impl<T: TimeSource> Receiver<T> {
     }
 
     async fn read_stream(&self, mut reader: BodyReader<T>, header: FrameHeader) {
+        let started = self.time.now_nanos();
         let stream_id = header.stream_id();
         let total = header.total_len();
         let handle = {
@@ -2576,6 +2959,7 @@ impl<T: TimeSource> Receiver<T> {
             }
             if let Err(rejection) = budget.check(total, Releaser::Quic) {
                 drop(budget);
+                self.notify_stream_refused(stream_id);
                 self.refuse(
                     &mut reader,
                     rejection,
@@ -2655,6 +3039,7 @@ impl<T: TimeSource> Receiver<T> {
                     (Ok(metadata), _) => Some(metadata),
                     // Recorded where the piece was refused.
                     (Err(_), Some(code)) => {
+                        self.notify_stream_refused(stream_id);
                         if code == stop_code::CANCELLED {
                             ended_locally(&mut reader);
                         }
@@ -2662,12 +3047,14 @@ impl<T: TimeSource> Receiver<T> {
                         return;
                     }
                     (Err(failure), None) => {
+                        self.notify_stream_refused(stream_id);
                         self.fail(&mut reader, failure, Charged::Yes);
                         return;
                     }
                 }
             }
         };
+        reader.watch(self.watch_transfer(total, metadata.as_deref(), &header, started));
         let arrival = InboundStreamArrival {
             stream_id,
             metadata,
@@ -2684,6 +3071,7 @@ impl<T: TimeSource> Receiver<T> {
         });
         drop(handle);
         if let Err(code) = fed {
+            self.notify_stream_refused(stream_id);
             if code == stop_code::CANCELLED {
                 ended_locally(&mut reader);
             }
@@ -2702,6 +3090,7 @@ impl<T: TimeSource> Receiver<T> {
         let permit = match self.streams.try_reserve() {
             Ok(permit) => permit,
             Err(mpsc::error::TrySendError::Full(())) => {
+                let wait_began = self.time.now_nanos();
                 let waiting =
                     WaitingGuard::new(&self.stats, QuicInboundOutcome::StreamAbandonedWaiting);
                 let mut reserve = std::pin::pin!(self.streams.reserve());
@@ -2740,6 +3129,7 @@ impl<T: TimeSource> Receiver<T> {
                                 &piece,
                             ) {
                                 waiting.disarm();
+                                self.notify_stream_refused(stream_id);
                                 return;
                             }
                         }
@@ -2753,22 +3143,26 @@ impl<T: TimeSource> Receiver<T> {
                     }
                 };
                 waiting.disarm();
+                reader.note_announce_wait(self.time.now_nanos().saturating_sub(wait_began));
                 match waited {
                     Ok(Ok(permit)) => permit,
                     // The node's consumer of new streams is gone.
                     Ok(Err(_)) => {
+                        self.notify_stream_refused(stream_id);
                         self.stats.record(QuicInboundOutcome::StreamDroppedFull);
                         ended_locally(&mut reader);
                         reader.stop(stop_code::CHANNEL_FULL);
                         return;
                     }
                     Err(failure) => {
+                        self.notify_stream_refused(stream_id);
                         self.fail(&mut reader, failure, Charged::Yes);
                         return;
                     }
                 }
             }
             Err(mpsc::error::TrySendError::Closed(())) => {
+                self.notify_stream_refused(stream_id);
                 self.stats.record(QuicInboundOutcome::StreamDroppedFull);
                 ended_locally(&mut reader);
                 reader.stop(stop_code::CHANNEL_FULL);
@@ -2812,6 +3206,7 @@ impl<T: TimeSource> Receiver<T> {
         guard.complete = true;
         self.stats.record(QuicInboundOutcome::CompletedStream);
         self.completed(&mut reader);
+        reader.report_completed();
     }
 
     async fn read_stream_zstd(&self, mut reader: BodyReader<T>, header: FrameHeader) {
@@ -2823,12 +3218,14 @@ impl<T: TimeSource> Receiver<T> {
             ZstdStreamDecompressor, ZstdStreamError,
         };
 
+        let started = self.time.now_nanos();
         let stream_id = header.stream_id();
         let meta_len = header.metadata_len() as usize;
         let prefix_len = meta_len + STREAM_ZSTD_LEN_PREFIX_BYTES;
         let prefix = match reader.read_exact(prefix_len).await {
             Ok(bytes) => bytes,
             Err(failure) => {
+                self.notify_stream_refused(stream_id);
                 self.fail(&mut reader, failure, Charged::No);
                 return;
             }
@@ -2844,6 +3241,7 @@ impl<T: TimeSource> Receiver<T> {
                 .expect("exact 8-byte uncompressed length"),
         );
         if let Err(rejection) = check_declared_stream_length(uncompressed_len) {
+            self.notify_stream_refused(stream_id);
             self.stats.record(QuicInboundOutcome::of_header_error(
                 &HeaderError::InvalidLength(rejection),
             ));
@@ -2862,6 +3260,7 @@ impl<T: TimeSource> Receiver<T> {
         // memory-amplification attacks where a peer declares a tiny `uncompressed_len`
         // with a huge compressed body.
         if header.total_len() >= uncompressed_len {
+            self.notify_stream_refused(stream_id);
             self.stats.record(QuicInboundOutcome::of_header_error(
                 &HeaderError::InvalidLength(StreamLengthRejection::TooLarge),
             ));
@@ -2893,6 +3292,7 @@ impl<T: TimeSource> Receiver<T> {
             }
             if let Err(rejection) = budget.check(charge_bytes, Releaser::Quic) {
                 drop(budget);
+                self.notify_stream_refused(stream_id);
                 self.refuse(
                     &mut reader,
                     rejection,
@@ -2926,6 +3326,7 @@ impl<T: TimeSource> Receiver<T> {
         ) {
             Ok(dec) => dec,
             Err(err) => {
+                self.notify_stream_refused(stream_id);
                 tracing::warn!(%err, "QUIC path: failed to initialize zstd stream decoder");
                 self.fail(&mut reader, ReadFailure::Other, Charged::Yes);
                 reader.stop(stop_code::FRAGMENT_REFUSED);
@@ -2946,6 +3347,13 @@ impl<T: TimeSource> Receiver<T> {
             + u64::from(header.metadata_len())
             + (STREAM_ZSTD_LEN_PREFIX_BYTES as u64);
         let mut rechunker = Rechunker::new(uncompressed_len);
+        // Wire bytes, as the sender's event counts a compressed stream.
+        reader.watch(self.watch_transfer(
+            header.total_len(),
+            metadata.as_deref(),
+            &header,
+            started,
+        ));
         let arrival = InboundStreamArrival {
             stream_id,
             metadata,
@@ -2988,6 +3396,7 @@ impl<T: TimeSource> Receiver<T> {
         });
         drop(handle_for_stage);
         if let Some(code) = staged_err {
+            self.notify_stream_refused(stream_id);
             if code == stop_code::CANCELLED {
                 ended_locally(&mut reader);
             } else if let Some(source) = &reader.source {
@@ -3000,6 +3409,7 @@ impl<T: TimeSource> Receiver<T> {
         let permit = match self.streams.try_reserve() {
             Ok(permit) => permit,
             Err(mpsc::error::TrySendError::Full(())) => {
+                let wait_began = self.time.now_nanos();
                 let waiting =
                     WaitingGuard::new(&self.stats, QuicInboundOutcome::StreamAbandonedWaiting);
                 let mut reserve = std::pin::pin!(self.streams.reserve());
@@ -3036,6 +3446,7 @@ impl<T: TimeSource> Receiver<T> {
                                 &piece,
                             ) {
                                 waiting.disarm();
+                                self.notify_stream_refused(stream_id);
                                 return;
                             }
                         }
@@ -3048,21 +3459,25 @@ impl<T: TimeSource> Receiver<T> {
                     }
                 };
                 waiting.disarm();
+                reader.note_announce_wait(self.time.now_nanos().saturating_sub(wait_began));
                 match waited {
                     Ok(Ok(permit)) => permit,
                     Ok(Err(_)) => {
+                        self.notify_stream_refused(stream_id);
                         self.stats.record(QuicInboundOutcome::StreamDroppedFull);
                         ended_locally(&mut reader);
                         reader.stop(stop_code::CHANNEL_FULL);
                         return;
                     }
                     Err(failure) => {
+                        self.notify_stream_refused(stream_id);
                         self.fail(&mut reader, failure, Charged::Yes);
                         return;
                     }
                 }
             }
             Err(mpsc::error::TrySendError::Closed(())) => {
+                self.notify_stream_refused(stream_id);
                 self.stats.record(QuicInboundOutcome::StreamDroppedFull);
                 ended_locally(&mut reader);
                 reader.stop(stop_code::CHANNEL_FULL);
@@ -3135,6 +3550,7 @@ impl<T: TimeSource> Receiver<T> {
         guard.complete = true;
         self.stats.record(QuicInboundOutcome::CompletedStream);
         self.completed(&mut reader);
+        reader.report_completed();
     }
 
     #[allow(clippy::too_many_arguments)]

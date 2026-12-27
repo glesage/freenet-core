@@ -2,8 +2,10 @@
 //!
 //! UPDATE is fire-and-forget end-to-end: the originator applies the
 //! update locally, optionally forwards a `RequestUpdate` to a remote
-//! peer, and delivers the result to the client immediately. No
-//! response is awaited, no retry loop.
+//! peer, and delivers the result to the client without awaiting a
+//! response; no retry loop. One wait: a client UPDATE on a node that lacks
+//! the contract awaits the originator auto-fetch (up to
+//! `ORIGINATOR_AUTO_FETCH_WAIT`) and applies once more (#5809).
 //!
 //! Drivers use [`OpManager::send_client_result`] (which emits
 //! [`NodeEvent::TransactionCompleted`] for `tx_to_client` and
@@ -160,13 +162,26 @@ async fn run_client_update(
     deliver_outcome(&op_manager, client_tx, outcome);
 }
 
-#[derive(Debug)]
 enum DriverOutcome {
     /// The driver produced a `HostResult` that must be published via
     /// `send_client_result`.
     Publish(HostResult),
     /// A genuine infrastructure failure escaped the driver.
     InfrastructureError(OpError),
+}
+
+impl std::fmt::Debug for DriverOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Publish(res) => f
+                .debug_tuple("Publish")
+                .field(&crate::util::bounded_debug::HostResultSummary(res))
+                .finish(),
+            Self::InfrastructureError(err) => {
+                f.debug_tuple("InfrastructureError").field(err).finish()
+            }
+        }
+    }
 }
 
 async fn drive_client_update(
@@ -176,6 +191,7 @@ async fn drive_client_update(
     update_data: UpdateData<'static>,
     related_contracts: RelatedContracts<'static>,
 ) -> Result<DriverOutcome, OpError> {
+    op_manager.ring.record_tx_start(client_tx);
     let sender_addr = op_manager.ring.connection_manager.peer_addr()?;
 
     // Whether this client update is a pure DELTA — the only convergence-proving
@@ -244,9 +260,11 @@ async fn drive_client_update(
             // the remote-target branch applies the update locally and
             // forwards it to the gateway, so it actually propagates instead
             // of broadcasting to an empty ring. In the not-hosting case the
-            // local apply fails with missing params and the existing
-            // auto-fetch + retry path primes the store from the gateway —
-            // far better than the flat NoHostingPeers a fresh node hits today.
+            // local apply fails with missing params and the client is asked
+            // to retry: the originator auto-fetch (#5809) needs the target
+            // in the connection manager, which a node with an empty ring
+            // usually lacks. Still better than the flat NoHostingPeers a
+            // fresh node would otherwise hit.
             .or_else(|| {
                 bootstrap_gateway_target(op_manager, |addr| addr == sender_addr).map(
                     |(gateway, gateway_addr)| {
@@ -413,20 +431,124 @@ async fn drive_client_update(
                 "update: applying locally before forwarding"
             );
 
-            let local_apply = super::update_contract(
-                op_manager,
-                key,
-                update_data.clone(),
-                related_contracts.clone(),
-                crate::contract::Priority::ClientLocal,
-                crate::node::ApplyOrigin::ClientLocal,
-                // #5147: no upstream sender, so nothing is covered. An EMPTY
-                // registration is not the same as no registration — it collapses
-                // any concurrent relayed coverage for this contract, so a local
-                // update is never suppressed against someone else's target list.
-                crate::ring::broadcast_coverage::BroadcastOrigin::local(),
-            )
-            .await;
+            let apply_locally = || {
+                super::update_contract(
+                    op_manager,
+                    key,
+                    update_data.clone(),
+                    related_contracts.clone(),
+                    crate::contract::Priority::ClientLocal,
+                    crate::node::ApplyOrigin::ClientLocal,
+                    // #5147: no upstream sender, so nothing is covered. An EMPTY
+                    // registration is not the same as no registration — it collapses
+                    // any concurrent relayed coverage for this contract, so a local
+                    // update is never suppressed against someone else's target list.
+                    crate::ring::broadcast_coverage::BroadcastOrigin::local(),
+                )
+            };
+
+            let local_apply = match apply_locally().await {
+                // The wire format `UpdateMsg::RequestUpdate.value:
+                // WrappedState` carries a post-merge full state, so this
+                // branch must produce one before forwarding. "Missing contract
+                // parameters" from `runtime.rs::get_params` means the local
+                // `state_store` has no entry for this contract: the originator
+                // never PUT/GET'd it, or held it and evicted it (#5809: on a
+                // gateway at its hosting cap, a contract a local client keeps
+                // updating without subscribing is evicted between updates).
+                //
+                // Self-heal by fetching it from the target peer chosen by
+                // proximity / ring routing for this contract key, WAIT for the
+                // fetch, and apply the client's update once more. Before #5809
+                // the fetch ran in the background and the client was told to
+                // retry; clients that do not retry lost the update (on a
+                // nova gateway 7% of client UPDATEs failed this way, and 78%
+                // of those saw no further UPDATE of the contract within 2 min).
+                //
+                // Why `target_addr` and not some other peer: the auto-fetch
+                // is a directed sub-op GET targeting a SocketAddr, and
+                // `target_addr` is the only addr we have at this site that the
+                // routing layer just confirmed is reachable AND closer to the
+                // key than we are. It may not host the contract directly, but
+                // its own proximity cache / closest_hosting routing is far
+                // more likely to land on a hoster on the next hop than ours is.
+                //
+                // Discriminator is the NARROW
+                // `is_missing_contract_parameters` predicate, NOT the
+                // broader `!is_contract_exec_rejection`: an
+                // `is_contract_exec_rejection`-negation also matches
+                // `Deser` / `InvalidState` / `InvalidDelta` / `Other`
+                // / `DoublePut` / `InvalidArrayLength` and storage
+                // errors. Auto-fetching on a malformed-input or
+                // disk-error case is wasted work and an
+                // amplification vector (every malformed delta
+                // triggers a wire-level GET). Skeptical-review
+                // callout on PR #4072 #4 (#4066).
+                Err(err) if err.is_missing_contract_parameters() => {
+                    tracing::info!(
+                        tx = %client_tx,
+                        contract = %key,
+                        target = %target_addr,
+                        phase = "auto_fetch_originator",
+                        "update: originator has no contract code/params for this \
+                         contract; fetching it from the target before applying"
+                    );
+                    // Originator self-heal: a local client is waiting, so this
+                    // is demand-driven and bypasses the #4473 phantom-interest
+                    // gate (the Originator reason, Codex review on
+                    // #4489). It shares the per-contract cooldown with every
+                    // other auto-fetch, so it starts no fetch the background
+                    // form would not have started.
+                    let claim =
+                        op_manager.try_auto_fetch_contract_for_originator(&key, target_addr);
+                    let (fetch, claimed_at_ms) = match claim {
+                        Some(claim) => (Some(claim.outcome), Some(claim.claimed_at_ms)),
+                        None => (None, None),
+                    };
+                    let fetched = reapply_after_originator_fetch(
+                        fetch,
+                        ORIGINATOR_AUTO_FETCH_WAIT,
+                        apply_locally,
+                    )
+                    .await;
+                    match originator_fetch_answer(fetched) {
+                        Ok(reapplied) => {
+                            // The fetch delivered and the update applied, so
+                            // there is no failing fetch for the 5-minute
+                            // cooldown to throttle. Shorten it to the floor, or
+                            // the next client UPDATE after another eviction
+                            // inside the window gets no fetch (24% of the gw1
+                            // failures in the #5809 sample). Not on a failed
+                            // re-apply: a contract evicted again before it
+                            // applied keeps the full cooldown, so a retrying
+                            // client cannot drive a fetch/evict loop.
+                            op_manager.finish_originator_fetch(
+                                &key,
+                                claimed_at_ms,
+                                reapplied.is_ok(),
+                            );
+                            reapplied
+                        }
+                        Err(cause) => {
+                            tracing::warn!(
+                                tx = %client_tx,
+                                contract = %key,
+                                target = %target_addr,
+                                cause = %cause,
+                                phase = "auto_fetch_originator",
+                                "update: could not get the contract before \
+                                 applying; asking the client to retry"
+                            );
+                            return Ok(originator_missing_contract_outcome(
+                                &key,
+                                target_addr,
+                                &cause,
+                            ));
+                        }
+                    }
+                }
+                other => other,
+            };
 
             let UpdateExecution {
                 value: updated_value,
@@ -455,102 +577,34 @@ async fn drive_client_update(
                     }
                     execution
                 }
+                // The fetch landed but the contract was gone again by the
+                // re-apply (evicted in between; a gateway at its hosting cap
+                // can evict a fresh Tier-0 copy within a second). Fetching
+                // again here could loop against the same eviction, so answer
+                // as before #5809. The cooldown keeps its full length here,
+                // which bounds a retrying client to one fetch per 5 minutes.
+                Err(err) if err.is_missing_contract_parameters() => {
+                    tracing::warn!(
+                        tx = %client_tx,
+                        contract = %key,
+                        error = %err,
+                        target = %target_addr,
+                        phase = "auto_fetch_originator",
+                        "update: contract fetched but no longer held when the \
+                         update was re-applied; asking the client to retry"
+                    );
+                    return Ok(originator_missing_contract_outcome(
+                        &key,
+                        target_addr,
+                        "the contract was fetched but evicted again before the \
+                         update was applied",
+                    ));
+                }
                 Err(err) => {
-                    // The wire format `UpdateMsg::RequestUpdate.value:
-                    // WrappedState` carries a post-merge full state, so this
-                    // branch must produce one before forwarding. The narrow
-                    // failure mode self-heal addresses is "missing contract
-                    // parameters" from `runtime.rs::get_params` (the local
-                    // `state_store` has no entry for this contract because
-                    // the originator never PUT/GET'd it).
-                    //
-                    // Self-heal by triggering a background GET from the
-                    // target peer chosen by proximity / ring routing for
-                    // this contract key. After the auto-fetch lands, the
-                    // local store is primed and a client retry succeeds.
-                    //
-                    // Why `target_addr` and not some other peer: the
-                    // auto-fetch is a directed `start_targeted_sub_op_get`
-                    // targeting a SocketAddr, and `target_addr` is the
-                    // only addr we
-                    // have at this site that the routing layer just
-                    // confirmed is reachable AND closer to the key than
-                    // we are. It may not host the contract directly, but
-                    // its own proximity cache / closest_hosting routing
-                    // is far more likely to land on a hoster on the next
-                    // hop than ours is (we don't host the contract, by
-                    // definition of being in this branch).
-                    //
-                    // Discriminator is the NARROW
-                    // `is_missing_contract_parameters` predicate, NOT the
-                    // broader `!is_contract_exec_rejection`: an
-                    // `is_contract_exec_rejection`-negation also matches
-                    // `Deser` / `InvalidState` / `InvalidDelta` / `Other`
-                    // / `DoublePut` / `InvalidArrayLength` and storage
-                    // errors. Auto-fetching on a malformed-input or
-                    // disk-error case is wasted work and an
-                    // amplification vector (every malformed delta
-                    // triggers a wire-level GET). Skeptical-review
-                    // callout on PR #4072 #4 (#4066).
-                    if err.is_missing_contract_parameters() {
-                        tracing::warn!(
-                            tx = %client_tx,
-                            contract = %key,
-                            error = %err,
-                            target = %target_addr,
-                            phase = "auto_fetch_originator",
-                            "update: originator has no contract \
-                             code/params for this contract; triggering \
-                             auto-fetch from target and asking client to retry"
-                        );
-                        // Originator self-heal: a local client is waiting on
-                        // the retry, so this is demand-driven and bypasses the
-                        // #4473 phantom-interest gate (Codex review on #4489).
-                        op_manager.try_auto_fetch_contract(
-                            &key,
-                            target_addr,
-                            AutoFetchReason::Originator,
-                        );
-                        return Ok(DriverOutcome::Publish(Err(ErrorKind::OperationError {
-                            cause: format!(
-                                "originator missing contract code/params for {key}; \
-                                     auto-fetch triggered from {target_addr}, \
-                                     client should retry after the local store \
-                                     is primed (typically <5s in healthy \
-                                     networks). Note: `try_auto_fetch_contract` \
-                                     is rate-limited 5min/contract, so retries \
-                                     within that window will surface the same \
-                                     error until the in-flight GET completes."
-                            )
-                            .into(),
-                        }
-                        .into())));
-                    }
-
-                    // Issue #4251: per-contract queue saturation is
-                    // transient backpressure, not an operator-actionable
-                    // failure. On a hot contract this fires hundreds of
-                    // times per second; ERROR-level here drowns real
-                    // failures on the originator path. Real WASM faults
-                    // (OOG, traps, missing parameters) keep the ERROR
-                    // level.
-                    if err.is_contract_queue_full() {
-                        tracing::debug!(
-                            tx = %client_tx,
-                            contract = %key,
-                            error = %err,
-                            event = "queue_full",
-                            "update: per-contract queue saturated before forwarding"
-                        );
-                    } else {
-                        tracing::error!(
-                            tx = %client_tx,
-                            contract = %key,
-                            error = %err,
-                            phase = "error",
-                            "update: failed to apply update locally before forwarding"
-                        );
-                    }
+                    // Transient load (queue full, scheduler timeout) logs at
+                    // DEBUG; benign contract invalid-update rejections log at
+                    // INFO; real WASM/storage faults keep ERROR.
+                    log_client_update_local_apply_error(&client_tx, &key, &err);
                     return Err(err);
                 }
             };
@@ -622,6 +676,99 @@ async fn drive_client_update(
     }
 }
 
+/// How long a client UPDATE waits for the originator auto-fetch before it is
+/// answered with "retry" (#5809). A healthy fetch takes well under a second
+/// (50-180 ms on the nova gateways); the bound only matters when the target
+/// cannot serve the contract and the sub-op GET walks its retries. It is kept
+/// well below the default shutdown drain (`shutdown_drain_secs`, 30 s), so a
+/// waiting UPDATE does not hold a restart for the whole drain. The stdlib
+/// WebSocket client sets no per-request timeout, so a client sees a slower
+/// answer rather than a dropped one.
+pub(crate) const ORIGINATOR_AUTO_FETCH_WAIT: Duration = Duration::from_secs(15);
+
+/// What became of the originator auto-fetch of a client UPDATE (#5809).
+#[derive(Debug)]
+pub(crate) enum OriginatorFetch<T> {
+    /// No fetch was started: the contract's auto-fetch cooldown was held, or
+    /// the target is no longer connected.
+    NotStarted,
+    /// The fetch ended without the contract (`NotFound` / infra error), or
+    /// its task went away without answering.
+    NotFetched(String),
+    /// The fetch did not finish within the wait.
+    TimedOut,
+    /// The fetch stored the contract and the update was applied once more;
+    /// this is that apply's result.
+    Reapplied(T),
+}
+
+/// Wait up to `wait` for the originator auto-fetch, and when it stored the
+/// contract, run the local apply once more. The re-apply runs only after a
+/// `Found` outcome, which `drive_sub_op_get` sends after re-reading the state
+/// from the local store. A fetch still running at the bound is detached, not
+/// cancelled: it keeps priming the local store, its outcome is logged because
+/// nobody receives it, and its cooldown slot stays at the full length.
+pub(crate) async fn reapply_after_originator_fetch<T, Fut>(
+    fetch: Option<
+        tokio::sync::oneshot::Receiver<crate::operations::get::op_ctx_task::SubOpGetOutcome>,
+    >,
+    wait: Duration,
+    reapply: impl FnOnce() -> Fut,
+) -> OriginatorFetch<T>
+where
+    Fut: std::future::Future<Output = T>,
+{
+    use crate::operations::get::op_ctx_task::SubOpGetOutcome;
+
+    let Some(fetch) = fetch else {
+        return OriginatorFetch::NotStarted;
+    };
+    match tokio::time::timeout(wait, fetch).await {
+        Ok(Ok(SubOpGetOutcome::Found(_))) => OriginatorFetch::Reapplied(reapply().await),
+        Ok(Ok(SubOpGetOutcome::NotFound(cause))) => OriginatorFetch::NotFetched(cause),
+        Ok(Ok(SubOpGetOutcome::Infra(err))) => OriginatorFetch::NotFetched(err.to_string()),
+        Ok(Err(_closed)) => {
+            OriginatorFetch::NotFetched("fetch task ended without an outcome".into())
+        }
+        Err(_elapsed) => OriginatorFetch::TimedOut,
+    }
+}
+
+/// The re-apply's result, or why the update could not be applied (the cause
+/// the client and the log are given). Every outcome but `Reapplied` ends the
+/// client's UPDATE with a retryable error.
+pub(crate) fn originator_fetch_answer<T>(fetched: OriginatorFetch<T>) -> Result<T, String> {
+    match fetched {
+        OriginatorFetch::Reapplied(reapplied) => Ok(reapplied),
+        OriginatorFetch::NotStarted => Err("no fetch was started: another fetch of this \
+             contract is in flight or ran recently, or the target is no longer connected"
+            .into()),
+        OriginatorFetch::TimedOut => Err(format!(
+            "the fetch did not finish within {} s",
+            ORIGINATOR_AUTO_FETCH_WAIT.as_secs()
+        )),
+        OriginatorFetch::NotFetched(cause) => Err(format!("the fetch failed: {cause}")),
+    }
+}
+
+/// The client answer when the originator could not get the contract: a
+/// retryable error naming why. A fetch that is still running keeps priming the
+/// local store, so a retry usually succeeds.
+fn originator_missing_contract_outcome(
+    key: &ContractKey,
+    target_addr: SocketAddr,
+    cause: &str,
+) -> DriverOutcome {
+    DriverOutcome::Publish(Err(ErrorKind::OperationError {
+        cause: format!(
+            "originator missing contract code/params for {key} (fetching from \
+             {target_addr}): {cause}; retry the update"
+        )
+        .into(),
+    }
+    .into()))
+}
+
 // --- Outcome delivery ---
 
 /// Dashboard op_stats success classifier (issue #4010). Extracted so the
@@ -630,6 +777,118 @@ async fn drive_client_update(
 /// expensive to construct in tests.
 fn classify_update_outcome_for_op_stats(outcome: &DriverOutcome) -> bool {
     matches!(outcome, DriverOutcome::Publish(Ok(_)))
+}
+
+fn log_client_update_local_apply_error(tx: &Transaction, key: &ContractKey, err: &OpError) {
+    if err.is_contract_queue_full() {
+        tracing::debug!(
+            tx = %tx,
+            contract = %key,
+            error = %err,
+            event = "queue_full",
+            "update: per-contract queue saturated before forwarding"
+        );
+    } else if err.is_scheduler_timeout() {
+        tracing::debug!(
+            tx = %tx,
+            contract = %key,
+            error = %err,
+            event = "scheduler_overloaded",
+            "update: execution pool saturated before forwarding (transient)"
+        );
+    } else if err.is_invalid_update_rejection() {
+        tracing::info!(
+            tx = %tx,
+            contract = %key,
+            error = %err,
+            event = "merge_rejected_invalid_update",
+            "update: contract rejected incoming update before forwarding"
+        );
+    } else {
+        tracing::error!(
+            tx = %tx,
+            contract = %key,
+            error = %err,
+            phase = "error",
+            "update: failed to apply update locally before forwarding"
+        );
+    }
+}
+
+fn log_client_update_infrastructure_error(tx: &Transaction, err: &OpError) {
+    if err.is_contract_queue_full() {
+        tracing::debug!(
+            tx = %tx,
+            error = %err,
+            event = "queue_full",
+            "update: contract queue saturated; publishing client error"
+        );
+    } else if err.is_scheduler_timeout() {
+        tracing::debug!(
+            tx = %tx,
+            error = %err,
+            event = "scheduler_overloaded",
+            "update: execution pool saturated; publishing client error"
+        );
+    } else if err.is_invalid_update_rejection() {
+        tracing::info!(
+            tx = %tx,
+            error = %err,
+            event = "merge_rejected_invalid_update",
+            "update: contract rejected incoming update; publishing client error"
+        );
+    } else {
+        tracing::warn!(
+            tx = %tx,
+            error = %err,
+            "update: infrastructure error; publishing synthesized client error"
+        );
+    }
+}
+
+fn log_relay_update_driver_error(
+    tx: &Transaction,
+    key: &ContractKey,
+    err: &OpError,
+    phase: &'static str,
+    msg: &'static str,
+) {
+    if err.is_contract_queue_full() {
+        tracing::debug!(
+            tx = %tx,
+            %key,
+            error = %err,
+            phase,
+            event = "queue_full",
+            "{msg}"
+        );
+    } else if err.is_scheduler_timeout() {
+        tracing::debug!(
+            tx = %tx,
+            %key,
+            error = %err,
+            phase,
+            event = "scheduler_overloaded",
+            "{msg}"
+        );
+    } else if err.is_invalid_update_rejection() {
+        tracing::info!(
+            tx = %tx,
+            %key,
+            error = %err,
+            phase,
+            event = "merge_rejected_invalid_update",
+            "{msg}"
+        );
+    } else {
+        tracing::warn!(
+            tx = %tx,
+            %key,
+            error = %err,
+            phase,
+            "{msg}"
+        );
+    }
 }
 
 fn deliver_outcome(op_manager: &OpManager, client_tx: Transaction, outcome: DriverOutcome) {
@@ -666,11 +925,7 @@ fn deliver_outcome(op_manager: &OpManager, client_tx: Transaction, outcome: Driv
             op_manager.send_client_result(client_tx, result);
         }
         DriverOutcome::InfrastructureError(err) => {
-            tracing::warn!(
-                tx = %client_tx,
-                error = %err,
-                "update: infrastructure error; publishing synthesized client error"
-            );
+            log_client_update_infrastructure_error(&client_tx, &err);
             let synthesized: HostResult = Err(ErrorKind::OperationError {
                 cause: format!("UPDATE failed: {err}").into(),
             }
@@ -888,10 +1143,10 @@ pub(crate) fn resolve_covered_peers(
     } else {
         // Pre-floor or UNKNOWN sender version. Unknown is the common case, not a
         // corner: a node does not learn its gateway's version until #5167
-        // propagates, and simulations default that ack gate OFF. Gating the list
-        // on this lookup too discarded a claim the message in hand had already
-        // proven honourable, which zeroed suppression on the highest-degree
-        // links in production and entirely in simulation.
+        // propagates, and simulations ran with that ack gate OFF until #6552.
+        // Gating the list on this lookup too discarded a claim the message in
+        // hand had already proven honourable, which zeroed suppression on the
+        // highest-degree links in production and entirely in simulation.
         crate::ring::broadcast_coverage::BroadcastOrigin::relayed_list_only(resolved)
     }
 }
@@ -1101,24 +1356,13 @@ async fn run_relay_request_update(
     )
     .await
     {
-        if err.is_contract_queue_full() {
-            tracing::debug!(
-                tx = %incoming_tx,
-                %key,
-                error = %err,
-                phase = "relay_update_request_error",
-                event = "queue_full",
-                "UPDATE relay: RequestUpdate driver returned error"
-            );
-        } else {
-            tracing::warn!(
-                tx = %incoming_tx,
-                %key,
-                error = %err,
-                phase = "relay_update_request_error",
-                "UPDATE relay: RequestUpdate driver returned error"
-            );
-        }
+        log_relay_update_driver_error(
+            &incoming_tx,
+            &key,
+            &err,
+            "relay_update_request_error",
+            "UPDATE relay: RequestUpdate driver returned error",
+        );
     }
 }
 
@@ -1147,24 +1391,13 @@ async fn run_relay_broadcast_to(
     )
     .await
     {
-        if err.is_contract_queue_full() {
-            tracing::debug!(
-                tx = %incoming_tx,
-                %key,
-                error = %err,
-                phase = "relay_update_broadcast_error",
-                event = "queue_full",
-                "UPDATE relay: BroadcastTo driver returned error"
-            );
-        } else {
-            tracing::warn!(
-                tx = %incoming_tx,
-                %key,
-                error = %err,
-                phase = "relay_update_broadcast_error",
-                "UPDATE relay: BroadcastTo driver returned error"
-            );
-        }
+        log_relay_update_driver_error(
+            &incoming_tx,
+            &key,
+            &err,
+            "relay_update_broadcast_error",
+            "UPDATE relay: BroadcastTo driver returned error",
+        );
     }
 }
 
@@ -1198,9 +1431,9 @@ async fn drive_relay_request_update(
 
     // ── Step 1: do we host the contract locally? ──────────────────────────
     //
-    // Mirrors update.rs:371-389. There's a known TOCTOU between this lookup
-    // and the update_contract() call below — the legacy code accepts this
-    // for telemetry purposes and the driver matches that behavior.
+    // There's a TOCTOU between this lookup and the update_contract() call
+    // below. A contract evicted in between is handled at the merge (#5809,
+    // the `'local_apply` block): the request is forwarded instead.
     let state_before = match op_manager
         .notify_contract_handler(ContractHandlerEvent::GetQuery {
             instance_id: *key.id(),
@@ -1215,70 +1448,81 @@ async fn drive_relay_request_update(
         _ => None,
     };
 
-    if state_before.is_some() && op_manager.ring.may_merge_relayed_update(&key) {
-        // ── Local apply path ──────────────────────────────────────────────
-        let hash_before = state_before.as_ref().map(state_hash_full);
+    // `'local_apply` is left early (`break 'local_apply`) when the contract
+    // is evicted between the gate below and the merge (#5809): the request
+    // then takes the forward path, as it would have had the eviction landed
+    // before the gate, instead of being dropped.
+    'local_apply: {
+        if state_before.is_some() && op_manager.ring.may_merge_relayed_update(&key) {
+            // ── Local apply path ──────────────────────────────────────────────
+            let hash_before = state_before.as_ref().map(state_hash_full);
 
-        // Note: legacy comment at update.rs:402-406 — RequestUpdate sender
-        // should NOT be excluded from broadcast. Sender is REQUESTING the
-        // update and needs to receive the result via subscription.
-        let UpdateExecution {
-            value: updated_value,
-            changed,
-        } = super::update_contract(
-            op_manager,
-            key,
-            UpdateData::State(State::from(value.clone())),
-            // A related-contract map received from a peer is forwarded onward
-            // unchanged but not applied here.
-            RelatedContracts::default(),
-            crate::contract::Priority::NetworkRelay,
-            crate::node::ApplyOrigin::NetworkRelay,
-            // #5147: a `RequestUpdate` names no delivery targets (it is a
-            // routed request, not a fan-out), so this apply attests to no
-            // coverage. Registering empty is deliberate — see the two
-            // client-local sites.
-            crate::ring::broadcast_coverage::BroadcastOrigin::local(),
-        )
-        .await?;
-
-        let hash_after = Some(state_hash_full(&updated_value));
-
-        // Telemetry: UPDATE succeeded at this peer (mirrors update.rs:428-444).
-        if let Some(requester_pkl) = op_manager
-            .ring
-            .connection_manager
-            .get_peer_by_addr(sender_addr)
-        {
-            if let Some(event) = NetEventLog::update_success(
-                &incoming_tx,
-                &op_manager.ring,
+            // Note: legacy comment at update.rs:402-406 — RequestUpdate sender
+            // should NOT be excluded from broadcast. Sender is REQUESTING the
+            // update and needs to receive the result via subscription.
+            let UpdateExecution {
+                value: updated_value,
+                changed,
+            } = match super::update_contract(
+                op_manager,
                 key,
-                requester_pkl,
-                hash_before,
-                hash_after,
-                Some(updated_value.len()),
-            ) {
-                op_manager.ring.register_events(Either::Left(event)).await;
-            }
-        }
+                UpdateData::State(State::from(value.clone())),
+                // A related-contract map received from a peer is forwarded onward
+                // unchanged but not applied here.
+                RelatedContracts::default(),
+                crate::contract::Priority::NetworkRelay,
+                crate::node::ApplyOrigin::NetworkRelay,
+                // #5147: a `RequestUpdate` names no delivery targets (it is a
+                // routed request, not a fan-out), so this apply attests to no
+                // coverage. Registering empty is deliberate — see the two
+                // client-local sites.
+                crate::ring::broadcast_coverage::BroadcastOrigin::local(),
+            )
+            .await
+            {
+                Ok(exec) => exec,
+                Err(OpError::RelayedApplyLostContract { .. }) => break 'local_apply,
+                Err(err) => return Err(err),
+            };
 
-        if !changed {
-            tracing::debug!(
-                tx = %incoming_tx,
-                %key,
-                "UPDATE relay: yielded no state change, skipping broadcast"
-            );
-        } else {
-            tracing::debug!(
-                tx = %incoming_tx,
-                %key,
-                "UPDATE relay: RequestUpdate succeeded, state changed"
-            );
+            let hash_after = Some(state_hash_full(&updated_value));
+
+            // Telemetry: UPDATE succeeded at this peer (mirrors update.rs:428-444).
+            if let Some(requester_pkl) = op_manager
+                .ring
+                .connection_manager
+                .get_peer_by_addr(sender_addr)
+            {
+                if let Some(event) = NetEventLog::update_success(
+                    &incoming_tx,
+                    &op_manager.ring,
+                    key,
+                    requester_pkl,
+                    hash_before,
+                    hash_after,
+                    Some(updated_value.len()),
+                ) {
+                    op_manager.ring.register_events(Either::Left(event)).await;
+                }
+            }
+
+            if !changed {
+                tracing::debug!(
+                    tx = %incoming_tx,
+                    %key,
+                    "UPDATE relay: yielded no state change, skipping broadcast"
+                );
+            } else {
+                tracing::debug!(
+                    tx = %incoming_tx,
+                    %key,
+                    "UPDATE relay: RequestUpdate succeeded, state changed"
+                );
+            }
+            // No `Finished`/`ReceivedRequest` bookkeeping: relay driver owns
+            // its lifetime; BroadcastStateChange fans out automatically.
+            return Ok(());
         }
-        // No `Finished`/`ReceivedRequest` bookkeeping: relay driver owns
-        // its lifetime; BroadcastStateChange fans out automatically.
-        return Ok(());
     }
 
     // ── Forward path: contract not local ──────────────────────────────────
@@ -2027,6 +2271,52 @@ fn count_receiver_skip(
     super::propagation_stats::record_received_event(op_manager, key, ev);
 }
 
+/// #5809: handle a relayed broadcast whose merge failed because the contract
+/// was evicted after this driver's `may_merge_relayed_update` gate. Returns
+/// `true` when that is what happened; the caller then ends the receive with
+/// `Ok(())`.
+///
+/// The eviction travels on the contract handler's control lane and overtakes
+/// the queued merge, so the merge finds no parameters. Nothing is wrong with
+/// the payload or the sender, so this:
+/// - counts `RxNotHosted` and records no receiver terminal outcome, which is
+///   what the gate records had the eviction landed a moment earlier, rather
+///   than a merge failure;
+/// - forgets the payload's dedup entry, which `check_and_insert` recorded
+///   before the merge: the payload was never applied, and leaving the entry
+///   drops every other copy for `DEDUP_TTL`, including copies arriving after
+///   the contract is hosted again;
+/// - sends no `ResyncRequest` and no auto-fetch: this node no longer holds
+///   the contract, and `try_auto_fetch_contract` would refuse anyway (#4473).
+///
+/// `update_contract` makes the decision (`OpError::RelayedApplyLostContract`).
+/// Missing parameters for a contract that is still hosted or in use is a
+/// real fault, comes back as the original error, and is left to the caller's
+/// normal failure handling.
+fn end_receive_if_contract_evicted_mid_merge(
+    op_manager: &OpManager,
+    key: &ContractKey,
+    err: &OpError,
+    payload_bytes: &[u8],
+    is_delta: bool,
+    receiver_terminal: &mut crate::node::ReceiverTerminalGuard<'_>,
+) -> bool {
+    // Decided once, by `update_contract`, which also chose the log level.
+    if !matches!(err, OpError::RelayedApplyLostContract { .. }) {
+        return false;
+    }
+    op_manager
+        .broadcast_dedup_cache
+        .forget(key, payload_bytes, is_delta);
+    count_receiver_skip(
+        op_manager,
+        key,
+        super::propagation_stats::PropagationEvent::RxNotHosted,
+    );
+    receiver_terminal.mark_not_hosted();
+    true
+}
+
 /// Inner driver for inline `BroadcastTo` / `BroadcastToV2` and streamed
 /// `BroadcastToDeltaStreaming` deltas. Mirrors `update.rs:595-825`.
 ///
@@ -2339,173 +2629,201 @@ async fn drive_relay_broadcast_to(
             result
         }
         Err(err) => {
+            if end_receive_if_contract_evicted_mid_merge(
+                op_manager,
+                &key,
+                &err,
+                state_for_telemetry.as_ref(),
+                is_delta,
+                &mut receiver_terminal,
+            ) {
+                return Ok(());
+            }
+            // On benign stale-version rejection (not OOG/traps/validation
+            // failures; see `is_invalid_update_rejection`), check once under
+            // the per-contract summary throttle whether our local summary
+            // already matches the sender's non-empty summary. When it matches,
+            // send our summary back so the sender refreshes its peer-summary
+            // cache of us, and treat the rejection as benign: skip
+            // `merge_backoff`, `delta_incompat`, and `ResyncRequest`. When the
+            // throttle suppresses the check or summaries differ, this returns
+            // `false` and we fall through conservatively to normal failure
+            // handling so needed resyncs are never dropped.
+            let summary_already_matches = if err.is_invalid_update_rejection() {
+                super::send_summary_back_on_rejection_and_check_match(
+                    op_manager,
+                    &key,
+                    sender_addr,
+                    &sender_summary_bytes,
+                )
+                .await
+            } else {
+                false
+            };
+
             // Record the merge failure for the per-contract backoff (#4861),
             // but ONLY for genuine contract-exec failures (the merge ran and the
-            // contract rejected it or it timed out). `is_contract_exec_rejection`
-            // excludes queue-full (transient load) and missing-contract failures
-            // (healed by the auto-fetch below) — backing either off would be
-            // wrong. A timeout gets the longer Timeout-class cooldown.
+            // contract rejected it or it timed out) that are not benign
+            // summary-matched stale-version rejections.
+            // `is_contract_exec_rejection` excludes queue-full (transient load)
+            // and missing-contract failures (healed by the auto-fetch below).
+            // A timeout gets the longer Timeout-class cooldown.
             //
             // #4864 round-6: a SCHEDULER timeout (guest never ran, blocking-pool
             // saturation) IS an exec rejection by cause-prefix, but the guest
-            // never executed the delta, so it must NOT be quarantined — exclude
+            // never executed the delta, so it must NOT be quarantined: exclude
             // it here exactly like queue-full.
+            #[allow(clippy::collapsible_if)]
             if err.is_contract_exec_rejection() && !err.is_scheduler_timeout() {
-                let class = if err.is_wasm_timeout() {
-                    crate::ring::merge_backoff::MergeFailureClass::Timeout
-                } else {
-                    crate::ring::merge_backoff::MergeFailureClass::Invalid
-                };
-                op_manager.ring.merge_backoff.record_failure(
-                    key.id(),
-                    sender_addr,
-                    class,
-                    payload_hash,
-                );
-                // Delta-incompatibility signal (HQk7 resync loop): an
-                // `Invalid`-class DELTA rejection is the receiver-side form of
-                // "this contract can't take deltas". We fan the same contract
-                // out to our own downstreams, so count it toward the
-                // sender-side memo that switches our broadcasts to full state.
-                // Timeout-class failures are load, not incompatibility — and
-                // full-state merges say nothing about deltas — so both are
-                // excluded. See `crate::ring::delta_incompat`.
-                if is_delta && class == crate::ring::merge_backoff::MergeFailureClass::Invalid {
-                    op_manager
-                        .ring
-                        .delta_incompat
-                        .note_delta_apply_failed(*key.id());
+                if !summary_already_matches {
+                    let class = if err.is_wasm_timeout() {
+                        crate::ring::merge_backoff::MergeFailureClass::Timeout
+                    } else {
+                        crate::ring::merge_backoff::MergeFailureClass::Invalid
+                    };
+                    op_manager.ring.merge_backoff.record_failure(
+                        key.id(),
+                        sender_addr,
+                        class,
+                        payload_hash,
+                    );
+                    // Delta-incompatibility signal (HQk7 resync loop): an
+                    // `Invalid`-class DELTA rejection is the receiver-side form of
+                    // "this contract can't take deltas". We fan the same contract
+                    // out to our own downstreams, so count it toward the
+                    // sender-side memo that switches our broadcasts to full state.
+                    // Timeout-class failures are load, not incompatibility, and
+                    // full-state merges say nothing about deltas, so both are
+                    // excluded. See `crate::ring::delta_incompat`.
+                    if is_delta && class == crate::ring::merge_backoff::MergeFailureClass::Invalid {
+                        op_manager
+                            .ring
+                            .delta_incompat
+                            .note_delta_apply_failed(*key.id());
+                    }
                 }
             }
 
-            // On benign stale-version rejection (not OOG/traps/validation
-            // failures — see `is_invalid_update_rejection`), nudge the sender's
-            // peer-summary cache of us toward Some(our_summary). Helper gates
-            // internally on summary equality + per-contract throttle. Mirrors
-            // the matching sites in legacy `update.rs`.
-            if err.is_invalid_update_rejection() {
-                let op_mgr = op_manager.clone();
-                let contract_key = key;
-                let sender_summary = sender_summary_bytes.clone();
-                tokio::spawn(async move {
-                    super::send_summary_back_on_rejection(
-                        &op_mgr,
-                        &contract_key,
-                        sender_addr,
-                        sender_summary,
-                    )
-                    .await;
-                });
-            }
-
             // Issue #4251: on queue-full the merge never ran, so neither
-            // amplification branch below is correct — ResyncRequest asks the
+            // amplification branch below is correct: ResyncRequest asks the
             // sender to resend full state onto the same saturated queue, and
             // auto-fetch enqueues a GET right back onto it. Skip both; still
             // surface the error to the caller for telemetry.
             //
             // #4864 round-6: a scheduler timeout (guest never ran, blocking-pool
-            // saturation) is the SAME transient/load class — the delta was never
-            // applied and we still hold the contract — so it takes the identical
-            // heal path (resync, no auto-fetch). Keep the name `queue_full` so
-            // the downstream branch logic is untouched.
+            // saturation) is the SAME transient/load class (the delta was never
+            // applied and we still hold the contract), so it takes the identical
+            // heal path (no resync, no auto-fetch). Keep the name `queue_full`
+            // so the downstream branch logic is untouched.
             let queue_full = err.is_contract_queue_full() || err.is_scheduler_timeout();
 
-            if is_delta && !queue_full {
-                // #5510: count THIS cause at the branch that DECIDES it, which
-                // is here — above the emit cap, not inside it.
-                //
-                // `GlobalTestMetrics::resync_requests()` is the total across
-                // every cause, and since this PR there are several, so a test
-                // asserting "no delta failed" cannot use the total without
-                // mistaking a rate-limited broadcast repair for the #2763
-                // summary-caching regression. But the counter must describe the
-                // FAILURE, not the emission: `simulation_integration.rs` reads
-                // it as "no delta failed to apply", and a delta that failed
-                // while the global cap happened to be exhausted failed just the
-                // same. Counting inside the `if` would have made the assertion
-                // quietly weaker exactly when the node is busy enough for the
-                // cap to bind — which is when a real regression is most likely.
-                // Same rule as `.claude/rules/bug-prevention-patterns.md`: the
-                // metric is produced by the code that makes the decision.
-                crate::config::GlobalTestMetrics::record_delta_failure_resync();
-
-                // Delta application failed → send ResyncRequest. Mirrors
-                // update.rs:710-758. Rate-limited per-contract (#4861): a poison
-                // contract that fails deltas from many senders must not drive a
-                // full-state resync storm. When the emit is suppressed, skip the
-                // sender summary-clear too — it is part of the resync handshake,
-                // so clearing it without emitting would just force the sender to
-                // full-state us on the next interest cycle.
-                if op_manager
-                    .ring
-                    .resync_emit_limiter
-                    .check_and_record(*key.id())
-                {
-                    tracing::warn!(
-                        tx = %incoming_tx,
-                        contract = %key,
-                        sender = %sender_addr,
-                        error = %err,
-                        event = "delta_apply_failed",
-                        "UPDATE relay: delta apply failed, sending ResyncRequest"
-                    );
-
-                    if let Some(sender_pkl) = op_manager
-                        .ring
-                        .connection_manager
-                        .get_peer_by_addr(sender_addr)
-                    {
-                        let sender_key = crate::ring::PeerKey::from(sender_pkl.pub_key().clone());
-                        op_manager.interest_manager.clear_peer_summary(
-                            &key,
-                            &sender_key,
-                            crate::ring::interest::SummaryMissingReason::ClearedByDeltaApplyFailure,
-                        );
-                    }
-
-                    tracing::info!(
-                        tx = %incoming_tx,
-                        contract = %key,
-                        target = %sender_addr,
-                        event = "resync_request_sent",
-                        "UPDATE relay: sending ResyncRequest after delta failure"
-                    );
-                    // #4864 round-8: record the outstanding request so only the
-                    // matching ResyncResponse from this peer is authorized (once)
-                    // at the receive arm; unsolicited/replayed responses are
-                    // dropped without running WASM.
-                    //
-                    // The correlated/uncorrelated distinction only matters for the
-                    // queue-full retry's gate (#4863); this path has no retry, so
-                    // a strict-cap rejection just means the eventual response is
-                    // dropped as unsolicited and anti-entropy heals instead.
-                    let _correlated = op_manager
-                        .ring
-                        .outstanding_resync_requests
-                        .record(*key.id(), sender_addr);
-                    if let Err(e) = op_manager
-                        .notify_node_event(NodeEvent::SendInterestMessage {
-                            target: sender_addr,
-                            message: InterestMessage::ResyncRequest { key },
-                        })
-                        .await
-                    {
-                        tracing::warn!(
-                            tx = %incoming_tx,
-                            error = %e,
-                            "UPDATE relay: failed to send ResyncRequest"
-                        );
-                    }
-                } else {
-                    crate::config::GlobalTestMetrics::record_resync_request_suppressed();
+            if err.is_missing_contract_parameters() && !queue_full {
+                // Missing contract parameters (e.g. parameters never stored or
+                // contract evicted concurrently): a `ResyncRequest` cannot heal
+                // this because `ResyncResponse` carries only state + summary
+                // (never code or parameters). Route to `try_auto_fetch_contract`,
+                // which fetches full code + parameters when the contract is
+                // still in use and stays quiet when it was evicted (#4473).
+                op_manager.try_auto_fetch_contract(
+                    &key,
+                    sender_addr,
+                    AutoFetchReason::InboundRelay,
+                );
+            } else if is_delta && !queue_full && op_manager.ring.may_merge_relayed_update(&key) {
+                if summary_already_matches {
                     tracing::debug!(
                         tx = %incoming_tx,
                         contract = %key,
-                        target = %sender_addr,
-                        event = "resync_request_suppressed",
-                        "UPDATE relay: ResyncRequest suppressed by per-contract rate limit"
+                        sender = %sender_addr,
+                        event = "delta_reject_summary_matched",
+                        "UPDATE relay: skipping ResyncRequest after InvalidUpdate rejection because local summary already matches sender"
                     );
+                } else {
+                    // #5510: count THIS cause at the branch that DECIDES it, which
+                    // is here (above the emit cap, not inside it).
+                    crate::config::GlobalTestMetrics::record_delta_failure_resync();
+
+                    // Delta application failed -> send ResyncRequest. Rate-limited
+                    // per-contract (#4861): a poison contract that fails deltas from
+                    // many senders must not drive a full-state resync storm. When
+                    // the emit is suppressed, skip the sender summary-clear too.
+                    if op_manager
+                        .ring
+                        .resync_emit_limiter
+                        .check_and_record(*key.id())
+                    {
+                        if err.is_invalid_update_rejection() {
+                            tracing::info!(
+                                tx = %incoming_tx,
+                                contract = %key,
+                                sender = %sender_addr,
+                                error = %err,
+                                event = "delta_apply_failed",
+                                "UPDATE relay: delta apply rejected by contract, sending ResyncRequest"
+                            );
+                        } else {
+                            tracing::warn!(
+                                tx = %incoming_tx,
+                                contract = %key,
+                                sender = %sender_addr,
+                                error = %err,
+                                event = "delta_apply_failed",
+                                "UPDATE relay: delta apply failed, sending ResyncRequest"
+                            );
+                        }
+
+                        if let Some(sender_pkl) = op_manager
+                            .ring
+                            .connection_manager
+                            .get_peer_by_addr(sender_addr)
+                        {
+                            let sender_key =
+                                crate::ring::PeerKey::from(sender_pkl.pub_key().clone());
+                            op_manager.interest_manager.clear_peer_summary(
+                                &key,
+                                &sender_key,
+                                crate::ring::interest::SummaryMissingReason::ClearedByDeltaApplyFailure,
+                            );
+                        }
+
+                        tracing::info!(
+                            tx = %incoming_tx,
+                            contract = %key,
+                            target = %sender_addr,
+                            event = "resync_request_sent",
+                            "UPDATE relay: sending ResyncRequest after delta failure"
+                        );
+                        // #4864 round-8: record the outstanding request so only the
+                        // matching ResyncResponse from this peer is authorized (once)
+                        // at the receive arm; unsolicited/replayed responses are
+                        // dropped without running WASM.
+                        let _correlated = op_manager
+                            .ring
+                            .outstanding_resync_requests
+                            .record(*key.id(), sender_addr);
+                        if let Err(e) = op_manager
+                            .notify_node_event(NodeEvent::SendInterestMessage {
+                                target: sender_addr,
+                                message: InterestMessage::ResyncRequest { key },
+                            })
+                            .await
+                        {
+                            tracing::warn!(
+                                tx = %incoming_tx,
+                                error = %e,
+                                "UPDATE relay: failed to send ResyncRequest"
+                            );
+                        }
+                    } else {
+                        crate::config::GlobalTestMetrics::record_resync_request_suppressed();
+                        tracing::debug!(
+                            tx = %incoming_tx,
+                            contract = %key,
+                            target = %sender_addr,
+                            event = "resync_request_suppressed",
+                            "UPDATE relay: ResyncRequest suppressed by per-contract rate limit"
+                        );
+                    }
                 }
             } else if !is_delta && !err.is_contract_exec_rejection() && !queue_full {
                 // Full state failed and the merge function did NOT reject it
@@ -2519,17 +2837,21 @@ async fn drive_relay_broadcast_to(
             } else if queue_full {
                 // Issue #4857: a queue-full drop is SILENT — the sender cached
                 // our summary on send-Ok and will never re-send the dropped
-                // change. Emit a rate-limited ResyncRequest so it re-syncs. The
-                // auto-fetch branch stays suppressed on queue-full (we already
-                // hold the contract). Shared with the streaming driver.
-                send_dropped_broadcast_resync_request(
-                    op_manager,
-                    key,
-                    sender_addr,
-                    incoming_tx,
-                    DroppedBroadcastReason::QueueFull,
-                )
-                .await;
+                // change. Emit a rate-limited ResyncRequest so it re-syncs
+                // (guarded on still hosting/using the contract so an evicted
+                // contract never emits a futile ResyncRequest). The auto-fetch
+                // branch stays suppressed on queue-full (we already hold the
+                // contract). Shared with the streaming driver.
+                if op_manager.ring.may_merge_relayed_update(&key) {
+                    send_dropped_broadcast_resync_request(
+                        op_manager,
+                        key,
+                        sender_addr,
+                        incoming_tx,
+                        DroppedBroadcastReason::QueueFull,
+                    )
+                    .await;
+                }
             }
             return Err(err);
         }
@@ -2843,24 +3165,13 @@ async fn run_relay_request_update_streaming(
     )
     .await
     {
-        if err.is_contract_queue_full() {
-            tracing::debug!(
-                tx = %incoming_tx,
-                %key,
-                error = %err,
-                phase = "relay_update_streaming_request_error",
-                event = "queue_full",
-                "UPDATE relay (driver streaming): RequestUpdateStreaming driver returned error"
-            );
-        } else {
-            tracing::warn!(
-                tx = %incoming_tx,
-                %key,
-                error = %err,
-                phase = "relay_update_streaming_request_error",
-                "UPDATE relay (driver streaming): RequestUpdateStreaming driver returned error"
-            );
-        }
+        log_relay_update_driver_error(
+            &incoming_tx,
+            &key,
+            &err,
+            "relay_update_streaming_request_error",
+            "UPDATE relay (driver streaming): RequestUpdateStreaming driver returned error",
+        );
     }
 }
 
@@ -2890,24 +3201,13 @@ async fn run_relay_broadcast_to_streaming(
     )
     .await
     {
-        if err.is_contract_queue_full() {
-            tracing::debug!(
-                tx = %incoming_tx,
-                %key,
-                error = %err,
-                phase = "relay_update_streaming_broadcast_error",
-                event = "queue_full",
-                "UPDATE relay (driver streaming): BroadcastToStreaming driver returned error"
-            );
-        } else {
-            tracing::warn!(
-                tx = %incoming_tx,
-                %key,
-                error = %err,
-                phase = "relay_update_streaming_broadcast_error",
-                "UPDATE relay (driver streaming): BroadcastToStreaming driver returned error"
-            );
-        }
+        log_relay_update_driver_error(
+            &incoming_tx,
+            &key,
+            &err,
+            "relay_update_streaming_broadcast_error",
+            "UPDATE relay (driver streaming): BroadcastToStreaming driver returned error",
+        );
     }
 }
 
@@ -2940,6 +3240,29 @@ async fn drive_relay_request_update_streaming(
         "UPDATE relay (driver streaming): processing RequestUpdateStreaming"
     );
 
+    // Validate advertised `total_size` BEFORE claiming the stream.
+    // `UpdateStreamingPayload` carries `related_contracts` (up to
+    // `WEBSOCKET_MAX_MESSAGE_SIZE` = 100 MiB) plus `value` (up to
+    // `MAX_STATE_SIZE` = 50 MiB), so its wire ceiling is
+    // `MAX_STREAM_TOTAL_BYTES` (158 MiB, see `streaming.rs`).
+    let max_update_stream_bytes =
+        crate::transport::peer_connection::streaming::MAX_STREAM_TOTAL_BYTES;
+    if total_size == 0 || total_size > max_update_stream_bytes {
+        op_manager
+            .orphan_stream_registry()
+            .abandon_claim(sender_addr, stream_id);
+        tracing::warn!(
+            tx = %incoming_tx,
+            contract = %key,
+            %stream_id,
+            total_size,
+            max_bytes = max_update_stream_bytes,
+            sender = %sender_addr,
+            "UPDATE relay (driver streaming): rejecting invalid RequestUpdateStreaming advertised total_size"
+        );
+        return Err(OpError::invalid_transition(incoming_tx));
+    }
+
     // Step 1: claim stream.
     let stream_handle = match op_manager
         .orphan_stream_registry()
@@ -2955,6 +3278,15 @@ async fn drive_relay_request_update_streaming(
             );
             return Ok(());
         }
+        Err(e @ OrphanStreamError::Disconnected) => {
+            tracing::warn!(
+                tx = %incoming_tx,
+                %stream_id,
+                error = %e,
+                "UPDATE relay (driver streaming): failed to claim stream from orphan registry (peer disconnected)"
+            );
+            return Err(OpError::OrphanStreamClaimFailed);
+        }
         Err(e) => {
             tracing::error!(
                 tx = %incoming_tx,
@@ -2966,7 +3298,27 @@ async fn drive_relay_request_update_streaming(
         }
     };
 
-    // Step 2: assemble stream.
+    // Verify transport stream length BEFORE awaiting assembly so a peer cannot
+    // advertise a small `total_size` in the control header while streaming a
+    // larger payload on `stream_id`.
+    let handle_bytes = stream_handle.total_bytes();
+    if handle_bytes != total_size || handle_bytes > max_update_stream_bytes {
+        stream_handle.cancel();
+        tracing::warn!(
+            tx = %incoming_tx,
+            contract = %key,
+            %stream_id,
+            handle_bytes,
+            advertised = total_size,
+            sender = %sender_addr,
+            "UPDATE relay (driver streaming): RequestUpdateStreaming stream length mismatches advertised total_size"
+        );
+        return Err(OpError::invalid_transition(incoming_tx));
+    }
+
+    // Step 2: assemble stream, then drop `stream_handle` immediately so the
+    // transport buffer and connection `InboundStreamBudget` charge are freed
+    // before deserialization and WASM merge.
     let stream_data = match stream_handle.assemble().await {
         Ok(data) => {
             tracing::debug!(
@@ -2979,6 +3331,7 @@ async fn drive_relay_request_update_streaming(
             data
         }
         Err(e) => {
+            stream_handle.cancel();
             tracing::error!(
                 tx = %incoming_tx,
                 %stream_id,
@@ -2988,9 +3341,31 @@ async fn drive_relay_request_update_streaming(
             return Err(OpError::StreamCancelled);
         }
     };
+    drop(stream_handle);
 
-    // Step 3: deserialize payload.
-    let payload: UpdateStreamingPayload = match bincode::deserialize(&stream_data) {
+    if stream_data.len() as u64 != total_size {
+        tracing::warn!(
+            tx = %incoming_tx,
+            contract = %key,
+            %stream_id,
+            assembled = stream_data.len(),
+            expected = total_size,
+            sender = %sender_addr,
+            "UPDATE relay (driver streaming): RequestUpdateStreaming assembled size mismatches advertised total_size"
+        );
+        return Err(OpError::invalid_transition(incoming_tx));
+    }
+
+    // Step 3: bounded bincode deserialize (rejecting trailing garbage), then
+    // drop `stream_data` immediately so the raw wire buffer is not retained on
+    // this async frame across forwarding or WASM merge.
+    use bincode::Options;
+    let payload: UpdateStreamingPayload = match bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .reject_trailing_bytes()
+        .with_limit(stream_data.len() as u64)
+        .deserialize(&stream_data)
+    {
         Ok(p) => p,
         Err(e) => {
             tracing::error!(
@@ -3001,11 +3376,25 @@ async fn drive_relay_request_update_streaming(
             return Err(OpError::invalid_transition(incoming_tx));
         }
     };
+    drop(stream_data);
 
     let UpdateStreamingPayload {
         related_contracts,
         value,
     } = payload;
+
+    if value.size() > crate::wasm_runtime::MAX_STATE_SIZE {
+        tracing::warn!(
+            tx = %incoming_tx,
+            contract = %key,
+            %stream_id,
+            state_bytes = value.size(),
+            limit_bytes = crate::wasm_runtime::MAX_STATE_SIZE,
+            sender = %sender_addr,
+            "UPDATE relay (driver streaming): rejecting oversized RequestUpdateStreaming state"
+        );
+        return Err(OpError::invalid_transition(incoming_tx));
+    }
 
     if !op_manager.ring.may_merge_relayed_update(&key) {
         tracing::debug!(
@@ -3031,7 +3420,7 @@ async fn drive_relay_request_update_streaming(
     let UpdateExecution {
         value: updated_value,
         changed,
-    } = super::update_contract(
+    } = match super::update_contract(
         op_manager,
         key,
         UpdateData::State(State::from(value.clone())),
@@ -3043,7 +3432,25 @@ async fn drive_relay_request_update_streaming(
         // the non-streaming twin.
         crate::ring::broadcast_coverage::BroadcastOrigin::local(),
     )
-    .await?;
+    .await
+    {
+        Ok(exec) => exec,
+        // #5809: the contract was evicted after the gate above. Hand the
+        // request to the non-streaming driver, as the gate's own refusal
+        // does: it sees the contract is no longer held and forwards it.
+        Err(OpError::RelayedApplyLostContract { .. }) => {
+            return drive_relay_request_update(
+                op_manager,
+                incoming_tx,
+                key,
+                related_contracts,
+                value,
+                sender_addr,
+            )
+            .await;
+        }
+        Err(err) => return Err(err),
+    };
 
     // Step 5: telemetry.
     let hash_after = Some(state_hash_full(&updated_value));
@@ -3175,6 +3582,16 @@ async fn drive_relay_broadcast_to_streaming(
                 "UPDATE relay (driver streaming): BroadcastToStreaming skipped (stream already claimed)"
             );
             return Ok(());
+        }
+        Err(e @ OrphanStreamError::Disconnected) => {
+            tracing::warn!(
+                tx = %incoming_tx,
+                %stream_id,
+                is_delta,
+                error = %e,
+                "UPDATE relay (driver streaming): failed to claim stream from orphan registry (broadcast, peer disconnected)"
+            );
+            return Err(OpError::OrphanStreamClaimFailed);
         }
         Err(e) => {
             tracing::error!(
@@ -3530,6 +3947,16 @@ async fn apply_streaming_broadcast(
             exec
         }
         Err(err) => {
+            if end_receive_if_contract_evicted_mid_merge(
+                op_manager,
+                &key,
+                &err,
+                state_for_telemetry.as_ref(),
+                false,
+                &mut receiver_terminal,
+            ) {
+                return Ok(());
+            }
             // Record poison-contract merge failures for the backoff (#4861),
             // same classification as the non-streaming driver: only genuine
             // contract-exec rejections, timeout → longer cooldown. #4864 round-6:
@@ -3590,15 +4017,18 @@ async fn apply_streaming_broadcast(
                 // the sender believing we are current while our subsequent CRDT
                 // deltas merge onto a diverged base WITHOUT error — the
                 // delta-apply-failure heal never fires. Emit the same
-                // rate-limited ResyncRequest as the non-streaming path.
-                send_dropped_broadcast_resync_request(
-                    op_manager,
-                    key,
-                    sender_addr,
-                    incoming_tx,
-                    DroppedBroadcastReason::QueueFull,
-                )
-                .await;
+                // rate-limited ResyncRequest as the non-streaming path when the
+                // contract is still hosted or in use.
+                if op_manager.ring.may_merge_relayed_update(&key) {
+                    send_dropped_broadcast_resync_request(
+                        op_manager,
+                        key,
+                        sender_addr,
+                        incoming_tx,
+                        DroppedBroadcastReason::QueueFull,
+                    )
+                    .await;
+                }
             }
             return Err(err);
         }
@@ -4782,6 +5212,37 @@ mod tests {
         crate::node::EventLoopNotificationsReceiver,
         Box<dyn std::any::Any>,
     ) {
+        build_test_node_with_update_response(
+            id,
+            override_clock,
+            Box::new(|_, _| ContractHandlerEvent::UpdateResponse {
+                new_value: Err(crate::contract::ExecutorError::other(
+                    crate::contract::ContractQueueFull,
+                )),
+                state_changed: false,
+            }),
+            None,
+        )
+        .await
+    }
+
+    /// The stand-in contract handler's answer to an `UpdateQuery`. It gets the
+    /// node, so a test can change hosting state at the exact point the real
+    /// handler would run the merge.
+    type UpdateResponder = Box<dyn Fn(&OpManager, ContractKey) -> ContractHandlerEvent + Send>;
+
+    /// As [`build_queue_full_test_node_with_clock`], but every `UpdateQuery`
+    /// is answered by `respond`.
+    async fn build_test_node_with_update_response(
+        id: &str,
+        override_clock: Option<crate::util::time_source::DynTimeSource>,
+        respond: UpdateResponder,
+        held_state: Option<WrappedState>,
+    ) -> (
+        Arc<OpManager>,
+        crate::node::EventLoopNotificationsReceiver,
+        Box<dyn std::any::Any>,
+    ) {
         // Distinct `id` per caller: `ConfigArgs::build` derives a Local-mode data
         // directory from it, so two concurrently-running tests sharing an id race
         // on that directory (flaky "No such file or directory").
@@ -4821,6 +5282,8 @@ mod tests {
             .connection_manager
             .set_own_addr_local_for_test(self_addr);
 
+        // Weak: the handler must not keep the node alive past the test.
+        let node = Arc::downgrade(&op_manager);
         let handler = tokio::spawn(async move {
             while let Ok((id, ev, _priority)) = ch_channel.recv_from_sender().await {
                 #[allow(
@@ -4831,17 +5294,13 @@ mod tests {
                     ContractHandlerEvent::GetQuery { .. } => ContractHandlerEvent::GetResponse {
                         key: None,
                         response: Ok(StoreResponse {
-                            state: None,
+                            state: held_state.clone(),
                             contract: None,
                         }),
                     },
-                    ContractHandlerEvent::UpdateQuery { .. } => {
-                        ContractHandlerEvent::UpdateResponse {
-                            new_value: Err(crate::contract::ExecutorError::other(
-                                crate::contract::ContractQueueFull,
-                            )),
-                            state_changed: false,
-                        }
+                    ContractHandlerEvent::UpdateQuery { key, .. } => {
+                        let Some(node) = node.upgrade() else { break };
+                        respond(&node, key)
                     }
                     other => panic!("unexpected handler event in stand-in: {other:?}"),
                 };
@@ -5171,6 +5630,375 @@ mod tests {
         );
     }
 
+    /// "missing contract parameters", the failure the real executor returns
+    /// when a merge runs for a contract whose parameters are gone.
+    fn missing_contract_parameters() -> crate::contract::ExecutorError {
+        use freenet_stdlib::client_api::{ContractError as StdContractError, RequestError};
+        let req: RequestError = StdContractError::Update {
+            key: ContractKey::from_id_and_code(
+                ContractInstanceId::new([0u8; 32]),
+                CodeHash::new([0u8; 32]),
+            ),
+            cause: "missing contract parameters".into(),
+        }
+        .into();
+        req.into()
+    }
+
+    /// A stand-in handler for the #5809 race. When `evict` is set it evicts
+    /// the contract on the unified hosting decision's soft msg-rate axis, the
+    /// eviction seen on gw2, at the moment the real handler would run the
+    /// merge (the eviction rides the control lane and overtakes the queued
+    /// merge). Either way the merge then fails with missing parameters.
+    async fn build_evicted_during_merge_node(
+        id: &str,
+        evict: bool,
+    ) -> (
+        Arc<OpManager>,
+        crate::node::EventLoopNotificationsReceiver,
+        Box<dyn std::any::Any>,
+    ) {
+        build_evicted_during_merge_node_holding(id, evict, None).await
+    }
+
+    /// [`build_evicted_during_merge_node`] whose handler answers every
+    /// `GetQuery` with `held_state`, as a node holding the contract's state
+    /// does (the `RequestUpdate` relay applies locally only then).
+    async fn build_evicted_during_merge_node_holding(
+        id: &str,
+        evict: bool,
+        held_state: Option<WrappedState>,
+    ) -> (
+        Arc<OpManager>,
+        crate::node::EventLoopNotificationsReceiver,
+        Box<dyn std::any::Any>,
+    ) {
+        build_test_node_with_update_response(
+            id,
+            None,
+            Box::new(move |node, key| {
+                if evict {
+                    assert_eq!(
+                        node.ring.trigger_cost_eviction_for_test(&key),
+                        1,
+                        "the stand-in must actually evict the contract"
+                    );
+                }
+                ContractHandlerEvent::UpdateResponse {
+                    new_value: Err(missing_contract_parameters()),
+                    state_changed: false,
+                }
+            }),
+            held_state,
+        )
+        .await
+    }
+
+    /// #5809, inline path: a broadcast that passed the hosting gate, then lost
+    /// its contract to an eviction before the merge ran, is counted as
+    /// `RxNotHosted`, sends no `ResyncRequest`, returns `Ok`, logs nothing at
+    /// WARN or ERROR, and does NOT leave its payload in the dedup cache, so the
+    /// next copy (from another co-host, after the contract is hosted again) is
+    /// merged rather than dropped as a duplicate. Run for a delta and for a
+    /// full state, since the dedup entry is keyed on the payload kind.
+    #[tokio::test]
+    async fn broadcast_whose_contract_is_evicted_before_the_merge_is_not_hosted_not_deduped() {
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+
+        for (n, is_delta) in [(0u8, true), (1u8, false)] {
+            let (op_manager, mut notification_rx, _guard) = build_evicted_during_merge_node(
+                &format!("evicted-during-merge-5809-inline-{n}"),
+                true,
+            )
+            .await;
+            let key = ContractKey::from_id_and_code(
+                ContractInstanceId::new([31u8 + n; 32]),
+                CodeHash::new([32u8; 32]),
+            );
+            host_for_test(&op_manager, key);
+            assert!(op_manager.ring.may_merge_relayed_update(&key));
+            let bytes = vec![9u8, 8, 7];
+            let payload = if is_delta {
+                DeltaOrFullState::Delta(bytes.clone())
+            } else {
+                DeltaOrFullState::FullState(bytes.clone())
+            };
+
+            let (logs, log_guard) = crate::util::test_log_capture::install();
+            let result = drive_relay_broadcast_to(
+                &op_manager,
+                Transaction::new::<UpdateMsg>(),
+                key,
+                payload,
+                Vec::new(),
+                "127.0.0.1:12500".parse().unwrap(),
+                crate::ring::broadcast_coverage::CoveredPeers::empty(),
+                false,
+            )
+            .await;
+            drop(log_guard);
+
+            assert!(
+                result.is_ok(),
+                "is_delta={is_delta}: an eviction race is not a failure: {result:?}"
+            );
+            assert!(
+                !op_manager.ring.may_merge_relayed_update(&key),
+                "the stand-in evicted the contract"
+            );
+            assert_eq!(
+                op_manager
+                    .payload_mix
+                    .propagation_event_for_test(Ev::RxNotHosted),
+                1
+            );
+            assert!(drain_resync_targets(&mut notification_rx, key).is_empty());
+            let terminal = op_manager.payload_mix.receiver_apply_stats();
+            assert_eq!(
+                terminal.terminal_counts.iter().flatten().sum::<u64>(),
+                0,
+                "the race ends like a hosting-gate skip, which records no terminal \
+                 outcome, not as a failed merge"
+            );
+            assert!(
+                !op_manager.broadcast_dedup_cache.check_and_insert(
+                    &key,
+                    &bytes,
+                    is_delta,
+                    op_manager.interest_manager.now(),
+                ),
+                "is_delta={is_delta}: the payload was never applied, so its dedup \
+                 entry must be gone"
+            );
+            let captured = logs.lock().unwrap();
+            assert!(
+                captured
+                    .iter()
+                    .any(|l| l.contains("event=\"evicted_during_relay\"")
+                        || l.contains("event=evicted_during_relay")),
+                "the race is logged as such: {captured:?}"
+            );
+            assert!(
+                !captured
+                    .iter()
+                    .any(|l| l.starts_with("ERROR") || l.starts_with("WARN")),
+                "an eviction race must not log at WARN or ERROR: {captured:?}"
+            );
+        }
+    }
+
+    /// #5809, streaming full-state path: same outcome as the inline path.
+    #[tokio::test]
+    async fn streamed_broadcast_whose_contract_is_evicted_before_the_merge_is_not_hosted_not_deduped()
+     {
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+
+        let (op_manager, mut notification_rx, _guard) =
+            build_evicted_during_merge_node("evicted-during-merge-5809-streaming", true).await;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([33u8; 32]),
+            CodeHash::new([34u8; 32]),
+        );
+        host_for_test(&op_manager, key);
+        let state = vec![6u8, 5, 4];
+
+        let result = apply_streaming_broadcast(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            state.clone(),
+            Vec::new(),
+            "127.0.0.1:12501".parse().unwrap(),
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+        )
+        .await;
+
+        assert!(
+            result.is_ok(),
+            "an eviction race is not a failure: {result:?}"
+        );
+        assert!(!op_manager.ring.may_merge_relayed_update(&key));
+        assert_eq!(
+            op_manager
+                .payload_mix
+                .propagation_event_for_test(Ev::RxNotHosted),
+            1
+        );
+        assert!(drain_resync_targets(&mut notification_rx, key).is_empty());
+        let terminal = op_manager.payload_mix.receiver_apply_stats();
+        assert_eq!(
+            terminal.terminal_counts.iter().flatten().sum::<u64>(),
+            0,
+            "the race ends like a hosting-gate skip, which records no terminal \
+             outcome, not as a failed merge"
+        );
+        assert!(
+            !op_manager.broadcast_dedup_cache.check_and_insert(
+                &key,
+                &state,
+                false,
+                op_manager.interest_manager.now(),
+            ),
+            "the payload was never applied, so its dedup entry must be gone"
+        );
+    }
+
+    /// #5809, routed `RequestUpdate`: when the contract is evicted between
+    /// the relay's hosting gate and the merge, the request is forwarded
+    /// toward the hosts, as it would have been had the eviction landed before
+    /// the gate. Before the fix the driver returned the merge error and the
+    /// client's write went nowhere.
+    #[tokio::test]
+    async fn request_update_whose_contract_is_evicted_before_the_merge_is_forwarded() {
+        let (op_manager, notification_rx, _guard) = build_evicted_during_merge_node_holding(
+            "evicted-during-merge-5809-request-update",
+            true,
+            Some(WrappedState::new(vec![4u8, 4, 4])),
+        )
+        .await;
+        let crate::node::EventLoopNotificationsReceiver {
+            notifications_receiver: _notifications,
+            mut op_execution_receiver,
+        } = notification_rx;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([37u8; 32]),
+            CodeHash::new([38u8; 32]),
+        );
+        let next_hop: SocketAddr = "127.0.0.1:12601".parse().unwrap();
+        assert!(op_manager.ring.connection_manager.add_connection(
+            crate::ring::Location::new(0.5),
+            next_hop,
+            crate::transport::TransportKeypair::new().public().clone(),
+            false,
+        ));
+        host_for_test(&op_manager, key);
+        let sender: SocketAddr = "127.0.0.1:12600".parse().unwrap();
+
+        let result = drive_relay_request_update(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            RelatedContracts::default(),
+            WrappedState::new(vec![5u8, 5, 5]),
+            sender,
+        )
+        .await;
+
+        assert!(result.is_ok(), "{result:?}");
+        assert!(!op_manager.ring.may_merge_relayed_update(&key));
+        let mut forwarded = Vec::new();
+        while let Ok((_reply, msg, target)) = op_execution_receiver.try_recv() {
+            if let NetMessage::V1(crate::message::NetMessageV1::Update(
+                UpdateMsg::RequestUpdate { .. },
+            )) = msg
+            {
+                forwarded.push(target);
+            }
+        }
+        assert_eq!(
+            forwarded,
+            vec![Some(next_hop)],
+            "the request must be forwarded to the next hop"
+        );
+    }
+
+    /// Control for the two tests above: missing parameters for a contract
+    /// that is STILL hosted is a real fault. It stays an error, is not
+    /// counted as `RxNotHosted`, and keeps its dedup entry (other copies of a
+    /// payload this node cannot apply would only fail the same way).
+    #[tokio::test]
+    async fn missing_parameters_for_a_still_hosted_contract_stays_an_error() {
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+
+        let (op_manager, _notification_rx, _guard) =
+            build_evicted_during_merge_node("missing-params-hosted-5809", false).await;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([35u8; 32]),
+            CodeHash::new([36u8; 32]),
+        );
+        host_for_test(&op_manager, key);
+        let delta = vec![1u8, 1, 2];
+
+        let result = drive_relay_broadcast_to(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            DeltaOrFullState::Delta(delta.clone()),
+            Vec::new(),
+            "127.0.0.1:12502".parse().unwrap(),
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
+        )
+        .await;
+
+        assert!(
+            result
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.is_missing_contract_parameters()),
+            "{result:?}"
+        );
+        assert_eq!(
+            op_manager
+                .payload_mix
+                .propagation_event_for_test(Ev::RxNotHosted),
+            0
+        );
+        assert!(op_manager.broadcast_dedup_cache.check_and_insert(
+            &key,
+            &delta,
+            true,
+            op_manager.interest_manager.now(),
+        ));
+    }
+
+    /// Streaming twin of the control above: missing parameters for a contract
+    /// that is still hosted stays an error on the streaming receive too.
+    #[tokio::test]
+    async fn streamed_missing_parameters_for_a_still_hosted_contract_stays_an_error() {
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+
+        let (op_manager, _notification_rx, _guard) =
+            build_evicted_during_merge_node("missing-params-hosted-5809-streaming", false).await;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([39u8; 32]),
+            CodeHash::new([40u8; 32]),
+        );
+        host_for_test(&op_manager, key);
+        let state = vec![2u8, 3, 4];
+
+        let result = apply_streaming_broadcast(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            state.clone(),
+            Vec::new(),
+            "127.0.0.1:12503".parse().unwrap(),
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+        )
+        .await;
+
+        assert!(
+            result
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.is_missing_contract_parameters()),
+            "{result:?}"
+        );
+        assert_eq!(
+            op_manager
+                .payload_mix
+                .propagation_event_for_test(Ev::RxNotHosted),
+            0
+        );
+        assert!(op_manager.broadcast_dedup_cache.check_and_insert(
+            &key,
+            &state,
+            false,
+            op_manager.interest_manager.now(),
+        ));
+    }
+
     /// #6143: the other two receiver pre-merge skips, on both receive paths.
     /// A payload already merged into local state is `RxAlreadyApplied`; one
     /// from a sender whose per-sender merge backoff has tripped is
@@ -5293,6 +6121,9 @@ mod tests {
         /// idempotent re-apply). The state did NOT advance, so the contract-side
         /// backoff clear must NOT fire (#4864 round-5 item 4).
         SuccessNoChange,
+        /// Fail with `missing contract parameters` (e.g., params missing or
+        /// concurrently reclaimed).
+        MissingParams,
     }
 
     /// Build a node whose stand-in contract handler resolves every DELTA
@@ -5391,6 +6222,17 @@ mod tests {
                                 DeltaOutcome::SuccessNoChange => {
                                     ContractHandlerEvent::UpdateResponse {
                                         new_value: Ok(WrappedState::from(vec![1u8, 2, 3])),
+                                        state_changed: false,
+                                    }
+                                }
+                                DeltaOutcome::MissingParams => {
+                                    ContractHandlerEvent::UpdateResponse {
+                                        new_value: Err(crate::contract::ExecutorError::request(
+                                            freenet_stdlib::client_api::ContractError::Put {
+                                                key,
+                                                cause: "missing contract parameters".into(),
+                                            },
+                                        )),
                                         state_changed: false,
                                     }
                                 }
@@ -5843,6 +6685,321 @@ mod tests {
             update_queries.load(Ordering::Relaxed),
             0,
             "none of the rejected DoS inputs may invoke WASM"
+        );
+    }
+
+    /// Regression test: when a relayed DELTA update fails with
+    /// "missing contract parameters", `drive_relay_broadcast_to` must NOT emit
+    /// a `ResyncRequest` (which carries only state+summary, never params) and
+    /// instead must route to `try_auto_fetch_contract` (which fetches full code
+    /// and parameters when the contract is in use, and stays quiet when not).
+    #[tokio::test(flavor = "current_thread")]
+    async fn drive_relay_broadcast_to_delta_missing_params_auto_fetches_instead_of_resync() {
+        let (op_manager, mut rx, _update_queries, _guard) =
+            build_broadcast_test_node("delta-missing-params", DeltaOutcome::MissingParams).await;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([191u8; 32]),
+            CodeHash::new([192u8; 32]),
+        );
+        host_for_test(&op_manager, key);
+        // Mark contract in-use with a local client so auto-fetch is armed.
+        op_manager
+            .ring
+            .add_client_subscription(key.id(), crate::client_events::ClientId::next());
+        let (sender_addr, _peer_key) = connect_test_peer(&op_manager, 19191, 0.42);
+
+        let res = drive_relay_broadcast_to(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            DeltaOrFullState::Delta(vec![1u8, 2, 3]),
+            Vec::new(),
+            sender_addr,
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
+        )
+        .await;
+        assert!(res.is_err(), "missing params update must return Err");
+
+        // Must NOT record an outstanding ResyncRequest or send ResyncRequest.
+        assert!(
+            !op_manager
+                .ring
+                .outstanding_resync_requests
+                .is_outstanding(*key.id(), sender_addr),
+            "delta missing-params failure must not emit ResyncRequest (ResyncResponse has no params)"
+        );
+        while let Ok(ev) = rx.notifications_receiver.try_recv() {
+            assert!(
+                !matches!(
+                    ev,
+                    either::Right(crate::message::NodeEvent::SendInterestMessage {
+                        message: crate::message::InterestMessage::ResyncRequest { .. },
+                        ..
+                    })
+                ),
+                "unexpected ResyncRequest emitted on missing contract parameters"
+            );
+        }
+        // Must have attempted auto-fetch (recorded in pending_contract_fetches).
+        assert!(
+            op_manager.pending_contract_fetches.contains_key(key.id()),
+            "delta missing-params on an in-use contract must trigger try_auto_fetch_contract"
+        );
+
+        // 2. Missing-params delta on a hosted-but-NOT-in-use contract must stay
+        //    quiet: no ResyncRequest AND no auto-fetch (#4473).
+        let key_quiet = ContractKey::from_id_and_code(
+            ContractInstanceId::new([195u8; 32]),
+            CodeHash::new([196u8; 32]),
+        );
+        host_for_test(&op_manager, key_quiet);
+        let res_quiet = drive_relay_broadcast_to(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key_quiet,
+            DeltaOrFullState::Delta(vec![4u8, 5, 6]),
+            Vec::new(),
+            sender_addr,
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
+        )
+        .await;
+        assert!(res_quiet.is_err());
+        assert!(
+            !op_manager
+                .ring
+                .outstanding_resync_requests
+                .is_outstanding(*key_quiet.id(), sender_addr),
+            "non-in-use missing-params delta must not emit ResyncRequest"
+        );
+        assert!(
+            !op_manager
+                .pending_contract_fetches
+                .contains_key(key_quiet.id()),
+            "non-in-use missing-params delta must not trigger auto-fetch"
+        );
+        assert!(
+            drain_resync_targets(&mut rx, key_quiet).is_empty(),
+            "non-in-use missing-params delta must emit no ResyncRequest event"
+        );
+    }
+
+    /// Regression test: if a contract is concurrently evicted while a delta
+    /// `UpdateQuery` is in flight and that delta fails with a normal merge
+    /// error, `drive_relay_broadcast_to` must NOT emit a `ResyncRequest` for
+    /// the now-unhosted contract.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn drive_relay_broadcast_to_concurrent_eviction_suppresses_resync_request() {
+        let config_args = crate::config::ConfigArgs {
+            id: Some("delta-evict-suppress-resync".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+        let (mut rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, mut ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = tokio::sync::mpsc::channel(100);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = std::sync::Arc::new(
+            crate::node::OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        op_manager.ring.attach_op_manager(&op_manager);
+        op_manager
+            .ring
+            .connection_manager
+            .set_own_addr_local_for_test("127.0.0.1:19400".parse().unwrap());
+
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([197u8; 32]),
+            CodeHash::new([198u8; 32]),
+        );
+        host_for_test(&op_manager, key);
+        // Age past COST_RATE_MIN_WINDOW so cost eviction can shed `key` mid-UpdateQuery.
+        tokio::time::advance(std::time::Duration::from_secs(310)).await;
+        let (sender_addr, _peer_key) = connect_test_peer(&op_manager, 19401, 0.42);
+
+        // Stand-in handler that evicts the contract mid-UpdateQuery and returns
+        // a normal delta rejection error.
+        let op_mgr_for_handler = op_manager.clone();
+        let _handler = tokio::spawn(async move {
+            while let Ok((id, ev, _prio)) = ch_channel.recv_from_sender().await {
+                if let ContractHandlerEvent::UpdateQuery { key: k, .. } = ev {
+                    let evicted = op_mgr_for_handler.ring.trigger_cost_eviction_for_test(&k);
+                    assert_eq!(evicted, 1, "expected mid-flight cost eviction");
+                    let resp = ContractHandlerEvent::UpdateResponse {
+                        new_value: Err(crate::contract::ExecutorError::request(
+                            freenet_stdlib::client_api::RequestError::ContractError(
+                                freenet_stdlib::client_api::ContractError::Update {
+                                    key: k,
+                                    cause: "execution error: invalid delta".into(),
+                                },
+                            ),
+                        )),
+                        state_changed: false,
+                    };
+                    if ch_channel.send_to_sender(id, resp).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let res = drive_relay_broadcast_to(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            DeltaOrFullState::Delta(vec![7u8, 8, 9]),
+            Vec::new(),
+            sender_addr,
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(!op_manager.ring.may_merge_relayed_update(&key));
+        assert!(
+            !op_manager
+                .ring
+                .outstanding_resync_requests
+                .is_outstanding(*key.id(), sender_addr),
+            "evicted contract must not record an outstanding ResyncRequest"
+        );
+        assert!(
+            drain_resync_targets(&mut rx, key).is_empty(),
+            "evicted contract must not emit a ResyncRequest"
+        );
+    }
+
+    /// Regression test: `drive_relay_request_update_streaming` must enforce
+    /// `total_size` and `stream_handle.total_bytes()` bounds before assembly,
+    /// reject oversized inner state payloads, and cancel the stream handle on
+    /// mismatch or assembly error so inbound stream buffers are released
+    /// immediately.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn drive_relay_request_update_streaming_enforces_size_and_cancels_on_error() {
+        let (op_manager, _rx, _update_queries, _guard) =
+            build_broadcast_test_node("req-upd-stream-bounds", DeltaOutcome::Success).await;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([193u8; 32]),
+            CodeHash::new([194u8; 32]),
+        );
+        let sender_addr: SocketAddr = "127.0.0.1:19393".parse().unwrap();
+
+        // 0a. total_size == 0 is rejected before claiming and abandons/cancels any parked orphan.
+        let sid_zero = crate::transport::peer_connection::StreamId::next();
+        let handle_zero =
+            crate::transport::peer_connection::streaming::StreamHandle::new(sid_zero, 64);
+        op_manager.orphan_stream_registry().register_test_orphan(
+            sender_addr,
+            sid_zero,
+            handle_zero.clone(),
+        );
+        let res_zero = drive_relay_request_update_streaming(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            sid_zero,
+            0,
+            sender_addr,
+        )
+        .await;
+        assert!(res_zero.is_err(), "total_size == 0 must be rejected");
+        assert!(
+            handle_zero.is_cancelled(),
+            "parked orphan handle must be cancelled via abandon_claim when total_size == 0"
+        );
+
+        // 0b. total_size > MAX_STREAM_TOTAL_BYTES is rejected before claiming and cancels parked orphan.
+        let sid_over = crate::transport::peer_connection::StreamId::next();
+        let handle_over =
+            crate::transport::peer_connection::streaming::StreamHandle::new(sid_over, 64);
+        op_manager.orphan_stream_registry().register_test_orphan(
+            sender_addr,
+            sid_over,
+            handle_over.clone(),
+        );
+        let res_over = drive_relay_request_update_streaming(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            sid_over,
+            crate::transport::peer_connection::streaming::MAX_STREAM_TOTAL_BYTES + 1,
+            sender_addr,
+        )
+        .await;
+        assert!(
+            res_over.is_err(),
+            "total_size > MAX_STREAM_TOTAL_BYTES must be rejected"
+        );
+        assert!(
+            handle_over.is_cancelled(),
+            "parked orphan handle must be cancelled via abandon_claim when total_size exceeds ceiling"
+        );
+
+        // 1. Mismatched stream_handle.total_bytes() vs advertised total_size cancels handle.
+        let sid_mismatch = crate::transport::peer_connection::StreamId::next();
+        let handle_mismatch =
+            crate::transport::peer_connection::streaming::StreamHandle::new(sid_mismatch, 1024);
+        op_manager.orphan_stream_registry().register_test_orphan(
+            sender_addr,
+            sid_mismatch,
+            handle_mismatch.clone(),
+        );
+        let res_mismatch = drive_relay_request_update_streaming(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            sid_mismatch,
+            2048,
+            sender_addr,
+        )
+        .await;
+        assert!(
+            res_mismatch.is_err(),
+            "mismatched stream_handle.total_bytes() must be rejected"
+        );
+        assert!(
+            handle_mismatch.is_cancelled(),
+            "mismatched stream handle must be cancelled"
+        );
+
+        // 2. Assembly failure (inactivity timeout) cancels the handle.
+        let sid_timeout = crate::transport::peer_connection::StreamId::next();
+        let handle_timeout =
+            crate::transport::peer_connection::streaming::StreamHandle::new(sid_timeout, 2048);
+        op_manager.orphan_stream_registry().register_test_orphan(
+            sender_addr,
+            sid_timeout,
+            handle_timeout.clone(),
+        );
+        let res_timeout = drive_relay_request_update_streaming(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            sid_timeout,
+            2048,
+            sender_addr,
+        )
+        .await;
+        assert!(res_timeout.is_err(), "assembly timeout must return Err");
+        assert!(
+            handle_timeout.is_cancelled(),
+            "stream handle must be cancelled on assembly error"
         );
     }
 
@@ -7008,11 +8165,14 @@ mod tests {
         let forbidden = [
             ".host_contract(",
             ".record_get_access(",
+            ".admit_contract(",
+            ".record_contract_access_with_policy(",
+            "admit_hosted_contract(",
             ".touch_hosting(",
-            ".touch_with_demand(",
+            ".touch(",
             ".record_contract_access(",
             ".record_access(",
-            ".record_access_with_demand(",
+            ".record_access_with_cause(",
             ".mark_local_client_access(",
         ];
         for (name, src) in sources {
@@ -7674,7 +8834,7 @@ mod tests {
             op_manager
                 .ring
                 .outstanding_resync_requests
-                .consume(*key.id(), sender_addr),
+                .consume(*key.id(), sender_addr, 0),
             "the helper must have recorded the outstanding request, so the \
              matching ResyncResponse is authorized once (#4864 round-8)"
         );
@@ -7768,7 +8928,7 @@ mod tests {
             op_manager
                 .ring
                 .outstanding_resync_requests
-                .consume(*key.id(), sender_addr),
+                .consume(*key.id(), sender_addr, 0),
             "the outstanding record must still be present before the response lands"
         );
 
@@ -8362,23 +9522,51 @@ mod tests {
             let body = &src[start..start + 1 + end];
 
             assert!(
-                body.contains("is_contract_queue_full()"),
-                "{wrapper} must gate its WARN log on \
-                 err.is_contract_queue_full() — see issue #4251 and PR #4253"
-            );
-            assert!(
-                body.contains("event = \"queue_full\""),
-                "{wrapper} must tag the DEBUG branch with \
-                 event = \"queue_full\" so log filtering / telemetry can \
-                 distinguish queue-full backpressure from real failures"
-            );
-            assert!(
-                body.contains("tracing::debug!") && body.contains("tracing::warn!"),
-                "{wrapper} must keep BOTH a debug! (queue_full) and a warn! \
-                 (real failures) call — an inversion that maps queue_full to \
-                 warn would re-open the spam"
+                body.contains("log_relay_update_driver_error("),
+                "{wrapper} must route errors through log_relay_update_driver_error"
             );
         }
+
+        let helper_start = src
+            .find("fn log_relay_update_driver_error(")
+            .expect("log_relay_update_driver_error not found");
+        let after_helper = &src[helper_start + 1..];
+        let helper_end = after_helper
+            .find("\nfn ")
+            .or_else(|| after_helper.find("\n#[cfg(test)]"))
+            .unwrap_or(after_helper.len());
+        let helper_body = &src[helper_start..helper_start + 1 + helper_end];
+
+        assert!(
+            helper_body.contains("is_contract_queue_full()"),
+            "log_relay_update_driver_error must gate its WARN log on err.is_contract_queue_full()"
+        );
+        assert!(
+            helper_body.contains("is_scheduler_timeout()"),
+            "log_relay_update_driver_error must gate scheduler timeouts to DEBUG"
+        );
+        assert!(
+            helper_body.contains("is_invalid_update_rejection()"),
+            "log_relay_update_driver_error must gate invalid-update rejections to INFO"
+        );
+        assert!(
+            helper_body.contains("event = \"queue_full\""),
+            "log_relay_update_driver_error must tag the DEBUG branch with event = \"queue_full\""
+        );
+        assert!(
+            helper_body.contains("event = \"scheduler_overloaded\""),
+            "log_relay_update_driver_error must tag scheduler timeouts with event = \"scheduler_overloaded\""
+        );
+        assert!(
+            helper_body.contains("event = \"merge_rejected_invalid_update\""),
+            "log_relay_update_driver_error must tag invalid-update rejections with event = \"merge_rejected_invalid_update\""
+        );
+        assert!(
+            helper_body.contains("tracing::debug!")
+                && helper_body.contains("tracing::info!")
+                && helper_body.contains("tracing::warn!"),
+            "log_relay_update_driver_error must keep debug!, info!, and warn! branches"
+        );
     }
 
     /// Pin: `BroadcastToStreaming` driver must classify failures via
@@ -8609,6 +9797,199 @@ mod tests {
              when the local apply fails with the missing-params error so the \
              contract code/params get pulled from the chosen target peer. \
              See #4066."
+        );
+    }
+
+    /// #5809: the remote-target arm must WAIT for the originator auto-fetch
+    /// and re-apply the client's update, not answer "retry" while the fetch
+    /// runs in the background. Clients that do not retry lost the update
+    /// (7% of client UPDATEs on a nova gateway). The behaviour is covered end
+    /// to end by `test_client_update_from_node_without_the_contract_is_applied`
+    /// (simulation) and the helper by `reapply_after_originator_fetch_*`; this
+    /// pins that the driver routes through the helper and re-applies with the
+    /// same apply closure it used the first time.
+    #[test]
+    fn drive_client_update_remote_target_reapplies_after_awaited_fetch() {
+        const SOURCE: &str = include_str!("op_ctx_task.rs");
+        let prod = production_source(SOURCE);
+        let body = extract_fn_body(prod, "async fn drive_client_update(");
+        let arm = body
+            .find("Some(target) =>")
+            .expect("drive_client_update must have a Some(target) remote-target arm");
+        let arm_body = &body[arm..];
+
+        let fetch = arm_body
+            .find("op_manager.try_auto_fetch_contract_for_originator(&key, target_addr)")
+            .expect("the remote-target arm must start the awaitable originator fetch");
+        let wait = arm_body
+            .find("reapply_after_originator_fetch(")
+            .expect("the remote-target arm must await the fetch through the helper");
+        assert!(
+            fetch < wait,
+            "the fetch must be started before it is awaited"
+        );
+        let call = &arm_body[wait..];
+        let call = &call[..call.find(".await").expect("the helper call is awaited")];
+        assert!(
+            call.contains("fetch,") && call.contains("apply_locally"),
+            "the helper must get the started fetch and the same apply closure \
+             the first attempt used: {call}"
+        );
+        let answer = arm_body
+            .find("match originator_fetch_answer(fetched)")
+            .expect("the outcome must be mapped by originator_fetch_answer");
+        let ok_arm = &arm_body[answer..];
+        let ok_arm = &ok_arm[..ok_arm
+            .find("Err(cause) =>")
+            .expect("the answer has an Err(cause) arm")];
+        // What finish_originator_fetch does with the result is tested on a
+        // real OpManager (`finish_originator_fetch_shortens_only_after_an_applied_update`);
+        // this pins that the driver hands it the claim and the re-apply outcome.
+        let shorten = ok_arm
+            .find("op_manager.finish_originator_fetch(")
+            .expect("the driver must settle the cooldown through finish_originator_fetch");
+        let args = &ok_arm[shorten..];
+        let args = &args[..args.find(");").expect("the call is closed")];
+        assert!(
+            args.contains("&key")
+                && args.contains("claimed_at_ms")
+                && args.contains("reapplied.is_ok()"),
+            "finish_originator_fetch must get the key, the claim stamp and whether \
+             the re-apply succeeded: {args}"
+        );
+        assert!(
+            !args.contains("!reapplied"),
+            "only a successful re-apply may shorten the cooldown: {args}"
+        );
+        let after_call = &ok_arm[shorten + args.len() + 2..];
+        assert!(
+            after_call.trim_start().starts_with("reapplied\n"),
+            "a re-applied result must flow into the normal forward path: {after_call}"
+        );
+        assert!(
+            !arm_body.contains("op_manager.try_auto_fetch_contract("),
+            "the remote-target arm must not fall back to the fire-and-forget \
+             fetch: it would answer the client before the fetch lands"
+        );
+    }
+
+    fn found_outcome() -> crate::operations::get::op_ctx_task::SubOpGetOutcome {
+        crate::operations::get::op_ctx_task::SubOpGetOutcome::Found(
+            crate::operations::get::GetResult {
+                state: WrappedState::new(vec![1, 2, 3]),
+                contract: None,
+            },
+        )
+    }
+
+    /// #5809: a `Found` fetch re-applies exactly once and returns that
+    /// apply's result.
+    #[tokio::test]
+    async fn reapply_after_originator_fetch_reapplies_once_when_found() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(found_outcome()).unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let outcome = reapply_after_originator_fetch(Some(rx), Duration::from_secs(1), || async {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            "applied"
+        })
+        .await;
+        assert!(
+            matches!(outcome, OriginatorFetch::Reapplied("applied")),
+            "{outcome:?}"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    /// #5809: without a stored contract nothing is re-applied: no fetch
+    /// started, a `NotFound` or infra outcome, or a fetch task that went
+    /// away without answering.
+    #[tokio::test]
+    async fn reapply_after_originator_fetch_does_not_reapply_without_the_contract() {
+        use crate::operations::get::op_ctx_task::SubOpGetOutcome;
+
+        let reapply = || async { panic!("must not re-apply without a stored contract") };
+
+        let none: OriginatorFetch<()> =
+            reapply_after_originator_fetch(None, Duration::from_secs(1), reapply).await;
+        assert!(matches!(none, OriginatorFetch::NotStarted), "{none:?}");
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(SubOpGetOutcome::NotFound("no holder".into()))
+            .unwrap();
+        let not_found: OriginatorFetch<()> =
+            reapply_after_originator_fetch(Some(rx), Duration::from_secs(1), reapply).await;
+        assert!(
+            matches!(&not_found, OriginatorFetch::NotFetched(cause) if cause == "no holder"),
+            "{not_found:?}"
+        );
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(SubOpGetOutcome::Infra(OpError::UnexpectedOpState))
+            .unwrap();
+        let infra: OriginatorFetch<()> =
+            reapply_after_originator_fetch(Some(rx), Duration::from_secs(1), reapply).await;
+        assert!(matches!(infra, OriginatorFetch::NotFetched(_)), "{infra:?}");
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<SubOpGetOutcome>();
+        drop(tx);
+        let dropped: OriginatorFetch<()> =
+            reapply_after_originator_fetch(Some(rx), Duration::from_secs(1), reapply).await;
+        assert!(
+            matches!(dropped, OriginatorFetch::NotFetched(_)),
+            "{dropped:?}"
+        );
+    }
+
+    /// #5809: the client is not held past the wait. A fetch that answers
+    /// only after it does not re-apply, and the wait ends at the bound, not
+    /// later.
+    #[tokio::test(start_paused = true)]
+    async fn reapply_after_originator_fetch_stops_waiting_at_the_bound() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let late = tokio::spawn(async move {
+            tokio::time::sleep(ORIGINATOR_AUTO_FETCH_WAIT + Duration::from_secs(1)).await;
+            tx.send(found_outcome())
+                .expect_err("the waiter gave up at the bound, so the send finds no receiver");
+        });
+        let started = tokio::time::Instant::now();
+        let outcome: OriginatorFetch<()> =
+            reapply_after_originator_fetch(Some(rx), ORIGINATOR_AUTO_FETCH_WAIT, || async {
+                panic!("must not re-apply after the wait expired")
+            })
+            .await;
+        assert!(matches!(outcome, OriginatorFetch::TimedOut), "{outcome:?}");
+        assert_eq!(started.elapsed(), ORIGINATOR_AUTO_FETCH_WAIT);
+        late.await.unwrap();
+    }
+
+    /// #5809: only a re-apply continues to the forward path; every other
+    /// outcome is an error that names its own cause, so the client and the
+    /// log can tell a held cooldown from a slow or failed fetch.
+    #[test]
+    fn originator_fetch_answer_maps_every_outcome() {
+        assert_eq!(
+            originator_fetch_answer(OriginatorFetch::Reapplied(7)),
+            Ok(7)
+        );
+        let not_started = originator_fetch_answer::<()>(OriginatorFetch::NotStarted)
+            .expect_err("no fetch means no apply");
+        assert!(
+            not_started.contains("no fetch was started"),
+            "{not_started}"
+        );
+        let timed_out = originator_fetch_answer::<()>(OriginatorFetch::TimedOut)
+            .expect_err("a timed-out fetch means no apply");
+        assert!(
+            timed_out.contains(&format!("{} s", ORIGINATOR_AUTO_FETCH_WAIT.as_secs())),
+            "{timed_out}"
+        );
+        let failed = originator_fetch_answer::<()>(OriginatorFetch::NotFetched("no holder".into()))
+            .expect_err("a failed fetch means no apply");
+        assert!(failed.contains("no holder"), "{failed}");
+        assert!(
+            ORIGINATOR_AUTO_FETCH_WAIT < Duration::from_secs(30),
+            "the wait must stay below the default 30 s shutdown drain"
         );
     }
 
@@ -9439,6 +10820,75 @@ mod relay_request_loop_tests {
             .unwrap_or_else(|| panic!("{what}: no `{call}` in code (commented out or renamed?)"))
     }
 
+    /// #5809: a `RequestUpdate` whose contract is evicted between the gate and
+    /// the merge must be forwarded, not dropped. The non-streaming driver is
+    /// covered behaviourally
+    /// (`request_update_whose_contract_is_evicted_before_the_merge_is_forwarded`);
+    /// the streaming driver needs a claimed stream to reach its merge, so its
+    /// hand-off to the non-streaming driver is pinned here.
+    #[test]
+    fn streaming_request_update_forwards_when_its_contract_is_evicted_mid_merge() {
+        let src = include_str!("op_ctx_task.rs");
+        let body = pinned_fn_body(src, "drive_relay_request_update_streaming");
+        let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        let arm = "Err(OpError::RelayedApplyLostContract{..})=>{";
+        let at = compact
+            .find(arm)
+            .expect("the merge's eviction-race arm is gone (or commented out)");
+        let after = &compact[at + arm.len()..];
+        assert!(
+            after.starts_with(
+                "returndrive_relay_request_update(op_manager,incoming_tx,key,\
+                 related_contracts,value,sender_addr,)"
+            ),
+            "the eviction-race arm must hand the request, with the peer's \
+             related-contract map, to the non-streaming driver, which forwards it"
+        );
+        let non_streaming = pinned_fn_body(src, "drive_relay_request_update");
+        let compact: String = non_streaming
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(
+            compact.contains("Err(OpError::RelayedApplyLostContract{..})=>break'local_apply,"),
+            "the non-streaming driver must fall through to its forward path"
+        );
+    }
+
+    /// #5809: a PUT probe reconcile whose copy is evicted between the hosting
+    /// check and the merge leaves the merge block for the routing path, which
+    /// forwards the same delta, rather than returning.
+    #[test]
+    fn probe_reconcile_routes_its_delta_on_when_evicted_mid_merge() {
+        let put_src = include_str!("../put/op_ctx_task.rs");
+        let body: String = pinned_fn_body(put_src, "drive_relay_probe_reconcile")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let block = call_at(&body, "'local_merge:{", "probe reconcile");
+        let merge = call_at(&body, "update::update_contract(", "probe reconcile");
+        let arm = call_at(
+            &body,
+            "Err(OpError::RelayedApplyLostContract{..})=>break'local_merge,",
+            "probe reconcile",
+        );
+        let routing = call_at(&body, "letmutnew_skip_list=skip_list;", "probe reconcile");
+        let forward = call_at(
+            &body,
+            "PutMsg::ProbeReconcile{id:incoming_tx,key,delta,",
+            "probe reconcile",
+        );
+        assert!(
+            block < merge && merge < arm && arm < routing && routing < forward,
+            "the eviction arm must sit in the merge's match inside `'local_merge`, \
+             before the routing path that forwards `delta`"
+        );
+        assert!(
+            body[merge..].contains("UpdateData::Delta(delta.clone())"),
+            "the merge must take a clone, so the delta survives to the forward"
+        );
+    }
+
     /// Every driver that merges a relayed write into the local copy must ask
     /// `may_merge_relayed_update`, as an `if` condition, before EVERY call
     /// that reaches the merge (anything named `update_contract(`), so renaming
@@ -9604,5 +11054,456 @@ mod relay_request_loop_tests {
             "a streaming request this node already relayed must start no driver"
         );
         assert_eq!(op_manager.recent_relay_update_requests.returned_total(), 1);
+    }
+
+    #[cfg(feature = "trace")]
+    #[test]
+    fn relay_and_client_update_log_severity_guards() {
+        use crate::contract::ExecutorError;
+        use crate::util::test_log_capture;
+        use freenet_stdlib::client_api::{ContractError as StdContractError, RequestError};
+
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([191u8; 32]),
+            CodeHash::new([192u8; 32]),
+        );
+        let tx = Transaction::new::<UpdateMsg>();
+        let invalid_req: RequestError =
+            StdContractError::update_exec_error(key, "invalid contract update").into();
+        let invalid_err: OpError = ExecutorError::from(invalid_req).into();
+        let queue_full_err: OpError =
+            ExecutorError::other(crate::contract::ContractQueueFull).into();
+        let scheduler_timeout_err: OpError = ExecutorError::test_host_scheduler_timeout(key).into();
+        let real_err: OpError =
+            ExecutorError::request(freenet_stdlib::client_api::ContractError::Put {
+                key,
+                cause: "missing contract parameters".into(),
+            })
+            .into();
+
+        // 1. InvalidUpdate rejection must log at INFO (never WARN or ERROR).
+        let (messages, guard) = test_log_capture::install();
+        log_relay_update_driver_error(&tx, &key, &invalid_err, "relay_test", "relay msg");
+        log_client_update_local_apply_error(&tx, &key, &invalid_err);
+        log_client_update_infrastructure_error(&tx, &invalid_err);
+        drop(guard);
+        let logs = messages.lock().unwrap().clone();
+        assert_eq!(
+            logs.iter()
+                .filter(|l| l.starts_with("INFO") && l.contains("merge_rejected_invalid_update"))
+                .count(),
+            3,
+            "all three update error loggers must emit INFO for InvalidUpdate: {logs:#?}"
+        );
+        assert!(
+            !logs
+                .iter()
+                .any(|l| l.starts_with("WARN") || l.starts_with("ERROR")),
+            "InvalidUpdate must never emit WARN or ERROR: {logs:#?}"
+        );
+
+        // 2. Queue-full and scheduler timeout must log at DEBUG with their
+        // event tags (never WARN/ERROR).
+        let (messages, guard) = test_log_capture::install();
+        for transient in [&queue_full_err, &scheduler_timeout_err] {
+            log_relay_update_driver_error(&tx, &key, transient, "relay_test", "relay msg");
+            log_client_update_local_apply_error(&tx, &key, transient);
+            log_client_update_infrastructure_error(&tx, transient);
+        }
+        drop(guard);
+        let logs = messages.lock().unwrap().clone();
+        assert_eq!(
+            logs.iter()
+                .filter(|l| l.starts_with("DEBUG") && l.contains("queue_full"))
+                .count(),
+            3,
+            "all three update error loggers must emit DEBUG with event=queue_full: {logs:#?}"
+        );
+        assert_eq!(
+            logs.iter()
+                .filter(|l| l.starts_with("DEBUG") && l.contains("scheduler_overloaded"))
+                .count(),
+            3,
+            "all three update error loggers must emit DEBUG with event=scheduler_overloaded: {logs:#?}"
+        );
+        assert!(
+            !logs
+                .iter()
+                .any(|l| l.starts_with("WARN") || l.starts_with("ERROR")),
+            "queue_full and scheduler_timeout must never emit WARN or ERROR: {logs:#?}"
+        );
+
+        // 3. Real failure still logs at WARN/ERROR.
+        let (messages, guard) = test_log_capture::install();
+        log_relay_update_driver_error(&tx, &key, &real_err, "relay_test", "relay msg");
+        log_client_update_local_apply_error(&tx, &key, &real_err);
+        log_client_update_infrastructure_error(&tx, &real_err);
+        drop(guard);
+        let logs = messages.lock().unwrap().clone();
+        assert!(
+            logs.iter().filter(|l| l.starts_with("WARN")).count() >= 2,
+            "real failures must keep WARN on relay and infrastructure paths: {logs:#?}"
+        );
+        assert!(
+            logs.iter().any(|l| l.starts_with("ERROR")),
+            "real failures must keep ERROR on client local apply path: {logs:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn broadcast_to_skips_resync_when_invalid_update_summary_matches_and_emits_when_differs()
+    {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use freenet_stdlib::client_api::{ContractError as StdContractError, RequestError};
+
+        let config_args = crate::config::ConfigArgs {
+            id: Some("delta-reject-summary-match".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+        let (mut notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, mut ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = tokio::sync::mpsc::channel(100);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = Arc::new(
+            OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        op_manager.ring.attach_op_manager(&op_manager);
+        op_manager
+            .ring
+            .connection_manager
+            .set_own_addr_local_for_test("127.0.0.1:12410".parse().unwrap());
+
+        let local_summary = vec![0xAAu8, 0xBB, 0xCC, 0xDD];
+        let summary_for_handler = local_summary.clone();
+        let summary_queries = Arc::new(AtomicUsize::new(0));
+        let summary_queries_handler = Arc::clone(&summary_queries);
+        let emit_oog = Arc::new(AtomicBool::new(false));
+        let emit_oog_handler = Arc::clone(&emit_oog);
+        let _handler = tokio::spawn(async move {
+            while let Ok((id, ev, _priority)) = ch_channel.recv_from_sender().await {
+                #[allow(clippy::wildcard_enum_match_arm)]
+                let response = match ev {
+                    ContractHandlerEvent::GetQuery { .. } => ContractHandlerEvent::GetResponse {
+                        key: None,
+                        response: Ok(StoreResponse {
+                            state: None,
+                            contract: None,
+                        }),
+                    },
+                    ContractHandlerEvent::GetSummaryQuery { key } => {
+                        summary_queries_handler.fetch_add(1, Ordering::SeqCst);
+                        ContractHandlerEvent::GetSummaryResponse {
+                            key,
+                            summary: Ok(StateSummary::from(summary_for_handler.clone())),
+                        }
+                    }
+                    ContractHandlerEvent::UpdateQuery { key, .. } => {
+                        let cause = if emit_oog_handler.load(Ordering::SeqCst) {
+                            "out of gas"
+                        } else {
+                            "invalid contract update"
+                        };
+                        let req: RequestError =
+                            StdContractError::update_exec_error(key, cause).into();
+                        ContractHandlerEvent::UpdateResponse {
+                            new_value: Err(req.into()),
+                            state_changed: false,
+                        }
+                    }
+                    other => panic!("unexpected handler event: {other:?}"),
+                };
+                if ch_channel.send_to_sender(id, response).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([195u8; 32]),
+            CodeHash::new([196u8; 32]),
+        );
+        let _ = op_manager.ring.host_contract(
+            key,
+            8,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::Other,
+        );
+        let sender_addr: SocketAddr = "127.0.0.1:13510".parse().unwrap();
+
+        let drain_interest =
+            |rx: &mut crate::node::EventLoopNotificationsReceiver| -> (Vec<SocketAddr>, Vec<SocketAddr>) {
+                let mut resyncs = Vec::new();
+                let mut summaries = Vec::new();
+                while let Ok(ev) = rx.notifications_receiver.try_recv() {
+                    if let Either::Right(NodeEvent::SendInterestMessage { target, message }) = ev {
+                        #[allow(clippy::wildcard_enum_match_arm)]
+                        match message {
+                            InterestMessage::ResyncRequest { key: k } if k == key => {
+                                resyncs.push(target);
+                            }
+                            InterestMessage::Summaries { .. } => {
+                                summaries.push(target);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                (resyncs, summaries)
+            };
+
+        // Pre-seed delta_incompat one strike below threshold so a single
+        // spurious strike during case 1 would immediately arm suppression.
+        for _ in 0..(crate::ring::delta_incompat::INCOMPAT_TRIP_THRESHOLD - 1) {
+            op_manager
+                .ring
+                .delta_incompat
+                .note_delta_apply_failed(*key.id());
+        }
+        assert!(
+            !op_manager
+                .ring
+                .delta_incompat
+                .deltas_suppressed_peek(key.id())
+        );
+
+        // 1. Same summary as sender -> InvalidUpdate must send Summaries back
+        // via ONE GetSummaryQuery, skip ResyncRequest, and NOT strike
+        // merge_backoff or delta_incompat.
+        let matching_delta = vec![10, 20, 30];
+        let res = drive_relay_broadcast_to(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            DeltaOrFullState::Delta(matching_delta.clone()),
+            local_summary.clone(),
+            sender_addr,
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
+        )
+        .await;
+        assert!(res.is_err());
+        let (resyncs, summaries) = drain_interest(&mut notification_rx);
+        assert!(
+            resyncs.is_empty(),
+            "when local summary already matches sender, InvalidUpdate delta must not emit ResyncRequest"
+        );
+        assert_eq!(
+            summaries,
+            vec![sender_addr],
+            "when local summary matches sender, InvalidUpdate delta must still send Summaries back"
+        );
+        assert_eq!(
+            summary_queries.load(Ordering::SeqCst),
+            1,
+            "summary match + summary-back must share a single GetSummaryQuery"
+        );
+        assert!(
+            !op_manager
+                .ring
+                .delta_incompat
+                .deltas_suppressed_peek(key.id()),
+            "benign summary-matched InvalidUpdate must not strike delta_incompat"
+        );
+        let matching_hash = crate::ring::merge_backoff::merge_payload_hash(true, &matching_delta);
+        assert_eq!(
+            op_manager
+                .ring
+                .merge_backoff
+                .check(key.id(), sender_addr, matching_hash),
+            crate::ring::merge_backoff::MergeDecision::Allow,
+            "benign summary-matched InvalidUpdate must not strike merge_backoff"
+        );
+
+        // 2. Different summary from sender -> InvalidUpdate MUST emit
+        // ResyncRequest, strike merge_backoff + delta_incompat, and log
+        // delta_apply_failed at INFO (never WARN). Use a fresh contract key so
+        // the per-contract summary throttle does not mask the real mismatch
+        // lookup.
+        let key_diff = ContractKey::from_id_and_code(
+            ContractInstanceId::new([199u8; 32]),
+            CodeHash::new([200u8; 32]),
+        );
+        let _ = op_manager.ring.host_contract(
+            key_diff,
+            8,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::Other,
+        );
+        for _ in 0..(crate::ring::delta_incompat::INCOMPAT_TRIP_THRESHOLD - 1) {
+            op_manager
+                .ring
+                .delta_incompat
+                .note_delta_apply_failed(*key_diff.id());
+        }
+        let diff_delta = vec![40, 50, 60];
+        let queries_before_diff = summary_queries.load(Ordering::SeqCst);
+        #[cfg(feature = "trace")]
+        let (diff_messages, diff_guard) = crate::util::test_log_capture::install();
+        let res = drive_relay_broadcast_to(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key_diff,
+            DeltaOrFullState::Delta(diff_delta.clone()),
+            vec![0x11u8, 0x22, 0x33, 0x44],
+            sender_addr,
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
+        )
+        .await;
+        #[cfg(feature = "trace")]
+        drop(diff_guard);
+        assert!(res.is_err());
+        let mut diff_resyncs = Vec::new();
+        let mut diff_summaries = Vec::new();
+        while let Ok(ev) = notification_rx.notifications_receiver.try_recv() {
+            if let Either::Right(NodeEvent::SendInterestMessage { target, message }) = ev {
+                #[allow(clippy::wildcard_enum_match_arm)]
+                match message {
+                    InterestMessage::ResyncRequest { key: k } if k == key_diff => {
+                        diff_resyncs.push(target);
+                    }
+                    InterestMessage::Summaries { .. } => {
+                        diff_summaries.push(target);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(
+            diff_resyncs,
+            vec![sender_addr],
+            "when local summary differs from sender, InvalidUpdate delta must emit ResyncRequest to converge"
+        );
+        assert!(
+            diff_summaries.is_empty(),
+            "when local summary differs, summary-back must not fire"
+        );
+        assert_eq!(
+            summary_queries.load(Ordering::SeqCst),
+            queries_before_diff + 1,
+            "differing-summary case must perform exactly one GetSummaryQuery"
+        );
+        assert!(
+            op_manager
+                .ring
+                .delta_incompat
+                .deltas_suppressed_peek(key_diff.id()),
+            "real differing-summary InvalidUpdate delta must strike delta_incompat"
+        );
+        let diff_hash = crate::ring::merge_backoff::merge_payload_hash(true, &diff_delta);
+        assert_eq!(
+            op_manager
+                .ring
+                .merge_backoff
+                .check(key_diff.id(), sender_addr, diff_hash),
+            crate::ring::merge_backoff::MergeDecision::KnownFailedPayload,
+            "real differing-summary InvalidUpdate delta must strike merge_backoff"
+        );
+        #[cfg(feature = "trace")]
+        {
+            let logs = diff_messages.lock().unwrap().clone();
+            assert!(
+                logs.iter()
+                    .any(|l| l.starts_with("INFO") && l.contains("delta_apply_failed")),
+                "InvalidUpdate delta failure must log delta_apply_failed at INFO: {logs:#?}"
+            );
+            assert!(
+                !logs
+                    .iter()
+                    .any(|l| l.starts_with("WARN") && l.contains("delta_apply_failed")),
+                "InvalidUpdate delta failure must not log delta_apply_failed at WARN: {logs:#?}"
+            );
+        }
+
+        // 3. Non-InvalidUpdate exec rejection (out of gas) with matching
+        // summary -> must STILL strike merge_backoff, emit ResyncRequest, and
+        // log delta_apply_failed at WARN (using a fresh contract key so the
+        // resync emit limiter and summary throttle are clean).
+        emit_oog.store(true, Ordering::SeqCst);
+        let key_oog = ContractKey::from_id_and_code(
+            ContractInstanceId::new([197u8; 32]),
+            CodeHash::new([198u8; 32]),
+        );
+        let _ = op_manager.ring.host_contract(
+            key_oog,
+            8,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::Other,
+        );
+        let oog_delta = vec![70, 80, 90];
+        let queries_before_oog = summary_queries.load(Ordering::SeqCst);
+        #[cfg(feature = "trace")]
+        let (oog_messages, oog_guard) = crate::util::test_log_capture::install();
+        let res = drive_relay_broadcast_to(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key_oog,
+            DeltaOrFullState::Delta(oog_delta.clone()),
+            local_summary.clone(),
+            sender_addr,
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
+        )
+        .await;
+        #[cfg(feature = "trace")]
+        drop(oog_guard);
+        assert!(res.is_err());
+        let mut oog_resyncs = Vec::new();
+        while let Ok(ev) = notification_rx.notifications_receiver.try_recv() {
+            if let Either::Right(NodeEvent::SendInterestMessage {
+                target,
+                message: InterestMessage::ResyncRequest { key: k },
+            }) = ev
+            {
+                if k == key_oog {
+                    oog_resyncs.push(target);
+                }
+            }
+        }
+        assert_eq!(
+            oog_resyncs,
+            vec![sender_addr],
+            "non-InvalidUpdate exec rejection (OOG) with matching summary must still emit ResyncRequest"
+        );
+        assert_eq!(
+            summary_queries.load(Ordering::SeqCst),
+            queries_before_oog,
+            "non-InvalidUpdate exec rejection must not invoke summary-back GetSummaryQuery"
+        );
+        let oog_hash = crate::ring::merge_backoff::merge_payload_hash(true, &oog_delta);
+        assert_eq!(
+            op_manager
+                .ring
+                .merge_backoff
+                .check(key_oog.id(), sender_addr, oog_hash),
+            crate::ring::merge_backoff::MergeDecision::KnownFailedPayload,
+            "non-InvalidUpdate exec rejection (OOG) with matching summary must still strike merge_backoff"
+        );
+        #[cfg(feature = "trace")]
+        {
+            let logs = oog_messages.lock().unwrap().clone();
+            assert!(
+                logs.iter()
+                    .any(|l| l.starts_with("WARN") && l.contains("delta_apply_failed")),
+                "non-InvalidUpdate delta failure must log delta_apply_failed at WARN: {logs:#?}"
+            );
+        }
     }
 }

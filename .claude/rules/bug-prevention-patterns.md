@@ -273,8 +273,10 @@ red test is to look at the diff.
 while the test is holding a path to it, and the child fails to spawn with
 `NotFound` — nothing to do with the code under test. In `crates/core` this is
 `wasm_runtime::engine::wasmtime_engine::tests::{test_instance_virtual_memory_reservation_bounded_3986,
-test_store_refresh_reduces_vm_maps}`, which re-run themselves as subprocesses to
-measure VM maps in isolation. The binary crate has more since #5799, which
+test_store_refresh_reduces_vm_maps, delegate_store_refreshes_every_instance_and_bounds_vm_size,
+delegate_rlimit_as_fallback_runs_in_constrained_subprocess}`, which re-run
+themselves as subprocesses to measure VM maps or `RLIMIT_AS` in isolation. The
+binary crate has more since #5799, which
 re-exec the test binary instead of forking so a child inherits no other test's
 file lock: `commands::service::tests::wrapper_lock_is_exclusive` (runs its
 assertions in a re-executed child), the `commands::rollback::tests::LockHelper`
@@ -295,7 +297,7 @@ Failed to spawn subprocess: Os { code: 2, kind: NotFound, ... }
 Not reachable in CI, which does not run concurrent cargo against one target dir.
 It is routine on a workstation running several agents, where a second `cargo
 clippy`, `cargo build` or `cargo test` in another shell is enough. **Before
-investigating a failure in these two, check whether anything else was
+investigating a failure in these subprocess tests, check whether anything else was
 building**, and re-run them with the target dir to yourself; they pass in an
 isolated run. Same species as the row above — a property of how the suite is
 run, misread as a property of what it tests.
@@ -773,14 +775,17 @@ small-fixture test cannot see this class at all.
 
 **The rest of `scripts/` is NOT pinned and has not been audited site by site.**
 As of #5236 the greps above return 20 scripts setting `pipefail` and ~69
-candidate sites across all of `scripts/`. Two that look worth a closer read
-when someone next touches those files, neither investigated here:
-`deploy-to-gateways.sh`'s health check pipes 100 journalctl lines into
-`grep -q` and consumes the status, and `deploy-local-gateway.sh` pipes
-`systemctl list-unit-files` (47 KB on one ordinary host, and it grows with the
-machine) into `grep -q` at five sites. Both would fail in the safe direction —
-reporting a healthy service as unhealthy — which is precisely the direction
-that survives unnoticed.
+candidate sites across all of `scripts/`. The gateway-tooling sites have since
+been fixed (v0.2.172 rollout): `deploy-local-gateway.sh` and
+`gateway-auto-update.sh` piped `systemctl list-unit-files` into `grep -q`, and a
+present unit read as missing, which aborted a deploy after the binary swap (SIGPIPE
+under `pipefail` is the likely cause; it was not reproduced, 0/500 at idle). They
+now ask one unpiped question (`unit_is_loaded`, `systemctl show -p LoadState`)
+with a bounded retry and four distinct outcomes (loaded, not-found, unusable,
+unknown), and their `launchctl list | grep -q`, `openssl version | grep -q` and
+`deploy-to-gateways.sh` journal-check, the cgroup read in `deploy-local-gateway.sh` and the `rustsec-watch.sh` self-test sites capture the output first. Keep it
+that way: do not re-pipe a command's output into `grep -q` under `pipefail`, and
+do not collapse "could not ask" into "no".
 
 
 ## A count cap enforced by REFUSAL, over entries that ordinary use refreshes
@@ -1133,8 +1138,8 @@ unchecked writer.
   paths end the same state and nothing comes back to retry.
 
 The two paths that form a CACHE host (the GET cache path and the PUT relay
-store) go through `operations::complete_host_formation` (announce, migration
-nudge, register local hosting, interest change). The caller checks
+store) go through `operations::complete_host_formation` (announce, register
+local hosting, interest change). The caller checks
 `is_hosting_contract` before it, and the helper checks again after the
 announce await and registers nothing if the contract was evicted meanwhile.
 Its retraction there is usually a no-op (the eviction already removed the
@@ -1147,8 +1152,8 @@ the wait. The window is bounded, not closed. A re-host from state already on
 disk also requires the contract code on disk, because a partial reclamation
 can delete the code and leave the state. This is the "manually-inlined side
 effects" row applied to hosting. The subscribe finalisers in `subscribe.rs`
-announce on their own: they register demand (`add_local_client`, a downstream
-subscriber) rather than cache hosting, so they are not cache host formation.
+announce on their own: they register demand (local interest via
+`take_subscribe_interest`, a downstream subscriber) rather than cache hosting, so they are not cache host formation.
 
 ### Audit
 
@@ -1221,11 +1226,18 @@ data ramp reached 100%, the fleet upload/download ratio read 2.41.
 
 Fix shape: `recycle::PathReport::report` feeds the connection's authenticated
 stream-read byte count (`ConnRanges::read_bytes`) into
-`TransportMetrics::record_quic_received`. Do NOT use quinn's `udp_rx`: it is
+`TransportMetrics::record_quic_received` (skipping per-peer attribution once
+`quinn::Connection::close_reason()` is set, and on drop). Do NOT use quinn's `udp_rx`: it is
 incremented before decryption, so a datagram with a live connection ID and bad
 ciphertext inflates it (#3999). The cost is a unit difference: payload only, not
 the whole datagram the sent side counts (about 4% on a bulk transfer, more for
 ack-only traffic). Never call `record_packet_received` for QUIC (double count).
+Teardown cleanup is RAII-guarded via `TransportMetrics::track_peer`
+(`PeerStatsGuard`) on UDP handshakes/`RemoteConnection`, QUIC
+dials/accepts/`QuicConnection`, and `ConnectionEntry`: dropping the last guard
+for a peer removes its `per_peer_stats` slot and fences it against late
+in-flight updates (such as quinn's async `CONNECTION_CLOSE`) until a new session
+starts.
 Audit question when adding a transport: *for each direction, where is it
 metered, and is it the same layer?* Pinned by
 `received_wire_bytes_count_only_authenticated_reads` (real path lifecycle, forged

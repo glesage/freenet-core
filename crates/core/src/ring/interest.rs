@@ -375,13 +375,14 @@ const INTEREST_DELTA_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// Fallback total-RAM estimate (1 GiB) when the OS query fails, mirroring
 /// the executor's `SUMMARY_CACHE_FALLBACK_TOTAL_RAM_BYTES`.
-const INTEREST_DELTA_CACHE_FALLBACK_TOTAL_RAM_BYTES: usize = 1024 * 1024 * 1024;
+pub(crate) const INTEREST_DELTA_CACHE_FALLBACK_TOTAL_RAM_BYTES: usize = 1024 * 1024 * 1024;
 
 /// Byte budget for the interest manager's delta cache, scaled to the memory the
 /// node may use (host RAM, or a smaller cgroup limit when containerized).
 ///
 /// Node-wide, not per-executor: there is one `InterestManager` per node, so
 /// unlike the executor's caches this figure is NOT multiplied by the pool size.
+#[cfg(test)]
 pub(crate) fn interest_delta_cache_budget_bytes() -> usize {
     interest_delta_budget_for(
         crate::wasm_runtime::read_total_ram_bytes()
@@ -389,13 +390,13 @@ pub(crate) fn interest_delta_cache_budget_bytes() -> usize {
     )
 }
 
-/// Pure sizing math behind [`interest_delta_cache_budget_bytes`], split out so
+/// Pure sizing math for the interest manager's delta cache, split out so
 /// the aggregate-commitment tests can ask what a hypothetical host would get
 /// instead of depending on the test machine's own RAM.
 ///
 /// Resolved budgets: 512 MiB host → 4 MiB (floor); 1 GiB → 8 MiB; 2 GiB (the
-/// shipped `MemoryMax=2G`, which most peers report) → 16 MiB; anything larger →
-/// 16 MiB (ceiling).
+/// `MemoryMax=2G` of older service units and of small hosts) → 16 MiB;
+/// anything larger → 16 MiB (ceiling).
 pub(crate) fn interest_delta_budget_for(total_ram: usize) -> usize {
     (total_ram / INTEREST_DELTA_CACHE_RAM_DIVISOR).clamp(
         INTEREST_DELTA_CACHE_MIN_BYTES,
@@ -441,7 +442,7 @@ const PEER_INTEREST_HASH_CACHE_SIZE: usize = 256;
 /// Bound on distinct interest hashes cached per peer (16,384 hashes = 64 KiB
 /// exact payload in a sorted `Box<[u32]>`). Above this cap the peer's cache
 /// entry is dropped and future digests fall back safely to `InterestsRequest`.
-const MAX_CACHED_INTEREST_HASHES_PER_PEER: usize = 16_384;
+pub(crate) const MAX_CACHED_INTEREST_HASHES_PER_PEER: usize = 16_384;
 
 /// Hard byte cap for `InterestManager::peer_interest_hashes` (2 MiB, matching
 /// the `<= 2 MiB` ceiling of `VERDICT_CACHE_MAX_BYTES`; holds ~524k `u32`
@@ -514,6 +515,12 @@ fn peer_interest_hash_view_bytes(view: &Arc<PeerInterestHashView>) -> usize {
 /// open: forgetting an entry merely permits one extra healing `ResyncRequest`,
 /// which is safe.
 const RESYNC_THROTTLE_CACHE_SIZE: usize = 4096;
+
+/// Bounded capacity for proactive summary-notification throttle timestamps.
+const SUMMARY_NOTIFY_THROTTLE_CACHE_SIZE: usize = 4096;
+
+/// Minimum interval between proactive summary notifications for the same contract.
+const SUMMARY_NOTIFY_MIN_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Bound on the number of peers tracked by the periodic summary rotation
 /// cursor (#5155; every peer since #5238, not just the full-bytes minority).
@@ -1425,7 +1432,7 @@ pub struct InterestManager<T: TimeSource> {
     /// Avoids recomputing the same delta for multiple peers with identical summaries.
     ///
     /// Bounded by BOTH a count target ([`DELTA_CACHE_SIZE`]) and a hard byte
-    /// budget ([`interest_delta_cache_budget_bytes`]) — the values are
+    /// budget ([`interest_delta_budget_for`]): the values are
     /// contract-produced `StateDelta`s, so the count alone bounds no amount of
     /// RAM (#4805). See the byte-backstop comment near [`DELTA_CACHE_SIZE`].
     delta_cache: Mutex<ByteBoundedLruCache<DeltaCacheKey, StateDelta<'static>>>,
@@ -1454,9 +1461,10 @@ pub struct InterestManager<T: TimeSource> {
 
     /// Throttle timestamps for proactive summary notifications.
     /// After applying a broadcast update, we notify interested peers of our new summary
-    /// so they can skip sending us data we already have. This DashMap tracks the last
-    /// notification time per contract to avoid flooding (minimum 100ms interval).
-    summary_notify_timestamps: DashMap<ContractKey, Instant>,
+    /// so they can skip sending us data we already have. Bounded LRU so unhosted or
+    /// churned contract keys cannot grow it without limit; expired entries (>=100ms)
+    /// are also pruned during periodic interest sweeps.
+    summary_notify_timestamps: Mutex<LruCache<ContractKey, Instant>>,
 
     /// Deferred interest removals for disconnected peers.
     ///
@@ -1642,41 +1650,55 @@ impl<T: TimeSource + Sync> Drop for MissingSummaryAttemptGuard<'_, T> {
 impl<T: TimeSource + Sync> InterestManager<T> {
     /// Create a new interest manager with the given time source.
     pub fn new(time_source: T) -> Self {
+        let host_ram = crate::wasm_runtime::read_total_ram_bytes()
+            .unwrap_or(INTEREST_DELTA_CACHE_FALLBACK_TOTAL_RAM_BYTES);
+        Self::new_with_memory_limit(time_source, host_ram)
+    }
+
+    /// Create a new interest manager whose delta cache is sized against an
+    /// explicit `memory_limit` in bytes (so desktop peers apply their
+    /// [`crate::config::MemoryProfile`] cap).
+    pub(crate) fn new_with_memory_limit(time_source: T, memory_limit: usize) -> Self {
         Self {
-            interested_peers: DashMap::new(),
-            peer_contracts: DashMap::new(),
-            local_interests: DashMap::new(),
+            interested_peers: crate::util::compact_dashmap_with_shards(
+                crate::util::HOT_DASHMAP_SHARDS,
+            ),
+            peer_contracts: crate::util::compact_dashmap(),
+            local_interests: crate::util::compact_dashmap(),
             delta_cache: Mutex::new(ByteBoundedLruCache::new(
                 NonZeroUsize::new(DELTA_CACHE_SIZE).expect("DELTA_CACHE_SIZE must be > 0"),
-                interest_delta_cache_budget_bytes(),
+                interest_delta_budget_for(memory_limit),
                 delta_payload_len,
             )),
-            contract_hash_index: DashMap::new(),
+            contract_hash_index: crate::util::compact_dashmap(),
             time_source,
             delta_sends: AtomicU64::new(0),
             full_state_sends: AtomicU64::new(0),
             delta_bytes_saved: AtomicU64::new(0),
             resync_requests_received: AtomicU64::new(0),
-            summary_notify_timestamps: DashMap::new(),
-            pending_removals: Default::default(),
+            summary_notify_timestamps: Mutex::new(LruCache::sparse(
+                NonZeroUsize::new(SUMMARY_NOTIFY_THROTTLE_CACHE_SIZE)
+                    .expect("SUMMARY_NOTIFY_THROTTLE_CACHE_SIZE must be > 0"),
+            )),
+            pending_removals: crate::util::compact_decision_dashmap(),
             resync_retry_slots: Arc::new(AtomicUsize::new(0)),
-            resync_request_throttle: Mutex::new(LruCache::new(
+            resync_request_throttle: Mutex::new(LruCache::sparse(
                 NonZeroUsize::new(RESYNC_THROTTLE_CACHE_SIZE)
                     .expect("RESYNC_THROTTLE_CACHE_SIZE must be > 0"),
             )),
             summary_cursor_rejections: AtomicUsize::new(0),
-            summary_window_cursor: Mutex::new(LruCache::new(
+            summary_window_cursor: Mutex::new(LruCache::sparse(
                 NonZeroUsize::new(SUMMARY_WINDOW_CURSOR_CACHE_SIZE)
                     .expect("SUMMARY_WINDOW_CURSOR_CACHE_SIZE must be > 0"),
             )),
-            reconcile_candidates: DashMap::new(),
+            reconcile_candidates: crate::util::compact_dashmap(),
             reconcile_cursor: Mutex::new(None),
             reconcile_contracts_dropped_total: AtomicU64::new(0),
-            missing_summary_history: Mutex::new(LruCache::new(
+            missing_summary_history: Mutex::new(LruCache::sparse(
                 NonZeroUsize::new(MISSING_SUMMARY_HISTORY_SIZE)
                     .expect("MISSING_SUMMARY_HISTORY_SIZE must be > 0"),
             )),
-            missing_summary_active: DashMap::new(),
+            missing_summary_active: crate::util::compact_dashmap(),
             interest_lifecycle_metrics: InterestLifecycleMetrics::new(),
             neighbour_summary_bytes: std::sync::Arc::new(AtomicU64::new(0)),
             neighbour_summary_budget: AtomicU64::new(u64::MAX),
@@ -1691,12 +1713,12 @@ impl<T: TimeSource + Sync> InterestManager<T> {
                 PEER_INTEREST_HASH_CACHE_MAX_BYTES,
                 peer_interest_hash_view_bytes,
             )),
-            interests_request_throttle: Mutex::new(LruCache::new(
+            interests_request_throttle: Mutex::new(LruCache::sparse(
                 // infallible: RESYNC_THROTTLE_CACHE_SIZE is 4096 (> 0).
                 NonZeroUsize::new(RESYNC_THROTTLE_CACHE_SIZE)
                     .expect("RESYNC_THROTTLE_CACHE_SIZE must be > 0"),
             )),
-            interests_digest_throttle: Mutex::new(LruCache::new(
+            interests_digest_throttle: Mutex::new(LruCache::sparse(
                 // infallible: RESYNC_THROTTLE_CACHE_SIZE is 4096 (> 0).
                 NonZeroUsize::new(RESYNC_THROTTLE_CACHE_SIZE)
                     .expect("RESYNC_THROTTLE_CACHE_SIZE must be > 0"),
@@ -2092,6 +2114,25 @@ impl<T: TimeSource + Sync> InterestManager<T> {
     ) -> bool {
         self.futile_repair
             .try_begin_repair_attempt(contract, peer, self.now(), bypass_quarantine)
+    }
+
+    /// Record that a broadcast leg carrying our state for `contract` was
+    /// delivered to `peer` (a streamed leg that completed, or an inline leg the
+    /// bridge accepted), so an outstanding repair attempt on that edge can now
+    /// be judged (#6574). See `FutileRepairDetector::record_state_delivered`.
+    /// The call sites are pinned by
+    /// `futile_repair_delivery_hooks_sit_in_the_delivered_branches_pin`.
+    pub(crate) fn record_state_delivered(&self, contract: &ContractKey, peer: &PeerKey) {
+        self.futile_repair.record_state_delivered(contract, peer);
+    }
+
+    /// Record that a streamed leg carrying our state for `contract` was sent
+    /// to `peer` and did not complete (#6574). See
+    /// `FutileRepairDetector::record_state_delivery_failed`; the call site is
+    /// pinned by `futile_repair_delivery_hooks_sit_in_the_delivered_branches_pin`.
+    pub(crate) fn record_state_delivery_failed(&self, contract: &ContractKey, peer: &PeerKey) {
+        self.futile_repair
+            .record_state_delivery_failed(contract, peer);
     }
 
     /// Return `true` when anti-entropy `SyncStateToPeer` heals on this
@@ -2796,6 +2837,34 @@ impl<T: TimeSource + Sync> InterestManager<T> {
             .and_then(|entry| entry.get(peer).and_then(|i| i.summary().cloned()))
     }
 
+    /// Non-blocking check for whether `peer` is already known to be converged
+    /// with `ours` for `contract`: either its cached summary equals `ours`
+    /// byte-for-byte, or the shared delta cache already records an empty-delta
+    /// verdict for `(contract, theirs, ours)`.
+    ///
+    /// Avoids cloning the summary on the hot byte-equal path and drops the
+    /// `interested_peers` read guard before probing `delta_cache`.
+    pub(crate) fn peer_known_converged_with_summary(
+        &self,
+        contract: &ContractKey,
+        peer: &PeerKey,
+        ours: &[u8],
+    ) -> bool {
+        let their_summary = {
+            let Some(entry) = self.interested_peers.get(contract) else {
+                return false;
+            };
+            let Some(summary) = entry.get(peer).and_then(|i| i.summary()) else {
+                return false;
+            };
+            if summary.as_ref() == ours {
+                return true;
+            }
+            summary.clone()
+        };
+        self.cached_staleness_verdict(contract, their_summary.as_ref(), ours) == Some(false)
+    }
+
     /// Whether we hold a cached summary for `peer` on `contract`, WITHOUT
     /// cloning it.
     ///
@@ -3077,20 +3146,18 @@ impl<T: TimeSource + Sync> InterestManager<T> {
     /// This prevents flooding peers with summary notifications when multiple broadcasts
     /// are applied in rapid succession.
     pub fn should_send_summary_notification(&self, contract: &ContractKey) -> bool {
+        let mut timestamps = self.summary_notify_timestamps.lock();
+        // Sample `now` under the lock and use `peek` (never `get`) so LRU tail
+        // order stays monotonically non-decreasing with timestamp order for
+        // `sweep_expired_interests`.
         let now = self.time_source.now();
-        let min_interval = Duration::from_millis(100);
-
-        let mut entry = self.summary_notify_timestamps.entry(*contract).or_insert(
-            // Use a timestamp far in the past so the first check always succeeds
-            now - min_interval - Duration::from_millis(1),
-        );
-
-        if now.duration_since(*entry.value()) >= min_interval {
-            *entry.value_mut() = now;
-            true
-        } else {
-            false
+        if let Some(&last) = timestamps.peek(contract) {
+            if now.saturating_duration_since(last) < SUMMARY_NOTIFY_MIN_INTERVAL {
+                return false;
+            }
         }
+        timestamps.put(*contract, now);
+        true
     }
 
     /// RESERVE the per-(contract, target) queue-full `ResyncRequest` throttle
@@ -3479,8 +3546,8 @@ impl<T: TimeSource + Sync> InterestManager<T> {
     /// - `handle_unsubscribe_inbound` per downstream peer: `remove_peer_interest`
     ///   (clears `interested_peers` / `peer_contracts`) + `remove_downstream_subscriber`
     ///   (decrements the local `downstream_subscriber_count`).
-    /// - the client-disconnect path per local client: `remove_local_client`
-    ///   (decrements `local_client_count`).
+    /// - the client-disconnect path for the WebSocket clients' one interest
+    ///   refcount: `remove_local_client` (decrements `local_client_count`).
     ///
     /// Idempotent and safe on an already-clean contract (each removal is a
     /// no-op when absent).
@@ -3488,13 +3555,13 @@ impl<T: TimeSource + Sync> InterestManager<T> {
         &self,
         contract: &ContractKey,
         downstream_peers: &[PeerKey],
-        local_client_count: usize,
+        client_interest_count: usize,
     ) {
         for peer in downstream_peers {
             self.remove_peer_interest_for(contract, peer, InterestRemovalCause::Eviction);
             self.remove_downstream_subscriber(contract);
         }
-        for _ in 0..local_client_count {
+        for _ in 0..client_interest_count {
             self.remove_local_client(contract);
         }
     }
@@ -3593,6 +3660,21 @@ impl<T: TimeSource + Sync> InterestManager<T> {
             self.remove_peer_interest_for(contract, peer, InterestRemovalCause::TtlExpiry);
         }
 
+        // Prune expired proactive summary-notification throttle entries from
+        // the LRU tail. Safe because `should_send_summary_notification` samples
+        // `now` while holding this mutex and uses `peek` (non-promoting) on
+        // throttled hits, so LRU order matches insertion timestamp order.
+        {
+            let mut timestamps = self.summary_notify_timestamps.lock();
+            while let Some((_, &ts)) = timestamps.peek_lru() {
+                if now.saturating_duration_since(ts) >= SUMMARY_NOTIFY_MIN_INTERVAL {
+                    timestamps.pop_lru();
+                } else {
+                    break;
+                }
+            }
+        }
+
         if !expired.is_empty() {
             tracing::debug!(
                 expired_count = expired.len(),
@@ -3611,11 +3693,11 @@ impl<T: TimeSource + Sync> InterestManager<T> {
     /// Note: The sweep interval uses real time (tokio::time) for scheduling,
     /// but expiration checking uses the TimeSource. In tests, manually call
     /// `sweep_expired_interests()` after advancing mock time.
-    pub fn start_sweep_task(manager: std::sync::Arc<Self>)
+    pub fn start_sweep_task(manager: std::sync::Arc<Self>) -> tokio::task::JoinHandle<()>
     where
         T: Send + Sync + 'static,
     {
-        GlobalExecutor::spawn(Self::sweep_task(manager));
+        GlobalExecutor::spawn(Self::sweep_task(manager))
     }
 
     /// Background task to sweep expired peer interests.
@@ -3925,7 +4007,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
         if !has_peer_interest && !has_local_interest {
             self.unindex_contract_hash(contract);
             // Clean up summary notification timestamp when no interest remains
-            self.summary_notify_timestamps.remove(contract);
+            self.summary_notify_timestamps.lock().pop(contract);
         }
     }
 
@@ -4878,7 +4960,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
             Ok(other) => {
                 tracing::warn!(
                     contract = %key,
-                    response = ?other,
+                    response = %other,
                     "Unexpected response to GetSummaryQuery"
                 );
                 None
@@ -4937,7 +5019,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
             Ok(other) => {
                 tracing::warn!(
                     contract = %key,
-                    response = ?other,
+                    response = %other,
                     "Unexpected response to GetQuery (state size)"
                 );
                 None
@@ -5064,8 +5146,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
                 DeltaUnavailable::ComputeFailed(format!("Delta computation failed: {}", e)),
             ),
             Ok(other) => Err(DeltaUnavailable::ComputeFailed(format!(
-                "Unexpected response to GetDeltaQuery: {:?}",
-                other
+                "Unexpected response to GetDeltaQuery: {other}"
             ))),
             Err(e) => Err(DeltaUnavailable::ComputeFailed(format!(
                 "Error computing delta: {}",
@@ -5244,7 +5325,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
             Ok(other) => {
                 tracing::warn!(
                     contract = %key,
-                    response = ?other,
+                    response = %other,
                     "Unexpected response to GetDeltaQuery (staleness probe)"
                 );
                 None
@@ -9167,6 +9248,71 @@ mod tests {
             );
         }
 
+        #[test]
+        fn new_with_memory_limit_applies_desktop_delta_budget() {
+            let desktop_budget =
+                interest_delta_budget_for(crate::config::DESKTOP_MEMORY_LIMIT_BYTES);
+            assert_eq!(desktop_budget, 4 * 1024 * 1024);
+
+            let manager = InterestManager::new_with_memory_limit(
+                crate::util::time_source::InstantTimeSrc::new(),
+                crate::config::DESKTOP_MEMORY_LIMIT_BYTES,
+            );
+            let contract = make_contract_key(7);
+            let our_summary = vec![0u8; 8];
+            let peer_summary = vec![1u8; 8];
+
+            // Positive control 1: a delta within the 4 MiB desktop budget IS cached.
+            let fits_payload = vec![0xABu8; 4096];
+            manager.cache_delta(
+                &contract,
+                &peer_summary,
+                &our_summary,
+                StateDelta::from(fits_payload.clone()),
+            );
+            assert_eq!(
+                manager
+                    .get_cached_delta(&contract, &peer_summary, &our_summary)
+                    .map(|d| d.as_ref().to_vec()),
+                Some(fits_payload),
+                "desktop InterestManager must cache a delta within the 4 MiB desktop budget"
+            );
+
+            // A 4 MiB + 1 delta exceeds the desktop budget and must be refused.
+            let oversized_key = make_contract_key(8);
+            let oversized_payload = vec![0u8; desktop_budget + 1];
+            manager.cache_delta(
+                &oversized_key,
+                &peer_summary,
+                &our_summary,
+                StateDelta::from(oversized_payload.clone()),
+            );
+            assert!(
+                manager
+                    .get_cached_delta(&oversized_key, &peer_summary, &our_summary)
+                    .is_none(),
+                "desktop InterestManager must refuse a delta exceeding the 4 MiB desktop budget"
+            );
+
+            // Positive control 2: the same 4 MiB + 1 delta IS cached under a Server memory limit.
+            let server_manager = InterestManager::new_with_memory_limit(
+                crate::util::time_source::InstantTimeSrc::new(),
+                64 * 1024 * 1024 * 1024,
+            );
+            server_manager.cache_delta(
+                &oversized_key,
+                &peer_summary,
+                &our_summary,
+                StateDelta::from(oversized_payload),
+            );
+            assert!(
+                server_manager
+                    .get_cached_delta(&oversized_key, &peer_summary, &our_summary)
+                    .is_some(),
+                "server InterestManager must accept a delta that fits the 16 MiB server budget"
+            );
+        }
+
         /// The resolved budget at the host shapes that actually ship, so a
         /// future edit to the divisor or the clamps has to state its effect
         /// here rather than moving them silently.
@@ -9181,7 +9327,11 @@ mod tests {
                 ),
                 ("512 MiB host", 512 * MIB, 4 * MIB),
                 ("1 GiB host (the OS-query fallback)", 1024 * MIB, 8 * MIB),
-                ("2 GiB peer (shipped MemoryMax=2G)", 2048 * MIB, 16 * MIB),
+                (
+                    "2 GiB peer (older units' MemoryMax=2G)",
+                    2048 * MIB,
+                    16 * MIB,
+                ),
                 (
                     "7600 MiB gateway",
                     7600 * MIB,
@@ -13279,5 +13429,97 @@ mod tests {
         );
         mgr.unregister_local_hosting(&k2);
         assert_eq!(mgr.current_interest_hashes_digest(), (0, 0));
+    }
+
+    #[test]
+    fn summary_notify_timestamps_is_bounded_and_swept_for_unhosted_contracts() {
+        let (mgr, time) = make_manager();
+        let count = SUMMARY_NOTIFY_THROTTLE_CACHE_SIZE + 104;
+        let mut last_key = None;
+        for i in 0..count {
+            let mut id_bytes = [0u8; 32];
+            id_bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            let key = ContractKey::from_id_and_code(
+                ContractInstanceId::new(id_bytes),
+                CodeHash::new([0xAA; 32]),
+            );
+            assert!(mgr.should_send_summary_notification(&key));
+            last_key = Some(key);
+        }
+
+        // Unhosted contracts never hit `cleanup_contract_if_no_interest`, so
+        // the LRU must hold exactly its configured upper bound.
+        assert_eq!(
+            mgr.summary_notify_timestamps.lock().len(),
+            SUMMARY_NOTIFY_THROTTLE_CACHE_SIZE,
+            "summary_notify_timestamps must cap at SUMMARY_NOTIFY_THROTTLE_CACHE_SIZE"
+        );
+
+        // Throttle suppresses immediate duplicates for a recent key without
+        // promoting it past newer entries.
+        let recent = last_key.unwrap();
+        assert!(!mgr.should_send_summary_notification(&recent));
+
+        // Sweep all initial entries after 150ms.
+        time.advance_time(Duration::from_millis(150));
+        mgr.sweep_expired_interests();
+        assert_eq!(
+            mgr.summary_notify_timestamps.lock().len(),
+            0,
+            "sweep_expired_interests must prune expired summary_notify_timestamps"
+        );
+
+        // Mixed-age test: verify `peek` non-promotion, exact 99ms vs 100ms
+        // boundary, selective LRU tail pruning (stopping at fresh entries),
+        // and in-place expiry without a sweep.
+        let old = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xE1; 32]),
+            CodeHash::new([0xAA; 32]),
+        );
+        let fresh = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xE2; 32]),
+            CodeHash::new([0xAA; 32]),
+        );
+        assert!(mgr.should_send_summary_notification(&old));
+        time.advance_time(Duration::from_millis(60));
+        assert!(mgr.should_send_summary_notification(&fresh));
+        // Throttled check on `old` must return false AND not promote `old`
+        // ahead of `fresh` in the LRU.
+        assert!(!mgr.should_send_summary_notification(&old));
+
+        // At 99ms since `old`: neither entry is expired yet.
+        time.advance_time(Duration::from_millis(39));
+        assert!(!mgr.should_send_summary_notification(&old));
+        mgr.sweep_expired_interests();
+        assert_eq!(mgr.summary_notify_timestamps.lock().len(), 2);
+
+        // At 100ms since `old` (40ms since `fresh`): sweep removes `old` and
+        // stops before `fresh`.
+        time.advance_time(Duration::from_millis(1));
+        mgr.sweep_expired_interests();
+        {
+            let timestamps = mgr.summary_notify_timestamps.lock();
+            assert_eq!(timestamps.len(), 1);
+            assert!(!timestamps.contains(&old));
+            assert!(timestamps.contains(&fresh));
+        }
+        assert!(!mgr.should_send_summary_notification(&fresh));
+
+        // In-place expiry without sweep: advance 60ms (100ms since `fresh`).
+        time.advance_time(Duration::from_millis(60));
+        assert!(mgr.should_send_summary_notification(&fresh));
+        assert!(!mgr.should_send_summary_notification(&fresh));
+
+        // Removing the last local interest for `fresh` clears its throttle
+        // entry while leaving another contract's timestamp intact.
+        mgr.register_local_hosting(&fresh);
+        mgr.register_local_hosting(&old);
+        assert!(mgr.should_send_summary_notification(&old));
+        mgr.unregister_local_hosting(&fresh);
+        {
+            let timestamps = mgr.summary_notify_timestamps.lock();
+            assert!(!timestamps.contains(&fresh));
+            assert!(timestamps.contains(&old));
+        }
     }
 }

@@ -76,7 +76,7 @@ Within ~30–60 minutes you should see:
 3. A `vX.Y.Z` git tag pushed on the release commit and a **draft** GitHub
    release created, which triggers `Build and Cross-Compile`.
 4. Cross-compile builds Linux musl + macOS (Intel + arm64) + Windows
-   (Authenticode-signed) + signed DMG and attaches all 14 artifacts to the
+   (Authenticode-signed) + signed DMG and attaches all 16 artifacts to the
    draft release.
 5. Still inside that job, in this order: **Gate A** (the blocking auto-update
    pre-flight, see "Release gates" below) → `freenet` and `fdev` published to
@@ -106,12 +106,225 @@ published.
 | `MATRIX_ACCESS_TOKEN` | release-announce.yml | Matrix job warns + skips. |
 | `RELEASE_AGENT_HMAC_NOVA` | gateway-update.yml, release-announce.yml | nova update + River announce fail (HTTP 401). |
 | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | cross-compile.yml `build-x86_64-windows` (Authenticode signing) | **Does NOT degrade gracefully — this one fails the release.** See "Windows code signing" below. |
-| `FREENET_RELEASE_SIGNING_KEY` | cross-compile.yml (`Sign SHA256SUMS.txt`) | **Fails the release** in `attach-to-release`, while it is still a draft. Clients (`REQUIRE_RELEASE_SIGNATURE = true`), Docker image builds, and gateway rollouts require a verified manifest signature and refuse an unsigned or mis-signed release. `scripts/install.sh` requires a 64-byte `SHA256SUMS.txt.sig` and verifies it with OpenSSL >= 3.0 (warning when OpenSSL >= 3.0 is unavailable, such as stock macOS LibreSSL); `scripts/install.ps1` requires a 64-byte `SHA256SUMS.txt.sig`, verifies it when OpenSSL >= 3.0 is on `PATH`, and verifies Windows Authenticode signatures. PEM-encoded ed25519 private key. Its public half has seven in-repo copies that must all change on rotation: `update.rs` `FREENET_RELEASE_PUBKEY` (the node's updater), `docker/freenet-node/release-signing-key.der` and `docker/freenet-gateway/release-signing-key.der` (image builds), `RELEASE_PUBKEY_HEX` in `scripts/gateway-auto-update.sh` (gateway rollouts), `RELEASE_PUBKEY_HEX` in `scripts/install.sh` (Unix installer), `$releasePubkeyHex` in `scripts/install.ps1` (Windows installer), and `EXPECTED_PUBKEY_HEX` in `.github/workflows/cross-compile.yml` (dry-run verification); also sync the mirrored copies of `install.sh` and `install.ps1` in `freenet/web` (`hugo-site/static/`). Tests fail if the in-repo copies drift. |
+| `FREENET_RELEASE_SIGNING_KEY` | cross-compile.yml (`Sign SHA256SUMS.txt`) | **Fails the release** in `attach-to-release`, while it is still a draft. Clients (`REQUIRE_RELEASE_SIGNATURE = true`), Docker image builds, and gateway rollouts require a verified manifest signature and refuse an unsigned or mis-signed release. `scripts/install.sh` verifies the 64-byte `SHA256SUMS.txt.sig` with OpenSSL >= 3.0; where OpenSSL >= 3.0 is unavailable (stock macOS LibreSSL, OpenSSL 1.1.1 distributions) it verifies `SHA256SUMS.txt.sshsig`, the same key's OpenSSH signature made by `scripts/release-sshsig-sign.sh`, with `ssh-keygen -Y verify` (OpenSSH >= 8.1); with neither verifier it warns and continues with the SHA256 checks; `scripts/install.ps1` requires a 64-byte `SHA256SUMS.txt.sig`, verifies it when OpenSSL >= 3.0 is on `PATH`, and verifies Windows Authenticode signatures. PEM-encoded ed25519 private key. Its public half has eight in-repo copies that must all change on rotation: `update.rs` `FREENET_RELEASE_PUBKEY` (the node's updater), the Ed25519 entry of `crates/core/src/bin/commands/update/release-keys/release-keyset.bin` (re-derive it and re-sign `release-keys/fixture/release` through the `verify-signing-key` job; see "Hybrid release signing" below), `docker/freenet-node/release-signing-key.der` (image builds and `.github/workflows/install-e2e.yml`) and `docker/freenet-gateway/release-signing-key.der` (image builds), `RELEASE_PUBKEY_HEX` in `scripts/gateway-auto-update.sh` (gateway rollouts), `RELEASE_PUBKEY_HEX` and its OpenSSH form `RELEASE_PUBKEY_SSH_ED25519` in `scripts/install.sh` (Unix installer), `$releasePubkeyHex` in `scripts/install.ps1` (Windows installer), and `EXPECTED_PUBKEY_HEX` in `.github/workflows/cross-compile.yml` (dry-run verification); also sync the mirrored copies of `install.sh` and `install.ps1` in `freenet/web` (`hugo-site/static/`). Tests fail if the in-repo copies drift. |
 
 To validate `FREENET_RELEASE_SIGNING_KEY` without cutting a release, run the
 `Build and Cross-Compile` workflow via `workflow_dispatch`: its
 `verify-signing-key` job derives the public key from the secret, asserts it
 matches the key baked into the binary, and does a sign/verify round-trip.
+The same job signs the committed release fixture and a sample manifest with
+`FREENET_RELEASE_PQ_SIGNING_SEED` exactly as a release is signed, requires both
+to verify against the committed `release-keyset.bin`, and uploads them as the
+`release-signing-dry-run` artifact.
+
+### Hybrid release signing (#6564)
+
+Every release publishes `SHA256SUMS.txt.sigset` beside `SHA256SUMS.txt` and the
+legacy `SHA256SUMS.txt.sig`. Nodes since #6564 require the `.sigset`: one of the
+key sets baked into the binary (`crates/core/src/bin/commands/update/release-keys/`)
+must verify both Ed25519 and ML-DSA-87. SLH-DSA is not required (Ian,
+2026-12-03: two algorithms, less fail-closed surface; SLH-DSA can be added later
+in a release signed while ML-DSA is trusted).
+
+| Secret / file | Used by | Failure mode |
+|---|---|---|
+| `FREENET_RELEASE_PQ_SIGNING_SEED` | release.yml `validate` (presence), cross-compile.yml `Sign SHA256SUMS.txt (hybrid signature set)` and `verify-signing-key` | **Fails the release** while it is a draft. 64 hex characters; the ML-DSA-87 key of the release key set is derived from it. `freenet-release-sign sign` refuses to write a set that does not verify against the committed `release-keyset.bin`, so a wrong seed fails the same way. |
+| `release-keyset.bin` | baked into every binary | Ed25519 public key of `FREENET_RELEASE_SIGNING_KEY` + ML-DSA-87 public key from the seed. Changes whenever either changes; then re-sign `fixture/release`. |
+| `recovery-keyset.bin` | baked into every binary | Ed25519 + ML-DSA-87 from a separate OFFLINE seed Ian holds; never in CI. Used only for recovery signing. |
+
+**Main refuses every release until this ceremony is done** (the placeholder
+marker and placeholder key sets fail `scripts/check-release-keys.sh`). Do it on
+the branch before it merges, so main never carries placeholders.
+
+#### Key ceremony
+
+Do this on the #6564 branch before it merges. From step 2 until step 8 the
+branch's own CI is red on purpose: `release_keys` tests require the
+placeholder marker, the key sets and the fixtures to agree, and they do not
+agree until every step is done.
+
+Record seed locations in the project's private key-custody notes, never in a
+repository or CI log.
+
+Release key set (the lead):
+
+1. On a trusted machine, `freenet-release-sign new-seed --out <file>` (refuses
+   to overwrite, mode 0600). Never print it. Back it up with the other release
+   signing material and record where it is held.
+2. `freenet-release-sign keyset --seed-file <file> --ed25519-pubkey-hex <FREENET_RELEASE_PUBKEY hex> --out release-keyset.bin`
+   and commit it on the branch. Only PUBLIC keys go in; the Ed25519 private key
+   is not needed for this.
+3. `gh secret set FREENET_RELEASE_PQ_SIGNING_SEED < <file>`.
+4. Dispatch `cross-compile.yml` on the branch. The `verify-signing-key` job
+   checks that the manifests it is about to sign name only the
+   non-installable fixture asset, signs the committed fixture manifest with
+   the REAL Ed25519 release key (it exists only in the CI secret, which is why
+   this step runs in CI) and the seed, and verifies it against the committed
+   key set. Download the `release-signing-dry-run` artifact and commit its
+   `fixture/release/SHA256SUMS.txt.sigset` over the placeholder one. Check that
+   its `release-keyset.txt` matches what step 2 printed.
+
+Recovery key set (offline; Ian holds the seed):
+
+5. On an offline machine, `freenet-release-sign new-seed --out <file>`, then
+   `freenet-release-sign keyset --seed-file <file> --derive-ed25519 --out recovery-keyset.bin`.
+6. Still offline, make a FRESH signature of the recovery fixture:
+   `freenet-release-sign sign --seed-file <file> --derive-ed25519 --manifest fixture/recovery/SHA256SUMS.txt --keyset recovery-keyset.bin --out fixture/recovery/SHA256SUMS.txt.sigset`.
+   This proves the seed and the committed key set match before anything
+   depends on them. Copy out only `recovery-keyset.bin` and the `.sigset`.
+7. Record where the recovery seed is held (who, which medium, how many
+   copies). Never put it in CI or a repository.
+
+Then:
+
+8. Commit the new `recovery-keyset.bin` and the replaced
+   `fixture/recovery/SHA256SUMS.txt.sigset`, then delete
+   `PLACEHOLDER-KEYS-DO-NOT-RELEASE` in the same commit.
+   `cargo test -p freenet --bin freenet release_keys` checks that the marker,
+   both key sets and both fixtures agree, and that the release key set's
+   Ed25519 key is `FREENET_RELEASE_PUBKEY`; `bash scripts/check-release-keys.sh`
+   must print OK. The branch's CI goes green again here.
+9. Confirm `PQ_SIGNING_FIRST_VERSION` (`release_keys.rs` and
+   `scripts/release-sigset-gate.sh`) is the version the first hybrid-signed
+   release ships as.
+
+**Why the ceremony secrets are not behind a reviewer-gated environment.** The
+signing secrets are repository secrets that the tag-triggered
+`attach-to-release` job uses on every release. A required-reviewer environment
+holding them would stop every release for a manual approval. A separate
+reviewer-gated environment for the `verify-signing-key` job would need its own
+copy of both signing secrets, which doubles what has to be rotated, and it does
+not exist yet. Note the limit of the fixture check in step 4: it stops an
+accident, not a malicious branch, because a branch can change the workflow file
+that runs. Anyone who can push a branch and dispatch a workflow can already
+read repository secrets that way; only an environment restricted to protected
+refs closes that, and setting one up is a repository-settings change for the
+lead.
+
+#### Gates, in order
+
+Each build job runs its own release binary's hidden `freenet verify-release` on
+both fixtures (x86_64 macOS on a native Intel runner, release runs only).
+`attach-to-release` refuses placeholder key sets, signs, uploads, then downloads
+the draft's `SHA256SUMS.txt*` into a fresh directory and verifies it with this
+release's binary, with the previous release's binary (the highest published,
+non-prerelease version below this one) and, when that is newer than the oldest
+hybrid release, with that release's binary (`scripts/release-sigset-gate.sh`;
+skipping is allowed only for the first hybrid-signed release and the next one).
+The oldest hybrid release is the lowest version >= `PQ_SIGNING_FIRST_VERSION`
+among all NON-DRAFT releases, prereleases included: a release pulled by marking
+it prerelease may still have installs. A release turned back into a draft drops
+out of this check, so prefer marking a bad release prerelease over re-drafting
+it. A pulled prerelease still has to serve its
+`freenet-x86_64-unknown-linux-musl.tar.gz`: if that asset was deleted, the
+check cannot fetch its verifier and every later release fails at "Verify the
+draft's signature set with the previous release's binary". Fix it by
+re-uploading that tarball (the exact bytes its `SHA256SUMS.txt` names), or by
+turning the release back into a draft, which removes it from the check.
+All of that runs before the crates.io publish, including a check of the
+served `SHA256SUMS.txt.sshsig` with `ssh-keygen -Y verify` through install.sh's
+own verifier. The Gate B step "Published release lists the hybrid signature set" asserts the
+published release lists `SHA256SUMS.txt`, `.sigset`, `.sig` and `.sshsig`.
+
+A release without `.sigset` is refused by nodes as a transient error (a WARN
+and a retry), never a strike against the version, so a slow upload does not gate
+it. A build that cannot verify (a required algorithm not compiled in, or no
+baked-in key set decodes) is also never a strike: it is a fault in that build.
+Rolling back to a release older than #6564 means classical (Ed25519-only)
+checks again, which is why `.sig` stays published and correct.
+
+#### Recovery signing (MANUAL until the automated path lands)
+
+Use only when the online release key material (the Ed25519 release key, the PQ
+seed, or both) is lost or must be retired. Nodes since #6564 accept a release
+verified by the recovery key set. This path is manual: no workflow input
+automates it yet, and none of the automated draft gates, Gate A, the crates.io
+publish or Gate B run for it.
+
+1. **Build from the tag with CI, as normal.** First make sure CI cannot sign
+   with the old key material:
+   - **A retired (not lost) key is still in its secret.** Replace or delete the
+     secret before the cut, or CI signs normally with the retired key.
+   - **A deleted secret** makes `release.yml` `validate` refuse at "Verify the
+     release signing key before anything is created" or "Verify the
+     post-quantum signing seed and the baked-in key sets", before anything is
+     created. Set it to a dummy for this cut and delete it again afterwards.
+     The dummy must NOT be a usable key: use a plain word such as `RETIRED`,
+     never a PEM block or 64 hex characters.
+
+   The tag, the draft release (with no assets) and all builds then complete,
+   and `cross-compile.yml` `attach-to-release` stops at "Sign SHA256SUMS.txt
+   (ed25519)" (Ed25519 key unusable) or "Sign SHA256SUMS.txt (hybrid signature
+   set)" (seed unusable). Nothing has been uploaded or published. The
+   `unsigned-release-assets` artifact of that run holds the exact assets,
+   `SHA256SUMS.txt` and, if the Ed25519 steps succeeded, `SHA256SUMS.txt.sig`
+   and `SHA256SUMS.txt.sshsig`.
+2. **Check the manifest before signing.** `gh run download <run id> -n unsigned-release-assets`,
+   then compare `sha256sum SHA256SUMS.txt` with the value under "sha256 of
+   SHA256SUMS.txt" in that run's "Generate SHA256 checksums" log, and check the
+   assets with `sha256sum -c SHA256SUMS.txt`. Sign only if both match. On the
+   offline machine:
+   `freenet-release-sign sign --seed-file <recovery seed> --derive-ed25519 --manifest SHA256SUMS.txt --keyset recovery-keyset.bin --out SHA256SUMS.txt.sigset`.
+   If the artifact has a `SHA256SUMS.txt.sig`, verify it against the committed
+   public key before using it, and drop it if this fails:
+   `openssl pkeyutl -verify -pubin -keyform DER -inkey docker/freenet-node/release-signing-key.der -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig`.
+   A `.sig` made by a retired key must also be dropped. Check a
+   `SHA256SUMS.txt.sshsig` the same way, with install.sh's verifier forced onto
+   the ssh-keygen path (it exits non-zero and prints an error if the signature
+   is bad; drop the file then):
+   `FREENET_INSTALL_SH_LIB=1 sh -c '. scripts/install.sh; find_openssl_v3() { return 1; }; verify_manifest_signature "$1" /dev/null "$2"' _ SHA256SUMS.txt SHA256SUMS.txt.sshsig`.
+   A `.sshsig` made by a retired key must also be dropped; it cannot be
+   re-made without the Ed25519 release key.
+3. **Upload** the assets, `SHA256SUMS.txt`, `SHA256SUMS.txt.sigset` and the
+   verified `SHA256SUMS.txt.sig` and `SHA256SUMS.txt.sshsig` (if any) to the
+   draft with `gh release upload vX.Y.Z ...`.
+4. **Verify the draft as nodes will.** Download the draft's `SHA256SUMS.txt*`
+   into an empty directory and run `freenet verify-release <dir> --expect recovery`
+   with this release's x86_64 Linux binary, the previous release's and the
+   oldest hybrid release's. All must print OK. Then run Gate A by hand on
+   this release's binary, as `attach-to-release` does:
+   `bash scripts/auto-update-canary.sh preflight <path to freenet>`. It must
+   exit 0. **This step replaces the Gate A check in `scripts/RELEASE_RECOVERY.md`
+   Step 4**: that check reads a CI step's conclusion, which a manual recovery
+   does not have, so do not go to its Step 4b.
+5. **Publish the crates, then un-draft**, from the release commit
+   (`git checkout vX.Y.Z`), in this order, as `attach-to-release` does:
+   1. `bash scripts/check_quic_data_ramp_t0.sh --version X.Y.Z --live true`
+      must pass. Do not publish around a refusal.
+   2. `cargo publish -p freenet`, wait about 30 seconds (fdev resolves freenet
+      from the registry), then `cargo publish -p fdev`. If one is already on
+      crates.io, skip it; `scripts/RELEASE_RECOVERY.md` Step 4 has a
+      `published` helper that tells "absent" from "unknown".
+   3. `gh release edit vX.Y.Z --draft=false --latest=<true|false>` with
+      `RELEASE_PAT`, so the downstream release workflows fire. Use `true` only
+      if this is the highest published version (as Step 4's un-draft
+      explains).
+
+**What losing the Ed25519 release key means.** Without it there is no
+`SHA256SUMS.txt.sig`, and everything that verifies `.sig` fails closed:
+nodes older than #6564, `scripts/install.sh`, `scripts/install.ps1`,
+`scripts/gateway-auto-update.sh`, the Docker image builds, and
+`.github/workflows/install-e2e.yml` (which also passes `--expect release` to
+`verify-release`). Those need a new
+Ed25519 key (all the copies in the table above) and, for old nodes, a manual
+reinstall. Nodes since #6564 keep auto-updating through the recovery key set.
+
+#### Rotation after a loss
+
+The release key set baked into a binary cannot change for nodes already running
+it. So:
+
+1. The first release after the loss (call it R) is signed with the recovery
+   key set as above and bakes the NEW `release-keyset.bin`.
+2. A release signed only by the new release key set is refused by every node
+   older than R, and it fails the previous-release gate here: the oldest hybrid
+   release's binary does not trust the new set. That failure is intended.
+3. So keep signing every release with the recovery key set until R has been adopted widely
+   enough to stop protecting older nodes. Then, in the first release signed by
+   the new set, raise `PQ_SIGNING_FIRST_VERSION` to R (in both
+   `scripts/release-sigset-gate.sh` and `release_keys.rs`). The gate then
+   treats R as the oldest hybrid release; nodes older than R need a manual
+   reinstall. Raising it is that decision, so make it deliberately.
 
 ### One-time setup: GHCR package visibility
 
@@ -286,34 +499,8 @@ peers).
 
 Current wire-gated floors:
 
-- `SUBSCRIBE_HINT_MIN_VERSION` in `crates/core/src/node/network_bridge/p2p_protoc.rs`
-  (SubscribeHint placement migration, #4404).
-
-  Set to **`(0, 2, 80)`** and FROZEN. 0.2.80 is the first release that ships
-  SubscribeHint together with the #4145 event-loop fix (#4499) that makes the
-  migration load-safe, so this floor now follows the general "set to the
-  first-shipping release version, then freeze" rule above. The SEND gate emits a
-  hint only to peers reported at `>= 0.2.80`; the inbound-hint RECEIVE gate (in
-  `node.rs`) acts on a hint only if THIS node is itself `>= 0.2.80` (a proxy: the
-  per-connection sender version is not exposed at the receive handler, so the
-  load-bearing receiver gates on its own version, which guarantees the node that
-  takes on migration load always has the #4145 fix). Because pre-0.2.80 releases
-  have parked floors and emit no hints, in practice hints flow only between
-  `>= 0.2.80` peers, so activation ramps with fleet upgrade rather than switching
-  on everywhere at once. **DO NOT bump this floor on later releases** (raising it
-  above the first-shipping version would silently stop sending to fully-capable
-  peers).
-
-  History: the migration first shipped in v0.2.73 and its directed-subscribe /
-  hint-broadcast load drove a network-wide UPDATE-broadcast degradation by
-  amplifying the latent #4145 event-loop wedge. v0.2.74 disabled it by parking
-  this floor at `(0, 3, 0)`, above all live peers. It was re-enabled at
-  `(0, 2, 80)` only after #4145 was fixed (#4499), the fix was validated at
-  incident-scale fan-out, and the broadcast-assembly-failure telemetry (#4498)
-  was deployed to record a baseline and watch the rollout.
-
-- `SUMMARY_FIRST_PUT_MIN_VERSION` in the same file (summary-first PUT
-  probe/dispatch variants, #4642 step 3-bis).
+- `SUMMARY_FIRST_PUT_MIN_VERSION` in `crates/core/src/node/network_bridge/p2p_protoc.rs`
+  (summary-first PUT probe/dispatch variants, #4642 step 3-bis).
 
   Set to **`(0, 2, 95)`** and FROZEN — the release that first shipped the
   `PutMsg::ProbeRequest` / `ProbeResponse` / `ProbeReconcile` variants together
@@ -859,6 +1046,9 @@ Caveats:
 
 ## Live pre-flight
 
+For a new MAJOR version, run the next-major rehearsal first (see
+[Rehearsing a major version bump](#rehearsing-a-major-version-bump)).
+
 A live run's `validate` job runs `scripts/check_release_preflight.sh` before
 anything is created, and refuses when:
 
@@ -938,7 +1128,7 @@ gh workflow run release.yml
             └─→ gh release create --draft (release exists but draft)
     cross-compile.yml: matrix builds + DMG sign/notarize
     cross-compile.yml: attach-to-release
-            └─→ uploads 14 artifacts
+            └─→ uploads 16 artifacts
             └─→ Gate A: auto-update pre-flight   ← BLOCKING
             └─→ cargo publish freenet            ← IRREVERSIBLE, and the first
             └─→ cargo publish fdev                 irreversible step in the run
@@ -1308,6 +1498,38 @@ If you're bumping a major or minor version, double-check the binstall
 URL rewrite (a regression test in `crates/fdev/tests/binstall_metadata.rs`
 covers this).
 
+### Reading telemetry after the opt-in (version adoption and release gates)
+
+From 0.2.178 node telemetry is opt-in (#6516), so the records the project
+collects come from a small, self-selected sample of nodes, not the whole
+network. Two rules follow.
+
+- **Version adoption comes from `gateway_joins`, not from fleet telemetry.**
+  Count successful inbound handshakes by joiner version with
+  `scripts/gateway_joins_below_floor.sh`, passing the release version as the
+  floor (see "Before raising it" below). It counts every inbound handshake at
+  the project gateways, whether or not the joiner reports telemetry. A share read
+  from the telemetry sample describes the opted-in nodes only, and those nodes
+  are not a random draw: they skew toward operators who read release notes. Use
+  the sample's version share as a cross-check, never as the adoption number.
+  The maintainers' adoption-shape alarm (`fleet_version_capture.py` in the
+  `sanity/admin-scripts` repo, `nova/freenet/`) skips its +6h and stuck-cohort
+  judgements when the snapshot holds fewer than 20 opted-in peers and says so,
+  rather than raising or clearing an alarm from a handful of nodes.
+- **Every telemetry gate states its n and refuses to judge below a minimum.**
+  The maintainers' `release-health.py` prints the node count and GET terminal
+  count per judged cohort and refuses (exit status 2, rate rows withheld) below
+  20 nodes or 200 GET terminals, not counting our own nodes
+  (`--min-nodes` / `--min-ops` change the limits, `--force-table` shows the
+  table to look at, never to gate). `post-release-telemetry.py` does the same
+  for its node count (`--min-nodes`; it has no GET count). Our own nodes (gw1,
+  gw2, the hosted node, gw3, the lyra peer and the framework soak node) always
+  opt in, so `release-health.py` also prints their GET and SUBSCRIBE success as
+  a fixed control, and `post-release-telemetry.py` prints their own block
+  figures: a drop in the sample that the control does not show is more likely a
+  change in who reports than in the release. A gate that cannot judge is not a pass. Say so in the release report
+  and fall back to the soak, the canaries and the gateways' own counters.
+
 ### The handshake floor (`min-compatible-version`)
 
 `[package.metadata.freenet] min-compatible-version` in `crates/core/Cargo.toml`
@@ -1335,13 +1557,176 @@ Raise it only when required by compatibility or network health: either to cut
 off versions that cannot rejoin by themselves (such as 0.2.120 and 0.2.121,
 which cannot detect updates, #5221) or to establish a protocol-bridge floor once
 the fleet has moved past it (such as 0.2.157, `FORMAT_2_BRIDGE_MIN_FLOOR`,
-required before shipping 1.0.0 with wire format 2). Set it to the lowest release
-that satisfies the requirement, and no higher.
+which 1.0.0 with wire format 2 requires; that raise is done and
+`min-compatible-version` is 0.2.157, so this procedure serves later raises).
+Set it to the lowest release that satisfies the requirement, and no higher.
 
 Before raising it:
 
 - **Count what it cuts.** It is a single threshold, so it also refuses every
-  older release. Count the peers below the new value in telemetry.
+  older release. Count the peers below the new value from the gateways'
+  `gateway_joins` record, not from fleet telemetry: node telemetry is opt-in
+  from 0.2.178 (#6516), so the peers a floor cuts off are the ones least likely to
+  report. `gateway_joins` is a field of the hourly `join_versions` event (#5940,
+  `crates/core/src/transport/join_versions.rs`). Because telemetry is opt-in,
+  project gateways, canaries, and soak nodes must explicitly set
+  `--telemetry-enabled` (or `FREENET_TELEMETRY_ENABLED=true`) in their service
+  units so `gateway_joins` and baseline metrics keep arriving. Each gateway counts every
+  successful inbound handshake by the joiner's version, whether or not the
+  joiner has telemetry on, and uploads the counts once an hour (the project
+  gateways report at about :39 and :49 past the hour, so a window shorter than
+  an hour or two can miss them). Run it on nova with the project gateways as the
+  only reporters. Pass the log files as arguments, with `sudo` in front, rather
+  than piping them in: a failed read is then an error, where a pipe from `cat`
+  looks like an empty input.
+
+  The newest data is in the collector's raw logs. Name `logs.jsonl` first: if
+  the collector rotates it during the read, the open file is still read to the
+  end, and the rotated copy is not on the list. Then re-run `ls` on the
+  directory afterwards and add any `logs-*.jsonl` newer than your list.
+
+  ```bash
+  sudo nice -n 19 ionice -c3 scripts/gateway_joins_below_floor.sh \
+      --reporter 5.9.111.215:31337 --reporter 5.9.111.215:31338 <new-floor> \
+      /mnt/media/freenet-telemetry/logs.jsonl /mnt/media/freenet-telemetry/logs-*.jsonl
+  ```
+
+  The raw logs hold about 35 hours (21 rotated files of about 5 GB, about 70 GB
+  a day); reading them all takes on the order of an hour at this priority. Run
+  the commands from the repository root, in bash (in fish an unmatched glob is
+  an error). The shadow archive keeps `join_versions` longer, but it is young:
+  it holds `join_versions` only from the `shadow-2026-12-10T19-58-54.655` file
+  onward (admin 7ef0482), so at first it is shorter than the raw logs, and it
+  grows by about 12 files a day. Each `shadow-*.jsonl.gz` is about 20 MB, covers
+  one rotated raw file (an hour or two), and reads in about 2.4 seconds, so a
+  week is about 3.5 minutes. The script decompresses gzip input (detected by its
+  first two bytes). Replace the date glob below with the range you want:
+
+  ```bash
+  sudo nice -n 19 scripts/gateway_joins_below_floor.sh \
+      --reporter 5.9.111.215:31337 --reporter 5.9.111.215:31338 <new-floor> \
+      /mnt/media/freenet-telemetry-shadow/shadow-2026-12-1*.jsonl.gz
+  ```
+
+  Archived records carry the OTLP `resource` (and so the reporter's version)
+  only in files extracted after admin 614fdc8 (2026-12-10 23:05 UTC); as of
+  2026-12-10 no archived file does. A record without it cannot have its `older`
+  and `newer` resolved: they stay in the unresolved lines, and a floor inside a
+  gateway's window then reads as unresolved rather than as below. The flat
+  with-`resource` path is tested only on fixtures until such files exist. The
+  two sources overlap in time; use one at a time, or the same handshakes count
+  twice. An archive file is written under a `.tmp` name and renamed when
+  complete, so a half-written file never matches the glob.
+
+  Read the output in this order:
+
+  - **Is there data?** The script exits 3 and prints `NO_DATA` when it finds no
+    valid `gateway_joins` cells. That means no data (a failed read, a collector
+    gap, gateways with telemetry off, a `--reporter` that matches nothing, or
+    only empty `gateway_joins`), not zero peers below the floor. Do not raise a
+    floor on it.
+  - **How much time does it cover?** The `span` row is the first and last event
+    time observed. Each event covers the hour before its timestamp, so the data
+    begins up to an hour before the first `span` time. Check the span against
+    what you meant to cover.
+  - **Who reported?** One `reporter` row per `peer_id` and `service.version`,
+    with the number of records. Any node can upload a `join_versions` event with
+    any `gateway_joins` and any `peer_id`: the `peer_id` is self-declared, so
+    `--reporter` is not authentication. It matches the address after the `@`
+    exactly, which only narrows the input to the addresses you name; a forged
+    upload that claims one of them passes. Safeguards that remain: the script
+    rejects cells that are not a whole number from 0 to `--max-cell` (default
+    100000) or `"<5"` and counts them (`skipped_invalid_cells`, which also
+    counts a transport value that is not an object); it warns on stderr, and
+    shows `duplicate_reporter_hours`, when one address has more than one record
+    in the same clock hour (a gateway reports once an hour). It also rejects
+    what the emitter cannot produce and counts it: a transport other than
+    `legacy_intro` or `native`, more than 67 labels in a transport, a label that
+    is not a canonical X.Y.Z (no leading zeros, no trailing newline), an exact
+    label outside the reporter's window (its own series back 31 patches, or an
+    earlier series) when the reporter's version is known, a raw collector record
+    whose `service.version` is missing or not X.Y.Z (only a flat archive record
+    may lack it), a reporter's total for one clock hour above `--max-hour-total`
+    (default 50000: the largest real gateway hour in the archive since 2026-12-10
+    is 1253, so this is about 40 times that; the cap bounds label multiplication
+    but does not make a forged record small next to a short window, since a
+    forgery just under it can still move the share of a two-hour window from
+    about 1% to about 90%), a timestamp before `join_versions`
+    shipped (2026-11-12, #6199) or more than 5 minutes ahead of the clock, and
+    unparseable lines. Records with the same address, `peer_id`, time and body (a retried
+    upload batch, or the same record read from a raw log and an archive file)
+    count once; an archive record from before the extractor kept
+    `service.version` has none (`?`), which matches any version, while two
+    differing known versions are kept as a duplicate hour. Two different records
+    from one address in one hour are a duplicate hour. The timestamp checks apply
+    only to records inside the `--since-hours` window. With `--reporter`, any of `skipped_invalid_cells`,
+    `skipped_records_bad_timestamp`, `skipped_records_bad_shape` or
+    `duplicate_reporter_hours` above zero makes the script exit 4 after printing
+    (checked before the no-data exit, so a record whose cells are all rejected
+    is exit 4, not 3): the counts are then not the gateways' alone and must not
+    be used. A
+    `--reporter` that matched no record is warned about. These checks catch
+    records a real gateway could not have written. Accepted limits, which the
+    checks do not close because the `peer_id` is self-declared: a forgery that
+    copies a real record's shape under a gateway's address; numeric cells of 1
+    to 4, which the emitter writes as `"<5"` (the hour total still bounds them);
+    and a raw record with no `service.version`, which the extractor stores as a
+    flat record the script accepts, so it is rejected from the raw logs but passes
+    from the archive. Treat a reporter row you do not recognise as a reason to
+    look, not as data.
+  - **The counts.** `below_floor_handshakes` is what the new floor would cut;
+    `at_or_above_handshakes` is what it keeps; `below_share_of_handshakes` is
+    the share cut, as a minimum and a maximum. The share leaves out `unknown`
+    (joiners whose version the gateway did not learn). There is no fixed
+    threshold: record the share in the PR, as the 0.2.157 raise did for active
+    peers (96.24% already at or above it).
+
+  How to read the counts:
+
+  - **Handshakes, not nodes.** A node adds one handshake each time it joins a
+    gateway, so a restart or a reconnect counts again. A version with many
+    handshakes may be a few nodes that keep reconnecting. A node that stays
+    connected for the whole window adds nothing, so zero handshakes for a
+    version means no node of it rejoined in the window, not that none exists.
+  - **The `"<5"` bucket.** A cell with 1 to 4 handshakes (one version, one
+    gateway, one transport, one hour) is reported as `"<5"`. `min` counts such
+    a cell as 1 and `max` as 4. Decide on `max`.
+  - **`older` and `newer`.** `older` is outside the labelled windows (the
+    reporter's own series back 31 patches, plus, when its floor is in an earlier
+    series, that floor's series forward 31 patches); `newer` is above the
+    reporter. The script resolves them from the reporter's own
+    `service.version`. For a floor in the reporter's series at or above the
+    start of its window, every `older` peer is below the floor, and every
+    `newer` peer is at or above it when the floor is not above the reporter. A
+    gateway that lags the floor (its version below the new floor) can see
+    `newer` peers that are below it, and a floor below the reporter's window
+    can sit inside `older`; those stay in `unresolved_older_handshakes` and
+    `unresolved_newer_handshakes`, which the share's minimum and maximum
+    treat as either side. If they are large, work out which side they fall on
+    before raising the floor.
+  - **Only peers that can join today.** A gateway refuses a joiner below its
+    own floor in the handshake, before the join is counted
+    (`connection_handler.rs`, the `is_compatible` check precedes
+    `record_gateway_join`), so `gateway_joins` shows nothing below the floor
+    the reporting gateway runs. Those peers are already cut off. A gateway still
+    on an older release has an older floor and does count them. The count
+    therefore answers the question for a new floor at or above the current one.
+
+  Blind spots: only joins through the gateways you filtered to are counted. A
+  node that bootstraps only through a third-party gateway, or that has not
+  rejoined in the span, is invisible. Anyone who completes handshakes with a
+  gateway can inflate its counts under a version of their choosing, so a small
+  count of an odd version is not evidence of a real peer population. The
+  procedure also needs the project gateways to keep telemetry on: the reporter
+  does not start when `telemetry.enabled` is false
+  (`spawn_join_versions_reporter_if_enabled`), so the opt-in change in #6516
+  (0.2.178) must leave the gateways' telemetry on, or this count disappears.
+
+  Optional cross-checks, not inputs to the decision: the `neighbours` field of
+  the same event (live connections by version, reported only by nodes with
+  telemetry on, but it includes peers whose own telemetry is off), and fleet
+  telemetry for peers that do report. If either disagrees with `gateway_joins`,
+  say so in the PR that raises the floor.
 - **Tell the affected operators.** Announce the change to their operators
   with the release. A refused node whose update check works starts a normal
   auto-update. A node that cannot detect updates (0.2.120/0.2.121) updates
@@ -1358,6 +1743,24 @@ Before raising it:
   true` when `min-compatible-version` was raised to `0.2.157`; enforced by
   `visited_peers::tests::repaired_check_is_a_decision_not_a_side_effect`).
 
+### Rehearsing a major version bump
+
+Before cutting a new major version, dispatch
+`.github/workflows/next-major-rehearsal.yml` by hand on the commit you will
+ship and wait for it to pass. `workflow_dispatch` takes a branch or tag, not a
+SHA: if `main` is at the ship commit, use
+`gh workflow run next-major-rehearsal.yml --ref main`; otherwise push a branch
+at the ship commit and pass that. Confirm the run tested the right commit with
+`gh run list --workflow next-major-rehearsal.yml --event workflow_dispatch --branch <ref> --limit 5 --json headSha,status,conclusion`
+(a branch that has moved since the dispatch needs a new run).
+It applies the next major version with the floor left in the current series
+and runs the freenet library, binary and version-checking integration tests,
+fdev's tests, and the version-sensitive simulations at that version. Nothing
+else tests that tree before the cut's own `release/vX.0.0` push. A scheduled
+run that finds the floor more than one major behind the next version (which
+`build.rs` refuses) skips with a warning and still shows green, so do not rely
+on the latest scheduled run; a manual dispatch fails in that case.
+
 ## Rollback
 
 The release-agent refuses downgrades by design (`X.Y.Z < installed` returns
@@ -1366,12 +1769,181 @@ through the `freenet:release` skill. Its preconditions still apply to a
 fix-forward release.
 
 For a serious regression that needs immediate rollback, the operator path
-is `ssh ian@<host> 'sudo gateway-auto-update.sh --force --target-version
-vX.Y.Z --allow-downgrade'` against the previous good version. The script
-refuses any downgrade without `--allow-downgrade` (even with `--force`, which
-only permits reinstalling the same version), and refuses that flag when sudo
-reports the caller as the release-agent account; the agent itself answers 403
-to a downgrade. The rolled-back release is still signature-checked.
+for nova's gateways is this command, run against the previous good version:
+
+```bash
+ssh ian@nova 'sudo gateway-auto-update.sh --force --target-version vX.Y.Z --allow-downgrade'
+```
+
+The script refuses any downgrade without `--allow-downgrade` (even with
+`--force`, which only permits reinstalling the same version), and refuses that
+flag when sudo reports the caller as the release-agent account; the agent
+itself answers 403 to a downgrade. The rolled-back release is still
+signature-checked.
+
+### Rolling back gw3 (lyra)
+
+The nova command does not touch gw3 (`gw3.freenet.org:31336`, one of the
+compiled-in fallback gateways in `crates/core/src/config.rs`), so a fleet
+rollback is not finished until gw3 is rolled back too. gw3 runs on lyra as the
+system unit `freenet-gateway-3.service`, with no release-agent and no
+`gateway-auto-update.sh`. It runs the same `/home/ian/.local/bin/freenet`
+binary as lyra's ordinary peer (`freenet.service`) and is
+`PartOf=freenet.service`. The peer's own auto-updater (`freenet update` in its
+`ExecStopPost`) installs each release, and gw3 restarts with the peer. The
+updater cannot install an older version, so roll back by hand.
+
+Run this from nova. `BAD` is the release being rolled back and `GOOD` the
+previous good one, both as bare `X.Y.Z` versions (replace the example
+values); the script refuses unless `GOOD` is older than `BAD`. lyra may run
+either: if it has not updated to `BAD` yet, the script only pins `BAD`, with
+both units stopped so an update cannot slip in. The script changes nothing
+until `GOOD` has downloaded, verified, and reported the right version. Once
+it has stopped the units, any failure or signal starts both units again on
+whichever binary is in place, and says so if starting them fails. The script
+needs passwordless sudo on lyra (it checks first). The whole script is parsed
+before anything runs, so a dropped connection cannot run half of it. lyra's
+login shell is fish, so the script is piped to `bash` rather than typed at the
+prompt.
+
+```bash
+ssh ian@lyra env BAD=0.2.179 GOOD=0.2.178 bash -euo pipefail -s <<'EOF'
+main() {
+  semver='^[0-9]+\.[0-9]+\.[0-9]+$'
+  [[ $BAD =~ $semver && $GOOD =~ $semver && $BAD != "$GOOD" ]] ||
+    { echo "use two different bare versions such as 0.2.178" >&2; exit 1; }
+  [ "$(printf '%s\n' "$BAD" "$GOOD" | sort -V | head -1)" = "$GOOD" ] ||
+    { echo "GOOD ($GOOD) must be older than BAD ($BAD)" >&2; exit 1; }
+  bin=~/.local/bin/freenet state=~/.local/state/freenet
+  units=(freenet.service freenet-gateway-3.service)
+  ver() { "$1" --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?' | head -1; }
+  cur=$(ver "$bin")
+  [ "$cur" = "$BAD" ] || [ "$cur" = "$GOOD" ] ||
+    { echo "lyra runs $cur, neither $BAD nor $GOOD" >&2; exit 1; }
+  [ -d "$state" ] && [ -w "$state" ] || { echo "$state is not writable" >&2; exit 1; }
+  sudo -n true || { echo "needs passwordless sudo on lyra" >&2; exit 1; }
+  stopped=0
+  d=$(mktemp -d)
+  trap cleanup EXIT
+  trap 'exit 1' HUP INT TERM
+  trap '' PIPE
+  cd "$d"
+
+  # 1. Stage and verify the previous good release. Nothing is replaced yet.
+  base=https://github.com/freenet/freenet-core/releases/download/v$GOOD
+  for f in SHA256SUMS.txt SHA256SUMS.txt.sigset freenet-x86_64-unknown-linux-musl.tar.gz; do
+    curl -fsSL --proto =https --proto-redir =https --connect-timeout 20 \
+      --max-time 300 -o "$f" "$base/$f"
+  done
+  "$bin" verify-release . --expect release   # the signed manifest
+  sha256sum -c --ignore-missing SHA256SUMS.txt # the archive against it
+  tar -xzf freenet-x86_64-unknown-linux-musl.tar.gz
+  chmod +x freenet
+  got=$(ver ./freenet)
+  [ "$got" = "$GOOD" ] || { echo "archive reports $got, not $GOOD" >&2; exit 1; }
+  install -m 755 freenet "$bin.rollback"
+
+  # 2. Stop both nodes. The stop waits for the peer's ExecStopPost updater,
+  #    so no update is in flight while the pin and the binary change.
+  stopped=1
+  sudo -n systemctl stop "${units[@]}"
+  if pgrep -u "$(id -u)" -f '[f]reenet update' >/dev/null; then
+    echo "an updater is still running; re-run when it has finished" >&2; exit 1
+  elif [ $? -gt 1 ]; then
+    exit 1
+  fi
+
+  # 3. Pin the bad release. Swap in the good one if lyra runs BAD by now.
+  pin=$(mktemp "$state/known_bad_version.XXXXXX")
+  echo "$BAD" > "$pin"
+  mv -fT "$pin" "$state/known_bad_version"
+  [ "$(cat "$state/known_bad_version")" = "$BAD" ]
+  cur=$(ver "$bin")
+  if [ "$cur" = "$BAD" ]; then
+    if [ ! -e "$bin.bad-$BAD" ]; then
+      cp -p "$bin" "$bin.bad-$BAD.part"
+      mv -fT "$bin.bad-$BAD.part" "$bin.bad-$BAD"
+    fi
+    mv -fT "$bin.rollback" "$bin"
+  elif [ "$cur" != "$GOOD" ]; then
+    echo "lyra now runs $cur; not swapping" >&2; exit 1
+  fi
+
+  # 4. Start both units, then check them for up to two minutes.
+  start_units
+  stopped=0
+  sleep 30
+  for _ in $(seq 18); do
+    check && break
+    sleep 5
+  done
+  check || { echo "$why; see journalctl -u freenet-gateway-3" >&2; exit 1; }
+  echo "lyra runs $GOOD with $BAD pinned"
+}
+check() {
+  local u pid exe
+  [ "$(ver "$bin")" = "$GOOD" ] || { why="$bin is no longer $GOOD"; return 1; }
+  for u in freenet freenet-gateway-3; do
+    systemctl is-active --quiet "$u" || { why="$u is not active"; return 1; }
+    pid=$(systemctl show -p MainPID --value "$u")
+    [ "$pid" -gt 0 ] || { why="$u has no main process"; return 1; }
+    exe=$(readlink -f "/proc/$pid/exe") || { why="$u exited"; return 1; }
+    [ "$exe" = "$(readlink -f "$bin")" ] || { why="$u runs $exe"; return 1; }
+  done
+  pid=$(systemctl show -p MainPID --value freenet-gateway-3)
+  ss -Hlunp 'sport = :31336' | grep "pid=$pid," >/dev/null ||
+    { why="gw3 is not listening on UDP 31336"; return 1; }
+}
+start_units() {
+  sudo -n systemctl reset-failed "${units[@]}" || true
+  sudo -n systemctl start "${units[@]}"
+}
+cleanup() {
+  trap '' HUP INT TERM
+  if [ "$stopped" = 1 ]; then
+    if start_units; then
+      echo "rollback failed; started both units again" >&2 || true
+    else
+      echo "rollback failed and both units are DOWN; start them by hand" >&2 || true
+    fi
+  fi
+  cd /; rm -rf "$d" "$bin.rollback" ${pin:+"$pin"} "$bin.bad-$BAD.part"
+}
+main
+exit
+EOF
+```
+
+If the session is lost after the stop and the units stay down, start them by
+hand:
+
+```bash
+ssh ian@lyra 'sudo systemctl reset-failed freenet.service freenet-gateway-3.service; sudo systemctl start freenet.service freenet-gateway-3.service'
+```
+
+The pin (`known_bad_version`, the file the crash-loop rollback in
+`crates/core/src/bin/commands/rollback.rs` writes) stops every later unforced
+update from reinstalling `BAD`; `freenet update --force` ignores it. It
+matches one exact version, so a fix-forward release still installs, and
+installing it normally clears the pin (best effort). Once the fix is out,
+check that `~/.local/state/freenet/known_bad_version` is gone.
+
+The archive's `freenet` has no execute bit, hence the `chmod` and
+`install -m 755`. The version check stops an older archive re-uploaded under
+the wrong tag, as in `gateway-auto-update.sh`. `verify-release` needs a release
+that publishes `SHA256SUMS.txt.sigset` (v0.2.172 and later do). If the
+previous release was signed with the recovery key set, use
+`--expect recovery`. If the installed binary cannot run at all, the script
+stops before changing anything; verify the files with a working `freenet`
+elsewhere and do the same steps by hand. A manual swap writes no probation
+marker, so crash-loop rollback does not guard the restored binary. The bad
+binary is kept as `~/.local/bin/freenet.bad-X.Y.Z`. After the start, the
+script checks for up to two minutes that both units run the restored binary
+and gw3 listens on UDP 31336. If a check fails the units stay as they are for
+inspection; read `journalctl -u freenet-gateway-3` (or `-u freenet`).
+
+Roll back gw1 on nova first and let it come back before running this, so the
+fallback gateways do not all restart at once.
 
 ## Skip mechanisms
 
@@ -1627,8 +2199,8 @@ curl -sS -o /dev/null -w '%{http_code}\n' -A 'freenet-release-driver' \
   `binstall-smoke-test` will go red until a published release exists.
 
 1. Read the job log. It distinguishes a genuine parse failure from `UNVERIFIED`
-   (GitHub was unreachable) or a port collision (exit 43, another node or
-   canary run on the host — re-run the job).
+   (GitHub was unreachable) or a port collision (exit 43 or 47, another node,
+   canary run, or local service on the host; re-run the job).
 
    It does not always name an offending *line*, and an earlier version of this
    step said it did. The parse-fail and fetch-fail branches echo the offending
@@ -1704,16 +2276,41 @@ rather than on the shape of the alarm.
 | `GitHub never reported vX as latest: … last named '<tag>', then answered none of the last N probe(s) with a release redirect … while THIS RUNNER could still connect` | 1 | 🚨 loud | GitHub answered, then the endpoint stopped answering with a redirect while the runner could still connect: the endpoint went bad. Node not started. | Check the endpoint by hand as above. |
 | `UNVERIFIED (ENVIRONMENTAL): … last named '<tag>', then this runner lost its connection to it` | 75 | ⚠️ quiet | GitHub answered, then the runner's network went for the rest of the wait, and no answer naming another tag came later than 120s in (which would have been the loud row above). Node not started, nothing learned. | Re-run the job. |
 | `UNVERIFIED (ENVIRONMENTAL): no probe of … releases/latest produced a release tag … and after every one of them this runner also failed to connect to it` | 75 | ⚠️ quiet | The runner could not connect to GitHub after any probe of the wait. Node not started, nothing learned. | Re-run the job. |
+| `detection never converged: vP read its own version (P) as the latest release N time(s) over Ss` or `the installer's latest-release check never converged: …` | 1 | 🚨 loud | The previous release kept reading its own version as latest (the node's startup check, or `freenet update`) after Gate B re-checked `releases/latest` before every retry, for the whole stale-read window (`CANARY_STALE_LATEST_WINDOW_SECS`, 150s). A CDN race clears inside that window, so this is most likely a real fault: every node on the previous release would stay put. | Read the `STALE READ` lines and the node evidence. Treat as case 3. |
+| `GitHub never reported vX as latest again: …` or a "GitHub never reported" message containing `Gate B had already run vP` | 1 | 🚨 loud | The previous release read its own version as latest, and the re-check of `releases/latest` before the retry then failed (stale tag, error, or no network). Never 75: a node already ran and read the previous release, so the run is not "nothing learned". | Re-run. If it recurs, read the `STALE READ` lines. |
+| `::warning::Gate B passed after N stale read(s) of releases/latest` (job green) | 0 | none | The previous release read its own version as latest N time(s), and a retry inside the window then passed. Expected occasionally from GitHub's CDN. | Nothing for this release. If the warning appears on **consecutive** releases, suspect the previous release's detection or installer reading its own version some of the time. |
 | Anything naming a specific detection or install failure | 1 | 🚨 loud | The real thing. See case 3. | See case 3. |
 
-**The residual from #5715.** The latest-release wait requires three consecutive
-answers naming the release before the node boots, which removed the v0.2.136 and
-v0.2.140 false failures. It cannot rule out the node's own request landing on a
-stale CDN edge seconds later. That shows up as `compared against the WRONG
-release` or `did NOT decide to update`, with the node's logged `latest=` equal to
-the PREVIOUS version. Gate B does not retry it (a retry would let an intermittent
-real fault pass). If the job log shows the wait succeeded and the node still read
-the previous tag, re-run once. If it recurs, treat it as real.
+**The stale-read window (v0.2.176).** The latest-release wait requires three
+consecutive answers naming the release before the node boots, which removed the
+v0.2.136 and v0.2.140 false failures. It cannot rule out the node's own request
+landing on a stale CDN edge seconds later, and on v0.2.176 (2026-12-10) that
+happened: three probes named v0.2.176, and the node's request one second later
+got 0.2.175. `freenet update` reads the same endpoint, so the staged install and
+the fallback install can hit the same race; there it shows as exit 2 ("already
+up to date") with the binary still on the previous version.
+
+So when the previous release reads exactly its OWN version as latest, Gate B logs
+a `STALE READ` line, re-checks `releases/latest`, and retries that step (a fresh
+node boot, or `freenet update` from the restored node state, so the staged
+download is still the one installed). The retries share one window,
+`CANARY_STALE_LATEST_WINDOW_SECS` (150s), counted from the first stale read and
+never reset; when it is used up the gate fails with "never converged". Any other
+wrong version (a constant, a truncated tag) still fails at once, as does any
+other installer exit, or exit 2 with the version changed or with the #6664
+"auto-update is disabled" text. The node-boot retry needs the observed-latest
+log line, so it applies only when the previous release is 0.2.125 or newer;
+before that, a stale node read shows as `did NOT decide to update` and is not
+retried. The `freenet update` retries apply to any previous release. Once a
+stale read has happened, a run that ends without a verdict is never reported
+as environmental (exit 75): it is loud, because a previous release that always
+reads its own version looks the same.
+
+The residual, stated plainly: a previous release whose detection reads its own
+version only SOMETIMES (probability p per read) now passes when any of its k
+reads in the window comes out right, probability 1 - p^k, with k about 4 at the
+defaults. That is why a pass that used the window emits a `::warning::` (see the
+table): the same warning on consecutive releases is the signal.
 
 **The trap this table exists to remove.** An earlier version of this section said
 a fetch failure always gives exit 75 and the quiet ⚠️, and told the reader that
@@ -1737,7 +2334,9 @@ starts the node, so the rest of this paragraph is about the first two). The prev
 release's binary retries its startup fetch zero times, so a single bad moment on
 the network is enough to produce the first. Gate B retries (`CANARY_ATTEMPTS`, 2
 by default) and only reports this if every attempt lands the same way AND this
-runner also cannot reach the endpoint. The job stays red: unverified is not
+runner also cannot reach the endpoint. Boots retried after a stale read (above)
+do not consume `CANARY_ATTEMPTS`: they are bounded by the stale-read window
+instead, and are never counted toward this classification. The job stays red: unverified is not
 verified. Adding a retry to the node's own fetch
 (`crates/core/src/bin/commands/auto_update.rs`) would shrink the class, but only
 for releases published after that lands, since Gate B always drives an
@@ -1792,6 +2391,72 @@ Gate A does not have the case-2 failure mode: it runs a binary built from the
 same tree as the canary, so a reword there is self-consistent. Gate B is the
 only place an OLDER binary's log is read.
 
+## Cold-install E2E verification (macOS & Windows)
+
+`.github/workflows/install-e2e.yml` is a standing manual (`workflow_dispatch`)
+check that exercises the public cold-install paths on fresh `macos-latest` and
+`windows-latest` runners:
+
+- **macOS (`macos-install-e2e`)**: resolves `latest` once (or uses the pinned
+  tag) and downloads `Freenet.dmg` plus `SHA256SUMS.txt`, `.sig`, and `.sigset`
+  from GitHub Releases; verifies the Ed25519 manifest signature fail-closed with
+  OpenSSL 3+, the DMG SHA-256, Apple notarization (`xcrun stapler validate`) on
+  both the DMG and `Freenet.app`, `codesign --verify --deep --strict` pinned to
+  Team ID `R55ZESJCXG` with hardened runtime, Gatekeeper `Notarized Developer
+  ID` (`spctl`), universal `x86_64` + `arm64` binaries (`freenet-bin` and
+  `fdev`), hybrid `.sigset` via `freenet-bin verify-release --expect release`,
+  and exact `--version` match; boots a cold node twice with clean `HOME` and
+  `--disable-auto-update`, asserting live network connectivity, River HTTP 200
+  fetch, clean `SIGTERM` exit 0, and Peer ID persistence; runs
+  `https://freenet.org/install.sh` with `FREENET_NO_SERVICE=1` asserting Ed25519
+  verification and version match; and verifies the River desktop DMG (manifest
+  expiry when `latest`, SHA-256, notarization on DMG and `River.app`, pinned
+  `codesign` + Gatekeeper, and exact `river --version`).
+- **Windows (`windows-install-e2e`)**: resolves `latest` once (or uses the
+  pinned tag) and downloads `freenet.exe` plus `SHA256SUMS.txt`, `.sig`, and
+  `.sigset`; verifies Ed25519 `.sig` fail-closed with OpenSSL 3+, SHA-256,
+  Authenticode (`Valid`, RFC3161 timestamp, `CN=Freenet Project Inc` +
+  `O=Freenet Project Inc`), hybrid `.sigset` via `freenet.exe verify-release
+  --expect release`, and exact `--version` match; boots a cold node twice with isolated `--data-dir` and
+  `--config-dir` (plus `--disable-auto-update`) to confirm isolated state
+  creation, live network connectivity, River HTTP 200 fetch, and Peer ID
+  persistence; runs `https://freenet.org/install.ps1` under stock Windows
+  PowerShell 5.1 (`powershell.exe`, asserting Ed25519 verification and version
+  match) plus `freenet.exe service install`, HKCU Run registry + `service status`
+  registration checks, and `service uninstall --keep-data` cleanup; and verifies
+  the River desktop Windows installer and zip (SHA-256 against `SHA256SUMS.txt`,
+  plus manifest expiry and `windows-x86_64` zip hash cross-check when
+  `river_desktop_version=latest`, Authenticode `CN` + `O` on both the installer
+  and `river.exe`, strict zip allowlist + clean isolated execution, and exact
+  `river.exe --version`).
+
+Independent steps (`M2`/`M3` and `W2`/`W3`) use `if: ${{ !cancelled() }}` so
+diagnostics from every installer path are collected in a single run while still
+failing the job if any step fails. A failure isolated to `M3` or `W3` points to
+a River desktop artifact or `freenet.org` manifest issue rather than
+`freenet-core`.
+
+Run it before cutting a release to confirm the live public install paths and
+hosted web installers are healthy, and again right after a release publishes to
+verify the new `vX.Y.Z` artifacts end-to-end:
+
+```bash
+# Pre-release baseline against the current published latest release and live River manifest:
+gh workflow run install-e2e.yml --repo freenet/freenet-core --ref main
+
+# Post-release verification pinned to a specific published Freenet tag (v0.2.172+):
+gh workflow run install-e2e.yml --repo freenet/freenet-core --ref main \
+    --field freenet_release_tag=vX.Y.Z
+
+# Optional: pin a specific River desktop version instead of resolving from freenet.org:
+gh workflow run install-e2e.yml --repo freenet/freenet-core --ref main \
+    --field freenet_release_tag=vX.Y.Z \
+    --field river_desktop_version=0.1.8
+```
+
+This workflow downloads public GitHub Release URLs and live `https://freenet.org`
+installers, so it only tests published releases (not unpublished drafts).
+
 ## Post-release verification
 
 After the cascade completes, do these checks (or use the `freenet-release`
@@ -1799,7 +2464,7 @@ verification skill if you have it):
 
 1. <https://crates.io/crates/freenet> shows the new version.
 2. <https://github.com/freenet/freenet-core/releases/tag/vX.Y.Z> is
-   published (not draft) with 14 assets.
+   published (not draft) with 16 assets.
 3. `curl https://nova.locut.us/release-agent/version` returns the new version,
    and `systemctl is-active freenet-gateway freenet-gateway-2` on nova reports
    both units `active`. These are separate checks: the first confirms the
@@ -1817,6 +2482,9 @@ verification skill if you have it):
    it is red, read the job log before concluding anything: a red job can mean
    the fleet is stranded OR that the run was environmental (exit 75, quiet ⚠️
    Matrix message, re-run it). See "If Gate B fails" above.
+7. Run the standing cold-install check against the new tag
+   (`gh workflow run install-e2e.yml --repo freenet/freenet-core --ref main --field freenet_release_tag=vX.Y.Z`)
+   and confirm both `macOS cold install E2E` and `Windows cold install E2E` pass.
 
 [PR #4135]: https://github.com/freenet/freenet-core/pull/4135
 [river#241]: https://github.com/freenet/river/issues/241

@@ -261,7 +261,7 @@ const MIN_PARKED_BYTES: usize = MAX_PARKED_BYTES / 8;
 
 /// RAM assumed when the host's real figure cannot be read — the same
 /// conservative 1 GiB every sibling budget falls back to.
-const PARKED_FALLBACK_TOTAL_RAM_BYTES: usize = 1024 * 1024 * 1024;
+pub(super) const PARKED_FALLBACK_TOTAL_RAM_BYTES: usize = 1024 * 1024 * 1024;
 
 /// Fraction of node memory the park registry may pin. Matches the shape of
 /// every sibling budget (`budget_for_ram`, `summary_budget_for`, ...), which is
@@ -1077,10 +1077,22 @@ pub(super) enum PendingRun {
 /// notification-driven run has no client and fans out to the apps registered
 /// with the delegate — the same route `handle_delegate_notification` already
 /// uses.
+///
+/// `Apps` carries what the node started the run for, because which apps the
+/// output may reach depends on it (`contract::served_apps`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Delivery {
     Client,
-    Apps,
+    Apps(PushScope),
+}
+
+/// What a node-started run was started for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PushScope {
+    /// A change of this contract, which the delegate subscribed to.
+    Contract(ContractInstanceId),
+    /// A lifecycle event or a wake-up: a background run.
+    Background,
 }
 
 /// A hop target's reply waiting for its caller's next iteration
@@ -1856,18 +1868,27 @@ pub(super) struct RefusalCounts {
 }
 
 impl DelegateParkCtx {
+    #[cfg(test)]
     pub(super) fn new(resume_tx: tokio::sync::mpsc::UnboundedSender<DelegateResume>) -> Self {
-        // Read once, at construction: the budget is a property of the host, and
-        // re-reading it per admission would make the cap wobble under memory
-        // pressure exactly when it most needs to be stable.
         let host_ram =
             crate::wasm_runtime::read_total_ram_bytes().unwrap_or(PARKED_FALLBACK_TOTAL_RAM_BYTES);
-        let budget = parked_budget_for(host_ram);
+        Self::with_memory_limit(resume_tx, host_ram)
+    }
+
+    /// Construct a park context sized against an explicit `memory_limit` in
+    /// bytes so desktop peers apply their [`crate::config::MemoryProfile`] cap.
+    pub(super) fn with_memory_limit(
+        resume_tx: tokio::sync::mpsc::UnboundedSender<DelegateResume>,
+        memory_limit: usize,
+    ) -> Self {
+        // Sized once at construction: re-reading per admission would make the
+        // cap wobble under memory pressure exactly when it needs to be stable.
+        let budget = parked_budget_for(memory_limit);
         Self {
             parked: HashMap::new(),
             parked_bytes: 0,
             budget,
-            host_ram,
+            host_ram: memory_limit,
             next_epoch: 0,
             refused: RefusalCounts::default(),
             resume_tx,
@@ -4940,5 +4961,22 @@ mod tests {
             2,
             "two owed upserts on one contract need two outcomes"
         );
+    }
+
+    #[test]
+    fn with_memory_limit_applies_desktop_park_budget() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let desktop = DelegateParkCtx::with_memory_limit(
+            tx.clone(),
+            crate::config::DESKTOP_MEMORY_LIMIT_BYTES,
+        );
+        assert_eq!(
+            desktop.budget,
+            parked_budget_for(crate::config::DESKTOP_MEMORY_LIMIT_BYTES)
+        );
+        assert_eq!(desktop.budget, 16 * 1024 * 1024);
+
+        let server = DelegateParkCtx::with_memory_limit(tx, 64 * 1024 * 1024 * 1024);
+        assert_eq!(server.budget, 64 * 1024 * 1024);
     }
 }

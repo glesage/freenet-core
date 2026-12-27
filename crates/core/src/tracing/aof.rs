@@ -1923,6 +1923,239 @@ mod tests {
         Ok(())
     }
 
+    /// Upgrade behaviour: a transfer event whose QUIC send detail was
+    /// written before `floor_p0_ppm` existed is one option tag shorter, in
+    /// the middle of the record. `read_all_events` must skip it (warn), not
+    /// read the following fields shifted by a byte, and still return the
+    /// records around it.
+    #[tokio::test]
+    async fn old_layout_quic_send_record_is_skipped_not_fatal() -> anyhow::Result<()> {
+        use crate::operations::get::GetMsg;
+        use crate::tracing::{
+            QuicSendDetail, QuicTransferDetail, QuicTransferSide, TransferDirection, TransferEvent,
+            TransferTransport,
+        };
+
+        ensure_records_ts();
+        let dir = tempfile::tempdir()?;
+        let log_path = dir.path().join("event_log");
+
+        let tx = Transaction::new::<GetMsg>();
+        let record = |floor_p0_ppm: Option<u64>| NetLogMessage {
+            tx,
+            datetime: chrono::Utc::now() + chrono::Duration::seconds(5),
+            peer_id: PeerId::random(),
+            kind: EventKind::Transfer(TransferEvent::Failed {
+                stream_id: 7,
+                peer_addr: "127.0.0.1:4000".parse().expect("an address"),
+                bytes_transferred: 1 << 20,
+                reason: "test".to_string(),
+                elapsed_ms: 10,
+                direction: TransferDirection::Send,
+                transport: TransferTransport::Quic,
+                lost_packets: Some(3),
+                sent_packets: Some(900),
+                fell_back_to_udp: false,
+                quic: Some(Box::new(QuicTransferDetail {
+                    side: QuicTransferSide::Send(QuicSendDetail {
+                        controller: "cubic_gate".to_string(),
+                        floor_p0_ppm,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+                timestamp: 1,
+            }),
+        };
+
+        let good = record(None);
+        let (good_header, good_bytes) = LogFile::encode_log(&good)?;
+        // The new field's option tag is the first byte where a `None` and a
+        // `Some` record differ; the old layout is the record without it.
+        let (_, some_bytes) = LogFile::encode_log(&NetLogMessage {
+            kind: record(Some(1)).kind,
+            ..good.clone()
+        })?;
+        let tag_at = good_bytes
+            .iter()
+            .zip(&some_bytes)
+            .position(|(a, b)| a != b)
+            .expect("the records differ at the tag");
+        assert_eq!(good_bytes[tag_at], 0, "premise: a None tag");
+        let mut old_bytes = good_bytes.clone();
+        old_bytes.remove(tag_at);
+        let mut old_header = good_header;
+        DefaultEndian::write_u32(&mut old_header, old_bytes.len() as u32);
+        assert!(
+            bincode::deserialize::<NetLogMessage>(&old_bytes).is_err(),
+            "premise: the old layout does not decode as the new one"
+        );
+
+        let mut payload = Vec::new();
+        for (h, b) in [
+            (good_header, good_bytes.clone()),
+            (old_header, old_bytes),
+            (good_header, good_bytes),
+        ] {
+            payload.extend_from_slice(&h);
+            payload.extend_from_slice(&b);
+        }
+        std::fs::write(&log_path, &payload)?;
+
+        let events = LogFile::read_all_events(&log_path).await?;
+        assert_eq!(
+            events.len(),
+            2,
+            "the old-layout record is skipped, its neighbours are read"
+        );
+        Ok(())
+    }
+
+    /// Upgrade behaviour: a `RouterSnapshot` record written before the 28
+    /// trailing hosting/ghost/GET-wait/queue telemetry `Option` fields were appended
+    /// has a shorter positional bincode layout (28 fewer trailing `None` option
+    /// tag bytes). `read_all_events` must skip it cleanly and still return
+    /// adjacent records.
+    #[tokio::test]
+    async fn old_layout_router_snapshot_record_is_skipped_not_fatal() -> anyhow::Result<()> {
+        use crate::operations::get::GetMsg;
+        use crate::router::Router;
+
+        ensure_records_ts();
+        let dir = tempfile::tempdir()?;
+        let log_path = dir.path().join("router_snapshot_event_log");
+
+        let tx = Transaction::new::<GetMsg>();
+        let router = Router::new(&[]);
+        // Set the field immediately preceding the 28 appended Option fields to
+        // `Some(1)` so the trailing-bytes assertion pins exact tail placement
+        // (not just 28 zeroes absorbed by earlier None fields).
+        let record = || {
+            let mut snap = router.snapshot();
+            snap.ghost_ring_entries_removed_by_sweep_total = Some(1);
+            NetLogMessage {
+                tx,
+                datetime: chrono::Utc::now() + chrono::Duration::seconds(5),
+                peer_id: PeerId::random(),
+                kind: EventKind::RouterSnapshot(Box::new(snap)),
+            }
+        };
+
+        let good = record();
+        let (good_header, good_bytes) = LogFile::encode_log(&good)?;
+
+        // Old layout == the new record minus its 28 trailing `None` option tags.
+        let (mut old_header, mut old_bytes) = LogFile::encode_log(&record())?;
+        assert!(
+            old_bytes.ends_with(&[0u8; 28]),
+            "the 28 trailing Option fields must encode as 28 trailing zero tag bytes"
+        );
+        // The byte immediately before the 28 trailing None tags is the last
+        // byte of `ghost_ring_entries_removed_by_sweep_total = Some(1)` (little-
+        // endian u64: `[1, 0, 0, 0, 0, 0, 0, 0]` preceded by tag `1`), so the
+        // 9-byte span right before the 28 trailing zeroes starts with `[1, 1]`.
+        let pre_tail_start = old_bytes.len() - 28 - 9;
+        assert_eq!(
+            &old_bytes[pre_tail_start..pre_tail_start + 2],
+            &[1u8, 1u8],
+            "the 28 trailing None tags must sit immediately after ghost_ring_entries_removed_by_sweep_total"
+        );
+        old_bytes.truncate(old_bytes.len() - 28);
+        DefaultEndian::write_u32(&mut old_header, old_bytes.len() as u32);
+
+        // Also verify strict tail placement after the immediately-prior field
+        // (`ghost_ring_entries_same_key_relocated_total = Some(1)`), modeling a
+        // record written by `origin/main` before the 4 GET lost-route wait
+        // fields were appended (#6723).
+        let (mut prev_header, mut prev_bytes) = {
+            let mut snap = router.snapshot();
+            snap.ghost_ring_entries_same_key_relocated_total = Some(1);
+            LogFile::encode_log(&NetLogMessage {
+                tx,
+                datetime: chrono::Utc::now() + chrono::Duration::seconds(5),
+                peer_id: PeerId::random(),
+                kind: EventKind::RouterSnapshot(Box::new(snap)),
+            })?
+        };
+        // 10 trailing tags: the 4 GET lost-route wait fields plus
+        // `not_found_backoff_suppressed_total` and
+        // `not_found_backoff_inconclusive_total` (#6782), then the 4 contract
+        // handler queue fields (#3333), all appended after it.
+        assert!(
+            prev_bytes.ends_with(&[0u8; 10]),
+            "the 10 appended Option fields must encode as 10 trailing zero tag bytes"
+        );
+        let prev_anchor_start = prev_bytes.len() - 10 - 9;
+        assert_eq!(
+            &prev_bytes[prev_anchor_start..prev_anchor_start + 2],
+            &[1u8, 1u8],
+            "the 10 trailing None tags must sit immediately after ghost_ring_entries_same_key_relocated_total"
+        );
+        prev_bytes.truncate(prev_bytes.len() - 10);
+        DefaultEndian::write_u32(&mut prev_header, prev_bytes.len() as u32);
+
+        // Also verify forward/downgrade compatibility end-to-end through
+        // `LogFile::read_all_events`: a `NetLogMessage` whose `RouterSnapshot`
+        // carries populated GET lost-route wait counters plus extra
+        // strictly-appended trailing bytes (modeling a newer node appending
+        // fields after `get_lost_route_wait_success_total`) still decodes
+        // cleanly with all known fields intact because `NetLogMessage::kind`
+        // is last and bincode allows trailing bytes.
+        let future_peer_id = PeerId::random();
+        let (mut future_header, mut future_bytes) = {
+            let mut snap = router.snapshot();
+            snap.get_lost_route_waits_started_total = Some(10);
+            snap.get_lost_route_wait_peer_back_total = Some(11);
+            snap.get_lost_route_wait_not_back_total = Some(12);
+            snap.get_lost_route_wait_success_total = Some(13);
+            LogFile::encode_log(&NetLogMessage {
+                tx,
+                datetime: chrono::Utc::now() + chrono::Duration::seconds(5),
+                peer_id: future_peer_id.clone(),
+                kind: EventKind::RouterSnapshot(Box::new(snap)),
+            })?
+        };
+        future_bytes.extend_from_slice(&[1u8, 99, 0, 0, 0, 0, 0, 0, 0]);
+        DefaultEndian::write_u32(&mut future_header, future_bytes.len() as u32);
+
+        let mut payload = Vec::new();
+        for (h, b) in [
+            (good_header, good_bytes.clone()),
+            (old_header, old_bytes),
+            (prev_header, prev_bytes),
+            (future_header, future_bytes),
+            (good_header, good_bytes),
+        ] {
+            payload.extend_from_slice(&h);
+            payload.extend_from_slice(&b);
+        }
+        std::fs::write(&log_path, &payload)?;
+
+        let events = LogFile::read_all_events(&log_path).await?;
+        assert_eq!(
+            events.len(),
+            3,
+            "the pre-upgrade RouterSnapshot records are skipped, while current and future-tail records are read"
+        );
+        assert_eq!(
+            [
+                events[0].peer_id.clone(),
+                events[1].peer_id.clone(),
+                events[2].peer_id.clone(),
+            ],
+            [good.peer_id.clone(), future_peer_id, good.peer_id.clone(),],
+            "surviving records must be [good, future, good] in order"
+        );
+        let EventKind::RouterSnapshot(ref future_snap) = events[1].kind else {
+            panic!("expected RouterSnapshot for future-tail record");
+        };
+        assert_eq!(future_snap.get_lost_route_waits_started_total, Some(10));
+        assert_eq!(future_snap.get_lost_route_wait_peer_back_total, Some(11));
+        assert_eq!(future_snap.get_lost_route_wait_not_back_total, Some(12));
+        assert_eq!(future_snap.get_lost_route_wait_success_total, Some(13));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn rotate_segment_failure_keeps_active_file_open_and_write_all_never_panics()
     -> anyhow::Result<()> {

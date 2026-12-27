@@ -69,10 +69,15 @@ pub(crate) trait NetworkBridge: Send + Sync {
 
     /// Like [`Self::send_stream`] but attaches an optional stream-progress
     /// liveness handle (#4001) so the transport records a tick per dispatched
-    /// fragment. Used ONLY by the originator-loopback PUT relay so the
-    /// retry-loop task can apply a true stream-inactivity timeout. The default
-    /// delegates to [`Self::send_stream`] (handle dropped), keeping mock and
+    /// fragment, and an optional `completion_tx` the transport answers with
+    /// how the transfer ended. Used ONLY by the originator-loopback PUT relay:
+    /// the progress handle lets the retry-loop task apply a true
+    /// stream-inactivity timeout, and the completion tells it promptly when the
+    /// transport gave the transfer up (#6592). The default delegates to
+    /// [`Self::send_stream`] (handle and `completion_tx` dropped, so a waiter
+    /// sees the channel close and learns nothing), keeping mock and
     /// non-streaming bridges unchanged.
+    #[allow(clippy::too_many_arguments)]
     fn send_stream_with_progress(
         &self,
         target_addr: SocketAddr,
@@ -80,6 +85,7 @@ pub(crate) trait NetworkBridge: Send + Sync {
         data: bytes::Bytes,
         metadata: Option<bytes::Bytes>,
         _progress: Option<crate::operations::stream_progress::StreamProgressHandle>,
+        _completion_tx: Option<tokio::sync::oneshot::Sender<crate::transport::StreamSendOutcome>>,
         stream_kind: outbound_message_mix::OutboundStreamKind,
     ) -> impl Future<Output = ConnResult<()>> + Send {
         self.send_stream(target_addr, stream_id, data, metadata, stream_kind)
@@ -127,6 +133,11 @@ pub(crate) enum ConnectionError {
     IOError(String),
     #[error("timeout error while waiting for a message")]
     Timeout,
+    /// Local transport connect queue remained full past the enqueue bound
+    /// (#5947). Releases pending-connect bookkeeping without penalizing the
+    /// remote peer with backoff or failed-address marks.
+    #[error("outbound connection to {0} not queued: transport connection queue full")]
+    ConnectQueueFull(SocketAddr),
 }
 
 impl From<std::io::Error> for ConnectionError {
@@ -137,7 +148,21 @@ impl From<std::io::Error> for ConnectionError {
 
 impl From<crate::transport::TransportError> for ConnectionError {
     fn from(err: crate::transport::TransportError) -> Self {
-        Self::TransportError(err.to_string())
+        use crate::transport::TransportError;
+        match err {
+            TransportError::ConnectQueueFull(addr) => Self::ConnectQueueFull(addr),
+            other @ (TransportError::ChannelClosed
+            | TransportError::ConnectionClosed(_)
+            | TransportError::ConnectionEstablishmentFailure { .. }
+            | TransportError::ProtocolVersionMismatch { .. }
+            | TransportError::PeerVersionOutdated { .. }
+            | TransportError::OutboundStreamFailed(_)
+            | TransportError::OutboundStreamInvalidLength(..)
+            | TransportError::SendQueueFull(_)
+            | TransportError::Other(_)
+            | TransportError::Udp(_)
+            | TransportError::Quic(_)) => Self::TransportError(other.to_string()),
+        }
     }
 }
 
@@ -149,6 +174,7 @@ impl Clone for ConnectionError {
             Self::SendNotCompleted(addr) => Self::SendNotCompleted(*addr),
             Self::IOError(err) => Self::IOError(err.clone()),
             Self::Timeout => Self::Timeout,
+            Self::ConnectQueueFull(addr) => Self::ConnectQueueFull(*addr),
             Self::UnexpectedReq => Self::UnexpectedReq,
             Self::TransportError(err) => Self::TransportError(err.clone()),
             Self::FailedConnectOp => Self::FailedConnectOp,
@@ -537,6 +563,7 @@ mod connection_error_tests {
             ConnectionError::AddressBlocked("127.0.0.1:8080".parse().unwrap()),
             ConnectionError::IOError("io error".to_string()),
             ConnectionError::Timeout,
+            ConnectionError::ConnectQueueFull("127.0.0.1:8080".parse().unwrap()),
         ];
 
         for error in errors {
@@ -563,7 +590,8 @@ mod connection_error_tests {
             | ConnectionError::FailedConnectOp
             | ConnectionError::UnwantedConnection
             | ConnectionError::AddressBlocked(_)
-            | ConnectionError::Timeout => panic!("Expected IOError variant"),
+            | ConnectionError::Timeout
+            | ConnectionError::ConnectQueueFull(_) => panic!("Expected IOError variant"),
         }
     }
 
@@ -605,7 +633,10 @@ mod connection_error_tests {
             | ConnectionError::UnwantedConnection
             | ConnectionError::AddressBlocked(_)
             | ConnectionError::IOError(_)
-            | ConnectionError::Timeout => panic!("Expected Serialization(None) after clone"),
+            | ConnectionError::Timeout
+            | ConnectionError::ConnectQueueFull(_) => {
+                panic!("Expected Serialization(None) after clone")
+            }
         }
     }
 
@@ -615,5 +646,24 @@ mod connection_error_tests {
         let debug = format!("{:?}", error);
         assert!(!debug.is_empty());
         assert!(debug.contains("FailedConnectOp"));
+    }
+
+    #[test]
+    fn test_connection_error_from_transport_error() {
+        use crate::transport::TransportError;
+        let addr: SocketAddr = "192.0.2.50:31337".parse().unwrap();
+
+        let queue_full: ConnectionError = TransportError::ConnectQueueFull(addr).into();
+        assert!(
+            matches!(queue_full, ConnectionError::ConnectQueueFull(got) if got == addr),
+            "ConnectQueueFull must preserve its typed variant: {queue_full:?}"
+        );
+        assert!(queue_full.to_string().contains("queue full"));
+
+        let closed: ConnectionError = TransportError::ChannelClosed.into();
+        assert!(matches!(closed, ConnectionError::TransportError(_)));
+
+        let send_full: ConnectionError = TransportError::SendQueueFull(addr).into();
+        assert!(matches!(send_full, ConnectionError::TransportError(_)));
     }
 }

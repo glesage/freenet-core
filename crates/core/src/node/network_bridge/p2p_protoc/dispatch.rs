@@ -87,7 +87,7 @@ impl P2pConnManager {
                     peer = %peer_id,
                     "PrioritySelect: executor_listener READY"
                 );
-                Ok(self.handle_executor_transaction(id, state))
+                Ok(self.handle_executor_transaction(id))
             }
         }
     }
@@ -144,7 +144,7 @@ impl P2pConnManager {
             tx_type = %msg.id().transaction_type()
         );
 
-        let pending_op_result = state.pending_op_results.get(msg.id()).cloned();
+        let pending_op_result = waiter_for_message(state, &msg, source_addr);
 
         GlobalExecutor::spawn(
             process_message_decoupled(
@@ -259,17 +259,26 @@ impl P2pConnManager {
                         //     earlier `pending_op_results[tx]` waiter that needs
                         //     waking.
                         // Skip when no waiter is present (e.g. cancelled-driver
-                        // teardown races) — registering with nothing to wake would
-                        // leak a live_tx_tracker entry until the peer disconnects.
+                        // teardown races): registering with nothing to wake would
+                        // hold a live_tx_tracker entry until the peer disconnects
+                        // or the tracker's retention sweep drops it (#4565).
                         // Same-peer duplicates (e.g. CONNECT's parallel
-                        // `Ring::initiate_connect` registration) are tolerated by
-                        // `remove_finished_transaction`'s per-peer `retain`. Cross-
-                        // peer rebinds (same tx forwarded to two peers in turn) leave
-                        // a stale entry on the earlier peer until that peer
-                        // disconnects — a known limitation documented in
-                        // `LiveTransactionTracker::add_transaction`'s rustdoc.
+                        // `Ring::initiate_connect` registration) collapse into one
+                        // entry, since the per-peer index is keyed by transaction.
+                        // Cross-peer rebinds (same tx forwarded to two peers in
+                        // turn) leave a stale entry on the earlier peer until that
+                        // peer disconnects or the sweep drops it, as documented in
+                        // `LiveTransactionTracker::add_transaction`.
                         let tx = *msg.id();
-                        if state.pending_op_results.contains_key(&tx) {
+                        // Do not register unrelated peers receiving a
+                        // fire-and-forget `ConnectMsg::Rejected` in
+                        // `live_tx_tracker`: we never await a reply from them,
+                        // and registering them would let their disconnect
+                        // orphan a live client CONNECT or active relay driver
+                        // sharing `tx` (#6512).
+                        if should_track_live_tx_for_outbound(&msg)
+                            && state.pending_op_results.contains_key(&tx)
+                        {
                             self.bridge
                                 .op_manager
                                 .ring
@@ -380,57 +389,230 @@ impl P2pConnManager {
         }) else {
             return EventResult::Continue;
         };
-        match transaction {
-            WaitingTransaction::Transaction(tx) => {
-                tracing::debug!(%tx, %client_id, "Subscribing client to transaction results");
-                let entry = state.tx_to_client.entry(tx).or_default();
-                let inserted = entry.insert(client_id);
-                tracing::debug!(
-                    "tx_to_client: tx={} client={} inserted={} total_waiting_clients={}",
-                    tx,
-                    client_id,
-                    inserted,
-                    entry.len()
-                );
-            }
-            WaitingTransaction::Subscription { contract_key } => {
-                tracing::debug!(%client_id, %contract_key, "Client waiting for subscription");
-                if let Some(clients) =
-                    state
-                        .client_waiting_transaction
-                        .iter_mut()
-                        .find_map(|(tx, clients)| {
-                            if let WaitingTransaction::Subscription { contract_key: key } = tx {
-                                return (key == &contract_key).then_some(clients);
-                            }
-                            None
-                        })
-                {
-                    clients.insert(client_id);
-                } else {
-                    state.client_waiting_transaction.push((
-                        WaitingTransaction::Subscription { contract_key },
-                        HashSet::from_iter([client_id]),
-                    ));
-                }
-            }
-        }
+        record_client_transaction_subscription(state, client_id, transaction, Instant::now());
         EventResult::Continue
     }
 
-    fn handle_executor_transaction(
-        &self,
-        id: Result<Transaction, anyhow::Error>,
-        state: &mut EventListenerState,
-    ) -> EventResult {
-        let Ok(id) = id.map_err(|err| {
+    fn handle_executor_transaction(&self, id: Result<Transaction, anyhow::Error>) -> EventResult {
+        if let Err(err) = id {
             tracing::error!("Error while receiving transaction from executor: {:?}", err);
-        }) else {
-            return EventResult::Continue;
-        };
-        state.pending_from_executor.insert(id);
+        }
         EventResult::Continue
     }
+}
+
+pub(super) fn record_client_transaction_subscription(
+    state: &mut EventListenerState,
+    client_id: ClientId,
+    transaction: WaitingTransaction,
+    now: Instant,
+) {
+    static TX_TO_CLIENT_EVICTIONS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    static CLIENT_WAITING_CONTRACT_EVICTIONS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    static CLIENT_WAITING_PER_CONTRACT_EVICTIONS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    match transaction {
+        WaitingTransaction::Transaction(tx) => {
+            tracing::debug!(%tx, %client_id, "Subscribing client to transaction results");
+            let (inserted, total_waiting) =
+                if let Some((clients, _)) = state.tx_to_client.get_mut(&tx) {
+                    let inserted = clients.insert(client_id);
+                    (inserted, clients.len())
+                } else {
+                    if let Some((evicted_tx, _)) = state
+                        .tx_to_client
+                        .push(tx, (HashSet::from_iter([client_id]), now))
+                    {
+                        if evicted_tx != tx {
+                            let total = TX_TO_CLIENT_EVICTIONS
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                + 1;
+                            if total == 1 || total.is_power_of_two() {
+                                tracing::info!(
+                                    evictions_at_cap = total,
+                                    cap = MAX_CLIENT_WAITER_ENTRIES,
+                                    "tx_to_client hit capacity; evicted LRU transaction"
+                                );
+                            }
+                        }
+                    }
+                    (true, 1)
+                };
+            tracing::debug!(
+                "tx_to_client: tx={} client={} inserted={} total_waiting_clients={}",
+                tx,
+                client_id,
+                inserted,
+                total_waiting
+            );
+        }
+        WaitingTransaction::Subscription { contract_key } => {
+            tracing::debug!(%client_id, %contract_key, "Client waiting for subscription");
+            if let Some(clients) = state.client_waiting_transaction.get_mut(&contract_key) {
+                if !clients.contains_key(&client_id)
+                    && clients.len() >= MAX_WAITING_CLIENTS_PER_CONTRACT
+                {
+                    clients.retain(|_, ts| now.saturating_duration_since(*ts) < REPLY_SOURCES_IDLE);
+                    if clients.len() >= MAX_WAITING_CLIENTS_PER_CONTRACT {
+                        if let Some(oldest_client) = clients
+                            .iter()
+                            .min_by_key(|(cid, ts)| (**ts, **cid))
+                            .map(|(cid, _)| *cid)
+                        {
+                            clients.remove(&oldest_client);
+                            let total = CLIENT_WAITING_PER_CONTRACT_EVICTIONS
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                + 1;
+                            if total == 1 || total.is_power_of_two() {
+                                tracing::info!(
+                                    evictions_at_cap = total,
+                                    cap = MAX_WAITING_CLIENTS_PER_CONTRACT,
+                                    "client_waiting_transaction hit per-contract client cap; evicted oldest client"
+                                );
+                            }
+                        }
+                    }
+                }
+                clients.insert(client_id, now);
+            } else if let Some((evicted_contract, _)) = state
+                .client_waiting_transaction
+                .push(contract_key, HashMap::from_iter([(client_id, now)]))
+            {
+                if evicted_contract != contract_key {
+                    let total = CLIENT_WAITING_CONTRACT_EVICTIONS
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        + 1;
+                    if total == 1 || total.is_power_of_two() {
+                        tracing::info!(
+                            evictions_at_cap = total,
+                            cap = MAX_CLIENT_WAITER_ENTRIES,
+                            "client_waiting_transaction hit contract cap; evicted LRU contract"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Drops orphaned `tx_to_client` entries (idle past [`REPLY_SOURCES_IDLE`] with
+/// no live waiter in `pending_op_results`) and expired per-client entries in
+/// `client_waiting_transaction`, removing contracts whose client maps empty out.
+/// Reuses `REPLY_SOURCES_IDLE` (120s, > 60s `OPERATION_TTL`) so no in-flight
+/// local client transaction or standalone subscribe can be swept prematurely.
+pub(super) fn sweep_client_waiters(state: &mut EventListenerState, now: Instant) {
+    let EventListenerState {
+        pending_op_results,
+        tx_to_client,
+        client_waiting_transaction,
+        ..
+    } = state;
+
+    let expired_txs: Vec<Transaction> = tx_to_client
+        .iter()
+        .filter(|(tx, (_, inserted_at))| {
+            !pending_op_results.contains_key(*tx)
+                && now.saturating_duration_since(*inserted_at) >= REPLY_SOURCES_IDLE
+        })
+        .map(|(tx, _)| *tx)
+        .collect();
+    for tx in expired_txs {
+        tx_to_client.pop(&tx);
+    }
+
+    let mut emptied_contracts = Vec::new();
+    for (contract_id, clients) in client_waiting_transaction.iter_mut() {
+        clients.retain(|_, ts| now.saturating_duration_since(*ts) < REPLY_SOURCES_IDLE);
+        if clients.is_empty() {
+            emptied_contracts.push(*contract_id);
+        }
+    }
+    for contract_id in emptied_contracts {
+        client_waiting_transaction.pop(&contract_id);
+    }
+}
+
+/// The waiting driver `msg` from `source` is passed to, if any.
+///
+/// A reply from a remote peer reaches the driver only if this node sent a
+/// request for the transaction to that peer ([`ReplySources`]). Anything else
+/// for the transaction is handled as if no driver were waiting. A message with
+/// no source was produced by this node; a transaction no request was recorded
+/// for is not checked; nor is a message that does not answer a request this
+/// node sent (see [`answers_a_sent_request`]).
+pub(super) fn waiter_for_message(
+    state: &EventListenerState,
+    msg: &NetMessage,
+    source: Option<SocketAddr>,
+) -> Option<Sender<WaiterReply>> {
+    let tx = msg.id();
+    let sender = state.pending_op_results.get(tx)?;
+    if !answers_a_sent_request(msg) {
+        return Some(sender.clone());
+    }
+    if let (Some(source), Some(sources)) = (source, state.reply_sources.get(tx)) {
+        if !sources.contains(&source) {
+            tracing::debug!(
+                %tx,
+                %source,
+                "Message for a waiting transaction from a peer no request for it \
+                 was sent to; not passed to the waiting driver"
+            );
+            return None;
+        }
+    }
+    Some(sender.clone())
+}
+
+/// Whether `msg` comes back from a peer this node sent a request to. A
+/// `ConnectMsg::ConnectFailed` does not: a joiner sends it upstream, along the
+/// path its request came, to report an acceptor it could not reach, so it
+/// reaches a relay's waiter from the peer that sent the relay the request.
+fn answers_a_sent_request(msg: &NetMessage) -> bool {
+    !matches!(
+        msg,
+        NetMessage::V1(NetMessageV1::Connect(
+            crate::operations::connect::ConnectMsg::ConnectFailed { .. }
+        ))
+    )
+}
+
+/// Records `target` as a peer a reply to `msg`'s transaction may come from,
+/// when `msg` is a request that awaits a reply and a driver is waiting on the
+/// transaction. Replies and other messages sent for the transaction (for
+/// example an answer sent upstream) record nothing.
+pub(super) fn record_request_target(
+    state: &mut EventListenerState,
+    msg: &NetMessage,
+    target: SocketAddr,
+    now: Instant,
+) {
+    let tx = *msg.id();
+    if !is_outbound_request_awaiting_reply(msg) || !state.pending_op_results.contains_key(&tx) {
+        return;
+    }
+    state
+        .reply_sources
+        .entry(tx)
+        .or_insert_with(|| ReplySources::new(now))
+        .record(target, now);
+}
+
+/// Drops the reply sources of transactions no driver is waiting on and no
+/// request was sent for in the last [`REPLY_SOURCES_IDLE`].
+pub(super) fn sweep_reply_sources(state: &mut EventListenerState, now: Instant) {
+    let EventListenerState {
+        pending_op_results,
+        reply_sources,
+        ..
+    } = state;
+    reply_sources.retain(|tx, sources| {
+        pending_op_results.contains_key(tx)
+            || now.saturating_duration_since(sources.idle_since()) < REPLY_SOURCES_IDLE
+    });
 }
 
 /// Decide whether an `OpExecutionPayload`'s reply callback gets installed
@@ -512,5 +694,203 @@ pub(super) fn install_pending_op_callback(
         crate::config::GlobalTestMetrics::record_pending_op_size(
             state.pending_op_results.len() as u64
         );
+    }
+}
+
+/// Whether an outbound message sent to `target_addr` should register
+/// `(target_addr, tx)` in `live_tx_tracker` when `pending_op_results` holds a
+/// live waiter for `tx`.
+///
+/// `ConnectMsg::Rejected` is a fire-and-forget upstream refusal that never
+/// awaits a reply from `target_addr`; registering it would let an unrelated
+/// sibling branch or reflecting peer's disconnect orphan a live client CONNECT
+/// or active relay driver (#6512).
+fn should_track_live_tx_for_outbound(msg: &NetMessage) -> bool {
+    !matches!(
+        msg,
+        NetMessage::V1(NetMessageV1::Connect(
+            crate::operations::connect::ConnectMsg::Rejected { .. }
+        ))
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dev_tool::Location;
+    use crate::operations::connect::ConnectMsg;
+
+    #[test]
+    fn connect_rejected_outbound_does_not_track_live_tx() {
+        let tx = Transaction::new::<ConnectMsg>();
+        let rejected = NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Rejected {
+            id: tx,
+            desired_location: Location::new(0.5),
+        }));
+        assert!(
+            !should_track_live_tx_for_outbound(&rejected),
+            "ConnectMsg::Rejected must not register target in live_tx_tracker (#6512)"
+        );
+
+        let connect_failed = NetMessage::V1(NetMessageV1::Connect(ConnectMsg::ConnectFailed {
+            id: tx,
+            failed_acceptor_addr: "127.0.0.1:9000".parse().unwrap(),
+        }));
+        assert!(should_track_live_tx_for_outbound(&connect_failed));
+    }
+
+    #[test]
+    fn sweep_client_waiters_reclaims_orphaned_tx_and_expired_subscriptions() {
+        let mut state = EventListenerState::new();
+        let t0 = Instant::now();
+        let orphaned_tx = Transaction::new::<ConnectMsg>();
+        let live_tx = Transaction::new::<ConnectMsg>();
+        let contract = freenet_stdlib::prelude::ContractInstanceId::new([0x33; 32]);
+
+        let (live_sender, _live_rx) = tokio::sync::mpsc::channel(1);
+        state.pending_op_results.insert(live_tx, live_sender);
+
+        record_client_transaction_subscription(
+            &mut state,
+            ClientId(1),
+            WaitingTransaction::Transaction(orphaned_tx),
+            t0,
+        );
+        record_client_transaction_subscription(
+            &mut state,
+            ClientId(2),
+            WaitingTransaction::Transaction(live_tx),
+            t0,
+        );
+        record_client_transaction_subscription(
+            &mut state,
+            ClientId(10),
+            WaitingTransaction::Subscription {
+                contract_key: contract,
+            },
+            t0,
+        );
+        let t_mid = t0 + Duration::from_secs(60);
+        record_client_transaction_subscription(
+            &mut state,
+            ClientId(11),
+            WaitingTransaction::Subscription {
+                contract_key: contract,
+            },
+            t_mid,
+        );
+
+        // Just before REPLY_SOURCES_IDLE: both orphaned_tx and ClientId(10) stay.
+        sweep_client_waiters(&mut state, t0 + REPLY_SOURCES_IDLE - Duration::from_secs(1));
+        assert!(state.tx_to_client.contains(&orphaned_tx));
+        assert!(
+            state
+                .client_waiting_transaction
+                .peek(&contract)
+                .unwrap()
+                .contains_key(&ClientId(10))
+        );
+
+        // At t0 + REPLY_SOURCES_IDLE: orphaned_tx and ClientId(10) expire;
+        // live_tx (still in pending_op_results) and fresh ClientId(11) survive.
+        let t_sweep = t0 + REPLY_SOURCES_IDLE;
+        sweep_client_waiters(&mut state, t_sweep);
+        assert!(!state.tx_to_client.contains(&orphaned_tx));
+        assert!(state.tx_to_client.contains(&live_tx));
+        {
+            let clients = state.client_waiting_transaction.peek(&contract).unwrap();
+            assert!(!clients.contains_key(&ClientId(10)));
+            assert!(clients.contains_key(&ClientId(11)));
+        }
+
+        // Once live_tx completes and ClientId(11) ages past TTL, both shrink to 0.
+        state.pending_op_results.remove(&live_tx);
+        sweep_client_waiters(&mut state, t_mid + REPLY_SOURCES_IDLE);
+        assert_eq!(state.tx_to_client.len(), 0);
+        assert_eq!(state.client_waiting_transaction.len(), 0);
+    }
+
+    #[test]
+    fn client_waiting_transaction_bounds_clients_per_contract_and_contracts() {
+        let mut state = EventListenerState::new();
+        let t0 = Instant::now();
+        let hot = freenet_stdlib::prelude::ContractInstanceId::new([0x44; 32]);
+
+        for i in 0..(MAX_WAITING_CLIENTS_PER_CONTRACT + 50) {
+            record_client_transaction_subscription(
+                &mut state,
+                ClientId(i + 1),
+                WaitingTransaction::Subscription { contract_key: hot },
+                t0 + Duration::from_millis(i as u64),
+            );
+        }
+        {
+            let clients = state.client_waiting_transaction.peek(&hot).unwrap();
+            assert_eq!(clients.len(), MAX_WAITING_CLIENTS_PER_CONTRACT);
+            assert!(
+                !clients.contains_key(&ClientId(1)),
+                "oldest client must be evicted"
+            );
+            assert!(
+                clients.contains_key(&ClientId(MAX_WAITING_CLIENTS_PER_CONTRACT + 50)),
+                "newest client must be retained"
+            );
+        }
+
+        // Refreshing an already-present client at capacity must not evict anyone.
+        let refresh_client = ClientId(MAX_WAITING_CLIENTS_PER_CONTRACT + 50);
+        record_client_transaction_subscription(
+            &mut state,
+            refresh_client,
+            WaitingTransaction::Subscription { contract_key: hot },
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(
+            state.client_waiting_transaction.peek(&hot).unwrap().len(),
+            MAX_WAITING_CLIENTS_PER_CONTRACT
+        );
+
+        // After REPLY_SOURCES_IDLE, inserting one fresh client prunes all expired
+        // clients first rather than evicting only one.
+        let t_expired = t0 + Duration::from_secs(2) + REPLY_SOURCES_IDLE;
+        record_client_transaction_subscription(
+            &mut state,
+            ClientId(99_999),
+            WaitingTransaction::Subscription { contract_key: hot },
+            t_expired,
+        );
+        assert_eq!(
+            state.client_waiting_transaction.peek(&hot).unwrap().len(),
+            1
+        );
+
+        // Contract-count cap on client_waiting_transaction.
+        for i in 0..(MAX_CLIENT_WAITER_ENTRIES + 25) {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            record_client_transaction_subscription(
+                &mut state,
+                ClientId(1),
+                WaitingTransaction::Subscription {
+                    contract_key: freenet_stdlib::prelude::ContractInstanceId::new(bytes),
+                },
+                t0,
+            );
+        }
+        assert_eq!(
+            state.client_waiting_transaction.len(),
+            MAX_CLIENT_WAITER_ENTRIES
+        );
+
+        // Transaction-count cap on tx_to_client.
+        for _ in 0..(MAX_CLIENT_WAITER_ENTRIES + 25) {
+            record_client_transaction_subscription(
+                &mut state,
+                ClientId(1),
+                WaitingTransaction::Transaction(Transaction::new::<ConnectMsg>()),
+                t0,
+            );
+        }
+        assert_eq!(state.tx_to_client.len(), MAX_CLIENT_WAITER_ENTRIES);
     }
 }

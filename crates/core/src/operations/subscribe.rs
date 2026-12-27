@@ -10,7 +10,8 @@
 //!
 //! The wire-format types, the originator-shared helpers
 //! (`InitialRequest`, `prepare_initial_request`,
-//! `complete_local_subscription`, `wait_for_contract_with_timeout_for_relay`),
+//! `complete_local_subscription`, `wait_for_contract_with_timeout_for_relay`,
+//! `wait_for_inflight_put_for_relay`),
 //! the inbound `Unsubscribe` handler, and
 //! `register_downstream_subscriber` survive here because the
 //! drivers consume them.
@@ -63,25 +64,119 @@ pub(super) const RETRY_BASE_DELAY: Duration = Duration::from_millis(50);
 /// Used when a subscription arrives before the contract has been propagated via PUT.
 pub(super) const CONTRACT_WAIT_TIMEOUT_MS: u64 = 2_000;
 
+/// Why a relayed SUBSCRIBE ended with no downstream subscriber registered
+/// although this node held, or was handed, the contract. A refusal on the local
+/// hit that the forwarded path later registers is not counted. Each cause has
+/// its own remedy, so the router snapshot counts them separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnadmittedCause {
+    /// The relay-lane contract-handler query was refused or timed out.
+    LaneOverload,
+    /// The stored state and code do not match, or the code is missing.
+    CannotHost,
+    /// The contract was evicted from the hosting cache before the
+    /// registration completed.
+    EvictedDuringRegistration,
+}
+
+impl UnadmittedCause {
+    /// Position in the per-cause counter arrays: `[lane overload, cannot
+    /// host, evicted during registration]`.
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::LaneOverload => 0,
+            Self::CannotHost => 1,
+            Self::EvictedDuringRegistration => 2,
+        }
+    }
+}
+
+/// Result of [`finalize_host_subscribe`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HostFormation {
+    /// The requester was registered and the node hosts the contract.
+    Registered,
+    /// The body did not arrive; nothing was registered.
+    FetchFailed,
+    /// The contract could not be admitted; nothing was registered.
+    Unadmitted(UnadmittedCause),
+}
+
+/// Records at most one unadmitted-subscribe cause per relayed request, when
+/// dropped, so a request that fails on the local hit and again on the
+/// forwarded path is counted once.
+pub(super) struct UnadmittedRecorder<'a> {
+    op_manager: &'a OpManager,
+    cause: Option<UnadmittedCause>,
+}
+
+impl<'a> UnadmittedRecorder<'a> {
+    pub(super) fn new(op_manager: &'a OpManager) -> Self {
+        Self {
+            op_manager,
+            cause: None,
+        }
+    }
+
+    /// Forget the noted cause: the request was registered after all.
+    pub(super) fn clear(&mut self) {
+        self.cause = None;
+    }
+
+    /// Note the cause; the first one wins.
+    pub(super) fn note(&mut self, cause: UnadmittedCause) {
+        self.cause.get_or_insert(cause);
+    }
+}
+
+impl Drop for UnadmittedRecorder<'_> {
+    fn drop(&mut self) {
+        if let Some(cause) = self.cause {
+            self.op_manager.ring.record_subscribe_unadmitted(cause);
+        }
+    }
+}
+
 /// Outcome of a local contract presence check in relay subscribe paths.
 pub(super) enum LocalContractWait {
-    /// Contract state is stored locally.
+    /// Contract state and code are both stored locally.
     Found(ContractKey),
     /// Contract is not present locally.
     Missing,
-    /// The contract handler refused or timed out on the query (`ContractQueueFull`
-    /// or `NoEvHandlerResponse` on the relay lane).
+    /// The contract handler refused or timed out on the query (`ContractQueueFull`,
+    /// `NoEvHandlerResponse`, or `HandlerTimeout` on the relay lane).
     HandlerOverloaded,
 }
 
+/// Whether this node holds the contract: its state AND its code. A copy
+/// without code is not one this node can host, so it counts as `Missing`.
 pub(super) async fn has_contract_for_relay(
     op_manager: &OpManager,
     instance_id: ContractInstanceId,
     originator_loopback: bool,
 ) -> Result<LocalContractWait, OpError> {
+    local_contract_lookup(op_manager, instance_id, originator_loopback, true).await
+}
+
+/// [`has_contract_for_relay`] for callers that only need the state (an inbound
+/// `Unsubscribe` removes a registration whatever the node still stores).
+async fn has_contract_state_for_relay(
+    op_manager: &OpManager,
+    instance_id: ContractInstanceId,
+    originator_loopback: bool,
+) -> Result<LocalContractWait, OpError> {
+    local_contract_lookup(op_manager, instance_id, originator_loopback, false).await
+}
+
+async fn local_contract_lookup(
+    op_manager: &OpManager,
+    instance_id: ContractInstanceId,
+    originator_loopback: bool,
+    require_code: bool,
+) -> Result<LocalContractWait, OpError> {
     let query = crate::contract::ContractHandlerEvent::GetQuery {
         instance_id,
-        return_contract_code: false,
+        return_contract_code: require_code,
     };
     let result = if originator_loopback {
         op_manager
@@ -92,15 +187,23 @@ pub(super) async fn has_contract_for_relay(
     };
     let event = match result {
         Ok(event) => event,
-        Err(crate::contract::ContractError::NoEvHandlerResponse) if !originator_loopback => {
+        Err(
+            crate::contract::ContractError::NoEvHandlerResponse
+            | crate::contract::ContractError::HandlerTimeout(_),
+        ) if !originator_loopback => {
             return Ok(LocalContractWait::HandlerOverloaded);
         }
         Err(err) => return Err(OpError::from(err)),
     };
     if let crate::contract::ContractHandlerEvent::GetResponse { key, response } = event {
         match response {
-            Ok(crate::contract::StoreResponse { state: Some(_), .. }) => {
-                if let Some(key) = key {
+            Ok(crate::contract::StoreResponse {
+                state: Some(_),
+                contract,
+            }) => {
+                if let Some(key) = key
+                    && (contract.is_some() || !require_code)
+                {
                     return Ok(LocalContractWait::Found(key));
                 }
             }
@@ -148,6 +251,116 @@ pub(super) async fn wait_for_contract_with_timeout_for_relay(
     }
 
     has_contract_for_relay(op_manager, instance_id, originator_loopback).await
+}
+
+/// Check local contract availability for a relay SUBSCRIBE hop, waiting up to
+/// `timeout_ms` only when a PUT for `instance_id` is in flight on this node
+/// (#6513).
+///
+/// Without an in-flight PUT, this returns `LocalContractWait::Missing` after a
+/// single local check (0 ms sleep) so intermediate hops forward immediately
+/// instead of sleeping `CONTRACT_WAIT_TIMEOUT_MS` per hop.
+///
+/// If an in-flight PUT finishes storing while poll 1 is running, the snapshot
+/// taken before poll 1 ensures poll 2 still observes the stored contract. If
+/// the last in-flight PUT exits without storing (error, skip, or cancel), the
+/// completion watch channel wakes the wait immediately instead of burning the
+/// remaining timeout.
+pub(super) async fn wait_for_inflight_put_for_relay(
+    op_manager: &OpManager,
+    instance_id: ContractInstanceId,
+    timeout_ms: u64,
+    originator_loopback: bool,
+) -> Result<LocalContractWait, OpError> {
+    let put_was_inflight = op_manager.has_inflight_put(&instance_id);
+    let store_seq_before = op_manager.contract_store_seq();
+    match has_contract_for_relay(op_manager, instance_id, originator_loopback).await? {
+        LocalContractWait::Missing => {}
+        other @ (LocalContractWait::Found(_) | LocalContractWait::HandlerOverloaded) => {
+            return Ok(other);
+        }
+    }
+
+    let mut put_done = op_manager.subscribe_inflight_put_done(&instance_id);
+    let store_seq_after = op_manager.contract_store_seq();
+    if !put_was_inflight && put_done.is_none() && store_seq_after == store_seq_before {
+        return Ok(LocalContractWait::Missing);
+    }
+
+    // If a PUT completed during poll 1 (`put_done` is `None`), check storage
+    // once without allocating a `contract_waiters` entry. Track
+    // `contract_store_seq` across poll 2 too, so a replacement PUT that both
+    // starts and commits strictly during poll 2 is still caught.
+    if put_done.is_none() {
+        let poll2_seq_before = op_manager.contract_store_seq();
+        match has_contract_for_relay(op_manager, instance_id, originator_loopback).await? {
+            LocalContractWait::Missing => {}
+            other @ (LocalContractWait::Found(_) | LocalContractWait::HandlerOverloaded) => {
+                return Ok(other);
+            }
+        }
+        put_done = op_manager.subscribe_inflight_put_done(&instance_id);
+        if put_done.is_none() && op_manager.contract_store_seq() != poll2_seq_before {
+            return has_contract_for_relay(op_manager, instance_id, originator_loopback).await;
+        }
+    }
+
+    let Some(mut done_rx) = put_done else {
+        return Ok(LocalContractWait::Missing);
+    };
+
+    // Single shared deadline and single `contract_waiters` registration across
+    // any sequential replacement PUTs (e.g. `RequestCodeHash -> NeedCode ->
+    // Request`), bounding total wait to `timeout_ms` without duplicate storage
+    // polls or orphaned `oneshot::Sender` entries on generation turnover.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let mut notifier = op_manager.wait_for_contract(instance_id);
+    match has_contract_for_relay(op_manager, instance_id, originator_loopback).await? {
+        LocalContractWait::Missing => {}
+        other @ (LocalContractWait::Found(_) | LocalContractWait::HandlerOverloaded) => {
+            return Ok(other);
+        }
+    }
+
+    loop {
+        let woke_by_done = crate::deterministic_select! {
+            _ = &mut notifier => false,
+            _ = done_rx.changed() => true,
+            _ = tokio::time::sleep_until(deadline) => false,
+        };
+
+        if !woke_by_done {
+            return has_contract_for_relay(op_manager, instance_id, originator_loopback).await;
+        }
+
+        // The previous in-flight PUT generation finished. Check whether it
+        // stored the contract, and if not, whether a replacement PUT is now in
+        // flight within the remaining timeout budget.
+        let post_done_seq_before = op_manager.contract_store_seq();
+        match has_contract_for_relay(op_manager, instance_id, originator_loopback).await? {
+            LocalContractWait::Missing => {}
+            other @ (LocalContractWait::Found(_) | LocalContractWait::HandlerOverloaded) => {
+                return Ok(other);
+            }
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(LocalContractWait::Missing);
+        }
+
+        match op_manager.subscribe_inflight_put_done(&instance_id) {
+            Some(next_rx) => {
+                done_rx = next_rx;
+            }
+            None => {
+                if op_manager.contract_store_seq() != post_done_seq_before {
+                    return has_contract_for_relay(op_manager, instance_id, originator_loopback)
+                        .await;
+                }
+                return Ok(LocalContractWait::Missing);
+            }
+        }
+    }
 }
 
 /// Outcome of [`prepare_initial_request`]: the decision about how to originate
@@ -460,6 +673,7 @@ async fn complete_local_subscription(
     id: Transaction,
     key: ContractKey,
     is_renewal: bool,
+    interest: InterestOwner,
 ) -> Result<(), OpError> {
     tracing::debug!(
         %key,
@@ -473,12 +687,7 @@ async fn complete_local_subscription(
     // announce they seed this contract, our has_local_interest() check
     // passes, and we register their peer interest, enabling direct
     // update broadcasts from them to us.
-    if !is_renewal {
-        let became_interested = op_manager.interest_manager.add_local_client(&key);
-        if became_interested {
-            super::broadcast_change_interests(op_manager, vec![key], vec![]).await;
-        }
-    }
+    take_subscribe_interest(op_manager, key, interest, is_renewal).await;
 
     // Notify client layer that subscription is complete. The actual update
     // delivery happens through the executor's update_notifications when
@@ -535,8 +744,12 @@ pub(super) async fn fetch_contract_if_missing(
         // cluster (the very failure the migration resolves), leaving this peer
         // subscribed-but-bodyless.
         Some(holder) => {
-            let _tx =
-                super::get::op_ctx_task::start_targeted_sub_op_get(op_manager, instance_id, holder);
+            let _tx = super::get::op_ctx_task::start_targeted_sub_op_get(
+                op_manager,
+                instance_id,
+                holder,
+                crate::contract::PutOrigin::GetCacheWrite,
+            );
         }
         None => {
             let (_tx, _rx) =
@@ -588,10 +801,11 @@ pub(super) async fn fetch_contract_if_missing(
 /// 6. Register the contract in our local interest manager (so inbound
 ///    `ChangeInterests` for this contract get processed) and broadcast
 ///    a `ChangeInterests` so connected peers learn we became interested.
-///    Gated on `!is_renewal` — `add_local_client` is NOT idempotent
-///    (`ring::interest::Contract::add_client` increments
-///    `local_client_count` on every call); calling it on every renewal
-///    cycle (~2 minutes) would leak the gauge unboundedly.
+///    Through [`take_subscribe_interest`]: a client subscribe takes the
+///    clients' one refcount per contract, only while a client is still
+///    registered, on renewals too ([`InterestOwner::Clients`]); a delegate's
+///    is taken on non-renewals only, because `add_local_client` is NOT
+///    idempotent and a per-renewal call would leak the gauge unboundedly.
 ///
 /// Latency note: because this function is awaited before the driver
 /// publishes `SubscribeResponse` to the client, a first-time subscribe
@@ -608,10 +822,13 @@ pub(super) async fn fetch_contract_if_missing(
 /// explicit `subscribe=true` GETs now route through the ordinary subscribe
 /// driver, which reaches this helper.)
 pub(super) async fn finalize_originator_subscribe(
-    op_manager: &OpManager,
+    op_manager: &std::sync::Arc<OpManager>,
     key: ContractKey,
     upstream_addr: std::net::SocketAddr,
     is_renewal: bool,
+    // Who owns the local interest a completed subscribe takes. A renewal
+    // takes the clients' (idempotent) but not a delegate's.
+    interest: InterestOwner,
     // `Some(_)` marks a directed placement nudge (`SubscribeHint`) subscribe;
     // `None` marks an ordinary subscribe. When `Some`, the body fetch is routed
     // through the peer that accepted the subscription (`upstream_addr`) so it
@@ -631,15 +848,18 @@ pub(super) async fn finalize_originator_subscribe(
         .get_peer_by_addr(upstream_addr);
     // Provisional unless the answer looks like a repair (#2524): it came over
     // the ring AND the answering upstream is still a ring connection now. A
-    // hop sends `Subscribed` BEFORE its body fetch and registration of the
-    // requester (operations.md: forward upstream before contract-handling
-    // work), so a ring upstream that dropped in between may never have
+    // hop that forwarded the request sends `Subscribed` BEFORE its body fetch
+    // and registration of the requester (operations.md: forward upstream before
+    // contract-handling work; a hop that already holds state and code registers
+    // first, with only local work before its reply), so a ring upstream that
+    // dropped in between may never have
     // registered us. A still-connected ring responder is only our best local
     // evidence of registration, not proof: it registers nobody if that
     // post-ACK fetch fails or its subscriber cap rejects us. That residual is
     // the same as on main (which never retries early); proving registration
     // would need a wire-level registration ack (#2524).
     let provisional = via_bootstrap_gateway || upstream.is_none();
+    let answered_over_ring = upstream.is_some();
     if let Some(pkl) = upstream {
         let peer_key = crate::ring::interest::PeerKey::from(pkl.pub_key);
         // Refresh-if-present, register-if-absent. A bare `register_peer_interest`
@@ -732,35 +952,82 @@ pub(super) async fn finalize_originator_subscribe(
             }
         };
 
-    // Reconcile-controller SHADOW comparison (keystone step-2, #4642),
-    // HOST-FORMATION site (subscribe originator). About to (conditionally)
-    // announce hosting; does the controller agree? Focused on `Announce`. Actual
-    // = `{Announce}` iff production announces a NOT-yet-advertised host this event
-    // (`have_body` AND not already advertised — `announce_contract_hosted` is
-    // idempotent), else `{}`. Built BEFORE the announce so `is_advertised`
-    // reflects the pre-announce state. DRIVES NOTHING.
-    op_manager.record_reconcile_shadow_event(
-        crate::node::network_status::ReconcileShadowSite::HostFormation,
-        &key,
-        &[crate::ring::reconcile::Action::Announce],
-        |inputs| {
-            if have_body && !inputs.is_advertised {
-                vec![crate::ring::reconcile::Action::Announce]
-            } else {
-                Vec::new()
-            }
-        },
-    );
-
     if have_body {
-        super::announce_contract_hosted(op_manager, &key).await;
+        // Originator path: its client subscription is registered by the caller,
+        // so a refused admission needs no rollback here.
+        // Advertise only a contract that is hosted: a refused admission, or one
+        // evicted again by the formation, must not be announced.
+        if let Ok(pending) = ensure_subscribed_contract_hosted(op_manager, key, false).await {
+            pending.complete(op_manager, key).await;
+            if op_manager.ring.is_hosting_contract(&key) {
+                super::announce_contract_hosted(op_manager, &key).await;
+            }
+        }
     }
 
-    if !is_renewal {
-        let became_interested = op_manager.interest_manager.add_local_client(&key);
-        if became_interested {
-            super::broadcast_change_interests(op_manager, vec![key], vec![]).await;
-        }
+    take_subscribe_interest(op_manager, key, interest, is_renewal).await;
+
+    // `Subscribed` carries no state, so if the upstream already held a newer
+    // one we would not hear of it (#6841). Only a ring peer can act on the
+    // check: the upstream resolves us among its own ring connections.
+    if have_body && answered_over_ring {
+        crate::node::spawn_subscribe_state_check(op_manager, key, upstream_addr);
+    }
+}
+
+/// Who owns the local interest a completed subscribe takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InterestOwner {
+    /// A WebSocket client's subscribe, or a GET/PUT's `subscribe: true`
+    /// child. The clients hold one refcount per contract between them, taken
+    /// only while a client is registered for it
+    /// ([`crate::ring::Ring::take_client_interest`]) and released by the last
+    /// client to leave (unsubscribe, disconnect or eviction). Taking one per
+    /// completed op instead leaked a refcount for a client that subscribed
+    /// twice or unsubscribed before its subscribe completed, and released one
+    /// it never took after a failed subscribe (#6685).
+    Clients,
+    /// An executor auto-subscribe (`run_executor_subscribe`). For a delegate
+    /// it takes its own refcount, once per delegate hold
+    /// (`already_subscribed` in `contract.rs`), released with that hold. The
+    /// executor's other subscribe callers (related-contract
+    /// `StateThenSubscribe`, local-mode Subscribe) also run here with no such
+    /// hold, so their refcount is never released (pre-existing).
+    Delegate,
+}
+
+/// Take the local interest a completed subscribe establishes, and tell
+/// neighbours when the node newly became interested.
+///
+/// The clients' take is idempotent, so it runs on renewals too: a client
+/// whose own subscribe failed and whose upstream a renewal re-established, or
+/// one registered by a GET that started no op, gets the refcount from the
+/// next completion. A delegate's `add_local_client` is not idempotent
+/// (`ring::interest::Contract::add_client` counts every call), so renewals
+/// skip it: on every ~2-minute renewal it would leak the gauge unboundedly.
+///
+/// Lock order: the clients' take runs `add_local_client` while holding the
+/// ring's `client_subscriptions` entry guard (`client_subscriptions`, then
+/// the interest manager's maps). The interest manager never reaches back into
+/// the ring, so no path takes these in the reverse order.
+pub(crate) async fn take_subscribe_interest(
+    op_manager: &OpManager,
+    key: ContractKey,
+    owner: InterestOwner,
+    is_renewal: bool,
+) {
+    let became_interested = match owner {
+        InterestOwner::Delegate if is_renewal => false,
+        InterestOwner::Clients => op_manager
+            .ring
+            .take_client_interest(&key, |key| {
+                op_manager.interest_manager.add_local_client(key)
+            })
+            .unwrap_or(false),
+        InterestOwner::Delegate => op_manager.interest_manager.add_local_client(&key),
+    };
+    if became_interested {
+        super::broadcast_change_interests(op_manager, vec![key], vec![]).await;
     }
 }
 
@@ -786,29 +1053,29 @@ pub(super) fn resolve_downstream_peer(
         .map(|pkl| crate::ring::interest::PeerKey::from(pkl.pub_key))
 }
 
-/// Register a downstream subscriber for a contract.
+/// Register a downstream subscriber for a contract that must be in the hosting
+/// cache: nothing is registered (and `false` returned) when it is not.
 ///
-/// Resolves the requester's `PeerKey` from the pre-resolved public key (preferred,
-/// avoids NAT timing window failures) or falls back to an address lookup. If a key
-/// is found, records the peer in both the downstream subscriber list and the interest
-/// manager so UPDATE broadcasts reach them immediately.
-pub(crate) async fn register_downstream_subscriber(
+/// Resolves the requester's `PeerKey` by address; on a hit it records the peer in
+/// both the downstream subscriber list and the interest manager so UPDATE
+/// broadcasts reach it immediately.
+pub(crate) async fn register_downstream_subscriber_if_hosted(
     op_manager: &OpManager,
     key: &ContractKey,
     requester_addr: std::net::SocketAddr,
-    requester_pub_key: Option<&crate::transport::TransportPublicKey>,
     source_addr: Option<std::net::SocketAddr>,
     tx: &Transaction,
     warn_suffix: &str,
-) {
-    let peer_key = requester_pub_key
-        .map(|pk| crate::ring::interest::PeerKey::from(pk.clone()))
-        .or_else(|| resolve_downstream_peer(op_manager, requester_addr, source_addr));
+) -> bool {
+    let peer_key = resolve_downstream_peer(op_manager, requester_addr, source_addr);
 
     if let Some(peer_key) = peer_key {
-        let outcome = op_manager
+        let Some(outcome) = op_manager
             .ring
-            .add_downstream_subscriber(key, peer_key.clone());
+            .add_downstream_subscriber_if_hosted(key, peer_key.clone())
+        else {
+            return false;
+        };
         if !matches!(outcome, crate::ring::AddSubscriberOutcome::Rejected) {
             // Register protocol interest WITHOUT clobbering an existing
             // entry's cached summary: `register_peer_interest` inserts a
@@ -886,17 +1153,21 @@ pub(crate) async fn register_downstream_subscriber(
             warn_suffix
         );
     }
+    true
 }
 
 /// Host-formation sequence for a peer that just handled a relayed SUBSCRIBE:
-/// fetch the contract body FIRST, and only if it lands do we register the
-/// requester as a downstream subscriber, install the local subscription lease,
-/// and announce hosting. This makes the phantom (`contract_in_use &&
-/// !contract_state_present`) unrepresentable — a peer registers demand only
-/// AFTER it holds state (D-ORDER, step 10 §1b; the register-after-state fix).
+/// fetch the contract body FIRST, admit it into the hosting cache, and only if
+/// both succeed register the requester as a downstream subscriber, install the
+/// local subscription lease, and announce hosting. This makes the phantom
+/// (`contract_in_use && !contract_state_present`) unrepresentable, and likewise
+/// the in-use-but-unhosted contract (`contract_in_use && !is_hosting_contract`):
+/// a peer registers demand only AFTER it holds state and the unified eviction
+/// decision can see the contract (D-ORDER, step 10 §1b; admit-before-register).
 ///
 /// Steps, in order (the pin `finalize_host_subscribe_fetches_before_register`
-/// enforces fetch BEFORE register BEFORE announce, and NO `add_local_client`):
+/// enforces fetch BEFORE admit BEFORE register BEFORE announce, and NO
+/// `add_local_client`):
 /// 1. **Fetch the body if missing** (`fetch_contract_if_missing`). Greedy fetch
 ///    toward the key — the downstream that answered `Subscribed` holds the body,
 ///    so a route toward the key reaches it.
@@ -905,10 +1176,17 @@ pub(crate) async fn register_downstream_subscriber(
 ///    hole heals on the requester's next lease renewal. This differs from the
 ///    pre-step-10 relay behavior, which registered the downstream subscriber
 ///    unconditionally and so left a stateless phantom (#4404/#4612).
-/// 3. On success: register the requester as our downstream subscriber, install
+/// 3. **Admit into `HostingCache`** (`ensure_subscribed_contract_hosted`). If it
+///    does not admit (relay-lane query refused, or stored state and code do not
+///    match) register NOTHING and return, as in step 2.
+/// 4. On success: register the requester as our downstream subscriber, install
 ///    the local subscription lease (`ring.subscribe`) so we become a real host
 ///    kept fresh in the update mesh (piece D: chain hops are real hosts), clear
 ///    the pending-subscribe backoff, and announce hosting (idempotent backstop).
+///
+/// Returns [`HostFormation::Registered`] when the requester was registered,
+/// otherwise says why nothing was. A caller that has not yet answered the
+/// requester must not answer `Subscribed` unless it is `Registered`.
 ///
 /// Does NOT call `add_local_client` (D-NO-LOCAL-CLIENT): a relay has no local
 /// client, and `add_local_client` is non-idempotent — copying it here would
@@ -933,7 +1211,7 @@ pub(super) async fn finalize_host_subscribe(
     originator_loopback: bool,
     tx: &Transaction,
     warn_suffix: &str,
-) {
+) -> HostFormation {
     // Capture the responder's interest key BEFORE the fetch consumes
     // `directed_holder` (review Fix D). On the forwarded relay path the
     // `directed_holder` is the peer that answered `Subscribed` — this hop's
@@ -943,6 +1221,12 @@ pub(super) async fn finalize_host_subscribe(
     let upstream_peer = directed_holder
         .as_ref()
         .map(|pkl| crate::ring::interest::PeerKey::from(pkl.pub_key.clone()));
+
+    // The contract has no subscriber until `register_host` records one. Hold it
+    // until then, or a node at its limit of unsubscribed contracts can evict it
+    // in between. On the forwarded path the requester already has `Subscribed`,
+    // so it would not learn of the loss until its next renewal.
+    let hold = op_manager.ring.hold_for_subscriber(key.id());
 
     // Fetch BEFORE register (D-ORDER). `directed_holder` routes the fetch through
     // the responding peer when known, else greedy toward the key.
@@ -979,21 +1263,122 @@ pub(super) async fn finalize_host_subscribe(
     if !have_body {
         // Register-after-state: on fetch-fail we create NO downstream
         // registration, so `contract_in_use` stays false and no phantom exists.
-        return;
+        return HostFormation::FetchFailed;
     }
 
-    // We hold the body — become a real subscribed host and register the
-    // requester as our downstream subscriber (register-AFTER-state).
-    register_downstream_subscriber(
+    let registered = register_host(
         op_manager,
-        &key,
+        key,
         requester_addr,
-        None,
         source_addr,
+        upstream_peer,
+        originator_loopback,
         tx,
         warn_suffix,
     )
     .await;
+    drop(hold);
+    match registered {
+        Ok(pending) => pending.complete(op_manager, key).await,
+        Err(cause) => return HostFormation::Unadmitted(cause),
+    }
+    // NOTE (review Fix B): do NOT call `complete_subscription_request` here. That
+    // clears the node-wide per-contract pending-subscription dedup slot and
+    // records backoff success — but a RELAY never CLAIMED that slot
+    // (`mark_subscription_pending` is called only by the client-subscribe /
+    // renewal / re-root drivers, not the relay path). Releasing it here would
+    // free a concurrent LOCAL renewal/re-root's dedup slot early and overwrite
+    // its retry state → duplicate renewals / masked failures. It is correct only
+    // in `finalize_originator_subscribe`, where the originator DID claim the slot.
+    // Announce backstop, gated on have_body. `fetch_contract_if_missing`'s own
+    // cache path already announces on a first-time store; `announce_contract_hosted`
+    // is one-shot (dedup via `neighbor_hosting.rs`'s `my_contracts` DashSet), so a
+    // duplicate is a no-op; this guarantees the advert fires even when the
+    // body was already present locally.
+    super::announce_contract_hosted(op_manager, &key).await;
+    HostFormation::Registered
+}
+
+/// Host formation still owed after an admission: the network-bound announce and
+/// interest broadcast (`complete_host_formation`), carrying the contracts the
+/// admission evicted. `None` when the contract was already hosted or formation
+/// does not apply.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "a dropped PendingFormation skips the host registration and the interest removals"]
+pub(super) struct PendingFormation(Option<Vec<ContractKey>>);
+
+impl PendingFormation {
+    /// The admission was followed by no hosting (the registration was refused):
+    /// send only the interest removals for the contracts it evicted.
+    async fn broadcast_removals(self, op_manager: &OpManager) {
+        let removed: Vec<ContractKey> = self
+            .0
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|k| {
+                !op_manager.ring.is_hosting_contract(k)
+                    && !op_manager.interest_manager.has_local_interest(k)
+            })
+            .collect();
+        if !removed.is_empty() {
+            super::broadcast_change_interests(op_manager, Vec::new(), removed).await;
+        }
+    }
+
+    async fn complete(self, op_manager: &OpManager, key: ContractKey) {
+        if let Some(removed) = self.0 {
+            super::complete_host_formation(op_manager, key, removed).await;
+        }
+    }
+}
+
+/// Admit the contract, register the requester as our downstream subscriber,
+/// install our lease and record the upstream interest: everything of host
+/// formation that is local, with nothing waiting on the network except the
+/// contract handler and the registration's own broadcasts. Does not announce.
+#[allow(clippy::too_many_arguments)]
+async fn register_host(
+    op_manager: &OpManager,
+    key: ContractKey,
+    requester_addr: std::net::SocketAddr,
+    source_addr: Option<std::net::SocketAddr>,
+    upstream_peer: Option<crate::ring::interest::PeerKey>,
+    originator_loopback: bool,
+    tx: &Transaction,
+    warn_suffix: &str,
+) -> Result<PendingFormation, UnadmittedCause> {
+    // A node registers a downstream subscriber only for a contract it hosts,
+    // with its code. Admit first; when that does not happen register nothing.
+    let pending =
+        match ensure_subscribed_contract_hosted(op_manager, key, !originator_loopback).await {
+            Ok(pending) => pending,
+            Err(cause) => {
+                tracing::debug!(
+                    contract = %key,
+                    ?cause,
+                    "subscribe host-formation: contract not admitted to the hosting cache; \
+                     registering nothing"
+                );
+                return Err(cause);
+            }
+        };
+
+    // Register the requester as our downstream subscriber. The insert checks
+    // that the contract is still hosted under the hosting-cache lock that
+    // eviction takes, so a contract evicted since admission gains no subscriber.
+    if !register_downstream_subscriber_if_hosted(
+        op_manager,
+        &key,
+        requester_addr,
+        source_addr,
+        tx,
+        warn_suffix,
+    )
+    .await
+    {
+        pending.broadcast_removals(op_manager).await;
+        return Err(UnadmittedCause::EvictedDuringRegistration);
+    }
     op_manager.ring.subscribe(key);
     // A ring upstream answered this forwarded subscribe and is still
     // connected: our best local evidence that it registered us as its
@@ -1043,20 +1428,137 @@ pub(super) async fn finalize_host_subscribe(
             op_manager.flush_pending_broadcast_on_interest(&key).await;
         }
     }
-    // NOTE (review Fix B): do NOT call `complete_subscription_request` here. That
-    // clears the node-wide per-contract pending-subscription dedup slot and
-    // records backoff success — but a RELAY never CLAIMED that slot
-    // (`mark_subscription_pending` is called only by the client-subscribe /
-    // renewal / re-root drivers, not the relay path). Releasing it here would
-    // free a concurrent LOCAL renewal/re-root's dedup slot early and overwrite
-    // its retry state → duplicate renewals / masked failures. It is correct only
-    // in `finalize_originator_subscribe`, where the originator DID claim the slot.
-    // Announce backstop, gated on have_body. `fetch_contract_if_missing`'s own
-    // cache path already announces on a first-time store; `announce_contract_hosted`
-    // is one-shot (dedup via `neighbor_hosting.rs`'s `my_contracts` DashSet), so a
-    // duplicate is a no-op — this just guarantees the advert fires even when the
-    // body was already present locally (nothing to trigger the cache-path announce).
-    super::announce_contract_hosted(op_manager, &key).await;
+    Ok(pending)
+}
+
+/// [`finalize_host_subscribe`] for a local hit: this node already holds the
+/// state and code, so there is nothing to fetch. Registers and returns, so the
+/// caller can answer `Subscribed` before the network-bound formation and
+/// announce ([`announce_local_host`]), as the forward-before-handler-work rule
+/// requires. Before the reply it waits only for the local admission: the
+/// handler `GetQuery` (bounded by `RELAY_HANDLER_TIMEOUT`) and the cache write.
+pub(super) async fn finalize_host_subscribe_local(
+    op_manager: &OpManager,
+    key: ContractKey,
+    requester_addr: std::net::SocketAddr,
+    source_addr: Option<std::net::SocketAddr>,
+    originator_loopback: bool,
+    tx: &Transaction,
+    warn_suffix: &str,
+) -> Result<PendingFormation, UnadmittedCause> {
+    register_host(
+        op_manager,
+        key,
+        requester_addr,
+        source_addr,
+        None,
+        originator_loopback,
+        tx,
+        warn_suffix,
+    )
+    .await
+}
+
+/// The network-bound half of host formation for a local hit, run after the
+/// reply: the formation a first admission still owes, then the announce.
+pub(super) async fn announce_local_host(
+    op_manager: &OpManager,
+    key: &ContractKey,
+    pending: PendingFormation,
+) {
+    pending.complete(op_manager, *key).await;
+    super::announce_contract_hosted(op_manager, key).await;
+}
+
+/// Admit a subscribed contract whose state and code are already on disk into
+/// `HostingCache` via the shared admission chokepoint (#6636).
+///
+/// Uses a single `GetQuery { return_contract_code: true }` (bounded with
+/// `notify_contract_handler_relay` on relay paths and `Priority::ClientLocal`
+/// on originator paths) and verifies `stored_state_and_code_match` BEFORE
+/// admitting into `HostingCache`, so missing code or mismatched code hashes
+/// never evict incumbents or leave code-less entries hosted (#5782).
+///
+/// Uses `AccessType::Subscribe` / `DemandOrigin::Subscribe` and
+/// `AdmissionPolicy::Unconditional` so subscribe-chain hosts are tracked in
+/// `HostingCache` without incrementing `client_read_count`, `transit_read_count`,
+/// `recency_seq`, or `last_genuine_access` (legacy `read_count` keeps its
+/// existing `AccessType::Subscribe` behavior for backward-compatible gauges).
+async fn ensure_subscribed_contract_hosted(
+    op_manager: &OpManager,
+    key: ContractKey,
+    is_relay: bool,
+) -> Result<PendingFormation, UnadmittedCause> {
+    if op_manager.ring.is_hosting_contract(&key) {
+        return Ok(PendingFormation(None));
+    }
+    let query = crate::contract::ContractHandlerEvent::GetQuery {
+        instance_id: *key.id(),
+        return_contract_code: true,
+    };
+    let lookup = if is_relay {
+        op_manager.notify_contract_handler_relay(query).await
+    } else {
+        op_manager
+            .notify_contract_handler_prioritized(query, crate::contract::Priority::ClientLocal)
+            .await
+    };
+    let overloaded = match &lookup {
+        Err(
+            crate::contract::ContractError::NoEvHandlerResponse
+            | crate::contract::ContractError::HandlerTimeout(_),
+        ) => true,
+        Ok(crate::contract::ContractHandlerEvent::GetResponse {
+            response: Err(err), ..
+        }) => err.is_contract_queue_full(),
+        // Every other failure is not overload: the stored state and code
+        // check below decides what it means.
+        Err(
+            crate::contract::ContractError::ChannelDropped(_)
+            | crate::contract::ContractError::IOError(_)
+            | crate::contract::ContractError::FatalExecutorError { .. }
+            | crate::contract::ContractError::DebugWasmRejected { .. }
+            | crate::contract::ContractError::ParametersTooLarge(_),
+        ) => false,
+        Ok(_) => false,
+    };
+    if overloaded {
+        return Err(UnadmittedCause::LaneOverload);
+    }
+    if !crate::operations::stored_state_and_code_match(&lookup, &key) {
+        return Err(UnadmittedCause::CannotHost);
+    }
+    if let Ok(crate::contract::ContractHandlerEvent::GetResponse {
+        response: Ok(crate::contract::StoreResponse {
+            state: Some(state), ..
+        }),
+        ..
+    }) = lookup
+    {
+        let (outcome, pending) = crate::operations::admit_hosted_contract_deferred(
+            op_manager,
+            key,
+            state.size() as u64,
+            crate::ring::AccessType::Subscribe,
+            crate::ring::HostingCause::SubOpGet,
+            crate::ring::DemandOrigin::Subscribe,
+            crate::ring::AdmissionPolicy::Unconditional,
+            false,
+            true,
+            false,
+            is_relay,
+        )
+        .await;
+        // The contract is not yet in use, so it can be evicted before the
+        // caller registers its subscriber; that insert re-checks under the
+        // hosting-cache lock.
+        return if outcome.admitted {
+            Ok(PendingFormation(pending))
+        } else {
+            Err(UnadmittedCause::EvictedDuringRegistration)
+        };
+    }
+    Err(UnadmittedCause::CannotHost)
 }
 
 /// Handle a fresh inbound `SubscribeMsg::Unsubscribe` from a peer.
@@ -1101,7 +1603,8 @@ pub(crate) async fn handle_unsubscribe_inbound(
             .map(|pkl| crate::ring::interest::PeerKey::from(pkl.pub_key))
     });
 
-    let key = match has_contract_for_relay(op_manager, instance_id, originator_loopback).await {
+    let key = match has_contract_state_for_relay(op_manager, instance_id, originator_loopback).await
+    {
         Ok(LocalContractWait::Found(key)) => key,
         Ok(LocalContractWait::Missing) => {
             tracing::debug!(
@@ -1154,6 +1657,15 @@ pub(crate) async fn handle_unsubscribe_inbound(
                 super::broadcast_change_interests(op_manager, vec![], vec![key]).await;
             }
         }
+    } else if source_addr.is_some_and(|addr| op_manager.ring.connection_manager.is_transient(addr))
+    {
+        tracing::debug!(
+            tx = %tx,
+            %instance_id,
+            ?source_addr,
+            "Unsubscribe from transient connection: peer not in ring topology, ignoring"
+        );
+        return;
     } else {
         tracing::warn!(
             tx = %tx,
@@ -1300,7 +1812,7 @@ pub(crate) mod op_ctx_task;
 
 pub(crate) use op_ctx_task::{
     RenewalOutcome, run_client_subscribe, run_executor_subscribe, run_renewal_subscribe,
-    start_client_subscribe, start_directed_subscribe,
+    start_client_subscribe,
 };
 
 mod messages {
@@ -1439,5 +1951,474 @@ mod messages {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pr6636_subscribe_admission_tests {
+    use super::*;
+    use crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store;
+    use std::time::Duration;
+
+    /// #6636: `ensure_subscribed_contract_hosted` admits an already-on-disk
+    /// subscribed contract (with both state and code present) into
+    /// `HostingCache` via `admit_hosted_contract` without fabricating GET read
+    /// demand (`client_read_count == 0`, `transit_read_count == 0`,
+    /// `last_genuine_access == None`).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn ensure_subscribed_contract_hosted_admits_on_disk_contract_without_fabricating_read_demand()
+     {
+        let node_id = "sub-admit-on-disk";
+        let (op_manager, _rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store(node_id, 1).await;
+        let contract = crate::operations::test_utils::make_test_contract(b"sub-on-disk-state");
+        let key = contract.key();
+        *store.lock() = Some((key, WrappedState::new(vec![42u8; 64])));
+        crate::operations::route_attempt::driver_test_support::set_stored_contract(
+            node_id,
+            Some(contract),
+        );
+        assert!(!op_manager.ring.is_hosting_contract(&key));
+
+        let _pending = ensure_subscribed_contract_hosted(&op_manager, key, false)
+            .await
+            .expect("admitted");
+
+        assert!(
+            op_manager.ring.is_hosting_contract(&key),
+            "subscribed contract with state and code on disk must be admitted to HostingCache"
+        );
+        let entry = op_manager
+            .ring
+            .hosted_entry_for_test(&key)
+            .expect("entry present in HostingCache");
+        assert_eq!(entry.size_bytes, 64);
+        assert_eq!(entry.client_read_count, 0);
+        assert_eq!(entry.transit_read_count, 0);
+        assert_eq!(entry.last_genuine_access, None);
+    }
+
+    /// #5782 / #6636: `ensure_subscribed_contract_hosted` refuses to admit a
+    /// contract into `HostingCache` when its code is missing from disk, so it
+    /// neither leaves a code-less entry hosted nor evicts incumbents.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn ensure_subscribed_contract_hosted_skips_when_code_missing() {
+        let node_id = "sub-admit-missing-code";
+        let (op_manager, _rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store(node_id, 1).await;
+        let contract = crate::operations::test_utils::make_test_contract(b"sub-missing-code");
+        let key = contract.key();
+        *store.lock() = Some((key, WrappedState::new(vec![7u8; 64])));
+        // No stored contract code registered for `node_id`.
+        assert!(!op_manager.ring.is_hosting_contract(&key));
+
+        assert_eq!(
+            ensure_subscribed_contract_hosted(&op_manager, key, true).await,
+            Err(UnadmittedCause::CannotHost)
+        );
+
+        assert!(
+            !op_manager.ring.is_hosting_contract(&key),
+            "code-less subscribed contract must not be admitted to HostingCache"
+        );
+    }
+
+    /// Drive `finalize_host_subscribe` for a relayed request from `requester`
+    /// and report whether a downstream subscriber was registered.
+    async fn finalize_and_report(
+        op_manager: &OpManager,
+        key: ContractKey,
+        requester: std::net::SocketAddr,
+    ) -> (bool, bool) {
+        let tx = Transaction::new::<SubscribeMsg>();
+        finalize_host_subscribe(
+            op_manager,
+            key,
+            requester,
+            Some(requester),
+            None,
+            false,
+            &tx,
+            "",
+        )
+        .await;
+        (
+            op_manager.ring.has_downstream_subscribers(&key),
+            op_manager.ring.contract_in_use(&key),
+        )
+    }
+
+    /// Positive control for the two tests below: with state and code on disk the
+    /// requester IS registered and the contract is hosted.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn finalize_host_subscribe_registers_requester_when_contract_admitted() {
+        let node_id = "sub-finalize-admitted";
+        let (op_manager, _rx, peers, _guards, store) =
+            op_manager_with_peers_and_store(node_id, 1).await;
+        let contract = crate::operations::test_utils::make_test_contract(b"sub-fin-admitted");
+        let key = contract.key();
+        *store.lock() = Some((key, WrappedState::new(vec![1u8; 64])));
+        crate::operations::route_attempt::driver_test_support::set_stored_contract(
+            node_id,
+            Some(contract),
+        );
+        let requester = peers[0].socket_addr().expect("peer addr");
+
+        let (has_downstream, in_use) = finalize_and_report(&op_manager, key, requester).await;
+
+        assert!(op_manager.ring.is_hosting_contract(&key));
+        assert!(has_downstream && in_use, "requester must be registered");
+        assert_eq!(op_manager.ring.in_use_unhosted_count(), 0);
+    }
+
+    /// A contract that a relayed SUBSCRIBE is still working on is not evicted
+    /// before its subscriber is recorded, even when the node is at its limit of
+    /// unsubscribed contracts and admits others meanwhile. Afterwards nothing
+    /// holds it but the subscriber.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn forwarded_subscribe_keeps_the_contract_until_the_subscriber_is_recorded() {
+        use crate::operations::route_attempt::driver_test_support::slow_gets;
+        let node_id = "sub-hold-forwarded";
+        let (op_manager, _rx, peers, _guards, store) =
+            op_manager_with_peers_and_store(node_id, 1).await;
+        op_manager.ring.configure_tier0_count_cap_for_test(1, false);
+        let contract = crate::operations::test_utils::make_test_contract(b"sub-hold");
+        let key = contract.key();
+        *store.lock() = Some((key, WrappedState::new(vec![1u8; 64])));
+        crate::operations::route_attempt::driver_test_support::set_stored_contract(
+            node_id,
+            Some(contract),
+        );
+        // The body fetch's store: hosted, no subscriber yet.
+        op_manager.ring.host_contract(
+            key,
+            64,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::SubOpGet,
+        );
+        // Before it records the subscriber, the body fetch looks the contract up
+        // in the store.
+        slow_gets(node_id, Duration::from_secs(1));
+        let requester = peers[0].socket_addr().expect("peer addr");
+        let node = op_manager.clone();
+        let finalize = tokio::spawn(async move {
+            let tx = Transaction::new::<SubscribeMsg>();
+            let formed = finalize_host_subscribe(
+                &node,
+                key,
+                requester,
+                Some(requester),
+                None,
+                false,
+                &tx,
+                "",
+            )
+            .await;
+            assert_eq!(formed, HostFormation::Registered);
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            !op_manager.ring.has_downstream_subscribers(&key),
+            "scenario: the subscriber is not recorded yet"
+        );
+        for seed in 1..=3 {
+            op_manager.ring.host_contract(
+                crate::operations::test_utils::make_contract_key(seed),
+                8,
+                crate::ring::AccessType::Get,
+                crate::ring::HostingCause::ClientGet,
+            );
+        }
+        assert!(
+            op_manager.ring.is_hosting_contract(&key),
+            "evicted before its subscriber was recorded"
+        );
+        finalize.await.expect("finalize");
+        assert!(op_manager.ring.has_downstream_subscribers(&key));
+        assert_eq!(op_manager.ring.subscriber_hold_count(), 0);
+    }
+
+    /// State on disk but the CODE missing: the node cannot host the contract,
+    /// so it registers NO downstream subscriber.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn finalize_host_subscribe_registers_nothing_when_code_missing() {
+        let node_id = "sub-finalize-no-code";
+        let (op_manager, _rx, peers, _guards, store) =
+            op_manager_with_peers_and_store(node_id, 1).await;
+        let contract = crate::operations::test_utils::make_test_contract(b"sub-fin-no-code");
+        let key = contract.key();
+        *store.lock() = Some((key, WrappedState::new(vec![1u8; 64])));
+        // No stored contract code registered for `node_id`.
+        let requester = peers[0].socket_addr().expect("peer addr");
+
+        let (has_downstream, in_use) = finalize_and_report(&op_manager, key, requester).await;
+
+        assert!(!op_manager.ring.is_hosting_contract(&key));
+        assert!(
+            !has_downstream && !in_use,
+            "a contract that was not admitted must not gain a downstream subscriber"
+        );
+        assert_eq!(op_manager.ring.in_use_unhosted_count(), 0);
+        assert_eq!(op_manager.ring.subscriber_hold_count(), 0);
+    }
+
+    /// The relay-lane refusal case: the admission query is refused, so the
+    /// helper reports "not hosted" (which `finalize_host_subscribe` turns into
+    /// "register nothing"). On the loopback lane the same contract is admitted.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn ensure_subscribed_contract_hosted_reports_false_when_relay_lane_refuses() {
+        let node_id = "sub-ensure-lane-refused";
+        let (op_manager, _rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store(node_id, 1).await;
+        let contract = crate::operations::test_utils::make_test_contract(b"sub-lane-refused");
+        let key = contract.key();
+        *store.lock() = Some((key, WrappedState::new(vec![3u8; 64])));
+        crate::operations::route_attempt::driver_test_support::set_stored_contract(
+            node_id,
+            Some(contract),
+        );
+        crate::operations::route_attempt::driver_test_support::overload_relay_lane(node_id);
+
+        assert_eq!(
+            ensure_subscribed_contract_hosted(&op_manager, key, true).await,
+            Err(UnadmittedCause::LaneOverload)
+        );
+        assert!(!op_manager.ring.is_hosting_contract(&key));
+        assert!(
+            ensure_subscribed_contract_hosted(&op_manager, key, false)
+                .await
+                .is_ok()
+        );
+        assert!(op_manager.ring.is_hosting_contract(&key));
+    }
+
+    /// The registration is checked against the hosting cache at the insert: a
+    /// contract that is not hosted (for instance evicted since its admission)
+    /// gains no downstream subscriber, and one that is hosted does.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn registration_requires_the_contract_to_be_hosted_at_the_insert() {
+        let node_id = "sub-register-hosted-check";
+        let (op_manager, _rx, peers, _guards, store) =
+            op_manager_with_peers_and_store(node_id, 1).await;
+        let contract = crate::operations::test_utils::make_test_contract(b"sub-reg-hosted");
+        let key = contract.key();
+        *store.lock() = Some((key, WrappedState::new(vec![1u8; 64])));
+        crate::operations::route_attempt::driver_test_support::set_stored_contract(
+            node_id,
+            Some(contract),
+        );
+        let requester = peers[0].socket_addr().expect("peer addr");
+        let tx = Transaction::new::<SubscribeMsg>();
+
+        assert!(!op_manager.ring.is_hosting_contract(&key));
+        let registered = register_downstream_subscriber_if_hosted(
+            &op_manager,
+            &key,
+            requester,
+            Some(requester),
+            &tx,
+            "",
+        )
+        .await;
+        assert!(!registered, "a contract outside the hosting cache");
+        assert!(!op_manager.ring.has_downstream_subscribers(&key));
+        assert_eq!(op_manager.ring.in_use_unhosted_count(), 0);
+
+        // Admitted, then evicted before the insert (the window the check
+        // closes): still nothing is registered.
+        let _pending = ensure_subscribed_contract_hosted(&op_manager, key, false)
+            .await
+            .expect("admitted");
+        assert_eq!(op_manager.ring.trigger_cost_eviction_for_test(&key), 1);
+        assert!(
+            !register_downstream_subscriber_if_hosted(
+                &op_manager,
+                &key,
+                requester,
+                Some(requester),
+                &tx,
+                "",
+            )
+            .await
+        );
+        assert!(!op_manager.ring.has_downstream_subscribers(&key));
+
+        // Hosted: the insert succeeds.
+        let _pending = ensure_subscribed_contract_hosted(&op_manager, key, false)
+            .await
+            .expect("re-admitted");
+        assert!(
+            register_downstream_subscriber_if_hosted(
+                &op_manager,
+                &key,
+                requester,
+                Some(requester),
+                &tx,
+                "",
+            )
+            .await
+        );
+        assert!(op_manager.ring.has_downstream_subscribers(&key));
+    }
+
+    /// `finalize_host_subscribe` registers the requester BEFORE the announce
+    /// that formation owes: with the node-event channel full (the announce
+    /// waits up to 30s) the registration is already in place.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn finalize_host_subscribe_registers_before_a_blocked_announce() {
+        use crate::operations::route_attempt::driver_test_support::{
+            op_manager_with_peers_and_store_on, set_stored_contract,
+        };
+        let node_id = "sub-finalize-blocked-announce";
+        let (op_manager, _rx, peers, _guards, store) =
+            op_manager_with_peers_and_store_on(node_id, 1, Some(1)).await;
+        let contract = crate::operations::test_utils::make_test_contract(b"sub-fin-blocked");
+        let key = contract.key();
+        *store.lock() = Some((key, WrappedState::new(vec![1u8; 64])));
+        set_stored_contract(node_id, Some(contract));
+        let requester = peers[0].socket_addr().expect("peer addr");
+        let filler = crate::operations::test_utils::make_test_contract(b"sub-fin-blocked-filler");
+        announce_contract_hosted_for_test(&op_manager, filler.key()).await;
+
+        let worker = op_manager.clone();
+        let finalize = tokio::spawn(async move {
+            let tx = Transaction::new::<SubscribeMsg>();
+            finalize_host_subscribe(
+                &worker,
+                key,
+                requester,
+                Some(requester),
+                None,
+                false,
+                &tx,
+                "",
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(
+            !finalize.is_finished(),
+            "scenario: formation must still be awaiting its announcement"
+        );
+        assert!(op_manager.ring.is_hosting_contract(&key));
+        assert!(
+            op_manager.ring.has_downstream_subscribers(&key),
+            "the requester is registered before the announce"
+        );
+        assert_eq!(op_manager.ring.in_use_unhosted_count(), 0);
+        assert_eq!(
+            finalize.await.expect("finalize task"),
+            HostFormation::Registered
+        );
+    }
+
+    /// The originator's first admission of a contract whose state and code are
+    /// on disk forms the host: it registers local hosting (so the contract
+    /// joins anti-entropy and its interest is sent), not only the advert.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn originator_first_admission_registers_local_hosting() {
+        let node_id = "sub-originator-forms-host";
+        let (op_manager, _rx, peers, _guards, store) =
+            op_manager_with_peers_and_store(node_id, 1).await;
+        let contract = crate::operations::test_utils::make_test_contract(b"sub-orig-host");
+        let key = contract.key();
+        *store.lock() = Some((key, WrappedState::new(vec![1u8; 64])));
+        crate::operations::route_attempt::driver_test_support::set_stored_contract(
+            node_id,
+            Some(contract),
+        );
+        let upstream = peers[0].socket_addr().expect("peer addr");
+        assert!(!op_manager.interest_manager.has_local_interest(&key));
+
+        // A renewal, so the only possible source of local interest is the
+        // hosting registration that host formation performs.
+        finalize_originator_subscribe(
+            &op_manager,
+            key,
+            upstream,
+            true,
+            InterestOwner::Clients,
+            None,
+            false,
+        )
+        .await;
+
+        assert!(op_manager.ring.is_hosting_contract(&key));
+        assert!(
+            op_manager.interest_manager.has_local_interest(&key),
+            "the first admission must register local hosting"
+        );
+    }
+
+    /// The originator advertises hosting only for a contract it hosts: when the
+    /// body fetch succeeds but the admission is refused (the code is gone by the
+    /// time of the admission query), nothing is announced.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn originator_does_not_announce_a_contract_it_failed_to_admit() {
+        use crate::operations::route_attempt::driver_test_support::{
+            set_stored_contract, slow_gets,
+        };
+        let node_id = "sub-originator-no-announce";
+        let (op_manager, _rx, peers, _guards, store) =
+            op_manager_with_peers_and_store(node_id, 1).await;
+        let contract = crate::operations::test_utils::make_test_contract(b"sub-orig-no-ann");
+        let key = contract.key();
+        *store.lock() = Some((key, WrappedState::new(vec![1u8; 64])));
+        set_stored_contract(node_id, Some(contract));
+        // Each handler read takes 1s and reads the store at its end: the body
+        // fetch (ending at 1s) sees the code, the admission query (ending at
+        // 2s) does not.
+        slow_gets(node_id, Duration::from_secs(1));
+        let id = node_id.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            set_stored_contract(&id, None);
+        });
+        let upstream = peers[0].socket_addr().expect("peer addr");
+
+        finalize_originator_subscribe(
+            &op_manager,
+            key,
+            upstream,
+            true,
+            InterestOwner::Clients,
+            None,
+            false,
+        )
+        .await;
+
+        assert!(
+            !op_manager.ring.is_hosting_contract(&key),
+            "scenario: refused"
+        );
+        assert!(
+            !op_manager.neighbor_hosting.is_hosted_locally(&key),
+            "a contract that was not admitted must not be advertised"
+        );
+    }
+
+    async fn announce_contract_hosted_for_test(op_manager: &OpManager, key: ContractKey) {
+        let _timed_out = tokio::time::timeout(
+            Duration::from_secs(1),
+            super::super::announce_contract_hosted(op_manager, &key),
+        )
+        .await;
+    }
+
+    /// A request that fails on the local hit and again on the forwarded path
+    /// is counted once, under the first cause.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn unadmitted_recorder_counts_one_cause_per_request() {
+        let (op_manager, _rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("sub-recorder", 1).await;
+        {
+            let mut recorder = UnadmittedRecorder::new(&op_manager);
+            recorder.note(UnadmittedCause::CannotHost);
+            recorder.note(UnadmittedCause::EvictedDuringRegistration);
+        }
+        {
+            let _untouched = UnadmittedRecorder::new(&op_manager);
+        }
+        assert_eq!(op_manager.ring.subscribe_unadmitted_totals(), [0, 1, 0]);
     }
 }

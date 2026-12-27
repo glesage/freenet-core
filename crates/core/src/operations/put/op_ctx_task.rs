@@ -69,6 +69,7 @@ pub(crate) async fn start_client_put(
     htl: usize,
     subscribe: bool,
     blocking_subscribe: bool,
+    client_put_permit: Option<crate::client_events::client_put_admission::ClientPutPermit>,
 ) -> Result<Transaction, OpError> {
     // Phase 7 egress self-block (#4300): refuse to originate a PUT for
     // a contract this node has banned, BEFORE spawning the driver. The
@@ -77,6 +78,14 @@ pub(crate) async fn start_client_put(
     // fails or silently succeeds. Mirrors the receive-side drop in
     // node.rs added by PR #4299.
     crate::operations::reject_if_contract_banned(&op_manager, contract.key().id())?;
+    // A local PUT of the key ends any NotFound backoff for it (#6782): this
+    // node's clients may ask for it again at once. This runs before the PUT
+    // is known to succeed; if it then fails, the next request searches once
+    // more and a conclusive NotFound records the key again.
+    op_manager
+        .ring
+        .not_found_backoff()
+        .clear(contract.key().id());
 
     tracing::debug!(
         tx = %client_tx,
@@ -110,6 +119,16 @@ pub(crate) async fn start_client_put(
         Some(g) => g,
         None => return Err(OpError::NodeShuttingDown),
     };
+    // Track this contract as having an in-flight PUT before spawning so a
+    // concurrent relay SUBSCRIBE on this node waits for it (#6513). Passed
+    // into `run_client_put` so it drops before `maybe_subscribe_child` (which
+    // can block for minutes under `blocking_subscribe`).
+    let mut inflight_put_guard = op_manager.track_inflight_put(*contract.key().id());
+    // The client's streaming-PUT permit (#6679) is released with this guard:
+    // before the follow-up subscription, or when the driver ends.
+    if let Some(permit) = client_put_permit {
+        inflight_put_guard.hold_client_put_permit(permit);
+    }
     GlobalExecutor::spawn(async move {
         let _inflight_guard = inflight_guard;
         // Lets the streaming phases extend this op's shutdown-drain
@@ -126,6 +145,7 @@ pub(crate) async fn start_client_put(
                 htl,
                 subscribe,
                 blocking_subscribe,
+                Some(inflight_put_guard),
             ),
         )
         .await;
@@ -144,6 +164,7 @@ async fn run_client_put(
     htl: usize,
     subscribe: bool,
     blocking_subscribe: bool,
+    inflight_put_guard: Option<crate::node::InflightPutGuard>,
 ) {
     #[cfg(any(test, feature = "testing"))]
     let key = contract.key();
@@ -156,11 +177,95 @@ async fn run_client_put(
         htl,
         subscribe,
         blocking_subscribe,
+        PutCaller::Client,
+        inflight_put_guard,
     )
     .await;
     #[cfg(any(test, feature = "testing"))]
     client_results::record(*key.id(), classify_put_outcome_for_op_stats(&outcome));
     deliver_outcome(&op_manager, client_tx, outcome);
+}
+
+/// Whose PUT the driver runs, where that changes what it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PutCaller {
+    /// A client, which is told the outcome once.
+    Client,
+    /// `delegate_put` (#6409), which tries again after a failure and tells nobody.
+    Delegate {
+        /// Ask first whether another node has the contract, which can take
+        /// seconds.
+        summary_first: bool,
+    },
+}
+
+impl PutCaller {
+    fn summary_first(self) -> bool {
+        match self {
+            Self::Client => true,
+            Self::Delegate { summary_first } => summary_first,
+        }
+    }
+
+    /// Whether a contract stored on this node counts as a success when no other
+    /// node confirmed it (`exhausted_attempt_is_local_success`). Not for a
+    /// delegate's: another try is the only way it reaches a node that missed it. If
+    /// one has it, that try usually finds out by asking first and sends little.
+    fn accepts_unconfirmed(self) -> bool {
+        self == Self::Client
+    }
+}
+
+/// Drive the PUT of a contract that one of this node's delegates created and
+/// this node has already stored (#6409): the same driver as a client's PUT, with
+/// no client to answer, so a failure is logged. Returns whether it succeeded. That
+/// another node may have the contract, but did not say so, is a failure. As for a
+/// client, it is a success when there was no node to send it to, because this one is
+/// closest to the key or is a gateway without peers.
+///
+/// The related-contract map is empty because a networked node resolves related
+/// state itself and ignores the caller's map.
+pub(super) async fn run_delegate_put(
+    op_manager: &Arc<OpManager>,
+    contract: ContractContainer,
+    value: WrappedState,
+    summary_first: bool,
+) -> bool {
+    let key = contract.key();
+    let tx = Transaction::new::<PutMsg>();
+    let inflight_put_guard = op_manager.track_inflight_put(*key.id());
+    let outcome = drive_client_put(
+        op_manager.clone(),
+        tx,
+        contract,
+        RelatedContracts::default(),
+        value,
+        op_manager.ring.max_hops_to_live,
+        false,
+        false,
+        PutCaller::Delegate { summary_first },
+        Some(inflight_put_guard),
+    )
+    .await;
+    // The counterpart of the count in `deliver_outcome`, which this path skips.
+    let published = classify_put_outcome_for_op_stats(&outcome);
+    crate::node::network_status::record_op_result(
+        crate::node::network_status::OpType::Put,
+        published,
+    );
+    match outcome {
+        DriverOutcome::Publish(Ok(_)) => {
+            tracing::debug!(%tx, contract = %key, "PUT of a delegate's contract succeeded");
+        }
+        DriverOutcome::Publish(Err(err)) => {
+            tracing::warn!(%tx, contract = %key, error = %err, "Failed to publish a contract a delegate PUT");
+        }
+        DriverOutcome::InfrastructureError(err) => {
+            op_manager.completed(tx);
+            tracing::warn!(%tx, contract = %key, error = %err, "Failed to publish a contract a delegate PUT");
+        }
+    }
+    published
 }
 
 /// What this node's own clients were told for their PUTs, per contract, for the
@@ -180,7 +285,8 @@ pub(crate) mod client_results {
         failed: AtomicU64,
     }
 
-    static RESULTS: LazyLock<DashMap<ContractInstanceId, Results>> = LazyLock::new(DashMap::new);
+    static RESULTS: LazyLock<DashMap<ContractInstanceId, Results>> =
+        LazyLock::new(crate::util::compact_dashmap);
 
     pub(crate) fn record(id: ContractInstanceId, ok: bool) {
         let entry = RESULTS.entry(id).or_default();
@@ -218,8 +324,9 @@ fn exclude_first_hop(excluded: &mut Vec<std::net::SocketAddr>, hop: Option<&Peer
 /// A streaming PUT gets one attempt
 /// (`MAX_PEER_ADVANCEMENTS_STREAMING == 0`), plus one more for each attempt
 /// known not to have left this node (see "Known-undelivered attempts" below).
-/// Its watchdog abandoning the wait for a downstream reply is the way it
-/// reaches `Exhausted` with the last attempt ambiguous, and by construction (`drive_relay_put`'s Step 1) the contract is already
+/// Giving up on a downstream reply (its stall watchdog, or the first hop
+/// leaving the code-hash request unanswered) is the way it reaches `Exhausted`
+/// with the last attempt ambiguous, and by construction (`drive_relay_put`'s Step 1) the contract is already
 /// durably stored on this node before any downstream dispatch is even
 /// attempted. So "exhausted" there means "we gave up waiting to hear back",
 /// not "the PUT failed" — PROVIDED the local store had actually finished
@@ -277,6 +384,74 @@ fn exhausted_attempt_is_local_success(
     is_streaming && local_store_committed && !forward_undelivered
 }
 
+/// The peer to ask once more when an attempt's connection was reported lost,
+/// no untried peer is left, and the advancement cap allowed another attempt
+/// (#6592).
+///
+/// A lost connection and a payload stream the transport dropped (`Dropped`) both reach the
+/// driver as `PeerDisconnected`. After a real disconnect the hop is no longer
+/// connected and `connected_peer` finds nothing. After a stream failure the
+/// connection is usually still up (the failure is scoped to the stream), and
+/// on a node whose only peer that is, asking it again is the only retry there
+/// is: without it the PUT failed after one stream. One re-ask per PUT. A
+/// disconnect followed by a reconnect at the same address also finds the
+/// peer, which is harmless: it is a connected peer.
+///
+/// The returned peer becomes the driver's `current_target`, but nothing pins
+/// the loopback relay to it: the hop stays in the first-pick exclusions, and
+/// the relay ignores those only when they would exclude every candidate. So on
+/// a node whose every candidate was excluded this way the relay picks among
+/// all of them, and with one peer that is the hop asked again. The router
+/// labels by the hop the relay actually used, so attribution is unaffected.
+fn reask_live_hop(
+    cap_allowed: bool,
+    reasked: &mut bool,
+    disconnected_hop: Option<std::net::SocketAddr>,
+    connected_peer: impl FnOnce(std::net::SocketAddr) -> Option<PeerKeyLocation>,
+) -> Option<PeerKeyLocation> {
+    if !cap_allowed || *reasked {
+        return None;
+    }
+    let peer = connected_peer(disconnected_hop?)?;
+    *reasked = true;
+    crate::config::GlobalTestMetrics::record_put_live_hop_reask();
+    Some(peer)
+}
+
+/// What the transport's answer for the originator-loopback payload stream
+/// means for the attempt (#6592).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopbackStreamVerdict {
+    /// `Dropped`: the hop did not get the whole payload, or the transport
+    /// cannot say it did (a QUIC stream whose acknowledgement never came back,
+    /// which the hop may in fact hold; the same position as a first hop whose
+    /// connection drops before it replies, except that the connection is
+    /// usually still up). The attempt ends as a lost connection to that hop:
+    /// it is blamed and excluded, and may be asked once more (`reask_live_hop`).
+    HopFailed,
+    /// `Delivered`, `EgressAbandoned`, a sender dropped without an answer, or
+    /// no answer within the wait: nothing is known against the hop, so the
+    /// attempt is left to its reply or its stall watchdog, as before #6592.
+    /// `EgressAbandoned` is this node's own uplink deadline: blaming the hop
+    /// would be wrong, and an immediate retry would resend the payload into
+    /// the same capped uplink.
+    NoVerdict,
+}
+
+fn loopback_stream_verdict(
+    outcome: Option<
+        Result<crate::transport::StreamSendOutcome, tokio::sync::oneshot::error::RecvError>,
+    >,
+) -> LoopbackStreamVerdict {
+    use crate::transport::StreamSendOutcome;
+    match outcome {
+        Some(Ok(StreamSendOutcome::Dropped)) => LoopbackStreamVerdict::HopFailed,
+        Some(Ok(StreamSendOutcome::Delivered | StreamSendOutcome::EgressAbandoned))
+        | Some(Err(_))
+        | None => LoopbackStreamVerdict::NoVerdict,
+    }
+}
+
 /// Cause reported to the client when a PUT never left this node and no peer
 /// was left to try. It says the state IS stored locally, so a client that
 /// re-PUTs the same version is not surprised by "version must be higher" (#3465).
@@ -287,13 +462,26 @@ pub(crate) const PUT_NO_REACHABLE_PEER_CAUSE: &str = "PUT was stored locally on 
 /// PUT driver has exactly two outcomes — no `SkipAlreadyDelivered` because
 /// PUT doesn't use `NodeEvent::LocalPutComplete` (the driver owns local
 /// completion delivery directly).
-#[derive(Debug)]
 enum DriverOutcome {
     /// The driver produced a `HostResult` that must be published via
     /// `result_router_tx`.
     Publish(HostResult),
     /// A genuine infrastructure failure escaped the driver loop.
     InfrastructureError(OpError),
+}
+
+impl std::fmt::Debug for DriverOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Publish(res) => f
+                .debug_tuple("Publish")
+                .field(&crate::util::bounded_debug::HostResultSummary(res))
+                .finish(),
+            Self::InfrastructureError(err) => {
+                f.debug_tuple("InfrastructureError").field(err).finish()
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -306,6 +494,8 @@ async fn drive_client_put(
     htl: usize,
     subscribe: bool,
     blocking_subscribe: bool,
+    caller: PutCaller,
+    inflight_put_guard: Option<crate::node::InflightPutGuard>,
 ) -> DriverOutcome {
     match drive_client_put_inner(
         &op_manager,
@@ -316,6 +506,8 @@ async fn drive_client_put(
         htl,
         subscribe,
         blocking_subscribe,
+        caller,
+        inflight_put_guard,
     )
     .await
     {
@@ -334,7 +526,15 @@ async fn drive_client_put_inner(
     htl: usize,
     subscribe: bool,
     blocking_subscribe: bool,
+    caller: PutCaller,
+    mut inflight_put_guard: Option<crate::node::InflightPutGuard>,
 ) -> Result<DriverOutcome, OpError> {
+    // Anchor monotonic local start time on `client_tx` before summary-first
+    // probing or per-attempt wire txs run (#6514), and hold it for the whole
+    // run, so the originator's `put_success` (`finalize_put_at_originator`,
+    // keyed on `client_tx`) reports the real duration past the start-time
+    // map's retention.
+    let _tx_start_pin = op_manager.ring.pin_tx_start(client_tx);
     let key = contract.key();
 
     // Always send through send_and_await so process_message handles
@@ -386,17 +586,19 @@ async fn drive_client_put_inner(
     // ── Summary-first PUT (#4642 step 3-bis) ────────────────────────────────
     //
     // Best-effort front-end to the full-state retry loop below. On ANY
-    // failure (version gate closed, probe timeout/error, no holder found)
-    // this falls straight through to the unchanged `PutRetryDriver` loop —
+    // failure (version gate closed, probe timeout/error, no holder found),
+    // and when the delta is about as large as the state (#6675), this falls
+    // straight through to the unchanged `PutRetryDriver` loop —
     // a summary-first failure must never break a PUT (risk-bounded graceful
     // fallback; the full-state path remains the default and the fallback,
     // per the hosting redesign's demand-driven invariants).
     let mut initial_exclusions: Vec<SocketAddr> = Vec::new();
     if let Some(target_addr) = current_target.socket_addr() {
-        if op_manager
-            .ring
-            .connection_manager
-            .supports_summary_first_put(target_addr)
+        if caller.summary_first()
+            && op_manager
+                .ring
+                .connection_manager
+                .supports_summary_first_put(target_addr)
         {
             let summary_first = try_summary_first_put(
                 op_manager,
@@ -438,6 +640,10 @@ async fn drive_client_put_inner(
                 )
                 .await;
 
+                // Drop in-flight PUT guard before spawning/awaiting optional
+                // follow-up subscription (`blocking_subscribe` can run for
+                // minutes long after the PUT itself finished, #6513).
+                drop(inflight_put_guard.take());
                 maybe_subscribe_child(op_manager, client_tx, key, subscribe, blocking_subscribe)
                     .await;
 
@@ -445,8 +651,9 @@ async fn drive_client_put_inner(
                     ContractResponse::PutResponse { key },
                 ))));
             }
-            // FallThrough: no holder found, or the probe failed — continue
-            // to the existing full-state driver below, unchanged.
+            // FallThrough: no holder found, the probe failed, or the delta was
+            // about as large as the state (#6675) — continue to the existing
+            // full-state driver below, unchanged.
         }
     }
 
@@ -530,6 +737,18 @@ async fn drive_client_put_inner(
         /// while another candidate exists; `retry_failure_label` then
         /// consumes it.
         last_reply_wrong_key: bool,
+        /// The last classified reply said the first hop timed out
+        /// ([`PUT_HOP_TIMED_OUT_CAUSE`]). Gets the same hop exclusion and router
+        /// label as an attempt that timed out in `drive_retry_loop`.
+        last_reply_hop_timed_out: bool,
+        /// The first hop of the attempt that just ended with its connection
+        /// reported lost (`on_attempt_peer_disconnected`). Cleared when the
+        /// next attempt starts. Read by `advance`, which may ask that hop
+        /// once more when no other candidate is left and its connection is
+        /// in fact still up (#6592).
+        last_disconnected_hop: Option<std::net::SocketAddr>,
+        /// The one same-hop re-ask has been used (#6592).
+        reasked_live_hop: bool,
     }
 
     impl PutRetryDriver<'_> {
@@ -557,6 +776,7 @@ async fn drive_client_put_inner(
 
         fn new_attempt_tx(&mut self) -> Transaction {
             self.last_failure_undelivered = false;
+            self.last_disconnected_hop = None;
             Transaction::new::<PutMsg>()
         }
 
@@ -584,6 +804,7 @@ async fn drive_client_put_inner(
 
         fn classify(&mut self, reply: NetMessage) -> AttemptOutcome<Self::Terminal> {
             self.last_reply_wrong_key = false;
+            self.last_reply_hop_timed_out = false;
             match classify_reply(&self.key, &reply) {
                 // The loopback relay's own local finalization (no peer left to
                 // forward to) answers `Stored` with hop_count 0, which no
@@ -609,6 +830,12 @@ async fn drive_client_put_inner(
                     // No hop exclusion or router label: the relay cleared the
                     // attempt's hop, because a local dispatch failure means the
                     // hop never saw the request.
+                    AttemptOutcome::Retry
+                }
+                // Neither undelivered nor a failure to report: `advance` treats
+                // it as it does a driver-side timeout (#5458).
+                ReplyClass::HopTimedOut => {
+                    self.last_reply_hop_timed_out = true;
                     AttemptOutcome::Retry
                 }
                 ReplyClass::TerminalError { cause } => AttemptOutcome::Terminal((Err(cause), None)),
@@ -645,14 +872,34 @@ async fn drive_client_put_inner(
                 }
                 None => None,
             };
-            match advance_to_next_peer(
+            let retries_before = self.retries;
+            let next = advance_to_next_peer(
                 self.op_manager,
                 &self.key,
                 &mut self.tried,
                 &mut self.retries,
                 advancement_cap(self.max_advancements, self.undelivered_attempts),
-            ) {
-                Some((next_target, _next_addr)) => {
+            )
+            .map(|(next_target, _)| next_target)
+            .or_else(|| {
+                // `advance_to_next_peer` counts an advancement before it
+                // looks for a peer, so a count that moved means the cap
+                // allowed one and no untried peer was left.
+                let cap_allowed = self.retries > retries_before;
+                reask_live_hop(
+                    cap_allowed,
+                    &mut self.reasked_live_hop,
+                    self.last_disconnected_hop,
+                    |addr| {
+                        self.op_manager
+                            .ring
+                            .connection_manager
+                            .get_peer_by_addr(addr)
+                    },
+                )
+            });
+            match next {
+                Some(next_target) => {
                     crate::config::GlobalTestMetrics::record_put_retry_advance();
                     self.current_target = next_target;
                     if let Some(ceiling) = planned_ceiling {
@@ -707,6 +954,7 @@ async fn drive_client_put_inner(
             self.last_failure_undelivered = true;
             crate::config::GlobalTestMetrics::record_put_undelivered_attempt();
             exclude_first_hop(&mut self.excluded_first_hops, Some(hop));
+            self.last_disconnected_hop = hop.socket_addr();
         }
 
         fn on_attempt_timed_out(&mut self, hop: Option<&PeerKeyLocation>) {
@@ -723,12 +971,12 @@ async fn drive_client_put_inner(
         }
 
         // Called on every `Retry`, with the hop the loopback relay forwarded
-        // that attempt to. For PUT only an overload reply or a reply for
-        // another contract produces `Retry`; the flags keep it so if that
-        // ever changes.
+        // that attempt to. For PUT only an overload reply, a reply for another
+        // contract or a first-hop timeout excludes the hop. An undelivered
+        // forward does not: the hop never saw it.
         fn on_not_found_hop(&mut self, hop: Option<&PeerKeyLocation>) {
             let overloaded = std::mem::take(&mut self.last_reply_overloaded);
-            if !overloaded && !self.last_reply_wrong_key {
+            if !overloaded && !self.last_reply_wrong_key && !self.last_reply_hop_timed_out {
                 return;
             }
             exclude_first_hop(&mut self.excluded_first_hops, hop);
@@ -737,6 +985,8 @@ async fn drive_client_put_inner(
         fn retry_failure_label(&mut self) -> crate::operations::route_attempt::AttemptFailure {
             if std::mem::take(&mut self.last_reply_wrong_key) {
                 crate::operations::route_attempt::AttemptFailure::WrongReply
+            } else if std::mem::take(&mut self.last_reply_hop_timed_out) {
+                crate::operations::route_attempt::AttemptFailure::Timeout
             } else {
                 crate::operations::route_attempt::AttemptFailure::NotFound
             }
@@ -750,10 +1000,7 @@ async fn drive_client_put_inner(
     // Keeping the estimate inline (rather than threading a `bool` out
     // of `compute_put_attempt_timeout`) makes the streaming decision
     // visible at the driver-construction call site.
-    let payload_size_estimate = value
-        .size()
-        .saturating_add(contract.data().len())
-        .saturating_add(contract.params().size());
+    let payload_size_estimate = client_put_payload_size(&value, &contract);
     let is_streaming = crate::operations::should_use_streaming(
         op_manager.streaming_threshold,
         payload_size_estimate,
@@ -816,6 +1063,9 @@ async fn drive_client_put_inner(
         excluded_first_hops: initial_exclusions,
         last_reply_overloaded: false,
         last_reply_wrong_key: false,
+        last_reply_hop_timed_out: false,
+        last_disconnected_hop: None,
+        reasked_live_hop: false,
         undelivered_attempts: 0,
         last_failure_undelivered: false,
         isolated_after_undelivered: false,
@@ -899,6 +1149,7 @@ async fn drive_client_put_inner(
             )
             .await;
 
+            drop(inflight_put_guard.take());
             maybe_subscribe_child(
                 op_manager,
                 client_tx,
@@ -929,14 +1180,15 @@ async fn drive_client_put_inner(
             // the same local success #5458 gives a silent relay one attempt
             // timeout later, without the wait. The cause is logged, not
             // published.
-            let locally_stored = exhausted_attempt_is_local_success(
-                is_streaming,
-                driver
-                    .stream_progress
-                    .as_ref()
-                    .is_some_and(|p| p.handle().local_store_committed()),
-                driver.isolated_after_undelivered,
-            );
+            let locally_stored = caller.accepts_unconfirmed()
+                && exhausted_attempt_is_local_success(
+                    is_streaming,
+                    driver
+                        .stream_progress
+                        .as_ref()
+                        .is_some_and(|p| p.handle().local_store_committed()),
+                    driver.isolated_after_undelivered,
+                );
             if locally_stored {
                 tracing::info!(
                     tx = %client_tx,
@@ -947,6 +1199,7 @@ async fn drive_client_put_inner(
                      stream, but the contract is already durably stored on this \
                      node; reporting success (#5671, #5458)"
                 );
+                drop(inflight_put_guard.take());
                 return Ok(publish_locally_stored_put(
                     op_manager,
                     client_tx,
@@ -967,14 +1220,15 @@ async fn drive_client_put_inner(
             // #5458: see `exhausted_attempt_is_local_success` for why a
             // streaming PUT's watchdog giving up is not the same as the PUT
             // having failed.
-            let locally_stored = exhausted_attempt_is_local_success(
-                is_streaming,
-                driver
-                    .stream_progress
-                    .as_ref()
-                    .is_some_and(|p| p.handle().local_store_committed()),
-                driver.last_failure_undelivered,
-            );
+            let locally_stored = caller.accepts_unconfirmed()
+                && exhausted_attempt_is_local_success(
+                    is_streaming,
+                    driver
+                        .stream_progress
+                        .as_ref()
+                        .is_some_and(|p| p.handle().local_store_committed()),
+                    driver.last_failure_undelivered,
+                );
             // Intended (#5657): the attempts' Timeout labels stand even when
             // this reports a local success. A router label says whether the
             // hop replied within the budget, not what the client was told, and
@@ -989,6 +1243,7 @@ async fn drive_client_put_inner(
                      reply, but the contract is already durably stored on this \
                      node; reporting success instead of the timeout (#5458)"
                 );
+                drop(inflight_put_guard.take());
                 return Ok(publish_locally_stored_put(
                     op_manager,
                     client_tx,
@@ -1109,8 +1364,9 @@ enum SummaryFirstOutcome {
         target: PeerKeyLocation,
         hop_count: usize,
     },
-    /// No holder found (genuinely new contract), or any step of the probe
-    /// failed — the caller falls through to the unchanged full-state
+    /// No holder found (genuinely new contract), any step of the probe
+    /// failed, or the delta was about as large as the state (#6675) — the
+    /// caller falls through to the unchanged full-state
     /// `PutRetryDriver` loop.
     FallThrough,
     /// [`Self::FallThrough`], after the probed peer answered for another
@@ -1122,7 +1378,8 @@ enum SummaryFirstOutcome {
 /// Summary-first PUT attempt: best-effort front-end to the full-state
 /// retry loop in `drive_client_put_inner`. Probes `target` with just a
 /// state summary; if the mesh already holds the contract, ships only a
-/// delta instead of the full state. On ANY failure (local-store error,
+/// delta instead of the full state, unless the delta is about as large as
+/// the state (see [`reconcile_delta_ships_full_state`]). On ANY failure (local-store error,
 /// summary-compute error, probe timeout/error, no holder found) returns
 /// [`SummaryFirstOutcome::FallThrough`] — this function must never be the
 /// reason a PUT fails; the caller always has the full-state driver as a
@@ -1170,10 +1427,11 @@ async fn try_summary_first_put(
         // Summary-first PUT runs on the ORIGINATOR: a real client-initiated PUT.
         crate::ring::HostingCause::ClientPut,
         crate::contract::PutOrigin::LocalClient,
+        crate::ring::AdmissionPolicy::Unconditional,
     )
     .await
     {
-        Ok((v, _stored)) => v,
+        Ok((v, _stored, _deferred)) => v,
         Err(err) => {
             tracing::debug!(
                 tx = %client_tx,
@@ -1349,11 +1607,10 @@ async fn try_summary_first_put(
             "PUT summary-first: no holder found (new contract); falling through \
              to full-state driver"
         );
-        let full_state_bytes = value
-            .size()
-            .saturating_add(contract.data().len())
-            .saturating_add(contract.params().size()) as u64;
-        record_put_probe_outcome(true, full_state_bytes);
+        record_put_probe_outcome(
+            PutProbeOutcome::NewContract,
+            full_state_put_bytes(value, contract),
+        );
         return SummaryFirstOutcome::FallThrough;
     }
 
@@ -1499,6 +1756,50 @@ async fn try_summary_first_put(
         }
     };
 
+    // `ProbeReconcile` is fire-and-forget: nothing learns whether it arrived.
+    // When the delta is about as large as the state (a web container
+    // replaces its state wholesale, so its "delta" is the whole state,
+    // #6675), ship the full state through the full-state driver instead. The
+    // originator uploads about the same bytes, and that driver hears when the
+    // transport drops the stream and retries or fails (#6627). Like any
+    // routed PUT, each hop on its route stores and forwards the state.
+    //
+    // This does not close every false success: a stream that stalls without
+    // being dropped still ends as a local success
+    // (`exhausted_attempt_is_local_success`, #5458).
+    if let Some(delta) = &delta {
+        if reconcile_delta_ships_full_state(
+            op_manager.streaming_threshold,
+            delta.size(),
+            value.size(),
+        ) {
+            super::path_log::log_summary_first_outcome(
+                client_tx,
+                key,
+                "delta_too_large",
+                Some(true),
+                Some(target_addr),
+                target.location(),
+                crate::ring::Location::from(&key),
+                true,
+            );
+            tracing::debug!(
+                tx = %client_tx,
+                contract = %key,
+                delta_bytes = delta.size(),
+                state_bytes = value.size(),
+                phase = "summary_first_delta_too_large",
+                "PUT summary-first: delta is about as large as the state; \
+                 falling through to the full-state driver"
+            );
+            record_put_probe_outcome(
+                PutProbeOutcome::LargeDeltaFullState,
+                full_state_put_bytes(value, contract),
+            );
+            return SummaryFirstOutcome::FallThrough;
+        }
+    }
+
     // `Ok(None)` = the contract's delta relative to the holder's summary is
     // empty (peer's state is already logically equivalent to ours) — the
     // existing-mesh case still holds, just with nothing to send.
@@ -1540,7 +1841,7 @@ async fn try_summary_first_put(
         None => 0,
     };
 
-    record_put_probe_outcome(false, delta_bytes);
+    record_put_probe_outcome(PutProbeOutcome::ExistingMeshDelta, delta_bytes);
     super::path_log::log_summary_first_outcome(
         client_tx,
         key,
@@ -1564,24 +1865,71 @@ async fn try_summary_first_put(
 /// `.claude/rules/bug-prevention-patterns.md` ("Manually-mirrored
 /// telemetry counters").
 ///
-/// `new_contract` is the probe's `holder_found == false`, which since #5839
+/// `NewContract` is the probe's `holder_found == false`, which since #5839
 /// also covers a relay that answered no-holder because its own downstream
-/// failed (the wire format carries no reason). It means "full state shipped
-/// after the probe", not strictly "nobody hosts this contract".
-fn record_put_probe_outcome(new_contract: bool, bytes: u64) {
-    if new_contract {
-        crate::config::GlobalTestMetrics::record_put_probe_new_contract(bytes);
-        crate::node::network_status::record_put_bytes(
-            crate::node::network_status::PutProbeCase::NewContract,
-            bytes,
-        );
-    } else {
-        crate::config::GlobalTestMetrics::record_put_probe_existing_mesh_delta(bytes);
-        crate::node::network_status::record_put_bytes(
-            crate::node::network_status::PutProbeCase::ExistingMeshDelta,
-            bytes,
-        );
+/// failed (the wire format carries no reason). The dashboard counts
+/// `LargeDeltaFullState` (#6675) with it, as full state shipped after the
+/// probe; only the test counters tell the two apart.
+fn record_put_probe_outcome(outcome: PutProbeOutcome, bytes: u64) {
+    use crate::config::GlobalTestMetrics;
+    use crate::node::network_status::{PutProbeCase, record_put_bytes};
+    match outcome {
+        PutProbeOutcome::NewContract => {
+            GlobalTestMetrics::record_put_probe_new_contract(bytes);
+            record_put_bytes(PutProbeCase::NewContract, bytes);
+        }
+        PutProbeOutcome::LargeDeltaFullState => {
+            GlobalTestMetrics::record_put_probe_large_delta_full_state(bytes);
+            record_put_bytes(PutProbeCase::NewContract, bytes);
+        }
+        PutProbeOutcome::ExistingMeshDelta => {
+            GlobalTestMetrics::record_put_probe_existing_mesh_delta(bytes);
+            record_put_bytes(PutProbeCase::ExistingMeshDelta, bytes);
+        }
     }
+}
+
+/// Which way a summary-first PUT shipped its contribution, for
+/// [`record_put_probe_outcome`].
+#[derive(Debug, Clone, Copy)]
+enum PutProbeOutcome {
+    /// No holder found: full state through the full-state driver.
+    NewContract,
+    /// Holder found, but the delta was about as large as the state, so full
+    /// state went through the full-state driver (#6675).
+    LargeDeltaFullState,
+    /// Holder found: only the delta, via `ProbeReconcile`.
+    ExistingMeshDelta,
+}
+
+/// Bytes a full-state PUT ships: the state plus the contract's code and
+/// parameters.
+fn full_state_put_bytes(value: &WrappedState, contract: &ContractContainer) -> u64 {
+    client_put_payload_size(value, contract) as u64
+}
+
+/// Whether a holder-found summary-first PUT ships its full state through the
+/// full-state driver instead of a fire-and-forget `ProbeReconcile` (#6675).
+///
+/// Both conditions must hold:
+/// - the delta is above `streaming_threshold`, the size at which the
+///   full-state driver itself streams. A smaller delta still leaves as an
+///   unconfirmed message (fragmented above one packet), but it is short.
+/// - the delta is at least half of `state_size`, the client's state that
+///   the full-state driver ships, so the originator uploads at most about
+///   twice the delta's bytes (plus the contract code). A `ProbeReconcile`
+///   stops at the first holder, while a routed PUT is stored and forwarded
+///   at each hop, so the network-wide cost can be higher. A large delta
+///   against a much larger state keeps the reconcile, because shipping the
+///   state would multiply the bytes; confirming that case needs a reply to
+///   `ProbeReconcile`.
+fn reconcile_delta_ships_full_state(
+    streaming_threshold: usize,
+    delta_size: usize,
+    state_size: usize,
+) -> bool {
+    crate::operations::should_use_streaming(streaming_threshold, delta_size)
+        && delta_size.saturating_mul(2) >= state_size
 }
 
 // --- Reply classification ---
@@ -1627,6 +1975,10 @@ enum ReplyClass {
     /// (`PUT_FORWARD_UNDELIVERED_CAUSE`): the PUT is known not to have left
     /// this node. Not terminal: the driver tries its next peer.
     ForwardUndelivered,
+    /// The originator-loopback relay's code-hash request to the first hop went
+    /// unanswered (`PUT_HOP_TIMED_OUT_CAUSE`). An ambiguous timeout like any
+    /// other (#5458): the hop may have stored the PUT. Not terminal.
+    HopTimedOut,
 
     /// A `Response` / `ResponseStreaming` that names a contract other than
     /// the one being PUT. Not terminal: the driver tries its next peer.
@@ -1640,6 +1992,14 @@ enum ReplyClass {
 /// so `bound_cause` passes it through unchanged.
 pub(crate) const PUT_FORWARD_UNDELIVERED_CAUSE: &str =
     "PUT: forward to the first hop could not be dispatched";
+
+/// `PutMsg::Error` cause the originator-loopback relay reports when the first
+/// hop did not answer its code-hash request within `OPERATION_TTL` (#3465).
+/// That request travels on a transaction of its own whose waiter is released at
+/// that point, so nothing can answer the attempt any more, and the client driver
+/// would otherwise sit out its stream-stall watchdog. Local to the originator,
+/// like [`PUT_FORWARD_UNDELIVERED_CAUSE`].
+pub(crate) const PUT_HOP_TIMED_OUT_CAUSE: &str = "PUT: the first hop did not answer in time";
 
 /// `requested` is the full key of the contract the PUT is for (instance id and
 /// code hash, both known to the PUT's originator and relays). A stored-reply
@@ -1693,6 +2053,14 @@ fn classify_reply(requested: &ContractKey, msg: &NetMessage) -> ReplyClass {
         {
             ReplyClass::ForwardUndelivered
         }
+        // Matched on the string like the cause above, so a remote peer can send
+        // it too. It buys the originator no more than a silent peer does: the
+        // attempt ends as an ambiguous timeout.
+        NetMessage::V1(NetMessageV1::Put(PutMsg::Error { cause, .. }))
+            if cause == PUT_HOP_TIMED_OUT_CAUSE =>
+        {
+            ReplyClass::HopTimedOut
+        }
         NetMessage::V1(NetMessageV1::Put(PutMsg::Error { cause, .. })) => {
             ReplyClass::TerminalError {
                 cause: PutTerminalError::from_wire(cause.clone()),
@@ -1734,11 +2102,19 @@ fn compute_put_attempt_timeout(
     value: &WrappedState,
     contract: &ContractContainer,
 ) -> std::time::Duration {
-    let payload_size_estimate = value
+    let payload_size_estimate = client_put_payload_size(value, contract);
+    crate::operations::streaming_aware_attempt_timeout(streaming_threshold, payload_size_estimate)
+}
+
+/// The payload size a client PUT's streaming decision is made on: state plus
+/// contract code plus parameters. One definition, shared by the driver's
+/// timeout and retry budget and by the client-side streaming-PUT admission
+/// (#6679), so all of them agree on which PUTs stream.
+pub(crate) fn client_put_payload_size(value: &WrappedState, contract: &ContractContainer) -> usize {
+    value
         .size()
         .saturating_add(contract.data().len())
-        .saturating_add(contract.params().size());
-    crate::operations::streaming_aware_attempt_timeout(streaming_threshold, payload_size_estimate)
+        .saturating_add(contract.params().size())
 }
 
 // --- Peer advance ---
@@ -1956,9 +2332,10 @@ fn deliver_outcome(op_manager: &OpManager, client_tx: Transaction, outcome: Driv
     //
     // Recording here rather than in the driver's arms is load-bearing:
     // `run_client_put` -> `drive_client_put` -> `drive_client_put_inner`
-    // is the only call chain, so this single funnel sees EVERY terminal
-    // outcome. The pre-#4828 code recorded a hardcoded `true` in the two
-    // success arms instead, which left the `Done((Err(..), _))` #4111
+    // is a client PUT's only call chain, so this single funnel sees EVERY
+    // terminal outcome of one. (`run_delegate_put`, the driver's other
+    // caller, records its own.) The pre-#4828 code recorded a hardcoded
+    // `true` in the two success arms instead, which left the `Done((Err(..), _))` #4111
     // bypass, `Exhausted`, and `InfrastructureError` paths recording
     // nothing at all — so `op_stats.puts.1` (the red "fail" number on the
     // ops card) was structurally unreachable. Do NOT re-inline this into
@@ -2105,6 +2482,39 @@ where
         crate::node::network_status::record_relayed_put();
     }
 
+    // Parameter size bound for a contract this node does not host (the same
+    // check as every other ingress). Checked before the driver is spawned, so
+    // an oversized new contract is neither stored nor forwarded from here: a
+    // declined transit offer would otherwise still forward it. The node's own
+    // client PUT was already checked at the client API.
+    if !originator_loopback
+        && let Some(too_large) =
+            crate::operations::put::reject_new_contract_container(&op_manager, &contract)
+    {
+        op_manager.active_relay_put_txs.remove(&incoming_tx);
+        if let Err(err) = relay_put_send_error(
+            &op_manager,
+            incoming_tx,
+            bound_cause(too_large.to_string()),
+            upstream_addr,
+            false,
+        )
+        .await
+        {
+            tracing::debug!(
+                tx = %incoming_tx,
+                %upstream_addr,
+                error = %err,
+                "PUT relay: could not report the parameter-size refusal upstream"
+            );
+        }
+        // Release the reply's `pending_op_results` slot, as the overload
+        // refusal below does.
+        tokio::task::yield_now().await;
+        op_manager.release_pending_op_slot(incoming_tx).await;
+        return Ok(());
+    }
+
     // Bound the relay drivers one source may have in flight, and the node's
     // total (ANT-2026-K0YQ8CG4). Held for the driver's lifetime. The node's
     // own client PUT (originator loopback) is not counted. Taken after the
@@ -2163,9 +2573,11 @@ where
     // blind-spot for that tx. Mirrors UPDATE's pre-spawn guard pattern.
     RELAY_PUT_INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     RELAY_PUT_SPAWNED_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let inflight_put_guard = Some(op_manager.track_inflight_put(*contract.key().id()));
     let guard = RelayPutInflightGuard {
         op_manager: op_manager.clone(),
         incoming_tx,
+        inflight_put_guard,
     };
 
     GlobalExecutor::spawn(run_relay_put(
@@ -2248,18 +2660,51 @@ where
         }
     };
 
+    // Parameter size bound, checked before the key hash and any disk read
+    // (the same check as every other ingress).
+    let params_rejected =
+        crate::operations::put::reject_new_contract_params(&op_manager, &key, &params);
+
     RELAY_PUT_INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     RELAY_PUT_SPAWNED_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let guard = RelayPutInflightGuard {
+    // Only mark the contract as having an in-flight PUT if `(key, params)`
+    // passes the cheap synchronous hash check so forged code-hash requests
+    // never insert into `inflight_puts` (#6513).
+    let key_matches_params = params_rejected.is_none()
+        && crate::operations::put::verify_key_matches_params(&key, &params);
+    let inflight_put_guard = key_matches_params.then(|| op_manager.track_inflight_put(*key.id()));
+    let mut guard = RelayPutInflightGuard {
         op_manager: op_manager.clone(),
         incoming_tx,
+        inflight_put_guard,
     };
 
     GlobalExecutor::spawn(async move {
+        if let Some(too_large) = params_rejected {
+            if let Err(err) = relay_put_send_error(
+                &op_manager,
+                incoming_tx,
+                bound_cause(too_large.to_string()),
+                upstream_addr,
+                false,
+            )
+            .await
+            {
+                tracing::debug!(
+                    tx = %incoming_tx,
+                    %key,
+                    error = %err,
+                    "PUT code-hash relay: failed to send parameter-size error"
+                );
+            }
+            drop(driver_permit);
+            drop(guard);
+            return;
+        }
         // Cheap cryptographic pre-check BEFORE touching disk/cache: verify
         // `key.id() == BLAKE3(code_hash || params)` so forged `(key, params)`
         // requests cannot trigger disk reads or wasted `NeedCode` fallbacks.
-        if !crate::operations::put::verify_key_matches_params(&key, &params) {
+        if !key_matches_params {
             tracing::warn!(
                 tx = %incoming_tx,
                 %key,
@@ -2296,6 +2741,10 @@ where
         {
             crate::node::LocalCodeLookup::Hit(c) => c,
             crate::node::LocalCodeLookup::Miss => {
+                // Release the in-flight PUT guard before awaiting NeedCode
+                // send so any waiting subscribe wakes promptly (or picks up
+                // the replacement full PUT).
+                guard.release_inflight_put();
                 let mut ctx = op_manager.op_ctx(incoming_tx);
                 let need = NetMessage::from(PutMsg::NeedCode {
                     id: incoming_tx,
@@ -2315,6 +2764,7 @@ where
                 return;
             }
             crate::node::LocalCodeLookup::Overloaded => {
+                guard.release_inflight_put();
                 if let Err(err) = relay_put_send_error(
                     &op_manager,
                     incoming_tx,
@@ -2341,6 +2791,9 @@ where
         let contract = match reconstruct_and_verify_container(&key, params, code) {
             Ok(c) => c,
             Err(reason) => {
+                // Release the in-flight PUT marker before awaiting the network
+                // send so waiting subscribes do not stall while sending the error.
+                guard.release_inflight_put();
                 tracing::warn!(
                     tx = %incoming_tx,
                     %key,
@@ -2612,19 +3065,26 @@ async fn try_forward_put_code_hash(
             CodeHashForwardOutcome::LoopbackDone(Ok(()))
         }
         Err(_elapsed) => {
-            // Preserve ambiguous-timeout semantics (#5458): the peer may have
-            // already stored the PUT and lost the reply, so never emit
-            // `PUT_FORWARD_UNDELIVERED_CAUSE`. With `touch_hop` already stamped
-            // at dispatch, `PutRetryDriver`'s own timeout excludes the peer and
-            // preserves local-success on exhaustion.
+            // `hop_tx`'s waiter is gone, so no reply can reach this attempt any
+            // more: end it now (#3465). Ambiguous-timeout semantics (#5458) are
+            // preserved: the peer may have stored the PUT and lost the reply,
+            // so never emit `PUT_FORWARD_UNDELIVERED_CAUSE`.
             tracing::warn!(
                 tx = %incoming_tx,
                 hop_tx = %hop_tx,
                 contract = %key,
                 target = %next_addr,
-                "PUT code-hash (loopback): hop timed out; preserving ambiguous timeout for originator"
+                "PUT code-hash (loopback): hop timed out; ending the originator's attempt"
             );
-            CodeHashForwardOutcome::LoopbackDone(Ok(()))
+            let res = relay_put_send_error(
+                op_manager,
+                incoming_tx,
+                PUT_HOP_TIMED_OUT_CAUSE.to_string(),
+                upstream_addr,
+                true,
+            )
+            .await;
+            CodeHashForwardOutcome::LoopbackDone(res)
         }
     }
 }
@@ -2644,17 +3104,38 @@ fn relay_put_error_cause(err: &OpError) -> String {
         // get the related state. Nodes upstream may hold the contract, and
         // another peer may be able to fetch it, so this is retryable.
         crate::operations::relay_admission::PUT_RELATED_UNAVAILABLE_CAUSE.to_string()
+    } else if matches!(
+        err,
+        OpError::PeerDisconnected { .. }
+            | OpError::UnexpectedOpState
+            | OpError::NotificationChannelError(_)
+            | OpError::NotificationError
+    ) {
+        // A transit relay that declined local storage (`AdmissionPolicy::Offer`)
+        // hit a transient downstream forward failure (disconnect, timeout, send
+        // error, wrong-key, or unexpected reply). Report a retryable cause so
+        // an upstream storer finalizes locally or the originator tries another
+        // peer instead of aborting the PUT with zero retries (#6636).
+        crate::operations::relay_admission::PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE.to_string()
     } else {
         bound_cause(err.to_string())
     }
 }
 
 /// RAII guard that decrements `RELAY_PUT_INFLIGHT`, bumps
-/// `RELAY_PUT_COMPLETED_TOTAL`, and removes the driver's `incoming_tx`
-/// from `active_relay_put_txs` on drop. Mirrors GET/UPDATE relay guards.
+/// `RELAY_PUT_COMPLETED_TOTAL`, removes the driver's `incoming_tx`
+/// from `active_relay_put_txs`, and releases the per-contract in-flight
+/// PUT tracker entry on drop. Mirrors GET/UPDATE relay guards.
 struct RelayPutInflightGuard {
     op_manager: Arc<OpManager>,
     incoming_tx: Transaction,
+    inflight_put_guard: Option<crate::node::InflightPutGuard>,
+}
+
+impl RelayPutInflightGuard {
+    fn release_inflight_put(&mut self) {
+        self.inflight_put_guard.take();
+    }
 }
 
 impl Drop for RelayPutInflightGuard {
@@ -2669,7 +3150,7 @@ impl Drop for RelayPutInflightGuard {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_relay_put<CB>(
-    guard: RelayPutInflightGuard,
+    mut guard: RelayPutInflightGuard,
     // Held until the driver exits (ANT-2026-K0YQ8CG4).
     _driver_permit: Option<crate::operations::relay_admission::RelayDriverPermit>,
     op_manager: Arc<OpManager>,
@@ -2685,6 +3166,7 @@ async fn run_relay_put<CB>(
 ) where
     CB: NetworkBridge + Clone + Send + 'static,
 {
+    let inflight_put_guard = guard.inflight_put_guard.take();
     let _guard = guard;
 
     let drive_result = drive_relay_put(
@@ -2698,6 +3180,7 @@ async fn run_relay_put<CB>(
         skip_list,
         upstream_addr,
         originator_loopback,
+        inflight_put_guard,
     )
     .await;
 
@@ -2836,7 +3319,7 @@ async fn run_relay_put<CB>(
 /// authoritative replica) far from where greedy GETs will look.
 ///
 /// This is the PUT analogue of CONNECT's terminus acceptance
-/// (`RelayState::step` in `operations/connect.rs`): a node is the routing terminus once it
+/// (`RelayState::handle_request` in `operations/connect.rs`): a node is the routing terminus once it
 /// cannot forward to a peer strictly closer to the target than itself.
 /// When that holds, finalize here — the closest-seen node along the
 /// chain — rather than push the request (and a worse-placed replica) to
@@ -2933,6 +3416,25 @@ async fn run_relay_put<CB>(
 /// The guard only fires when all three locations are known; a node with
 /// no location (pre-join / unknown addr) or an unresolvable upstream
 /// cannot reason about "closer", so it falls back to forward-always.
+///
+/// # Under-connected relays never claim terminus via the stop rule
+///
+/// "No connected peer is strictly closer" is only evidence about the network
+/// when the relay has enough neighbours for it to be. A relay with a handful
+/// of connections (or one still joining) almost never has a closer neighbour,
+/// so it stopped wherever it was: weather-harness PUTs (n=124, 2026-12-01..02)
+/// ending at peers with <= 8 connections were found by later GETs 86.7% of the
+/// time, against 98.2% at 25+. `PutHopCtx::resolve` therefore applies this
+/// predicate and then suppresses the stop for an under-connected relay
+/// (`ConnectionManager::is_underconnected_for_put_terminus`): it forwards to
+/// the router's pick. The skip list and HTL still bound the chain. This
+/// function stays the pure geometric rule.
+///
+/// Small networks: with fewer than about `ceil(min(min_connections,
+/// max_connections) / 3) + 1` peers every relay is under-connected, so the
+/// stop rule never fires there. Each hop still stores before forwarding, so
+/// the node closest to the key keeps its copy; the chain runs until HTL or the
+/// skip list ends it. That costs extra copies and latency, not findability.
 fn put_routing_should_terminate(
     upstream_loc: Option<Location>,
     own_loc: Option<Location>,
@@ -2980,6 +3482,11 @@ struct PutHopCtx {
     target: Location,
     /// `Some(own location)` when the chain descended to this node.
     descended_own: Option<Location>,
+    /// This relay has too few established connections (or is still joining)
+    /// for the stop rule to mean anything: it never claims terminus via the
+    /// stop rule. See
+    /// `ConnectionManager::is_underconnected_for_put_terminus`.
+    under_connected: bool,
 }
 
 impl PutHopCtx {
@@ -3005,6 +3512,10 @@ impl PutHopCtx {
             own_loc,
             target,
             descended_own: put_descended_own_loc(upstream_loc, own_loc, target),
+            under_connected: op_manager
+                .ring
+                .connection_manager
+                .is_underconnected_for_put_terminus(),
         }
     }
 
@@ -3020,13 +3531,18 @@ impl PutHopCtx {
                 (Some(own), loc @ Some(_)) => is_strictly_closer(loc, own, self.target),
                 _ => true,
             };
+        let stop = put_routing_should_terminate(
+            self.upstream_loc,
+            self.own_loc,
+            self.target,
+            closer_peer_exists,
+        );
         PutNextHop {
-            terminate: put_routing_should_terminate(
-                self.upstream_loc,
-                self.own_loc,
-                self.target,
-                closer_peer_exists,
-            ),
+            // An under-connected relay forwards to the router's pick instead of
+            // claiming terminus: with a handful of neighbours "none is closer"
+            // is not evidence that the chain reached the key's neighbourhood.
+            terminate: stop && !self.under_connected,
+            stop_suppressed: stop && self.under_connected,
             overridden: selection.overridden,
             peer: selection.peer,
             upstream_loc: self.upstream_loc,
@@ -3043,11 +3559,24 @@ struct PutNextHop {
     /// that non-streaming PUTs still send.
     peer: PeerKeyLocation,
     terminate: bool,
+    /// The stop rule fired but this relay is under-connected, so it forwards
+    /// (counted as `put_underconnected_forward_total` by the real drivers).
+    stop_suppressed: bool,
     /// The router's unrestricted pick was replaced by a strictly-closer peer.
     overridden: bool,
     upstream_loc: Option<Location>,
     own_loc: Option<Location>,
     next_hop_loc: Option<Location>,
+}
+
+impl PutNextHop {
+    /// The relay forwarded to a peer where the old stop rule would have
+    /// stopped with success (a strictly-closer override, or a suppressed
+    /// under-connected stop), so a non-overload error from that peer must not
+    /// fail a PUT the old rule would have answered with success.
+    fn finalizes_locally_on_other_error(&self) -> bool {
+        self.overridden || self.stop_suppressed
+    }
 }
 
 /// How a relay's forward to its next hop failed.
@@ -3073,9 +3602,10 @@ enum PutForwardFailure {
 /// since the PUT already has a hosted copy here and failing it would cost the
 /// client a retry for no gain. A `PutMsg::Error` with another cause is a
 /// verdict from downstream, so it keeps bubbling to the caller, except from a
-/// peer the router ranked worse (`hop_overridden`, chosen by the stop rule):
-/// failing the PUT where the old rule stopped with success would turn a
-/// placement improvement into a regression.
+/// peer the router ranked worse or one forwarded to in place of a stop
+/// (`hop_overridden`: a strictly-closer override, or an under-connected relay
+/// whose stop was suppressed): failing the PUT where the old rule stopped with
+/// success would turn a placement improvement into a regression.
 ///
 /// `drive_relay_put` passes `may_store_here`: a hop that skipped its store for
 /// related state it does not hold counts as a possible storer, and every arm
@@ -3092,6 +3622,48 @@ fn put_forward_failure_finalizes_locally(
             PutForwardFailure::Lost | PutForwardFailure::Overloaded => true,
             PutForwardFailure::OtherError => hop_overridden,
         }
+}
+
+/// Unlogged pre-store terminus probe for `drive_relay_put` (#4735, #6636).
+///
+/// Determines whether this hop is expected to finalize locally (so it must use
+/// `AdmissionPolicy::Unconditional`) or forward downstream (so a transit relay
+/// may use `AdmissionPolicy::Offer`) without emitting a `DecisionLog::Joinable`
+/// dataset row before `relay_put_store_or_skip().await?` can fail.
+fn probe_put_will_finalize_locally(
+    op_manager: &OpManager,
+    key: &ContractKey,
+    htl: usize,
+    new_skip_list: &HashSet<SocketAddr>,
+    first_hop_exclusions: &[SocketAddr],
+    hop_ctx: &PutHopCtx,
+) -> bool {
+    let probe_pick = |skip: &HashSet<SocketAddr>| {
+        op_manager.ring.descended_closest_potentially_hosting(
+            crate::router::dataset::DecisionLog::Unlogged,
+            key,
+            skip,
+            hop_ctx.descended_own,
+        )
+    };
+    let probe_next_hop = if htl > 0 {
+        let excluding = if first_hop_exclusions.is_empty() {
+            None
+        } else {
+            let mut skip = new_skip_list.clone();
+            skip.extend(first_hop_exclusions.iter().copied());
+            probe_pick(&skip)
+        };
+        excluding.or_else(|| probe_pick(new_skip_list))
+    } else {
+        None
+    };
+    match probe_next_hop.map(|peer| hop_ctx.resolve(peer)) {
+        Some(hop) => hop.terminate || hop.peer.socket_addr().is_none(),
+        None => {
+            bootstrap_gateway_target(op_manager, |addr| new_skip_list.contains(&addr)).is_none()
+        }
+    }
 }
 
 // NAMING LANDMINE: "relay" is a fossil of the hollow-relay firefight (#3763).
@@ -3113,6 +3685,7 @@ async fn drive_relay_put<CB>(
     skip_list: HashSet<SocketAddr>,
     upstream_addr: SocketAddr,
     originator_loopback: bool,
+    inflight_put_guard: Option<crate::node::InflightPutGuard>,
 ) -> Result<(), OpError>
 where
     CB: NetworkBridge + Clone + Send + 'static,
@@ -3135,62 +3708,11 @@ where
         "PUT relay: processing Request"
     );
 
-    // ── Step 1: Store contract locally (all nodes cache) ────────────────────
-    // NAMING LANDMINE: "cache" here = HOSTING. Storing on a routed PUT is
-    // legitimate hosting (a routed PUT is demand), evictable under LRU, not a
-    // lesser cache tier. To be renamed hosting-* after 0.2.94.
-    // See .claude/rules/hosting-invariants.md + #4642.
-    // Originator-loopback (a local client's own PUT, signaled explicitly by
-    // `originator_loopback = source_addr.is_none()` in dispatch) is ClientLocal
-    // so it lands in the reserved fair-queue lane; a genuine relay store stays
-    // NetworkRelay (#4534).
-    // Read only by the findability-probe stores below.
-    #[cfg(any(test, feature = "testing"))]
-    let apply_related_map = put_applies_related_map(op_manager, &incoming_tx, originator_loopback);
-    let (merged_value, stored_here, store_skipped, terminus) = relay_put_store_or_skip(
-        op_manager,
-        incoming_tx,
-        key,
-        &value,
-        &contract,
-        related_contracts.clone(),
-        htl,
-        originator_loopback,
-        upstream_addr,
-        entered,
-    )
-    .await?;
-    // `stored_here` is the store's own outcome: false when the experiment-only
-    // scatter-disabled path returned Ok without storing a copy, and false when
-    // the store was skipped for related state this node does not hold.
-    //
-    // A hop that skipped its store holds no copy, but can still become the
-    // storer: `terminus.finish` fetches the related contract itself and
-    // retries the store, and otherwise returns the skip error (answered
-    // upstream with the retryable `PUT_RELATED_UNAVAILABLE_CAUSE`). So the
-    // forward-failure rule (`put_forward_failure_finalizes_locally`) counts it
-    // as a possible storer, and every arm that then reports this node as the
-    // storer runs `terminus.finish` first. A hop that only skipped never
-    // reports success.
-    let may_store_here = stored_here || store_skipped.is_some();
-
-    // #5458: the contract is now durably stored on this node, independent of
-    // whatever happens to the downstream forward below. On the
-    // originator-loopback path, `incoming_tx` is the same `attempt_tx` the
-    // client's own retry loop (Task A) registered a `StreamProgress` handle
-    // under before sending — latch the fact so Task A can tell "this PUT
-    // never applied" apart from "it applied, we just never got the
-    // downstream reply" if its watchdog gives up waiting. A genuine relay
-    // hop's lookup is a harmless no-op: this node's own registry never had
-    // `incoming_tx` inserted (that only happens in the client's own
-    // `drive_retry_loop`, on the client's own node).
-    if store_skipped.is_none()
-        && let Some(progress) = op_manager.stream_progress_registry().get(&incoming_tx)
-    {
-        progress.mark_local_store_committed();
-    }
-
-    // ── Step 2: Build skip list + select next hop ──────────────────────────
+    // ── Step 0: Unlogged terminus probe so we know whether this hop will
+    // finalize locally (terminus -> `Unconditional`) or forward onward as a
+    // transit relay (`Offer`, #4735, #6636). Uses `DecisionLog::Unlogged` so a
+    // failed local store never emits an unjoined router decision; the joinable
+    // pick runs in Step 2 after local storage succeeds.
     let mut new_skip_list = skip_list;
     new_skip_list.insert(upstream_addr);
     if let Some(own_addr) = op_manager.ring.connection_manager.get_own_addr() {
@@ -3211,6 +3733,100 @@ where
         Vec::new()
     };
     let hop_ctx = PutHopCtx::new(op_manager, &key, upstream_addr);
+    // Only run the pre-store terminus probe on transit relays whose hosting
+    // cache is currently full of subscribed incumbents (`!would_admit_offer`).
+    // Originators and in-use contracts always admit unconditionally; normal
+    // unsaturated relays pass `Offer` without touching the router twice (avoiding
+    // double-counting router selection stats or shifting RNG streams), and any
+    // concurrent race where a terminus declines an offer is caught by the
+    // `if offer_declined` unconditional store fallback in Step 2.
+    let admission_policy = if originator_loopback || op_manager.ring.contract_in_use(&key) {
+        crate::ring::AdmissionPolicy::Unconditional
+    } else if op_manager.ring.would_admit_offer(
+        &key,
+        (value.size() as u64)
+            .saturating_add(crate::operations::put::container_params_size(&contract)),
+    ) {
+        crate::ring::AdmissionPolicy::Offer
+    } else if probe_put_will_finalize_locally(
+        op_manager,
+        &key,
+        htl,
+        &new_skip_list,
+        &first_hop_exclusions,
+        &hop_ctx,
+    ) {
+        crate::ring::AdmissionPolicy::Unconditional
+    } else {
+        crate::ring::AdmissionPolicy::Offer
+    };
+
+    // ── Step 1: Store contract locally (subject to admission policy) ────────
+    // Originator-loopback (a local client's own PUT, signaled explicitly by
+    // `originator_loopback = source_addr.is_none()` in dispatch) is ClientLocal
+    // so it lands in the reserved fair-queue lane; a genuine relay store stays
+    // NetworkRelay (#4534).
+    // Read only by the findability-probe stores below.
+    #[cfg(any(test, feature = "testing"))]
+    let apply_related_map = put_applies_related_map(op_manager, &incoming_tx, originator_loopback);
+    let (merged_value, stored_here, store_skipped, terminus, mut deferred_reclaim) =
+        relay_put_store_or_skip(
+            op_manager,
+            incoming_tx,
+            key,
+            &value,
+            &contract,
+            related_contracts.clone(),
+            htl,
+            originator_loopback,
+            upstream_addr,
+            entered,
+            admission_policy,
+        )
+        .await?;
+    // Local storage either committed (so poll 1 finds it immediately), was
+    // declined as a transit offer, or was skipped for `MissingRelated` (so
+    // downstream will store). Release the in-flight PUT guard now so incoming
+    // subscribes do not wait 2 s across the downstream forward (#6513);
+    // `RelayPutTerminusStore::fetch_and_store` re-acquires a guard if this hop
+    // later retries as terminus.
+    drop(inflight_put_guard);
+    let offer_declined = !stored_here
+        && store_skipped.is_none()
+        && admission_policy == crate::ring::AdmissionPolicy::Offer;
+    // `stored_here` is the store's own outcome: false when a non-terminus
+    // transit offer was declined (#4735), when the experiment-only
+    // scatter-disabled path returned Ok without storing a copy, or when the
+    // store was skipped for related state this node does not hold.
+    //
+    // A hop that skipped its store holds no copy, but can still become the
+    // storer: `terminus.finish` fetches the related contract itself and
+    // retries the store, and otherwise returns the skip error (answered
+    // upstream with the retryable `PUT_RELATED_UNAVAILABLE_CAUSE`). So the
+    // forward-failure rule (`put_forward_failure_finalizes_locally`) counts it
+    // as a possible storer, and every arm that then reports this node as the
+    // storer runs `terminus.finish` first. A hop that declined or only skipped
+    // never reports success.
+    let may_store_here = stored_here || store_skipped.is_some();
+
+    // #5458: the contract is now durably stored on this node, independent of
+    // whatever happens to the downstream forward below. On the
+    // originator-loopback path, `incoming_tx` is the same `attempt_tx` the
+    // client's own retry loop (Task A) registered a `StreamProgress` handle
+    // under before sending — latch the fact so Task A can tell "this PUT
+    // never applied" apart from "it applied, we just never got the
+    // downstream reply" if its watchdog gives up waiting. A genuine relay
+    // hop's lookup is a harmless no-op: this node's own registry never had
+    // `incoming_tx` inserted (that only happens in the client's own
+    // `drive_retry_loop`, on the client's own node).
+    if stored_here
+        && store_skipped.is_none()
+        && let Some(progress) = op_manager.stream_progress_registry().get(&incoming_tx)
+    {
+        progress.mark_local_store_committed();
+    }
+
+    // ── Step 2: Select next hop (joinable router log) + terminus guard ──────
     let pick = |skip: &HashSet<SocketAddr>| {
         op_manager.ring.descended_closest_potentially_hosting(
             crate::router::dataset::DecisionLog::Joinable(crate::node::network_status::OpType::Put),
@@ -3235,6 +3851,9 @@ where
     let mut hop_source = super::path_log::HopSource::Router;
     let (next_peer, next_addr, hop_overridden) = match next_hop {
         Some(peer) => {
+            // An under-connected relay never enters the `if hop.terminate`
+            // block below (`hop.terminate` is false for it; see
+            // `put_routing_should_terminate`).
             // Greedy-routing terminus guard (#4363): finalize here only when
             // the chain has provably descended to this node (the
             // closest-seen point) AND no connected peer is strictly closer to
@@ -3246,11 +3865,42 @@ where
             // `put_routing_should_terminate`.
             let target = hop_ctx.target;
             let hop = hop_ctx.resolve(peer);
-            let hop_overridden = hop.overridden;
+            // A hop forwarded past a stop (the override, or an under-connected
+            // relay whose stop was suppressed) keeps the old rule's success
+            // when the forward fails with a non-overload error: see
+            // `put_forward_failure_finalizes_locally`.
+            let hop_overridden = hop.finalizes_locally_on_other_error();
+            if hop.stop_suppressed {
+                crate::operations::relay_admission::record_put_underconnected_forward();
+                hop_source = super::path_log::HopSource::RouterUnderConnected;
+            }
             let (upstream_loc, own_loc, next_hop_loc) =
                 (hop.upstream_loc, hop.own_loc, hop.next_hop_loc);
             let peer = hop.peer;
             if hop.terminate {
+                // Ring drift or concurrent cache fill between Step 0/1 (offer
+                // declined) and Step 2 (became terminus): admit already-written
+                // state directly (disarming deferred reclamation) or store
+                // unconditionally BEFORE replication so we validate/merge first
+                // and never race `EvictContract` against a second `PutQuery`.
+                let (merged_value, store_skipped, terminus) =
+                    ensure_terminus_store_after_offer_decline(
+                        op_manager,
+                        incoming_tx,
+                        key,
+                        merged_value,
+                        &contract,
+                        related_contracts.clone(),
+                        htl,
+                        originator_loopback,
+                        upstream_addr,
+                        entered,
+                        offer_declined,
+                        deferred_reclaim.take(),
+                        store_skipped,
+                        terminus,
+                    )
+                    .await?;
                 // Finalize the operation at this closest-seen node (#4363
                 // placement) but STILL replicate the contract one hop onward so
                 // the UPDATE broadcast tree stays connected (#4509 convergence).
@@ -3340,6 +3990,24 @@ where
                         target_pub_key = %peer.pub_key(),
                         "PUT relay: next hop has no socket address"
                     );
+                    let (merged_value, store_skipped, terminus) =
+                        ensure_terminus_store_after_offer_decline(
+                            op_manager,
+                            incoming_tx,
+                            key,
+                            merged_value,
+                            &contract,
+                            related_contracts.clone(),
+                            htl,
+                            originator_loopback,
+                            upstream_addr,
+                            entered,
+                            offer_declined,
+                            deferred_reclaim.take(),
+                            store_skipped,
+                            terminus,
+                        )
+                        .await?;
                     // No next hop. A hop that skipped its store holds no copy and
                     // reports the skip upstream rather than success.
                     let merged_value = terminus.finish(merged_value, store_skipped).await?;
@@ -3439,7 +4107,26 @@ where
                 }
                 None => {
                     // No next hop and no configured gateway — genuinely
-                    // isolated, so this node is the final destination.
+                    // isolated, so this node is the final destination. Ensure
+                    // local storage succeeds before logging finalization.
+                    let (merged_value, store_skipped, terminus) =
+                        ensure_terminus_store_after_offer_decline(
+                            op_manager,
+                            incoming_tx,
+                            key,
+                            merged_value,
+                            &contract,
+                            related_contracts.clone(),
+                            htl,
+                            originator_loopback,
+                            upstream_addr,
+                            entered,
+                            offer_declined,
+                            deferred_reclaim.take(),
+                            store_skipped,
+                            terminus,
+                        )
+                        .await?;
                     super::path_log::log_finalized(
                         incoming_tx,
                         key,
@@ -3512,6 +4199,9 @@ where
     };
 
     // ── Step 3: Forward downstream, await Response, bubble up ──────────────
+    // Confirmed non-terminus forward: release any deferred post-write declined
+    // offer reclamation now (before awaiting the downstream round-trip).
+    drop(deferred_reclaim.take());
 
     let new_htl = htl.saturating_sub(1);
     // Depth reported when a forward fails and this node finalizes as the
@@ -3685,6 +4375,13 @@ where
             // stream-inactivity timeout (#4001). `None` here (non-streaming
             // relay, no registered handle) degrades to the plain send.
             let progress = op_manager.stream_progress_registry().get(&incoming_tx);
+            // #6592: ask the transport how the transfer ends. Without this a
+            // transfer the transport gave up on (the first hop never got the
+            // whole payload) was invisible here: the attempt only ended on the
+            // 240 s stall watchdog, a stall is ambiguous (#5458), so the PUT
+            // finished as a local success held only by this node, far from its
+            // key, and GETs for it found nothing.
+            let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
             if let Err(err) = conn_manager
                 .send_stream_with_progress(
                     next_addr,
@@ -3692,6 +4389,7 @@ where
                     bytes::Bytes::from(payload_bytes),
                     None,
                     progress.clone(),
+                    Some(completion_tx),
                     crate::node::OutboundStreamKind::Put,
                 )
                 .await
@@ -3716,6 +4414,62 @@ where
                     true,
                 )
                 .await;
+            }
+            // Wait for the transport's verdict on the payload. This task is
+            // the loopback relay's own, not the event loop, so waiting here
+            // holds nothing else up. Every transport path answers the sender
+            // or drops it (the UDP cwnd-wait abort answers `Dropped` since
+            // #6592). The wait is also capped at `STREAMING_ATTEMPT_TIMEOUT_CAP`
+            // from here, so a stream parked in a wedged connection task holds
+            // this task and its relay guard at most that long. It is not
+            // cancelled when the attempt ends first; a late answer then finds
+            // no waiter and changes nothing.
+            let completion = tokio::time::timeout(
+                crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP,
+                completion_rx,
+            )
+            .await
+            .ok();
+            match loopback_stream_verdict(completion) {
+                LoopbackStreamVerdict::HopFailed => {
+                    // End the attempt now as a lost connection to the hop,
+                    // through the same channel the prune path uses
+                    // (`TransactionOrphaned` -> `PeerDisconnected`):
+                    // `drive_retry_loop` blames the hop, `PutRetryDriver`
+                    // counts the attempt undelivered and excludes the hop, and
+                    // the next candidate is tried within the streaming budget.
+                    // The hop stays recorded so the attribution holds.
+                    tracing::warn!(
+                        tx = %incoming_tx,
+                        contract = %key,
+                        target = %next_addr,
+                        %stream_id,
+                        phase = "relay_put_loopback_stream_failed",
+                        "PUT relay (loopback): the transport gave up the payload \
+                         stream to the first hop; ending the attempt as \
+                         undelivered so the client driver tries its next \
+                         candidate (#6592)"
+                    );
+                    if let Err(err) = op_manager
+                        .notify_node_event(crate::message::NodeEvent::TransactionOrphaned {
+                            tx: incoming_tx,
+                            peer: next_addr,
+                        })
+                        .await
+                    {
+                        // Only when the event loop is gone or wedged; the
+                        // attempt then ends on its stall watchdog, as before
+                        // #6592.
+                        tracing::warn!(
+                            tx = %incoming_tx,
+                            error = %err,
+                            "PUT relay (loopback): failed to notify TransactionOrphaned \
+                             for a failed payload stream; the attempt ends on its \
+                             stall watchdog"
+                        );
+                    }
+                }
+                LoopbackStreamVerdict::NoVerdict => {}
             }
         } else {
             let forward = NetMessage::from(PutMsg::Request {
@@ -4019,6 +4773,11 @@ where
                 crate::ring::Location::from(&key),
                 crate::node::network_status::OpType::Put,
             );
+            // If this hop did not store a local copy (e.g. declined a transit
+            // hosting offer), it must NOT fabricate local success (#6636).
+            if !may_store_here {
+                return Err(OpError::UnexpectedOpState);
+            }
             // A hop that skipped its store holds no copy: it fetches and
             // stores first, or answers the skip (retryable) instead of success.
             let merged_value = terminus.finish(merged_value, store_skipped).await?;
@@ -4077,9 +4836,9 @@ where
             // Streaming response arrived from downstream. Slice A does
             // not relay-forward streaming payloads, so log and
             // synthesize a non-streaming Response upstream. This
-            // preserves correctness — the contract IS stored at this
-            // node (step 1, or `terminus.finish` if that store was
-            // skipped) — at the cost of the upstream not getting
+            // preserves correctness — downstream stored the contract (and
+            // this node also stored it unless a non-terminus transit offer was
+            // declined or skipped) — at the cost of the upstream not getting
             // the streamed payload. Slice B handles stream pass-through.
             tracing::warn!(
                 tx = %incoming_tx,
@@ -4218,23 +4977,6 @@ where
     }
 }
 
-/// Store a relayed PUT's contract locally: `put_contract` + `host_contract`
-/// (unconditional, so EVERY genuine PUT refreshes hosting recency —
-/// invariant 3 / #4903 review Fix 1) + (on first host, gated on the atomic
-/// `host_contract` `is_new` result) eviction teardown, then host formation
-/// through `operations::complete_host_formation` (announce, interest register,
-/// interest changes) while the contract is still hosted (#5780).
-///
-/// Shared between the non-streaming relay driver (`drive_relay_put`)
-/// and the streaming relay driver (`drive_relay_put_streaming`) so both
-/// paths run identical local-store semantics. Returns the post-merge
-/// `WrappedState` the caller forwards downstream / bubbles upstream.
-///
-/// This helper is **relay-only** — it never sets
-/// `mark_local_client_access` (that's originator-side). Errors emit a
-/// `put_failure` telemetry event and propagate, except a relayed PUT's
-/// MissingRelated store skip, which is logged at debug and counted by the
-/// caller in `RELAY_PUT_STORES_SKIPPED`.
 /// Fair-queue priority for a relay PUT's local store (#4534).
 ///
 /// A local client's own PUT enters the forwarding driver via originator-loopback,
@@ -4315,7 +5057,8 @@ pub(crate) mod related_counts {
         skipping_rings: parking_lot::Mutex<Vec<std::sync::Arc<crate::ring::Ring>>>,
     }
 
-    static COUNTS: LazyLock<DashMap<ContractInstanceId, Counts>> = LazyLock::new(DashMap::new);
+    static COUNTS: LazyLock<DashMap<ContractInstanceId, Counts>> =
+        LazyLock::new(crate::util::compact_dashmap);
 
     pub(crate) fn record_skipped(id: ContractInstanceId) {
         COUNTS
@@ -4596,6 +5339,9 @@ impl RelayPutTerminusStore {
         &self,
         first: ContractInstanceId,
     ) -> Result<WrappedState, Option<OpError>> {
+        // Re-track this contract while terminus fallback fetches related state
+        // and retries local storage so concurrent subscribes wait (#6513).
+        let _inflight_put_guard = self.op_manager.track_inflight_put(*self.key.id());
         let mut fetched = HashSet::new();
         let mut id = first;
         for _ in 0..RELAY_PUT_TERMINUS_MAX_FETCHES {
@@ -4629,10 +5375,11 @@ impl RelayPutTerminusStore {
                 self.priority,
                 self.cause,
                 crate::contract::PutOrigin::RelayedPutStore,
+                crate::ring::AdmissionPolicy::Unconditional,
             )
             .await
             {
-                Ok((stored, _)) => return Ok(stored),
+                Ok((stored, _, _)) => return Ok(stored),
                 Err(err) if err.is_missing_related() => match err.missing_related_id() {
                     Some(next) => id = next,
                     None => return Err(None),
@@ -4662,6 +5409,104 @@ impl RelayPutTerminusStore {
     }
 }
 
+/// Pending disk reclamation for a Step 1 `Offer` whose `put_contract` mutated
+/// disk state (`state_changed == true`) before `admit_hosted_contract` declined.
+///
+/// Deferring reclamation until Step 2 closes the `EvictContract` vs `PutQuery`
+/// ghost-hosting race: if Step 2 turns out to be a terminus, disarming this
+/// guard and calling `admit_hosted_contract(..., Unconditional)` directly
+/// keeps the already-persisted `merged_value` without a second `put_contract`
+/// or a racing `EvictContract`. On forwarding or any early exit, `Drop`
+/// automatically dispatches `reclaim_evicted_contract`.
+struct DeferredOfferReclaim {
+    op_manager: Arc<OpManager>,
+    key: ContractKey,
+    expected_gen: u64,
+    armed: bool,
+}
+
+impl DeferredOfferReclaim {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DeferredOfferReclaim {
+    fn drop(&mut self) {
+        if self.armed {
+            crate::operations::reclaim_evicted_contract(
+                &self.op_manager,
+                self.key,
+                self.expected_gen,
+            );
+        }
+    }
+}
+
+/// Complete unconditional terminus admission when Step 1 declined an `Offer`
+/// (due to ring drift, concurrent cache saturation, or post-merge size growth).
+#[allow(clippy::too_many_arguments)]
+async fn ensure_terminus_store_after_offer_decline(
+    op_manager: &Arc<OpManager>,
+    incoming_tx: Transaction,
+    key: ContractKey,
+    merged_value: WrappedState,
+    contract: &ContractContainer,
+    related_contracts: RelatedContracts<'static>,
+    htl: usize,
+    originator_loopback: bool,
+    upstream_addr: SocketAddr,
+    entered: tokio::time::Instant,
+    offer_declined: bool,
+    deferred_reclaim: Option<DeferredOfferReclaim>,
+    store_skipped: Option<OpError>,
+    terminus: RelayPutTerminusStore,
+) -> Result<(WrappedState, Option<OpError>, RelayPutTerminusStore), OpError> {
+    if let Some(reclaim) = deferred_reclaim {
+        // Step 1 already validated, merged, and persisted `merged_value` on
+        // disk (`state_changed == true`). Disarm reclamation and admit
+        // unconditionally with the exact post-merge byte size.
+        reclaim.disarm();
+        let cause = put_store_cause(originator_loopback);
+        let demand_origin =
+            crate::ring::DemandOrigin::from_cause_and_access(cause, crate::ring::AccessType::Put);
+        let is_relay = matches!(cause, crate::ring::HostingCause::TransitPut);
+        let _admit = crate::operations::admit_hosted_contract(
+            op_manager,
+            key,
+            merged_value.size() as u64,
+            crate::ring::AccessType::Put,
+            cause,
+            demand_origin,
+            crate::ring::AdmissionPolicy::Unconditional,
+            false,
+            true,
+            false,
+            is_relay,
+        )
+        .await;
+        return Ok((merged_value, store_skipped, terminus));
+    }
+    if offer_declined {
+        let (v, _, skipped, t, _) = relay_put_store_or_skip(
+            op_manager,
+            incoming_tx,
+            key,
+            &merged_value,
+            contract,
+            related_contracts,
+            htl,
+            originator_loopback,
+            upstream_addr,
+            entered,
+            crate::ring::AdmissionPolicy::Unconditional,
+        )
+        .await?;
+        return Ok((v, skipped, t));
+    }
+    Ok((merged_value, store_skipped, terminus))
+}
+
 /// The local store of a PUT relayed by another peer, or this node's own
 /// client's PUT, as both relay drivers (`drive_relay_put` and
 /// `drive_relay_put_streaming`) run it, so they cannot drift.
@@ -4676,8 +5521,8 @@ impl RelayPutTerminusStore {
 /// point where the driver would otherwise report this node as the storer, and
 /// the driver of a hop that forwarded calls
 /// [`RelayPutTerminusStore::note_forwarded`] once the forward is on its way,
-/// and later [`RelayPutTerminusStore::get_after_success`]. A definite rejection still stops the PUT here. The node's own client's
-/// attempt keeps the fetch.
+/// and later [`RelayPutTerminusStore::get_after_success`]. A definite rejection
+/// still stops the PUT here. The node's own client's attempt keeps the fetch.
 ///
 /// A relayed UPDATE needing related state differs: it defers on this node's
 /// own fetch and applies the result in place (`contract.rs::maybe_defer_upsert`,
@@ -4687,9 +5532,9 @@ impl RelayPutTerminusStore {
 ///
 /// Returns the value to forward, whether this node stored a copy in this op
 /// (`relay_put_store_locally`'s own outcome; false when the store was
-/// skipped), the skip error (if the store was skipped) and the terminus retry
-/// state. `entered` is when the driver was entered; the retry's deadline
-/// counts from it.
+/// skipped), the skip error (if the store was skipped), the terminus retry
+/// state, and any deferred post-write offer reclamation guard. `entered` is
+/// when the driver was entered; the retry's deadline counts from it.
 #[allow(clippy::too_many_arguments)]
 async fn relay_put_store_or_skip(
     op_manager: &Arc<OpManager>,
@@ -4702,7 +5547,17 @@ async fn relay_put_store_or_skip(
     originator_loopback: bool,
     upstream_addr: SocketAddr,
     entered: tokio::time::Instant,
-) -> Result<(WrappedState, bool, Option<OpError>, RelayPutTerminusStore), OpError> {
+    admission_policy: crate::ring::AdmissionPolicy,
+) -> Result<
+    (
+        WrappedState,
+        bool,
+        Option<OpError>,
+        RelayPutTerminusStore,
+        Option<DeferredOfferReclaim>,
+    ),
+    OpError,
+> {
     let store_priority = put_store_priority(originator_loopback);
     let apply_related_map = put_applies_related_map(op_manager, &incoming_tx, originator_loopback);
     let origin = put_store_origin(originator_loopback);
@@ -4728,10 +5583,13 @@ async fn relay_put_store_or_skip(
         store_priority,
         put_store_cause(originator_loopback),
         origin,
+        admission_policy,
     )
     .await;
-    let (merged_value, stored_here, store_skipped) = match stored {
-        Ok((merged, stored_here)) => (merged, stored_here, None),
+    let (merged_value, stored_here, store_skipped, deferred_reclaim) = match stored {
+        Ok((merged, stored_here, deferred_reclaim)) => {
+            (merged, stored_here, None, deferred_reclaim)
+        }
         Err(err) if !apply_related_map && err.is_missing_related() => {
             crate::contract::related_fetch::count_decision(
                 &RELAY_PUT_STORES_SKIPPED,
@@ -4749,7 +5607,7 @@ async fn relay_put_store_or_skip(
                 "PUT relay: related state not held locally; skipping the local \
                  store and forwarding unchanged"
             );
-            (value.clone(), false, Some(err))
+            (value.clone(), false, Some(err), None)
         }
         Err(err) => return Err(err),
     };
@@ -4768,15 +5626,25 @@ async fn relay_put_store_or_skip(
         deadline: entered + RELAY_PUT_TERMINUS_FETCH_BUDGET,
         forwarded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
-    Ok((merged_value, stored_here, store_skipped, terminus))
+    Ok((
+        merged_value,
+        stored_here,
+        store_skipped,
+        terminus,
+        deferred_reclaim,
+    ))
 }
 
-// NAMING LANDMINE: "store" (and the "relay_" prefix) here means HOSTING, not a
-// lesser cache tier or a hollow relay. A peer stores a contract because a PUT routed
-// through it, and a routed PUT is a demand signal, so the peer HOSTS the contract
-// (WASM+state, kept fresh in the update mesh) until LRU eviction. There is no cache
-// tier and no forward-without-hosting. Slated to be renamed hosting-* AFTER 0.2.94.
-// See .claude/rules/hosting-invariants.md terminology + epic #4642.
+/// Store a relayed PUT's contract locally via `put_contract` and the shared
+/// `admit_hosted_contract` chokepoint (#4735, #4903, #5780, #6636).
+///
+/// Originators, termini, and in-use contracts admit unconditionally;
+/// non-terminus transit relays evaluate `AdmissionPolicy::Offer` and decline
+/// rather than displacing subscribed incumbents. Shared between
+/// `drive_relay_put` and `drive_relay_put_streaming`; returns the post-merge
+/// `WrappedState`, whether the contract was admitted, and an optional
+/// [`DeferredOfferReclaim`] if `put_contract` mutated disk state before an
+/// `Offer` declined.
 #[allow(clippy::too_many_arguments)]
 async fn relay_put_store_locally(
     op_manager: &Arc<OpManager>,
@@ -4788,17 +5656,17 @@ async fn relay_put_store_locally(
     htl: usize,
     priority: crate::contract::Priority,
     // Hosting attribution: this one chokepoint serves BOTH the client-loopback
-    // PUT and the relay-hop PUT (see the comment on the `host_contract` call
-    // below), so the caller names which it is. `priority` correlates today
-    // (`ClientLocal` vs `NetworkRelay`) but is a scheduling knob, not an
-    // attribution: deriving the cause from it would silently re-label the
-    // counter the first time a lane is re-tuned. Telemetry only.
+    // PUT and the relay-hop PUT, so the caller names which it is. `priority`
+    // correlates today (`ClientLocal` vs `NetworkRelay`) but is a scheduling
+    // knob, not an attribution: deriving the cause from it would silently
+    // re-label the counter the first time a lane is re-tuned. Telemetry only.
     cause: crate::ring::HostingCause,
     // Provenance of the store, carried to the contract handler: only the
     // store of a PUT relayed by another peer is refused for missing related
     // state (see `PutOrigin`).
     origin: crate::contract::PutOrigin,
-) -> Result<(WrappedState, bool), OpError> {
+    admission_policy: crate::ring::AdmissionPolicy,
+) -> Result<(WrappedState, bool, Option<DeferredOfferReclaim>), OpError> {
     // EXPERIMENT-ONLY (findability_probe): suppress the every-hop PUT store so
     // the copy lands ONLY at the routing terminus (stored there explicitly by
     // `relay_put_finalize_scatter_disabled_store`). Return the value unmerged —
@@ -4806,9 +5674,36 @@ async fn relay_put_store_locally(
     // NOT for ship. See operations::findability_probe.
     #[cfg(any(test, feature = "testing"))]
     if crate::operations::findability_probe::scatter_disabled() {
-        return Ok((value, false));
+        return Ok((value, false, None));
     }
-    let (merged_value, _state_changed) = match super::put_contract(
+    // Non-terminus transit PUT offers decline before running `put_contract`
+    // when the hosting cache cannot admit without displacing subscribed
+    // incumbents (#4735, #6636). Avoids wasted WASM validation and disk writes;
+    // the caller still forwards the PUT downstream and does not finalize
+    // locally without a stored copy.
+    if admission_policy == crate::ring::AdmissionPolicy::Offer
+        && !op_manager.ring.is_hosting_contract(&key)
+        && !op_manager.ring.would_admit_offer(
+            &key,
+            (value.size() as u64)
+                .saturating_add(crate::operations::put::container_params_size(contract)),
+        )
+    {
+        op_manager.ring.record_offer_declined();
+        tracing::debug!(
+            tx = %incoming_tx,
+            contract = %key,
+            size_bytes = value.size(),
+            "PUT relay: declining transit-PUT hosting offer (insufficient unsubscribed headroom)"
+        );
+        return Ok((value, false, None));
+    }
+    // Capture state generation BEFORE `put_contract` so if a concurrent race
+    // declines an offer after `put_contract` commits, reclamation targets only
+    // this write's generation (`pre_write_gen + 1`) and can never delete a
+    // concurrent writer's state (#6636).
+    let pre_write_gen = op_manager.ring.state_generation(&key);
+    let (merged_value, state_changed) = match super::put_contract(
         op_manager,
         key,
         value.clone(),
@@ -4877,90 +5772,45 @@ async fn relay_put_store_locally(
         }
     };
 
-    // EVERY genuine PUT stamps hosting recency — including a repeat PUT to a
-    // contract this peer already hosts (invariant 3: "a real GET or PUT resets
-    // recency", and this applies to BOTH the client-loopback and the relay-hop
-    // PUT, which share this store chokepoint). This call is unconditional so a
-    // write-only publisher re-PUTting an already-hosted contract keeps its
-    // recency fresh instead of being stamped once at first host and becoming a
-    // cost-eviction candidate `COST_RATE_MIN_WINDOW` later — an evict →
-    // re-host churn loop (#4903 review Fix 1). Record the POST-merge size
-    // (`merged_value`), not the pre-merge `value`, so hosting-byte accounting
-    // reflects what is actually stored (#4903 review round-3 Fix 3).
-    let access_result = op_manager.ring.host_contract(
+    // Route hosting admission, recency refresh, evicted-in-use teardown, disk
+    // reclamation, and host formation through the shared chokepoint (#4735,
+    // #4903, #5780, #6636). Uses the POST-merge `merged_value.size()` and runs
+    // unconditionally on repeat PUTs so write-only publishers refresh recency.
+    let demand_origin =
+        crate::ring::DemandOrigin::from_cause_and_access(cause, crate::ring::AccessType::Put);
+    let is_relay = matches!(cause, crate::ring::HostingCause::TransitPut);
+    let admit = crate::operations::admit_hosted_contract(
+        op_manager,
         key,
         merged_value.size() as u64,
         crate::ring::AccessType::Put,
         cause,
-    );
-
-    // Gate the first-time-hosting side effects on the ATOMIC `host_contract`
-    // result (`is_new`), NOT a pre-await `is_hosting_contract` snapshot
-    // (#4903 review round-3 Fix 1): a sweep can evict this contract during the
-    // `put_contract().await` above, in which case `host_contract` re-adds it
-    // (`is_new = true`) and we MUST run evicted-teardown and host formation
-    // here (host formation itself is skipped if the contract has been evicted
-    // again by then). A stale pre-await "was already hosting" snapshot
-    // would skip them AND drop `access_result.evicted` (leaking the contracts
-    // this re-add shed to make room). On the already-hosted refresh path
-    // `is_new` is false and `evicted` is empty (`record_access_with_demand`
-    // refreshes recency/size/generation only, evicts nothing).
-    if access_result.is_new {
-        let evicted = access_result.evicted;
-
-        // Sync the InterestManager for any subscribed contract the
-        // subscriber-primary eviction shed + tore down (#4642 invariant 3). Run
-        // BEFORE the `unregister_local_hosting` loop below so that call observes
-        // the now-zeroed subscriber counts and reports full interest loss (→
-        // retraction via `removed_contracts`). Without this, ghost
-        // `interested_peers` / `peer_contracts` / `local_client_count` entries
-        // survive and mis-target UPDATE broadcasts / inflate upstream interest
-        // counts (PR #4734 Fix 1).
-        for teardown in &access_result.evicted_in_use_teardown {
-            crate::operations::sync_interest_for_evicted_in_use(op_manager, teardown);
-        }
-
-        let mut removed_contracts = Vec::new();
-        for (evicted_key, expected_generation) in evicted {
-            // Skip if re-hosted since the eviction decision (#5780): the
-            // re-host registered it, and unregistering here would take a
-            // hosted contract out of anti-entropy.
-            if !op_manager.ring.is_hosting_contract(&evicted_key)
-                && op_manager
-                    .interest_manager
-                    .unregister_local_hosting(&evicted_key)
-            {
-                removed_contracts.push(evicted_key);
-            }
-            // Reclaim on-disk storage for the evicted contract so the hosting
-            // budget is a real disk bound (subscription- and generation-gated
-            // inside the helper).
-            crate::operations::reclaim_evicted_contract(
-                op_manager,
-                evicted_key,
-                expected_generation,
-            );
-        }
-
-        // Form the host through the shared helper (announce, migration nudge,
-        // register, interest change), and only while the contract is still
-        // hosted: a sweep eviction between `host_contract` and here has already
-        // retracted it, and announcing afterwards would leave an advertisement
-        // and a local-hosting flag for a contract this node no longer holds
-        // (#5780).
-        if op_manager.ring.is_hosting_contract(&key) {
-            crate::operations::complete_host_formation(op_manager, key, removed_contracts).await;
-        } else if !removed_contracts.is_empty() {
-            crate::operations::broadcast_change_interests(
-                op_manager,
-                Vec::new(),
-                removed_contracts,
-            )
-            .await;
-        }
+        demand_origin,
+        admission_policy,
+        false,
+        true,
+        false,
+        is_relay,
+    )
+    .await;
+    if !admit.admitted {
+        // Concurrent race or post-merge size growth after `would_admit_offer`:
+        // only schedule reclamation when this `put_contract` actually mutated
+        // state (`state_changed`), targeting `pre_write_gen + 1`. Defer
+        // dispatch via `DeferredOfferReclaim` so `drive_relay_put` can disarm
+        // and admit unconditionally if Step 2 lands on a terminus arm (avoiding
+        // an `EvictContract` vs `PutQuery` ghost-hosting race); streaming PUT
+        // and forward paths drop it immediately.
+        let deferred = state_changed.then(|| DeferredOfferReclaim {
+            op_manager: op_manager.clone(),
+            key,
+            expected_gen: pre_write_gen.saturating_add(1),
+            armed: true,
+        });
+        return Ok((merged_value, false, deferred));
     }
 
-    Ok((merged_value, true))
+    Ok((merged_value, true, None))
 }
 
 /// Fire-and-forget a replication-only `PutMsg::Request` to `next_addr`
@@ -5560,10 +6410,12 @@ where
     RELAY_PUT_STREAMING_INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     RELAY_PUT_STREAMING_SPAWNED_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     dedup_guard.disarm();
+    let inflight_put_guard = Some(op_manager.track_inflight_put(*contract_key.id()));
     let guard = RelayPutStreamingInflightGuard {
         op_manager: op_manager.clone(),
         incoming_tx,
         _driver_permit: driver_permit,
+        inflight_put_guard,
     };
 
     GlobalExecutor::spawn(run_relay_put_streaming(
@@ -5593,6 +6445,9 @@ struct RelayPutStreamingInflightGuard {
     /// whole lifetime, unlike the stream admission permit, which covers only
     /// the unclaimed phase. `None` for the node's own streaming PUT.
     _driver_permit: Option<crate::operations::relay_admission::RelayDriverPermit>,
+    /// Tracks this contract as having an in-flight PUT (#6513) until local
+    /// storage finishes or skips (or the driver exits early).
+    inflight_put_guard: Option<crate::node::InflightPutGuard>,
 }
 
 /// Cause sent upstream when a streaming PUT announcement is refused, or its
@@ -5612,7 +6467,7 @@ impl Drop for RelayPutStreamingInflightGuard {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_relay_put_streaming<CB>(
-    guard: RelayPutStreamingInflightGuard,
+    mut guard: RelayPutStreamingInflightGuard,
     admission_permit: Option<super::stream_admission::RelayStreamPermit>,
     op_manager: Arc<OpManager>,
     conn_manager: CB,
@@ -5628,6 +6483,7 @@ async fn run_relay_put_streaming<CB>(
 ) where
     CB: NetworkBridge + Clone + Send + 'static,
 {
+    let inflight_put_guard = guard.inflight_put_guard.take();
     let _guard = guard;
 
     let drive_result = drive_relay_put_streaming(
@@ -5643,6 +6499,7 @@ async fn run_relay_put_streaming<CB>(
         subscribe,
         upstream_addr,
         originator_loopback,
+        inflight_put_guard,
     )
     .await;
 
@@ -5689,6 +6546,16 @@ async fn run_relay_put_streaming<CB>(
             // The chain's end could not get the related state: the same
             // retryable cause `run_relay_put` answers (`relay_put_error_cause`).
             crate::operations::relay_admission::PUT_RELATED_UNAVAILABLE_CAUSE.to_string()
+        } else if !originator_loopback
+            && matches!(
+                err,
+                OpError::PeerDisconnected { .. }
+                    | OpError::UnexpectedOpState
+                    | OpError::NotificationChannelError(_)
+                    | OpError::NotificationError
+            )
+        {
+            crate::operations::relay_admission::PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE.to_string()
         } else {
             bound_cause(format!("streaming PUT relay failed: {err}"))
         };
@@ -5837,6 +6704,7 @@ async fn drive_relay_put_streaming<CB>(
     subscribe: bool,
     upstream_addr: SocketAddr,
     originator_loopback: bool,
+    inflight_put_guard: Option<crate::node::InflightPutGuard>,
 ) -> Result<(), RelayStreamingFailure>
 where
     CB: NetworkBridge + Clone + Send + 'static,
@@ -6026,9 +6894,14 @@ where
     let mut terminus_replicate_to: Option<SocketAddr> = None;
     let mut terminus_next_hop_loc: Option<Location> = None;
     let mut terminus_fired = false;
+    let mut under_connected_forward = false;
     let next_hop = match next_hop {
         Some(peer) => {
             let hop = hop_ctx.resolve(peer);
+            if hop.stop_suppressed {
+                crate::operations::relay_admission::record_put_underconnected_forward();
+                under_connected_forward = true;
+            }
             let next_hop_loc = hop.next_hop_loc;
             let peer = hop.peer;
             if hop.terminate {
@@ -6102,6 +6975,8 @@ where
                 crate::ring::Location::from(&contract_key),
                 if via_bootstrap_gateway {
                     super::path_log::HopSource::BootstrapGateway
+                } else if under_connected_forward {
+                    super::path_log::HopSource::RouterUnderConnected
                 } else {
                     super::path_log::HopSource::Router
                 },
@@ -6165,6 +7040,7 @@ where
     // `handle_pure_network_message_v1` before the waiter installs —
     // `try_forward_driver_reply` would drop the reply as
     // OpNotPresent and the driver would hang until `OPERATION_TTL`.
+    let mut downstream_piped = false;
     let downstream_reply_rx: Option<(SocketAddr, tokio::sync::mpsc::Receiver<WaiterReply>)> =
         if let Some((next_addr, metadata_net, outbound_sid, forked_handle, embedded_metadata)) =
             piping
@@ -6206,6 +7082,8 @@ where
                     // Waiter is already installed; the downstream may still
                     // reply to the metadata alone (legacy would also try).
                     // Keep the receiver so the reply can be consumed.
+                } else {
+                    downstream_piped = true;
                 }
             }
             rx_opt.map(|rx| (next_addr, rx))
@@ -6230,6 +7108,7 @@ where
     let stream_data = match stream_handle.assemble().await {
         Ok(data) => data,
         Err(err) => {
+            stream_handle.cancel();
             tracing::error!(
                 tx = %incoming_tx,
                 %stream_id,
@@ -6272,28 +7151,59 @@ where
             OpError::invalid_transition(incoming_tx),
         ));
     }
+    // Parameter size bound (the same check as every other ingress). The body
+    // has already been piped onward when a downstream exists, so this refusal
+    // only stops THIS node from storing it: each later hop applies the same
+    // check at its own ingress (a hop that already hosts the contract is
+    // exempt), and the forwarded copy is not recalled.
+    if let Some(too_large) =
+        crate::operations::put::reject_new_contract_container(op_manager, &contract)
+    {
+        return Err(RelayStreamingFailure::BeforeReply(OpError::ContractError(
+            crate::contract::ContractError::ParametersTooLarge(too_large),
+        )));
+    }
 
     // ── Step 6: Store contract locally (shared helper with slice A) ──────
     // Clone the contract/related-contracts for a possible terminus replication
     // forward (#4509) before the store consumes `related_contracts`.
     let replicate_payload =
         terminus_replicate_to.map(|addr| (addr, contract.clone(), related_contracts.clone()));
+    // Non-terminus streaming transit relays use `AdmissionPolicy::Offer` (#4735,
+    // #6636) so they never displace subscribed incumbents; originators, termini
+    // (no downstream waiter), and hops whose `pipe_stream` failed store
+    // unconditionally.
+    let admission_policy =
+        if originator_loopback || !downstream_piped || op_manager.ring.contract_in_use(&key) {
+            crate::ring::AdmissionPolicy::Unconditional
+        } else {
+            crate::ring::AdmissionPolicy::Offer
+        };
     // Originator-loopback client PUT -> ClientLocal reserved lane (#4534), and
     // the same explicit provenance names the hosting cause.
-    let (merged_value, _stored_here, store_skipped, terminus) = relay_put_store_or_skip(
-        op_manager,
-        incoming_tx,
-        key,
-        &value,
-        &contract,
-        related_contracts,
-        htl,
-        originator_loopback,
-        upstream_addr,
-        entered,
-    )
-    .await
-    .map_err(RelayStreamingFailure::BeforeReply)?;
+    let (merged_value, stored_here, store_skipped, terminus, deferred_reclaim) =
+        relay_put_store_or_skip(
+            op_manager,
+            incoming_tx,
+            key,
+            &value,
+            &contract,
+            related_contracts,
+            htl,
+            originator_loopback,
+            upstream_addr,
+            entered,
+            admission_policy,
+        )
+        .await
+        .map_err(RelayStreamingFailure::BeforeReply)?;
+    // Streaming PUT already knows terminus vs forward before Step 6: drop
+    // immediately so any declined post-write offer reclaims without delay.
+    drop(deferred_reclaim);
+    let may_store_here = stored_here || store_skipped.is_some();
+    // Release the in-flight PUT guard once local storage completes or skips
+    // (#6513); `RelayPutTerminusStore::fetch_and_store` re-acquires if needed.
+    drop(inflight_put_guard);
 
     // Terminus guard fired (#4363) on the streaming path: finalize here but
     // still replicate the assembled contract one hop onward so the UPDATE
@@ -6377,6 +7287,9 @@ where
                 if !originator_loopback {
                     op_manager.release_pending_op_slot(incoming_tx).await;
                 }
+                if !may_store_here {
+                    return Err(RelayStreamingFailure::BeforeReply(err));
+                }
                 // Best-effort upstream reply after downstream failure: this
                 // node IS the storer (contract was put locally in step 6),
                 // so hop_count = max_htl - htl_we_received. A hop that
@@ -6418,6 +7331,11 @@ where
                 }
                 if !originator_loopback {
                     op_manager.release_pending_op_slot(incoming_tx).await;
+                }
+                if !may_store_here {
+                    return Err(RelayStreamingFailure::BeforeReply(
+                        OpError::UnexpectedOpState,
+                    ));
                 }
                 // Same as the channel-closed arm: this node stored locally
                 // in step 6 (or fetches and retries, or reports the skip).
@@ -6475,6 +7393,11 @@ where
                         crate::ring::Location::from(&key),
                         crate::node::network_status::OpType::Put,
                     );
+                }
+                if !may_store_here {
+                    return Err(RelayStreamingFailure::BeforeReply(
+                        OpError::UnexpectedOpState,
+                    ));
                 }
                 // Same as the error arms: a hop that skipped its store fetches
                 // and retries, or reports the skip.
@@ -6571,6 +7494,17 @@ where
                         crate::node::network_status::OpType::Put,
                     );
                 }
+                if !may_store_here {
+                    return relay_put_send_error(
+                        op_manager,
+                        incoming_tx,
+                        downstream_cause,
+                        upstream_addr,
+                        originator_loopback,
+                    )
+                    .await
+                    .map_err(RelayStreamingFailure::ReplyDispatch);
+                }
                 let _merged = terminus
                     .finish(merged_value, store_skipped)
                     .await
@@ -6597,6 +7531,11 @@ where
                     reply_variant = ?std::mem::discriminant(&other),
                     "PUT streaming relay: unexpected reply variant"
                 );
+                if !may_store_here {
+                    return Err(RelayStreamingFailure::BeforeReply(
+                        OpError::UnexpectedOpState,
+                    ));
+                }
                 // Same as the error arms: this node stored locally, or fetches
                 // and retries, or reports the skip.
                 let _merged = terminus
@@ -7444,38 +8383,49 @@ async fn drive_relay_probe_reconcile(
     // A probe reconcile merges into the local copy like a relayed UPDATE, so
     // it follows the same rule: an evicted copy awaiting reclamation is not
     // merged into (`Ring::may_merge_relayed_update`), the reconcile is routed
-    // on instead.
-    if op_manager.ring.is_receiving_updates(&key) && op_manager.ring.may_merge_relayed_update(&key)
-    {
-        // Merge via the same path an UPDATE uses; the contract executor
-        // fans the change out to the rest of the subscriber mesh
-        // automatically on a real state change (`BroadcastStateChange`,
-        // see `contract.rs`) — no explicit broadcast call needed here.
-        if let Err(err) = crate::operations::update::update_contract(
-            op_manager,
-            key,
-            UpdateData::Delta(delta),
-            RelatedContracts::default(),
-            crate::contract::Priority::NetworkRelay,
-            crate::node::ApplyOrigin::NetworkRelay,
-            // #5147: a PUT-path apply names no broadcast delivery targets, so
-            // it attests to no coverage. Registering an EMPTY set rather than
-            // skipping registration is deliberate: it collapses any concurrent
-            // relayed coverage for this contract, so a PUT's fan-out is never
-            // suppressed against a list belonging to someone else's broadcast.
-            crate::ring::broadcast_coverage::BroadcastOrigin::local(),
-        )
-        .await
-        {
-            tracing::debug!(
-                tx = %incoming_tx,
-                contract = %key,
-                error = %err,
-                phase = "relay_probe_reconcile_merge_failed",
-                "PUT probe-reconcile: delta merge failed (best-effort)"
-            );
+    // on instead. That includes a copy evicted after this check and before the
+    // merge ran (#5809, `OpError::RelayedApplyLostContract`): `'local_merge`
+    // is left early and the reconcile takes the routing path below, as it
+    // would have had the eviction landed a moment earlier.
+    'local_merge: {
+        let receiving_updates = op_manager.ring.is_receiving_updates(&key);
+        if receiving_updates && op_manager.ring.may_merge_relayed_update(&key) {
+            // Merge via the same path an UPDATE uses; the contract executor
+            // fans the change out to the rest of the subscriber mesh
+            // automatically on a real state change (`BroadcastStateChange`,
+            // see `contract.rs`) — no explicit broadcast call needed here.
+            // The delta is cloned so it can still be routed on if the copy is
+            // evicted mid-merge.
+            match crate::operations::update::update_contract(
+                op_manager,
+                key,
+                UpdateData::Delta(delta.clone()),
+                RelatedContracts::default(),
+                crate::contract::Priority::NetworkRelay,
+                crate::node::ApplyOrigin::NetworkRelay,
+                // #5147: a PUT-path apply names no broadcast delivery targets, so
+                // it attests to no coverage. Registering an EMPTY set rather than
+                // skipping registration is deliberate: it collapses any concurrent
+                // relayed coverage for this contract, so a PUT's fan-out is never
+                // suppressed against a list belonging to someone else's broadcast.
+                crate::ring::broadcast_coverage::BroadcastOrigin::local(),
+            )
+            .await
+            {
+                Ok(_) => {}
+                Err(OpError::RelayedApplyLostContract { .. }) => break 'local_merge,
+                Err(err) => {
+                    tracing::debug!(
+                        tx = %incoming_tx,
+                        contract = %key,
+                        error = %err,
+                        phase = "relay_probe_reconcile_merge_failed",
+                        "PUT probe-reconcile: delta merge failed (best-effort)"
+                    );
+                }
+            }
+            return Ok(());
         }
-        return Ok(());
     }
 
     let mut new_skip_list = skip_list;
@@ -7619,6 +8569,65 @@ mod tests {
         );
     }
 
+    /// #6675: a holder-found delta ships as full state only when it is above
+    /// the streaming threshold AND at least half the state. Boundaries on
+    /// both conditions.
+    #[test]
+    fn reconcile_delta_ships_full_state_boundaries() {
+        const T: usize = 64 * 1024;
+        // A web container: its delta is the whole state.
+        assert!(reconcile_delta_ships_full_state(
+            T,
+            3 * 1024 * 1024,
+            3 * 1024 * 1024
+        ));
+        // At the threshold the delta is not streamed by the full-state
+        // driver either: keep the reconcile.
+        assert!(!reconcile_delta_ships_full_state(T, T, T));
+        assert!(reconcile_delta_ships_full_state(T, T + 1, T + 1));
+        // Exactly half the state ships full state; just under half does not.
+        assert!(reconcile_delta_ships_full_state(T, 200_000, 400_000));
+        assert!(!reconcile_delta_ships_full_state(T, 200_000, 400_001));
+        // A large delta against a much larger state keeps the reconcile:
+        // shipping 50 MiB to save sending 100 KB unconfirmed is a regression.
+        assert!(!reconcile_delta_ships_full_state(
+            T,
+            100 * 1024,
+            50 * 1024 * 1024
+        ));
+        // A delta larger than the state (an append-only contract's delta
+        // carries headers) ships full state.
+        assert!(reconcile_delta_ships_full_state(T, T + 16, T));
+        // No overflow at the top of the range.
+        assert!(reconcile_delta_ships_full_state(T, usize::MAX, usize::MAX));
+    }
+
+    /// Source pin (#6675): `try_summary_first_put` must consult
+    /// `reconcile_delta_ships_full_state` BEFORE it sends the fire-and-forget
+    /// `ProbeReconcile`, and fall through to the full-state driver when it
+    /// says so. Comments are stripped, so a commented-out gate fails, and the
+    /// gate must be the `if` condition itself, so `if false && ...` fails.
+    #[test]
+    fn summary_first_put_gates_large_delta_before_reconcile_send() {
+        let body = extract_fn_body(production_source(), "async fn try_summary_first_put(");
+        let code = without_line_comments(body);
+        let gate = code
+            .find("if reconcile_delta_ships_full_state(")
+            .expect("try_summary_first_put must gate on reconcile_delta_ships_full_state");
+        let send = code
+            .find(".send_fire_and_forget(")
+            .expect("ProbeReconcile send_fire_and_forget not found");
+        assert!(
+            gate < send,
+            "the large-delta gate must run BEFORE the ProbeReconcile send \
+             (gate {gate} < send {send})"
+        );
+        assert!(
+            code[gate..send].contains("return SummaryFirstOutcome::FallThrough;"),
+            "a large delta must fall through to the full-state driver"
+        );
+    }
+
     fn dummy_tx() -> Transaction {
         Transaction::new::<PutMsg>()
     }
@@ -7721,6 +8730,7 @@ mod tests {
             own_loc: own,
             target,
             descended_own: put_descended_own_loc(upstream, own, target),
+            under_connected: false,
         }
     }
 
@@ -7926,6 +8936,125 @@ mod tests {
         });
         assert!(!r.terminate);
         assert_eq!(r.peer, farther);
+    }
+
+    /// An under-connected relay never claims terminus: the stop rule fires but
+    /// the hop forwards to the router's unrestricted pick and reports the
+    /// suppression (which the real drivers count).
+    #[test]
+    fn resolve_forwards_when_the_stop_rule_fires_on_an_under_connected_relay() {
+        let target = Location::new(0.5);
+        let mut hop = ctx(Some(Location::new(0.9)), Some(Location::new(0.3)), target);
+        hop.under_connected = true;
+        let pick = peer_near(0.05);
+        let r = hop.resolve(HopSelection {
+            peer: pick.clone(),
+            overridden: false,
+        });
+        assert!(!r.terminate, "an under-connected relay must not stop");
+        assert!(r.stop_suppressed, "the suppression is reported");
+        assert_eq!(r.peer, pick, "forwards to the router's pick");
+    }
+
+    /// The suppression is counted only when it changed the outcome: not when
+    /// the hop would have forwarded anyway (a closer pick, an override, no
+    /// descent, the originator loopback).
+    #[test]
+    fn resolve_does_not_report_a_suppression_when_the_hop_forwards_anyway() {
+        let target = Location::new(0.5);
+        let own = Location::new(0.3);
+        let upstream = Location::new(0.9);
+        let mut hop = ctx(Some(upstream), Some(own), target);
+        hop.under_connected = true;
+        let closer = hop.resolve(HopSelection {
+            peer: peer_near(0.45),
+            overridden: false,
+        });
+        assert!(!closer.terminate && !closer.stop_suppressed);
+        let overridden = hop.resolve(HopSelection {
+            peer: peer_near(0.45),
+            overridden: true,
+        });
+        assert!(!overridden.terminate && !overridden.stop_suppressed);
+        let mut loopback = ctx(Some(own), Some(own), target);
+        loopback.under_connected = true;
+        let r = loopback.resolve(HopSelection {
+            peer: peer_near(0.05),
+            overridden: false,
+        });
+        assert!(!r.terminate && !r.stop_suppressed, "originator loopback");
+        let mut unknown = ctx(None, Some(own), target);
+        unknown.under_connected = true;
+        let r = unknown.resolve(HopSelection {
+            peer: peer_near(0.05),
+            overridden: false,
+        });
+        assert!(!r.terminate && !r.stop_suppressed, "unknown upstream");
+    }
+
+    /// A relay that forwarded past a stop, by override or by an under-connected
+    /// suppression, keeps the old rule's success on a non-overload error from
+    /// that peer (#6439): `finalizes_locally_on_other_error` is what
+    /// `drive_relay_put` feeds to `put_forward_failure_finalizes_locally`.
+    #[test]
+    fn a_suppressed_stop_finalizes_locally_on_another_error() {
+        let target = Location::new(0.5);
+        let mut hop = ctx(Some(Location::new(0.9)), Some(Location::new(0.3)), target);
+        let plain = hop.resolve(HopSelection {
+            peer: peer_near(0.45),
+            overridden: false,
+        });
+        assert!(
+            !plain.finalizes_locally_on_other_error(),
+            "a closer router pick keeps bubbling"
+        );
+        let overridden = hop.resolve(HopSelection {
+            peer: peer_near(0.45),
+            overridden: true,
+        });
+        assert!(overridden.finalizes_locally_on_other_error());
+        hop.under_connected = true;
+        let suppressed = hop.resolve(HopSelection {
+            peer: peer_near(0.05),
+            overridden: false,
+        });
+        assert!(suppressed.stop_suppressed);
+        assert!(suppressed.finalizes_locally_on_other_error());
+        assert!(put_forward_failure_finalizes_locally(
+            true,
+            suppressed.finalizes_locally_on_other_error(),
+            PutForwardFailure::OtherError
+        ));
+    }
+
+    /// Production wiring: `PutHopCtx::new` reads `under_connected` from the live
+    /// `ConnectionManager` accessor (a hard-coded `false` would leave every
+    /// unit test green and the fix dead), and `drive_relay_put` derives
+    /// `hop_overridden` from the resolved hop.
+    #[test]
+    fn under_connected_is_wired_from_the_connection_manager() {
+        let src = include_str!("op_ctx_task.rs");
+        let body = crate::operations::route_attempt::driver_test_support::production_fn_body(
+            src,
+            "fn new(op_manager: &OpManager, key: &ContractKey, upstream_addr: SocketAddr) -> Self {",
+        );
+        let code: String = crate::contract::source_pin_util::strip_comments(body)
+            .split_whitespace()
+            .collect();
+        assert!(
+            code.contains(
+                "under_connected:op_manager.ring.connection_manager.is_underconnected_for_put_terminus()"
+            ),
+            "PutHopCtx::new must take under_connected from the ConnectionManager"
+        );
+        let relay = crate::operations::route_attempt::driver_test_support::production_fn_body(
+            src,
+            "async fn drive_relay_put<CB>(",
+        );
+        let relay: String = crate::contract::source_pin_util::strip_comments(relay)
+            .split_whitespace()
+            .collect();
+        assert!(relay.contains("lethop_overridden=hop.finalizes_locally_on_other_error();"));
     }
 
     /// The candidate filter keeps exactly the strictly-closer peers and keeps
@@ -8235,6 +9364,56 @@ mod tests {
         &FULL[..cutoff]
     }
 
+    /// #6679: the client's streaming-PUT permit rides on `inflight_put_guard`,
+    /// so every place `drive_client_put_inner` hands off to a follow-up
+    /// subscription (`maybe_subscribe_child`, directly or through
+    /// `publish_locally_stored_put`) must drop the guard first. Otherwise a
+    /// `blocking_subscribe` PUT holds one of its client's 4 permits for
+    /// minutes after the PUT itself finished.
+    #[test]
+    fn client_put_drops_inflight_guard_before_every_follow_up_subscription() {
+        let prod = production_source();
+        let body = without_line_comments(extract_fn_body(prod, "async fn drive_client_put_inner("));
+        let drop_stmt = "drop(inflight_put_guard.take());";
+        let mut calls = 0;
+        for call in ["maybe_subscribe_child(", "publish_locally_stored_put("] {
+            for (at, _) in body.match_indices(call) {
+                let line_start = body[..at].rfind('\n').map_or(0, |n| n + 1);
+                let prefix = body[line_start..at].trim();
+                // Statement position: a bare call, `.await`ed or returned.
+                if !(prefix.is_empty() || prefix == "return Ok(") {
+                    continue;
+                }
+                calls += 1;
+                let drop_at = body[..at].rfind(drop_stmt).unwrap_or_else(|| {
+                    panic!("`{call}` at byte {at} of drive_client_put_inner has no guard drop before it")
+                });
+                // The drop must be in the call's own block or an enclosing
+                // one: no `}` between them may close the block the drop is in.
+                let mut depth = 0i32;
+                for c in body[drop_at..at].chars() {
+                    match c {
+                        '{' => depth += 1,
+                        '}' => depth -= 1,
+                        _ => {}
+                    }
+                    assert!(
+                        depth >= 0,
+                        "`{call}` at byte {at} of drive_client_put_inner must be \
+                         preceded in its own block by `{drop_stmt}`; the nearest \
+                         drop is in a block that has already closed"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            calls, 4,
+            "expected the four follow-up-subscription hand-offs in \
+             drive_client_put_inner; if one was added or removed, check its \
+             guard drop and update this count"
+        );
+    }
+
     /// Isolate a named fn's body by brace-matching from its opening `{`
     /// to the matching `}`, so a pin cannot silently run past the
     /// function into unrelated source. The defect this replaces did
@@ -8338,12 +9517,16 @@ mod tests {
         let body = extract_fn_body(src, "async fn try_summary_first_put(");
         assert_eq!(
             path_log_calls(body, "log_summary_first_outcome"),
-            7,
+            8,
             "probe_failed, unexpected_reply, new_contract, missing_holder_summary, \
-             delta_suppressed_incompat, delta_failed, reconciled_existing"
+             delta_suppressed_incompat, delta_failed, delta_too_large, reconciled_existing"
         );
         let code = without_line_comments(body);
-        for outcome in ["\"new_contract\"", "\"reconciled_existing\""] {
+        for outcome in [
+            "\"new_contract\"",
+            "\"delta_too_large\"",
+            "\"reconciled_existing\"",
+        ] {
             assert!(code.contains(outcome), "missing outcome {outcome}");
         }
 
@@ -8417,7 +9600,8 @@ mod tests {
     /// Issue #4828 (same class as #4009 / #4010): `deliver_outcome` is the
     /// single funnel every client PUT terminal outcome passes through
     /// (`run_client_put` -> `drive_client_put` -> `drive_client_put_inner`
-    /// is the only call chain), so it MUST record the dashboard
+    /// is its only call chain; `run_delegate_put` records its own), so it
+    /// MUST record the dashboard
     /// `op_stats.puts` counter there. Recording in the driver's success
     /// arms instead — which is what this file did before #4828 — left
     /// every failure arm (`Done((Err(..), _))` #4111 bypass,
@@ -8873,6 +10057,7 @@ mod tests {
                 | ReplyClass::TerminalError { .. }
                 | ReplyClass::Overloaded
                 | ReplyClass::ForwardUndelivered
+                | ReplyClass::HopTimedOut
                 | ReplyClass::WrongKey
                 | ReplyClass::Unexpected) => {
                     panic!("expected Stored, got {other:?} for hc={hc}")
@@ -8897,6 +10082,7 @@ mod tests {
                 | ReplyClass::TerminalError { .. }
                 | ReplyClass::Overloaded
                 | ReplyClass::ForwardUndelivered
+                | ReplyClass::HopTimedOut
                 | ReplyClass::WrongKey
                 | ReplyClass::Unexpected) => {
                     panic!("expected Stored, got {other:?} for hc={hc}")
@@ -9004,6 +10190,9 @@ mod tests {
                 "Error envelope must NOT classify as Unexpected — that \
                  returns RetryLoopOutcome::Unexpected, dropping the cause"
             ),
+            ReplyClass::HopTimedOut => {
+                panic!("an ordinary error cause must NOT classify as HopTimedOut")
+            }
             ReplyClass::ForwardUndelivered => {
                 panic!("an ordinary error cause must NOT classify as ForwardUndelivered")
             }
@@ -9012,6 +10201,18 @@ mod tests {
             }
             ReplyClass::WrongKey => panic!("an error envelope carries no key"),
         }
+    }
+
+    #[test]
+    fn classify_reply_hop_timeout_cause_is_a_retryable_timeout() {
+        let msg = NetMessage::V1(NetMessageV1::Put(PutMsg::Error {
+            id: dummy_tx(),
+            cause: PUT_HOP_TIMED_OUT_CAUSE.to_string(),
+        }));
+        assert!(matches!(
+            classify_reply(&dummy_key(), &msg),
+            ReplyClass::HopTimedOut
+        ));
     }
 
     /// Issue #4111 boundary: `classify_reply` preserves an empty cause
@@ -9036,6 +10237,7 @@ mod tests {
             | ReplyClass::LocalCompletion { .. }
             | ReplyClass::Overloaded
             | ReplyClass::ForwardUndelivered
+            | ReplyClass::HopTimedOut
             | ReplyClass::WrongKey
             | ReplyClass::Unexpected => {
                 panic!("expected TerminalError with empty cause")
@@ -9071,6 +10273,7 @@ mod tests {
             | ReplyClass::LocalCompletion { .. }
             | ReplyClass::Overloaded
             | ReplyClass::ForwardUndelivered
+            | ReplyClass::HopTimedOut
             | ReplyClass::WrongKey
             | ReplyClass::Unexpected => {
                 panic!("expected TerminalError with truncated cause")
@@ -9093,6 +10296,7 @@ mod tests {
             | ReplyClass::LocalCompletion { .. }
             | ReplyClass::Overloaded
             | ReplyClass::ForwardUndelivered
+            | ReplyClass::HopTimedOut
             | ReplyClass::WrongKey
             | ReplyClass::Unexpected => panic!("expected TerminalError"),
         }
@@ -9215,6 +10419,7 @@ mod tests {
             | ReplyClass::LocalCompletion { .. }
             | ReplyClass::Overloaded
             | ReplyClass::ForwardUndelivered
+            | ReplyClass::HopTimedOut
             | ReplyClass::WrongKey
             | ReplyClass::Unexpected => {
                 panic!(
@@ -9739,6 +10944,131 @@ mod tests {
         let elapsed = progress.now().saturating_sub(started);
         assert!(elapsed >= CAP, "the VirtualTime clock must have advanced");
         assert_eq!(streaming_attempt_plan(elapsed), None);
+    }
+
+    /// #6592: what each transport answer for the loopback payload stream
+    /// means for the attempt. Only a drop ends it against the hop; a delivery,
+    /// this node's own egress abandon, a sender dropped without an answer, or
+    /// no answer within the wait leaves the attempt to its reply or its stall
+    /// watchdog.
+    #[test]
+    fn loopback_stream_verdict_decision_table() {
+        use crate::transport::StreamSendOutcome;
+        assert_eq!(
+            loopback_stream_verdict(Some(Ok(StreamSendOutcome::Dropped))),
+            LoopbackStreamVerdict::HopFailed
+        );
+        assert_eq!(
+            loopback_stream_verdict(Some(Ok(StreamSendOutcome::EgressAbandoned))),
+            LoopbackStreamVerdict::NoVerdict,
+            "this node's uplink deadline says nothing against the hop"
+        );
+        assert_eq!(
+            loopback_stream_verdict(Some(Ok(StreamSendOutcome::Delivered))),
+            LoopbackStreamVerdict::NoVerdict
+        );
+        let (tx, rx) = tokio::sync::oneshot::channel::<StreamSendOutcome>();
+        drop(tx);
+        let closed = rx.blocking_recv();
+        assert!(closed.is_err(), "premise: a dropped sender reads as closed");
+        assert_eq!(
+            loopback_stream_verdict(Some(closed)),
+            LoopbackStreamVerdict::NoVerdict
+        );
+        assert_eq!(
+            loopback_stream_verdict(None),
+            LoopbackStreamVerdict::NoVerdict
+        );
+    }
+
+    /// #6592: the same-hop re-ask after a lost-connection attempt. It needs
+    /// room under the cap, a recorded hop that is still connected, and is
+    /// used at most once per PUT.
+    #[test]
+    fn reask_live_hop_decision_table() {
+        let hop = PeerKeyLocation::random();
+        let addr = hop.socket_addr().expect("random peer has an address");
+        let connected = |_: std::net::SocketAddr| Some(hop.clone());
+        let gone = |_: std::net::SocketAddr| None;
+
+        let mut reasked = false;
+        assert!(reask_live_hop(false, &mut reasked, Some(addr), connected).is_none());
+        assert!(!reasked, "no cap room: nothing used");
+        assert!(reask_live_hop(true, &mut reasked, None, connected).is_none());
+        assert!(!reasked, "no recorded hop: nothing used");
+        assert!(reask_live_hop(true, &mut reasked, Some(addr), gone).is_none());
+        assert!(!reasked, "hop disconnected: nothing used");
+        assert_eq!(
+            reask_live_hop(true, &mut reasked, Some(addr), connected),
+            Some(hop.clone())
+        );
+        assert!(reasked);
+        assert!(
+            reask_live_hop(true, &mut reasked, Some(addr), connected).is_none(),
+            "one re-ask per PUT"
+        );
+    }
+
+    /// #6592: the originator-loopback streaming forward must hand the
+    /// transport a completion channel and act on its answer. Without either,
+    /// a stream the transport drops ends only on the stall watchdog and
+    /// the PUT reports a local success far from the key. The behavioural
+    /// guard is `test_put_stream_failed_by_the_transport_is_retried_on_another_peer`
+    /// in `tests/simulation_integration.rs`; this pins the two calls so a
+    /// refactor of the branch cannot drop them silently.
+    #[test]
+    fn loopback_streaming_forward_acts_on_the_transport_completion() {
+        let src = include_str!("op_ctx_task.rs");
+        let tests_at = src
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("test module");
+        // Comments stripped, so a commented-out call cannot satisfy the pin.
+        let production = crate::contract::source_pin_util::strip_comments(&src[..tests_at]);
+        let send_at = production
+            .find(".send_stream_with_progress(")
+            .expect("loopback streaming forward");
+        let after_send = &production[send_at..];
+        let call_end = after_send.find(".await").expect("send is awaited");
+        assert!(
+            after_send[..call_end].contains("Some(completion_tx)"),
+            "the loopback stream send must pass its completion channel"
+        );
+        let check = "match loopback_stream_verdict(completion) {";
+        let check_at = after_send.find(check).expect(
+            "the loopback branch must decide on the transport's answer \
+             through loopback_stream_verdict",
+        );
+        let line_start = after_send[..check_at].rfind('\n').map_or(0, |n| n + 1);
+        assert!(
+            after_send[line_start..check_at].trim().is_empty(),
+            "the completion check must be at statement position"
+        );
+        assert!(
+            after_send[..check_at].contains(
+                "tokio::time::timeout(\n                crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP,\n                completion_rx,"
+            ),
+            "the verdict must wait on the receiver paired with the send, for \
+             up to the streaming attempt cap"
+        );
+        let branch_end = after_send[check_at..]
+            .find("LoopbackStreamVerdict::NoVerdict => {}")
+            .expect("end of the verdict match");
+        let hop_arm = &after_send[check_at..check_at + branch_end];
+        assert!(
+            hop_arm.contains("LoopbackStreamVerdict::HopFailed =>"),
+            "a hop failure arm"
+        );
+        let orphan = hop_arm
+            .find("NodeEvent::TransactionOrphaned {")
+            .expect("a failed stream must orphan the attempt");
+        assert!(
+            hop_arm[orphan..].contains("peer: next_addr"),
+            "the orphan notice must name the hop the stream went to"
+        );
+        assert!(
+            !hop_arm.contains("clear_hop("),
+            "the hop must stay recorded so the failure is attributed to it"
+        );
     }
 
     /// #5458: the decision table for `exhausted_attempt_is_local_success`.
@@ -10315,44 +11645,44 @@ mod tests {
             "helper MUST call put_contract"
         );
         assert!(
-            helper_src.contains("host_contract("),
-            "helper MUST call ring.host_contract for first-time hosting"
+            helper_src.contains("crate::operations::admit_hosted_contract("),
+            "helper MUST route hosting admission through operations::admit_hosted_contract"
         );
-        // #5780: the announce lives in `complete_host_formation`. Match the
-        // call at statement position, so a doc comment naming it cannot
-        // satisfy the pin.
+        const OPS: &str = include_str!("../../operations.rs");
+        let admit_start = OPS
+            .find("pub(crate) async fn admit_hosted_contract(")
+            .expect("admit_hosted_contract not found");
+        let admit_end = OPS[admit_start..]
+            .find("\npub(crate) async fn complete_host_formation(")
+            .expect("admit_hosted_contract body end not found")
+            + admit_start;
+        let admit_src = &OPS[admit_start..admit_end];
         assert!(
-            helper_src.lines().any(|line| line
-                .trim_start()
-                .starts_with("crate::operations::complete_host_formation(")),
-            "helper MUST form the host through complete_host_formation (announce + register)"
-        );
-        // PR #4734 Fix 1: the eviction handler must sync the InterestManager for
-        // any subscribed contract the subscriber-primary eviction shed + tore
-        // down, or ghost interested_peers / peer_contracts / local_client_count
-        // entries survive (they mis-target UPDATE broadcasts and do NOT
-        // self-heal). A dropped call must trip this pin.
-        assert!(
-            helper_src.contains("evicted_in_use_teardown"),
-            "helper MUST consume access_result.evicted_in_use_teardown"
+            admit_src.contains("admit_contract("),
+            "admit_hosted_contract MUST call ring.admit_contract"
         );
         assert!(
-            helper_src.contains("operations::sync_interest_for_evicted_in_use("),
-            "helper MUST call operations::sync_interest_for_evicted_in_use to sync \
+            admit_src
+                .lines()
+                .any(|line| line.trim_start().starts_with("complete_host_formation(")),
+            "admit_hosted_contract MUST form the host through complete_host_formation (announce + register)"
+        );
+        assert!(
+            admit_src.contains("evicted_in_use_teardown"),
+            "admit_hosted_contract MUST consume access_result.evicted_in_use_teardown"
+        );
+        assert!(
+            admit_src.contains("sync_interest_for_evicted_in_use("),
+            "admit_hosted_contract MUST call sync_interest_for_evicted_in_use to sync \
              the InterestManager (and release delegate demand) after a subscribed \
              eviction"
         );
     }
 
     /// Pin (#4903 review Fix 1 / invariant 3): `relay_put_store_locally` MUST
-    /// call `ring.host_contract(.., AccessType::Put)` UNCONDITIONALLY — i.e.
-    /// BEFORE (outside) the first-time-hosting gate — so a repeat PUT to an
-    /// already-hosted contract refreshes hosting recency (`recency_seq` /
-    /// `last_genuine_access`). This applies to BOTH the client-loopback and the
-    /// relay-hop PUT, which share this store chokepoint. When the stamp was
-    /// gated on the first-time gate, a write-only publisher re-PUTting every few
-    /// seconds was stamped once at first host and became a cost-eviction
-    /// candidate `COST_RATE_MIN_WINDOW` later — an evict → re-host churn loop.
+    /// call `operations::admit_hosted_contract(..., AccessType::Put, ...)`
+    /// UNCONDITIONALLY — i.e. BEFORE (outside) any first-time-hosting gate —
+    /// so a repeat PUT to an already-hosted contract refreshes hosting recency.
     #[test]
     fn relay_put_store_locally_stamps_recency_on_repeat_put() {
         let src = include_str!("op_ctx_task.rs");
@@ -10364,28 +11694,38 @@ mod tests {
             .expect("relay_put_store_locally body end not found")
             + start;
         let body = &src[start..end];
-        let host_pos = body
-            .find(".host_contract(")
-            .expect("relay_put_store_locally must call ring.host_contract");
-        let gate_pos = body
-            .find("if access_result.is_new")
-            .expect("first-time-hosting gate not found");
         assert!(
-            host_pos < gate_pos,
-            "host_contract MUST run before (outside) the first-time-hosting gate \
+            body.contains("crate::operations::admit_hosted_contract(")
+                && body.contains("crate::ring::AccessType::Put"),
+            "relay_put_store_locally must call operations::admit_hosted_contract with AccessType::Put"
+        );
+        const OPS: &str = include_str!("../../operations.rs");
+        let admit_start = OPS
+            .find("pub(crate) async fn admit_hosted_contract(")
+            .expect("admit_hosted_contract not found");
+        let admit_end = OPS[admit_start..]
+            .find("\npub(crate) async fn complete_host_formation(")
+            .expect("admit_hosted_contract body end not found")
+            + admit_start;
+        let admit_body = &OPS[admit_start..admit_end];
+        let admit_pos = admit_body
+            .find(".admit_contract(")
+            .expect("admit_hosted_contract must call ring.admit_contract");
+        let gate_pos = admit_body
+            .find("access_result.is_new")
+            .expect("first-time-hosting gate not found in admit_hosted_contract");
+        assert!(
+            admit_pos < gate_pos,
+            "admit_contract MUST run before (outside) the first-time-hosting gate \
              so a repeat PUT refreshes hosting recency (invariant 3: a real PUT \
              resets recency; #4903 review Fix 1)"
         );
     }
 
     /// Pin (#4903 review round-3 Fix 1 + Fix 3): `relay_put_store_locally` MUST
-    /// (1) gate the first-time-hosting side effects on the ATOMIC
-    ///     `access_result.is_new`, NOT a pre-await `is_hosting_contract` /
-    ///     `was_hosting` snapshot. A sweep can evict the contract during the
-    ///     `put_contract().await`; only the atomic `host_contract` result knows
-    ///     the re-add is new, so a stale pre-await snapshot would skip
-    ///     announce / interest-register and DROP `access_result.evicted`
-    ///     (leaking the contracts the re-add shed); and
+    /// (1) gate first-time-hosting side effects inside `admit_hosted_contract`
+    ///     on the ATOMIC `access_result.is_new`, NOT a pre-await `was_hosting`
+    ///     snapshot; and
     /// (2) charge hosting bytes as the POST-merge `merged_value.size()`, not the
     ///     pre-merge input `value.size()`.
     #[test]
@@ -10400,12 +11740,7 @@ mod tests {
             + start;
         let body = &src[start..end];
 
-        // (1) The gate is the atomic result, and NO pre-await snapshot survives.
-        assert!(
-            body.contains("if access_result.is_new"),
-            "first-time-hosting side effects MUST be gated on the atomic \
-             host_contract `is_new`, not a pre-await snapshot"
-        );
+        // (1) No pre-await snapshot survives in relay_put_store_locally.
         assert!(
             !body.contains("was_hosting"),
             "no pre-await `was_hosting` / `is_hosting_contract` snapshot may gate \
@@ -10414,17 +11749,17 @@ mod tests {
              announce/register and drop access_result.evicted (round-3 Fix 1)"
         );
 
-        // (2) host_contract charges the POST-merge size.
-        let host_pos = body
-            .find(".host_contract(")
-            .expect("relay_put_store_locally must call ring.host_contract");
-        let rel_end = body[host_pos..]
-            .find(");")
-            .expect("host_contract call end not found");
-        let host_args = &body[host_pos..host_pos + rel_end];
+        // (2) admit_hosted_contract charges the POST-merge size.
+        let admit_pos = body
+            .find("crate::operations::admit_hosted_contract(")
+            .expect("relay_put_store_locally must call operations::admit_hosted_contract");
+        let rel_end = body[admit_pos..]
+            .find(".await;")
+            .expect("admit_hosted_contract call end not found");
+        let admit_args = &body[admit_pos..admit_pos + rel_end];
         assert!(
-            host_args.contains("merged_value.size()"),
-            "host_contract MUST charge the POST-merge merged_value.size(), not \
+            admit_args.contains("merged_value.size()"),
+            "admit_hosted_contract MUST charge the POST-merge merged_value.size(), not \
              the pre-merge value.size() (round-3 Fix 3)"
         );
     }
@@ -10936,23 +12271,29 @@ mod tests {
             before.matches("RelayStreamingFailure::BeforeReply").count() >= 5,
             "claim, assembly, decode, key-mismatch and store failures are all BeforeReply"
         );
-        // The one `BeforeReply` left after the downstream-reply step is the
-        // retry of a skipped store (`terminus.finish`), which runs before any
-        // upstream reply is sent. Every other failure there is a dispatch.
+        // The `BeforeReply` exits left after the downstream-reply step are the
+        // retry of a skipped store (`terminus.finish`) and the `!may_store_here`
+        // guards when a transit relay declined to host (#6636), all of which
+        // run before any upstream reply is sent. Every other failure there is
+        // a dispatch.
         let after_squashed: String = after.chars().filter(|c| !c.is_whitespace()).collect();
         let finishes = after_squashed
             .matches(
                 "terminus.finish(merged_value,store_skipped).await.map_err(RelayStreamingFailure::BeforeReply)?;",
             )
             .count();
+        let no_local_copy_guards = after_squashed
+            .matches("if!may_store_here{returnErr(RelayStreamingFailure::BeforeReply(")
+            .count();
         assert_eq!(
             after_squashed.matches("BeforeReply").count(),
-            finishes,
-            "after the downstream-reply step the only failures left are the reply's \
-             dispatch and the skipped store's retry, which precedes the reply"
+            finishes + no_local_copy_guards,
+            "after the downstream-reply step the only BeforeReply failures are \
+             the skipped store's retry and !may_store_here guards before any reply"
         );
         let reply_calls = after.matches("relay_put_send_response(").count()
-            + after.matches("relay_put_finalize_local(").count();
+            + after.matches("relay_put_finalize_local(").count()
+            + after.matches("relay_put_send_error(").count();
         assert!(reply_calls > 0, "the downstream-reply step sends the reply");
         assert_eq!(
             after
@@ -12039,6 +13380,8 @@ mod route_attempt_driver_tests {
             3,
             false,
             false,
+            PutCaller::Client,
+            None,
         )
         .await
         .expect("driver returns an outcome")
@@ -12353,6 +13696,7 @@ mod route_attempt_driver_tests {
                 HashSet::new(),
                 own,
                 true,
+                None,
             )
             .await
         });
@@ -12538,6 +13882,8 @@ mod route_attempt_driver_tests {
                 3,
                 false,
                 false,
+                PutCaller::Client,
+                None,
             )
             .await
             .expect("driver returns an outcome");
@@ -13300,6 +14646,90 @@ mod streaming_relay_failure_tests {
         );
     }
 
+    /// #4735 / #6636: when a non-terminus streaming PUT relay declines a
+    /// transit hosting offer because subscribed incumbents fill the budget,
+    /// `stored_here == false` and the relay must NEVER fabricate a local
+    /// `PutMsg::Response` success on a downstream error or disconnect.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn streaming_relay_declined_offer_never_fabricates_success_on_downstream_error() {
+        let label = "put-stream-offer-declined-downstream-err";
+        let (op_manager, rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store(label, 3).await;
+        let upstream = peers[0].socket_addr().expect("peer address");
+        let sent = record_sends(
+            rx,
+            Some(|tx| {
+                NetMessage::from(PutMsg::Error {
+                    id: tx,
+                    cause: crate::operations::relay_admission::PUT_RELAY_OVERLOADED_CAUSE
+                        .to_string(),
+                })
+            }),
+        );
+
+        // Fill the hosting budget with a subscribed incumbent so the streaming
+        // transit PUT offer is declined cleanly.
+        op_manager.ring.set_hosting_budget_for_test(16);
+        let sub_key = contract(b"subscribed-incumbent-stream-put").key();
+        let client_id = crate::client_events::ClientId::next();
+        op_manager
+            .ring
+            .add_client_subscription(sub_key.id(), client_id);
+        let _ = op_manager.ring.host_contract(
+            sub_key,
+            16,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+        assert!(op_manager.ring.is_hosting_contract(&sub_key));
+
+        let stream_id = StreamId::next();
+        let announced = contract(b"put-stream-downstream-error");
+        let bytes = payload(&announced, op_manager.streaming_threshold + 4096);
+        op_manager.orphan_stream_registry().register_test_orphan(
+            upstream,
+            stream_id,
+            complete_stream(stream_id, &bytes),
+        );
+        let (replies, _) = run_relay(
+            &op_manager,
+            &sent,
+            stream_id,
+            announced.key(),
+            bytes.len() as u64,
+            upstream,
+        )
+        .await;
+        let forwarded = forwarded_to(&sent);
+        assert_eq!(forwarded.len(), 1, "{label}: the relay pipes to one hop");
+        assert!(
+            op_manager.ring.is_hosting_contract(&sub_key),
+            "{label}: subscribed incumbent must survive a declined transit PUT offer"
+        );
+        assert!(
+            !op_manager.ring.is_hosting_contract(&announced.key()),
+            "{label}: declined transit PUT must not enter HostingCache"
+        );
+        assert!(
+            !replies.iter().any(|m| matches!(
+                m,
+                PutMsg::Response { .. } | PutMsg::ResponseStreaming { .. }
+            )),
+            "{label}: relay with no local copy must NEVER fabricate PutMsg::Response, got {replies:?}"
+        );
+        assert!(
+            replies.iter().any(|m| matches!(m, PutMsg::Error { .. })),
+            "{label}: downstream error must propagate as PutMsg::Error, got {replies:?}"
+        );
+        assert_eq!(
+            op_manager
+                .ring
+                .hosting_observation_snapshot()
+                .offer_declined_total,
+            1
+        );
+    }
+
     /// A failure to dispatch the upstream reply itself is `ReplyDispatch`,
     /// which `run_relay_put_streaming` never follows with an error: the reply
     /// was the one message owed upstream, and the channel it needed is gone.
@@ -13332,6 +14762,7 @@ mod streaming_relay_failure_tests {
             false,
             upstream,
             false,
+            None,
         )
         .await;
         assert!(
@@ -16184,6 +17615,9 @@ mod overloaded_first_hop_failover_tests {
         StoredAtOriginator,
         /// A stored-reply naming another contract.
         OtherKey,
+        /// The loopback relay's report that the first hop left its code-hash
+        /// request unanswered.
+        HopTimedOut,
     }
 
     /// Play the event loop. A client attempt (a `PutMsg::Request` with no
@@ -16280,6 +17714,10 @@ mod overloaded_first_hop_failover_tests {
                                 .key(),
                                 hop_count: 1,
                             }),
+                            Answer::HopTimedOut => NetMessage::from(PutMsg::Error {
+                                id: *id,
+                                cause: PUT_HOP_TIMED_OUT_CAUSE.to_string(),
+                            }),
                         };
                         if let Some(waiter) = waiters.remove(msg.id()) {
                             waiter
@@ -16304,6 +17742,8 @@ mod overloaded_first_hop_failover_tests {
             3,
             false,
             false,
+            PutCaller::Client,
+            None,
         )
         .await
         .expect("driver returns an outcome")
@@ -16385,6 +17825,45 @@ mod overloaded_first_hop_failover_tests {
                 .wrong_reply_route_failure_count(crate::node::network_status::OpType::Put),
             1,
             "the reply for another key is labelled WrongReply, once"
+        );
+    }
+
+    /// #3465: a first hop reported as timed out is labelled as a timeout and
+    /// skipped on the next attempt, like one the driver's own timer gave up on.
+    ///
+    /// FALSIFY: drop `&& !self.last_reply_hop_timed_out` from
+    /// `PutRetryDriver::on_not_found_hop` (the loopback may re-pick the same
+    /// peer), or drop the `last_reply_hop_timed_out` branch of
+    /// `retry_failure_label` (the hop is held as a pending `NotFound` instead).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_timed_out_first_hop_is_blamed_and_skipped_on_the_next_attempt() {
+        use crate::operations::route_attempt::driver_test_support::failure_window;
+
+        let label = "put-hop-timeout-failover";
+        let (op_manager, rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store(label, 4).await;
+        let first_hops = serve_through_loopback(op_manager.clone(), rx, |attempt| {
+            if attempt == 0 {
+                Answer::HopTimedOut
+            } else {
+                Answer::Stored
+            }
+        });
+        let outcome = client_put(&op_manager, label).await;
+        let hops: Vec<SocketAddr> = first_hops.lock().iter().map(|(hop, _)| *hop).collect();
+        assert!(
+            matches!(outcome, DriverOutcome::Publish(Ok(_))),
+            "the second first hop's success is the outcome; first hops {hops:?}"
+        );
+        assert_eq!(hops.len(), 2, "one retry: {hops:?}");
+        assert_ne!(
+            hops[0], hops[1],
+            "the retry must not re-pick the silent peer"
+        );
+        assert!(
+            failure_window(&op_manager).contains(&(Some(hops[0]), 1.0)),
+            "the silent hop is labelled a failure: {:?}",
+            failure_window(&op_manager)
         );
     }
 
@@ -16595,6 +18074,8 @@ mod relay_forward_failure_tests {
         Lost,
         /// The hop answers `PutMsg::Error` with a contract rejection.
         Rejects,
+        /// The hop answers `PutMsg::Response` for a completely different key.
+        WrongKey,
     }
 
     struct RelayRun {
@@ -16647,6 +18128,18 @@ mod relay_forward_failure_tests {
                                 })))
                                 .expect("the waiter accepts the reply");
                         }
+                        Downstream::WrongKey => {
+                            let wrong_key =
+                                crate::operations::test_utils::make_test_contract(b"wrong-key-put")
+                                    .key();
+                            reply_tx
+                                .try_send(WaiterReply::Reply(NetMessage::from(PutMsg::Response {
+                                    id: tx,
+                                    key: wrong_key,
+                                    hop_count: 1,
+                                })))
+                                .expect("the waiter accepts the reply");
+                        }
                     }
                 } else {
                     held_open.push(reply_tx);
@@ -16667,6 +18160,7 @@ mod relay_forward_failure_tests {
             HashSet::new(),
             upstream_addr,
             false,
+            None,
         )
         .await;
         tokio::task::yield_now().await;
@@ -16720,6 +18214,24 @@ mod relay_forward_failure_tests {
         assert!(
             after > before,
             "a lost forward after a store must be counted"
+        );
+    }
+
+    /// #6636: when a relay has no local copy (`!may_store_here`) and the
+    /// downstream returns a wrong-key `PutMsg::Response`, the relay MUST return
+    /// an error and MUST NOT fabricate a local `PutMsg::Response` success.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_without_local_copy_returns_error_on_wrong_key_reply() {
+        let run = run_relay("relay-unstored-wrong-key", true, Downstream::WrongKey).await;
+        assert!(run.forwarded >= 1, "the relay must forward to a next hop");
+        assert!(
+            run.result.is_err(),
+            "relay without local copy must return Err on wrong-key reply, got {:?}",
+            run.result
+        );
+        assert!(
+            !run.upstream.iter().any(is_response),
+            "must never fabricate PutMsg::Response without a local copy"
         );
     }
 
@@ -17888,8 +19400,8 @@ mod relay_probe_admission_tests {
         ));
 
         // 6. Originator loopback: touch_hop is stamped BEFORE the reply arrives,
-        // Response forwards over loopback, and timeout preserves ambiguous semantics
-        // (does NOT emit PUT_FORWARD_UNDELIVERED_CAUSE).
+        // Response forwards over loopback, and a timeout is reported as
+        // PUT_HOP_TIMED_OUT_CAUSE (never PUT_FORWARD_UNDELIVERED_CAUSE).
         let tx_loopback_ok = Transaction::new::<PutMsg>();
         let hop_guard_ok = op_manager.attempt_hop_registry().register(tx_loopback_ok);
         let responder_loopback_ok = tokio::spawn(async move {
@@ -17948,8 +19460,7 @@ mod relay_probe_admission_tests {
             CodeHashForwardOutcome::LoopbackDone(Ok(()))
         ));
 
-        // Loopback timeout: keep `cb` alive without replying until OPERATION_TTL elapses;
-        // must NOT send PUT_FORWARD_UNDELIVERED_CAUSE over loopback (#5458).
+        // Loopback timeout: keep `cb` alive without replying until OPERATION_TTL elapses.
         let tx_loopback_timeout = Transaction::new::<PutMsg>();
         let _hop_guard_to = op_manager
             .attempt_hop_registry()
@@ -17984,16 +19495,19 @@ mod relay_probe_admission_tests {
             out_lb_to,
             CodeHashForwardOutcome::LoopbackDone(Ok(()))
         ));
+        let mut causes = Vec::new();
         while let Ok((_cb, msg, _target)) = rx.try_recv() {
-            assert!(
-                !matches!(
-                    msg,
-                    NetMessage::V1(NetMessageV1::Put(PutMsg::Error { id, .. }))
-                        if id == tx_loopback_timeout
-                ),
-                "loopback timeout must NOT emit PUT_FORWARD_UNDELIVERED_CAUSE, got {msg:?}"
-            );
+            if let NetMessage::V1(NetMessageV1::Put(PutMsg::Error { id, cause })) = msg
+                && id == tx_loopback_timeout
+            {
+                causes.push(cause);
+            }
         }
+        assert_eq!(
+            causes,
+            [PUT_HOP_TIMED_OUT_CAUSE],
+            "a loopback hop timeout ends the attempt as ambiguous, never as undelivered"
+        );
 
         // 7. Receiver side (`start_relay_put_code_hash`) local-hit happy path:
         // with cached code and htl = 0, reconstructs the container, stores locally,
@@ -18200,5 +19714,1213 @@ mod relay_probe_admission_tests {
                 if id == tx_ov
                     && cause == crate::operations::relay_admission::PUT_RELAY_OVERLOADED_CAUSE
         ));
+    }
+
+    /// Behavioral coverage for #6513 PUT-driver `InflightPutGuard` sites:
+    /// - `start_relay_put_code_hash` skips `inflight_puts` on forged
+    ///   `(key, params)` mismatch, tracks pre-spawn on valid `(key, params)`,
+    ///   and clears the entry on `LocalCodeLookup::Miss` (`NeedCode`).
+    /// - `start_relay_put_streaming` tracks pre-spawn while awaiting stream
+    ///   claim.
+    /// - `start_relay_put` and `start_client_put` track pre-spawn.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn put_drivers_track_and_clear_inflight_put_guard() {
+        use crate::operations::test_utils::MockNetworkBridge;
+        let (op_manager, mut rx, peers, _guards) =
+            op_manager_with_peers("put-driver-inflight-guards", 1).await;
+        let peer_addr = peers[0].socket_addr().unwrap();
+        let contract = crate::operations::test_utils::make_test_contract(b"inflight-guard-driver");
+        let valid_key = contract.key();
+        let valid_params = contract.params();
+        let forged_key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xde; 32]),
+            *valid_key.code_hash(),
+        );
+
+        // 1. Forged `(key, params)` on `start_relay_put_code_hash` must NEVER
+        // insert into `inflight_puts`.
+        let tx_forged = Transaction::new::<PutMsg>();
+        start_relay_put_code_hash(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx_forged,
+            forged_key,
+            valid_params.clone(),
+            RelatedContracts::new(),
+            WrappedState::new(vec![1, 2, 3]),
+            3,
+            HashSet::new(),
+            peer_addr,
+        )
+        .await
+        .expect("forged code-hash returns Ok");
+        assert!(
+            !op_manager.has_inflight_put(forged_key.id()),
+            "forged code-hash PUT must not pollute inflight_puts"
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("mismatch error reply");
+
+        // 2. Valid `(key, params)` on `start_relay_put_code_hash` tracks
+        // pre-spawn and clears promptly when `lookup_local_code` misses
+        // (`NeedCode`).
+        let tx_miss = Transaction::new::<PutMsg>();
+        start_relay_put_code_hash(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx_miss,
+            valid_key,
+            valid_params,
+            RelatedContracts::new(),
+            WrappedState::new(vec![1, 2, 3]),
+            3,
+            HashSet::new(),
+            peer_addr,
+        )
+        .await
+        .expect("valid code-hash starts");
+        assert!(
+            op_manager.has_inflight_put(valid_key.id()),
+            "valid start_relay_put_code_hash must track inflight_puts before spawn"
+        );
+        let (_, msg, _) = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("NeedCode reply")
+            .expect("channel open");
+        assert!(matches!(
+            msg,
+            NetMessage::V1(NetMessageV1::Put(PutMsg::NeedCode { .. }))
+        ));
+        tokio::task::yield_now().await;
+        assert!(
+            !op_manager.has_inflight_put(valid_key.id()),
+            "NeedCode exit must release inflight_puts promptly"
+        );
+
+        // 3. `start_relay_put_streaming` tracks pre-spawn while waiting to
+        // claim the stream.
+        let stream_key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xef; 32]),
+            CodeHash::new([0xfe; 32]),
+        );
+        let tx_stream = Transaction::new::<PutMsg>();
+        start_relay_put_streaming(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx_stream,
+            StreamId::next(),
+            stream_key,
+            1024,
+            3,
+            HashSet::new(),
+            false,
+            peer_addr,
+            false,
+        )
+        .await
+        .expect("streaming PUT starts");
+        assert!(
+            op_manager.has_inflight_put(stream_key.id()),
+            "start_relay_put_streaming must track inflight_puts before spawn"
+        );
+
+        // 4. `start_relay_put` tracks pre-spawn before its driver runs.
+        let relay_contract =
+            crate::operations::test_utils::make_test_contract(b"inflight-guard-relay-put");
+        let relay_id = *relay_contract.key().id();
+        let tx_relay = Transaction::new::<PutMsg>();
+        start_relay_put(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx_relay,
+            relay_contract,
+            RelatedContracts::new(),
+            WrappedState::new(vec![4, 5, 6]),
+            3,
+            HashSet::new(),
+            peer_addr,
+            false,
+        )
+        .await
+        .expect("start_relay_put starts");
+        assert!(
+            op_manager.has_inflight_put(&relay_id),
+            "start_relay_put must track inflight_puts before spawn"
+        );
+
+        // 5. `start_client_put` tracks pre-spawn before its driver runs.
+        let client_contract =
+            crate::operations::test_utils::make_test_contract(b"inflight-guard-client-put");
+        let client_id = *client_contract.key().id();
+        let tx_client = Transaction::new::<PutMsg>();
+        // #6679: the client's streaming-PUT permit goes to the driver.
+        let permit_client = crate::client_events::ClientId::next();
+        let permit = op_manager
+            .client_put_admission
+            .acquire(permit_client, client_id)
+            .await
+            .expect("free permit");
+        start_client_put(
+            op_manager.clone(),
+            tx_client,
+            client_contract,
+            RelatedContracts::new(),
+            WrappedState::new(vec![7, 8, 9]),
+            3,
+            false,
+            false,
+            Some(permit),
+        )
+        .await
+        .expect("start_client_put starts");
+        assert!(
+            op_manager.has_inflight_put(&client_id),
+            "start_client_put must track inflight_puts before spawn"
+        );
+        assert_eq!(
+            op_manager.client_put_admission.tracked_clients(),
+            1,
+            "start_client_put must hand the client's streaming-PUT permit to \
+             the spawned driver (#6679); dropping it here would let the \
+             client start every PUT at once"
+        );
+    }
+
+    /// #3465: a first hop that never answers the code-hash request ends the
+    /// attempt at that request's own timeout. The request travels on a
+    /// transaction of its own, whose waiter is released when it times out, so
+    /// nothing can answer the attempt afterwards. The client used to wait for
+    /// the 240 s stream-stall watchdog all the same.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn streaming_client_put_ends_when_the_code_hash_hop_times_out() {
+        use crate::node::CODE_HASH_FIRST_MIN_VERSION;
+        use crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store;
+        use crate::operations::test_utils::MockNetworkBridge;
+
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("code-hash-put-silent-hop", 1).await;
+        let hop_addr = peers[0].socket_addr().unwrap();
+        let own_addr = op_manager.ring.connection_manager.get_own_addr().unwrap();
+        op_manager
+            .ring
+            .connection_manager
+            .record_remote_version(hop_addr, Some(CODE_HASH_FIRST_MIN_VERSION));
+
+        // A website- or room-sized contract: the code makes the PUT
+        // streaming-class, while the code-hash request (state only) stays
+        // inline. The padding is one WASM custom section named "pad".
+        let padding = op_manager.streaming_threshold * 2;
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x00];
+        let mut section_len = padding + 4;
+        while section_len >= 0x80 {
+            wasm.push((section_len & 0x7f) as u8 | 0x80);
+            section_len >>= 7;
+        }
+        wasm.push(section_len as u8);
+        wasm.extend_from_slice(b"\x03pad");
+        wasm.resize(wasm.len() + padding, 0);
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            Arc::new(ContractCode::from(wasm)),
+            Parameters::from(vec![34]),
+        )));
+        let id = *contract.key().id();
+
+        // Stands in for the event loop: runs the originator-loopback relay,
+        // hands its answer to the client driver's waiter, and leaves every
+        // message to the remote hop unanswered.
+        let loop_op_manager = op_manager.clone();
+        let code_hash_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = code_hash_requests.clone();
+        let event_loop = tokio::spawn(async move {
+            let mut client_waiter = None;
+            let mut unanswered = Vec::new();
+            while let Some((cb, msg, target)) = rx.recv().await {
+                if target.is_some() {
+                    if matches!(
+                        msg,
+                        NetMessage::V1(NetMessageV1::Put(PutMsg::RequestCodeHash { .. }))
+                    ) {
+                        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    unanswered.push(cb);
+                    continue;
+                }
+                match msg {
+                    NetMessage::V1(NetMessageV1::Put(PutMsg::Request {
+                        id: tx,
+                        contract,
+                        related_contracts,
+                        value,
+                        htl,
+                        skip_list,
+                    })) => {
+                        client_waiter = Some((tx, cb));
+                        start_relay_put(
+                            loop_op_manager.clone(),
+                            MockNetworkBridge::new(),
+                            tx,
+                            contract,
+                            related_contracts,
+                            value,
+                            htl,
+                            skip_list,
+                            own_addr,
+                            true,
+                        )
+                        .await
+                        .expect("loopback relay starts");
+                    }
+                    reply => {
+                        if let Some((tx, waiter)) = &client_waiter
+                            && reply.id() == tx
+                        {
+                            let _sent = waiter.try_send(crate::node::WaiterReply::Reply(reply));
+                        }
+                    }
+                }
+            }
+        });
+
+        let started = tokio::time::Instant::now();
+        start_client_put(
+            op_manager.clone(),
+            Transaction::new::<PutMsg>(),
+            contract,
+            RelatedContracts::new(),
+            WrappedState::new(vec![1, 2, 3, 4]),
+            5,
+            false,
+            false,
+            None,
+        )
+        .await
+        .expect("client PUT starts");
+        while client_results::get(id) == (0, 0) {
+            assert!(
+                started.elapsed() < Duration::from_secs(600),
+                "the client PUT never finished"
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let elapsed = started.elapsed();
+        event_loop.abort();
+
+        assert_eq!(
+            code_hash_requests.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "premise: the PUT went to the hop as a code-hash request"
+        );
+        assert_eq!(
+            client_results::get(id),
+            (1, 0),
+            "the contract is stored here and the outcome at the hop is unknown (#5458)"
+        );
+        assert!(
+            elapsed < OPERATION_TTL + Duration::from_secs(5),
+            "the client waited {elapsed:?} for an attempt nothing could still answer"
+        );
+    }
+
+    /// #4735 / #6636: a non-terminus transit PUT (`originator_loopback=false`,
+    /// `htl > 0`) declines when the cache is filled by subscribed incumbents,
+    /// preserves the incumbent, forwards the PUT downstream, and on downstream
+    /// failure replies upstream with retryable `PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE`
+    /// instead of fabricating `PutMsg::Response`. At a terminus (`htl == 0`),
+    /// the PUT stores unconditionally.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn non_streaming_transit_put_offer_declines_forwards_and_reports_retryable_on_fault() {
+        use crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store;
+        use crate::operations::test_utils::{MockNetworkBridge, make_test_contract};
+
+        let (op_manager, mut rx, peers, _guards, store) =
+            op_manager_with_peers_and_store("transit-put-offer-decline", 2).await;
+        op_manager.ring.set_hosting_budget_for_test(32);
+
+        let sub_c = make_test_contract(b"put-offer-sub-incumbent");
+        let sub_key = sub_c.key();
+        let offer_c = make_test_contract(b"put-offer-newcomer");
+        let offer_key = offer_c.key();
+        let term_c = make_test_contract(b"put-terminus-newcomer");
+        let term_key = term_c.key();
+
+        let client_id = crate::client_events::ClientId::next();
+        op_manager
+            .ring
+            .add_client_subscription(sub_key.id(), client_id);
+        let _ = op_manager.ring.host_contract(
+            sub_key,
+            32,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+
+        let upstream = peers[0].socket_addr().unwrap();
+        let tx = Transaction::new::<PutMsg>();
+
+        // 1. Non-terminus transit PUT (htl=3): must decline offer, preserve
+        //    `sub_key`, forward downstream, and when downstream disconnects
+        //    send retryable `PutMsg::Error` upstream (never `PutMsg::Response`).
+        let responder = tokio::spawn(async move {
+            let mut saw_forward = false;
+            let mut upstream_reply = None;
+            while let Ok(Some((cb, msg, target))) =
+                tokio::time::timeout(Duration::from_secs(5), rx.recv()).await
+            {
+                if target == Some(upstream) {
+                    upstream_reply = Some(msg);
+                    break;
+                }
+                if matches!(
+                    msg,
+                    NetMessage::V1(NetMessageV1::Put(PutMsg::Request { .. }))
+                ) {
+                    saw_forward = true;
+                    let _sent = cb
+                        .send(crate::node::WaiterReply::PeerDisconnected {
+                            peer: target.unwrap(),
+                        })
+                        .await;
+                }
+            }
+            (saw_forward, upstream_reply, rx)
+        });
+
+        start_relay_put(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx,
+            offer_c,
+            RelatedContracts::new(),
+            WrappedState::new(vec![9u8; 32]),
+            3,
+            HashSet::new(),
+            upstream,
+            false,
+        )
+        .await
+        .expect("start_relay_put spawned");
+
+        let (saw_forward, upstream_reply, mut rx) = responder.await.unwrap();
+        assert!(
+            saw_forward,
+            "declined non-terminus transit PUT must still forward downstream"
+        );
+        match upstream_reply.expect("upstream must receive PutMsg::Error") {
+            NetMessage::V1(NetMessageV1::Put(PutMsg::Error { cause, .. })) => {
+                assert_eq!(
+                    cause,
+                    crate::operations::relay_admission::PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE,
+                    "unstored transit PUT hitting downstream disconnect must answer with retryable cause"
+                );
+                assert!(
+                    crate::operations::relay_admission::is_retryable_put_cause(&cause),
+                    "cause must be retryable by the PUT originator"
+                );
+            }
+            other => panic!("expected retryable PutMsg::Error upstream, got {other:?}"),
+        }
+        assert!(
+            op_manager.ring.is_hosting_contract(&sub_key),
+            "subscribed incumbent must survive declined transit PUT offer"
+        );
+        assert!(!op_manager.ring.is_hosting_contract(&offer_key));
+        assert!(
+            store.lock().is_none(),
+            "declined transit PUT offer must short-circuit before PutQuery writes to disk"
+        );
+        assert_eq!(
+            op_manager
+                .ring
+                .hosting_observation_snapshot()
+                .offer_declined_total,
+            1
+        );
+
+        // 2. Terminus PUT (htl=0): must store unconditionally even when cache
+        //    is full of subscribed incumbents, and reply `PutMsg::Response`.
+        let tx_term = Transaction::new::<PutMsg>();
+        start_relay_put(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx_term,
+            term_c,
+            RelatedContracts::new(),
+            WrappedState::new(vec![4u8; 32]),
+            0,
+            HashSet::new(),
+            upstream,
+            false,
+        )
+        .await
+        .expect("terminus start_relay_put spawned");
+
+        let (_cb, term_reply, term_target) =
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("terminus reply")
+                .expect("channel open");
+        assert_eq!(term_target, Some(upstream));
+        assert!(
+            matches!(
+                term_reply,
+                NetMessage::V1(NetMessageV1::Put(PutMsg::Response { key, .. })) if key == term_key
+            ),
+            "terminus PUT must store unconditionally and reply PutMsg::Response, got {term_reply:?}"
+        );
+        assert!(op_manager.ring.is_hosting_contract(&term_key));
+    }
+
+    /// #6636: covers concurrent post-write offer decline in PUT:
+    /// 1. When `put_contract` commits (`state_changed=true`) and `Offer` then
+    ///    declines, `DeferredOfferReclaim` is armed without queuing
+    ///    `EvictContract` yet; dropping it (forward path) dispatches
+    ///    `EvictContract(key, pre_write_gen + 1)`.
+    /// 2. Passing an armed `DeferredOfferReclaim` to
+    ///    `ensure_terminus_store_after_offer_decline` disarms reclamation (no
+    ///    `EvictContract`) and admits unconditionally with `merged_value.size()`.
+    /// 3. `offer_declined=true` with `deferred_reclaim=None` re-stores
+    ///    unconditionally on the terminus fallback.
+    /// 4. When `state_changed=false`, no `DeferredOfferReclaim` is armed and no
+    ///    `EvictContract` is queued.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn deferred_offer_reclaim_drop_disarm_and_terminus_fallback() {
+        use crate::operations::route_attempt::driver_test_support::{
+            op_manager_with_peers_and_store, recorded_evict_contracts, set_put_state_changed,
+            slow_stores,
+        };
+        use crate::operations::test_utils::make_test_contract;
+
+        let upstream: SocketAddr = "127.0.0.1:43001".parse().unwrap();
+
+        // 1. Concurrent post-write decline with `state_changed=true` -> Drop reclaims.
+        let node_drop = "put-deferred-reclaim-drop";
+        let (op_drop, _rx1, _peers1, _guards1, _store1) =
+            op_manager_with_peers_and_store(node_drop, 1).await;
+        op_drop.ring.set_hosting_budget_for_test(32);
+        slow_stores(node_drop, Duration::from_secs(1));
+        set_put_state_changed(node_drop, true);
+
+        let sub_c = make_test_contract(b"put-race-sub-1");
+        let sub_key = sub_c.key();
+        let offer_c = make_test_contract(b"put-race-offer-1");
+        let offer_key = offer_c.key();
+        let pre_gen = op_drop.ring.state_generation(&offer_key);
+
+        let op_clone = op_drop.clone();
+        let offer_c_clone = offer_c.clone();
+        let store_task = tokio::spawn(async move {
+            relay_put_store_or_skip(
+                &op_clone,
+                Transaction::new::<PutMsg>(),
+                offer_key,
+                &WrappedState::new(vec![1u8; 32]),
+                &offer_c_clone,
+                RelatedContracts::new(),
+                3,
+                false,
+                upstream,
+                tokio::time::Instant::now(),
+                crate::ring::AdmissionPolicy::Offer,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        let client_id = crate::client_events::ClientId::next();
+        op_drop
+            .ring
+            .add_client_subscription(sub_key.id(), client_id);
+        let _ = op_drop.ring.host_contract(
+            sub_key,
+            32,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let (_merged, stored, skipped, _terminus, deferred) = store_task.await.unwrap().unwrap();
+        assert!(!stored && skipped.is_none());
+        assert!(
+            deferred.is_some(),
+            "post-write decline with state_changed=true must arm DeferredOfferReclaim"
+        );
+        tokio::task::yield_now().await;
+        assert!(
+            recorded_evict_contracts(node_drop).is_empty(),
+            "armed DeferredOfferReclaim must not queue EvictContract before drop"
+        );
+        drop(deferred);
+        tokio::task::yield_now().await;
+        assert_eq!(
+            recorded_evict_contracts(node_drop),
+            vec![(offer_key, pre_gen.saturating_add(1))],
+            "dropping DeferredOfferReclaim must queue EvictContract(pre_write_gen + 1)"
+        );
+
+        // 2. Disarm via `ensure_terminus_store_after_offer_decline`: no EvictContract,
+        //    and admits unconditionally with exact `merged_value.size()`.
+        let node_disarm = "put-deferred-reclaim-disarm";
+        let (op_disarm, _rx2, _peers2, _guards2, _store2) =
+            op_manager_with_peers_and_store(node_disarm, 1).await;
+        op_disarm.ring.set_hosting_budget_for_test(48);
+        slow_stores(node_disarm, Duration::from_secs(1));
+        set_put_state_changed(node_disarm, true);
+
+        let sub_c2 = make_test_contract(b"put-race-sub-2");
+        let sub_key2 = sub_c2.key();
+        let offer_c2 = make_test_contract(b"put-race-offer-2");
+        let offer_key2 = offer_c2.key();
+
+        let op_clone2 = op_disarm.clone();
+        let offer_c2_clone = offer_c2.clone();
+        let store_task2 = tokio::spawn(async move {
+            relay_put_store_or_skip(
+                &op_clone2,
+                Transaction::new::<PutMsg>(),
+                offer_key2,
+                &WrappedState::new(vec![2u8; 40]),
+                &offer_c2_clone,
+                RelatedContracts::new(),
+                3,
+                false,
+                upstream,
+                tokio::time::Instant::now(),
+                crate::ring::AdmissionPolicy::Offer,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        let client_id2 = crate::client_events::ClientId::next();
+        op_disarm
+            .ring
+            .add_client_subscription(sub_key2.id(), client_id2);
+        let _ = op_disarm.ring.host_contract(
+            sub_key2,
+            48,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let (merged2, stored2, skipped2, terminus2, deferred2) =
+            store_task2.await.unwrap().unwrap();
+        assert!(!stored2 && deferred2.is_some());
+
+        let (final_val, _, _) = ensure_terminus_store_after_offer_decline(
+            &op_disarm,
+            Transaction::new::<PutMsg>(),
+            offer_key2,
+            merged2,
+            &offer_c2,
+            RelatedContracts::new(),
+            3,
+            false,
+            upstream,
+            tokio::time::Instant::now(),
+            true,
+            deferred2,
+            skipped2,
+            terminus2,
+        )
+        .await
+        .expect("terminus disarm admission succeeds");
+        assert_eq!(final_val.size(), 40);
+        assert!(op_disarm.ring.is_hosting_contract(&offer_key2));
+        assert_eq!(
+            op_disarm
+                .ring
+                .hosted_entry_for_test(&offer_key2)
+                .unwrap()
+                .size_bytes,
+            40
+        );
+        tokio::task::yield_now().await;
+        // Only the evicted incumbent `sub_key2` (NOT `offer_key2`) may be reclaimed.
+        assert!(
+            recorded_evict_contracts(node_disarm)
+                .iter()
+                .all(|(k, _)| *k != offer_key2),
+            "disarmed DeferredOfferReclaim must never queue EvictContract for offer_key2"
+        );
+
+        // 3. `offer_declined=true` with `deferred_reclaim=None` (pre-check decline)
+        //    re-stores unconditionally on the terminus fallback.
+        let node_fallback = "put-precheck-decline-fallback";
+        let (op_fb, _rx3, _peers3, _guards3, _store3) =
+            op_manager_with_peers_and_store(node_fallback, 1).await;
+        op_fb.ring.set_hosting_budget_for_test(32);
+        let sub_c3 = make_test_contract(b"put-race-sub-3");
+        let sub_key3 = sub_c3.key();
+        let offer_c3 = make_test_contract(b"put-race-offer-3");
+        let offer_key3 = offer_c3.key();
+        let client_id3 = crate::client_events::ClientId::next();
+        op_fb
+            .ring
+            .add_client_subscription(sub_key3.id(), client_id3);
+        let _ = op_fb.ring.host_contract(
+            sub_key3,
+            32,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+        let (merged3, stored3, skipped3, terminus3, deferred3) = relay_put_store_or_skip(
+            &op_fb,
+            Transaction::new::<PutMsg>(),
+            offer_key3,
+            &WrappedState::new(vec![3u8; 32]),
+            &offer_c3,
+            RelatedContracts::new(),
+            3,
+            false,
+            upstream,
+            tokio::time::Instant::now(),
+            crate::ring::AdmissionPolicy::Offer,
+        )
+        .await
+        .unwrap();
+        assert!(!stored3 && deferred3.is_none());
+        assert!(!op_fb.ring.is_hosting_contract(&offer_key3));
+
+        let _fb_res = ensure_terminus_store_after_offer_decline(
+            &op_fb,
+            Transaction::new::<PutMsg>(),
+            offer_key3,
+            merged3,
+            &offer_c3,
+            RelatedContracts::new(),
+            3,
+            false,
+            upstream,
+            tokio::time::Instant::now(),
+            true,
+            None,
+            skipped3,
+            terminus3,
+        )
+        .await
+        .expect("terminus fallback store succeeds");
+        assert!(op_fb.ring.is_hosting_contract(&offer_key3));
+
+        // 4. `state_changed=false` post-write decline arms NO DeferredOfferReclaim.
+        let node_unchanged = "put-deferred-reclaim-unchanged";
+        let (op_unc, _rx4, _peers4, _guards4, _store4) =
+            op_manager_with_peers_and_store(node_unchanged, 1).await;
+        op_unc.ring.set_hosting_budget_for_test(32);
+        slow_stores(node_unchanged, Duration::from_secs(1));
+        set_put_state_changed(node_unchanged, false);
+
+        let sub_c4 = make_test_contract(b"put-race-sub-4");
+        let sub_key4 = sub_c4.key();
+        let offer_c4 = make_test_contract(b"put-race-offer-4");
+        let offer_key4 = offer_c4.key();
+        let op_clone4 = op_unc.clone();
+        let offer_c4_clone = offer_c4.clone();
+        let store_task4 = tokio::spawn(async move {
+            relay_put_store_or_skip(
+                &op_clone4,
+                Transaction::new::<PutMsg>(),
+                offer_key4,
+                &WrappedState::new(vec![4u8; 32]),
+                &offer_c4_clone,
+                RelatedContracts::new(),
+                3,
+                false,
+                upstream,
+                tokio::time::Instant::now(),
+                crate::ring::AdmissionPolicy::Offer,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        let client_id4 = crate::client_events::ClientId::next();
+        op_unc
+            .ring
+            .add_client_subscription(sub_key4.id(), client_id4);
+        let _ = op_unc.ring.host_contract(
+            sub_key4,
+            32,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let (_m4, stored4, _sk4, _t4, deferred4) = store_task4.await.unwrap().unwrap();
+        assert!(!stored4);
+        assert!(
+            deferred4.is_none(),
+            "state_changed=false must not arm DeferredOfferReclaim"
+        );
+        tokio::task::yield_now().await;
+        assert!(recorded_evict_contracts(node_unchanged).is_empty());
+    }
+
+    /// #6636: `probe_put_will_finalize_locally` returns `true` for terminus
+    /// conditions (`htl == 0` / no unskipped peer) and `false` when a forwardable
+    /// peer exists; `relay_put_error_cause` maps transient relay faults to the
+    /// retryable `PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE` and preserves
+    /// non-retryable contract errors.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn probe_put_will_finalize_locally_and_relay_put_error_cause_work() {
+        use crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store;
+        use crate::operations::test_utils::make_test_contract;
+
+        let (op_manager, _rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("put-probe-finalize-unit", 2).await;
+        let contract = make_test_contract(b"put-probe-contract");
+        let key = contract.key();
+        let upstream = peers[0].socket_addr().unwrap();
+        let own = op_manager.ring.connection_manager.get_own_addr().unwrap();
+        let hop_ctx = PutHopCtx::new(&op_manager, &key, upstream);
+
+        let mut skip = HashSet::new();
+        skip.insert(own);
+        skip.insert(upstream);
+
+        assert!(
+            probe_put_will_finalize_locally(&op_manager, &key, 0, &skip, &[], &hop_ctx),
+            "htl == 0 must probe as local finalization"
+        );
+        assert!(
+            !probe_put_will_finalize_locally(&op_manager, &key, 3, &skip, &[], &hop_ctx),
+            "htl > 0 with unskipped peer must probe as non-terminus forward"
+        );
+
+        for transient in [
+            OpError::PeerDisconnected { peer: upstream },
+            OpError::UnexpectedOpState,
+            OpError::NotificationChannelError("closed".into()),
+            OpError::NotificationError,
+        ] {
+            let cause = relay_put_error_cause(&transient);
+            assert_eq!(
+                cause,
+                crate::operations::relay_admission::PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE
+            );
+            assert!(crate::operations::relay_admission::is_retryable_put_cause(
+                &cause
+            ));
+        }
+        let non_retryable =
+            relay_put_error_cause(&OpError::invalid_transition(Transaction::new::<PutMsg>()));
+        assert!(
+            !crate::operations::relay_admission::is_retryable_put_cause(&non_retryable),
+            "non-transient errors must not be classified as retryable"
+        );
+    }
+}
+
+/// The parameter size bound at PUT ingress from a peer: a contract this node
+/// does not host, carrying parameters over `MAX_PARAMETERS_SIZE`, is refused
+/// with a `PutMsg::Error` to the upstream before it is stored or forwarded.
+#[cfg(test)]
+mod params_bound_ingress_tests {
+    use super::*;
+    use crate::message::NetMessageV1;
+    use crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store;
+    use crate::operations::test_utils::{MockNetworkBridge, make_test_contract_with_params};
+    use crate::wasm_runtime::MAX_PARAMETERS_SIZE;
+    use std::time::Duration;
+
+    const RELAY_HTL: usize = 6;
+
+    /// Drain every PUT message the relay sends within `window` (virtual
+    /// time). The harness's own connection maintenance sends CONNECT
+    /// requests on the same channel; those are not this relay's output.
+    async fn drain(
+        rx: &mut tokio::sync::mpsc::Receiver<crate::node::OpExecutionPayload>,
+        window: Duration,
+    ) -> Vec<(NetMessage, Option<std::net::SocketAddr>)> {
+        let mut out = Vec::new();
+        while let Ok(Some((_cb, msg, target))) = tokio::time::timeout(window, rx.recv()).await {
+            if matches!(msg, NetMessage::V1(NetMessageV1::Put(_))) {
+                out.push((msg, target));
+            }
+        }
+        out
+    }
+
+    fn is_params_error(msg: &NetMessage, tx: Transaction) -> bool {
+        matches!(
+            msg,
+            NetMessage::V1(NetMessageV1::Put(PutMsg::Error { id, cause }))
+                if *id == tx && cause.contains("parameters are") && cause.contains("limit")
+        )
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_put_with_oversized_params_is_refused_and_not_forwarded() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("params-bound-relay-over", 2).await;
+        let upstream = peers[0].socket_addr().unwrap();
+        let contract = make_test_contract_with_params(
+            b"params-bound-relay-over",
+            vec![3u8; MAX_PARAMETERS_SIZE + 1],
+        );
+        let key = contract.key();
+        let tx = Transaction::new::<PutMsg>();
+
+        start_relay_put(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx,
+            contract,
+            RelatedContracts::default(),
+            WrappedState::new(vec![1u8; 32]),
+            RELAY_HTL,
+            HashSet::new(),
+            upstream,
+            false,
+        )
+        .await
+        .expect("a refused relay PUT returns Ok");
+
+        let sent = drain(&mut rx, Duration::from_secs(5)).await;
+        assert_eq!(
+            sent.len(),
+            1,
+            "exactly one message (the refusal) must be sent, got {sent:?}"
+        );
+        assert!(is_params_error(&sent[0].0, tx), "got {:?}", sent[0].0);
+        assert_eq!(sent[0].1, Some(upstream), "the refusal goes upstream");
+        assert!(!op_manager.ring.is_hosting_contract(&key));
+        assert!(
+            !op_manager.active_relay_put_txs.contains(&tx),
+            "the dedup entry must be released"
+        );
+    }
+
+    /// Positive control: parameters of exactly `MAX_PARAMETERS_SIZE` bytes are
+    /// not refused by the bound (whatever the relay then does with the PUT).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_put_with_params_at_the_limit_is_not_refused_by_the_bound() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("params-bound-relay-at", 2).await;
+        let upstream = peers[0].socket_addr().unwrap();
+        let contract = make_test_contract_with_params(
+            b"params-bound-relay-at",
+            vec![3u8; MAX_PARAMETERS_SIZE],
+        );
+        let tx = Transaction::new::<PutMsg>();
+
+        start_relay_put(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx,
+            contract,
+            RelatedContracts::default(),
+            WrappedState::new(vec![1u8; 32]),
+            RELAY_HTL,
+            HashSet::new(),
+            upstream,
+            false,
+        )
+        .await
+        .expect("relay PUT returns Ok");
+
+        let sent = drain(&mut rx, Duration::from_secs(5)).await;
+        assert!(
+            !sent.iter().any(|(m, _)| is_params_error(m, tx)),
+            "a PUT at the limit must not be refused by the bound: {sent:?}"
+        );
+    }
+
+    fn host(op_manager: &OpManager, key: ContractKey) {
+        let _ = op_manager.ring.host_contract(
+            key,
+            1,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+        assert!(op_manager.ring.is_hosting_contract(&key));
+    }
+
+    /// Contracts with oversized parameters held on disk but out of the hosting
+    /// cache (evicted, state not yet reclaimed) are exempt like hosted ones;
+    /// once fully removed they are refused. Drives the relay ingress.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_put_exempts_a_stored_contract_that_left_the_hosting_cache() {
+        for (fully_removed, node) in [
+            (false, "params-bound-stored-evicted"),
+            (true, "params-bound-stored-removed"),
+        ] {
+            let (op_manager, mut rx, peers, _guards, _store) =
+                op_manager_with_peers_and_store(node, 2).await;
+            let upstream = peers[0].socket_addr().unwrap();
+            op_manager.ring.seed_disk_tracker_for_test([]);
+            let contract =
+                make_test_contract_with_params(node.as_bytes(), vec![3u8; MAX_PARAMETERS_SIZE + 1]);
+            let key = contract.key();
+            host(&op_manager, key);
+            op_manager
+                .ring
+                .record_params_write(&key, MAX_PARAMETERS_SIZE + 1);
+            op_manager
+                .ring
+                .hosting_manager_for_test()
+                .remove_from_cache_for_test(&key);
+            assert!(!op_manager.ring.is_hosting_contract(&key));
+            assert!(op_manager.ring.has_persisted_params(&key));
+            if fully_removed {
+                op_manager.ring.record_state_removed(&key);
+                assert!(!op_manager.ring.has_persisted_params(&key));
+            }
+            let tx = Transaction::new::<PutMsg>();
+
+            start_relay_put(
+                op_manager.clone(),
+                MockNetworkBridge::new(),
+                tx,
+                contract,
+                RelatedContracts::default(),
+                WrappedState::new(vec![1u8; 32]),
+                RELAY_HTL,
+                HashSet::new(),
+                upstream,
+                false,
+            )
+            .await
+            .expect("relay PUT returns Ok");
+
+            let sent = drain(&mut rx, Duration::from_secs(5)).await;
+            let refused = sent.iter().any(|(m, _)| is_params_error(m, tx));
+            assert_eq!(
+                refused, fully_removed,
+                "fully_removed={fully_removed}: {sent:?}"
+            );
+        }
+    }
+
+    /// A transit PUT offer is priced at its state plus its parameters
+    /// (`relay_put_store_locally`): a budget that fits the state alone
+    /// declines it, and one that fits both does not.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn transit_put_offer_is_priced_with_its_params() {
+        for (budget, expect_declined) in [(32u64, 1u64), (1_032, 0)] {
+            let node = format!("params-bound-offer-priced-{budget}");
+            let (op_manager, _rx, _peers, _guards, _store) =
+                op_manager_with_peers_and_store(&node, 1).await;
+            op_manager.ring.set_hosting_budget_for_test(budget);
+            let contract = make_test_contract_with_params(node.as_bytes(), vec![3u8; 1_000]);
+            let key = contract.key();
+
+            let result = relay_put_store_locally(
+                &op_manager,
+                Transaction::new::<PutMsg>(),
+                key,
+                WrappedState::new(vec![1u8; 32]),
+                &contract,
+                RelatedContracts::default(),
+                RELAY_HTL,
+                crate::contract::Priority::NetworkRelay,
+                crate::ring::HostingCause::TransitPut,
+                put_store_origin(false),
+                crate::ring::AdmissionPolicy::Offer,
+            )
+            .await;
+            assert_eq!(
+                op_manager
+                    .ring
+                    .hosting_manager_for_test()
+                    .offer_declined_total(),
+                expect_declined,
+                "budget {budget}"
+            );
+            if expect_declined == 1 {
+                let (_, stored_here, _) = result.expect("a declined offer is not an error");
+                assert!(!stored_here);
+                assert!(!op_manager.ring.is_hosting_contract(&key));
+            }
+        }
+    }
+
+    /// A contract this node already hosts keeps accepting PUTs even when its
+    /// stored parameters are over the bound (they predate it).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_put_for_hosted_contract_with_oversized_params_is_not_refused() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("params-bound-relay-hosted", 2).await;
+        let upstream = peers[0].socket_addr().unwrap();
+        let contract = make_test_contract_with_params(
+            b"params-bound-relay-hosted",
+            vec![3u8; MAX_PARAMETERS_SIZE + 1],
+        );
+        host(&op_manager, contract.key());
+        let tx = Transaction::new::<PutMsg>();
+
+        start_relay_put(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx,
+            contract,
+            RelatedContracts::default(),
+            WrappedState::new(vec![1u8; 32]),
+            RELAY_HTL,
+            HashSet::new(),
+            upstream,
+            false,
+        )
+        .await
+        .expect("relay PUT returns Ok");
+
+        let sent = drain(&mut rx, Duration::from_secs(5)).await;
+        assert!(
+            !sent.iter().any(|(m, _)| is_params_error(m, tx)),
+            "a hosted contract is exempt from the bound: {sent:?}"
+        );
+    }
+
+    /// The same exemption on the code-hash relay.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn code_hash_relay_put_for_hosted_contract_with_oversized_params_is_not_refused() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("params-bound-code-hash-hosted", 2).await;
+        let upstream = peers[0].socket_addr().unwrap();
+        let params = vec![4u8; MAX_PARAMETERS_SIZE + 1];
+        let contract =
+            make_test_contract_with_params(b"params-bound-code-hash-hosted", params.clone());
+        let key = contract.key();
+        host(&op_manager, key);
+        let tx = Transaction::new::<PutMsg>();
+
+        start_relay_put_code_hash(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx,
+            key,
+            Parameters::from(params),
+            RelatedContracts::new(),
+            WrappedState::new(vec![1u8; 32]),
+            RELAY_HTL,
+            HashSet::new(),
+            upstream,
+        )
+        .await
+        .expect("code-hash relay PUT returns Ok");
+
+        let sent = drain(&mut rx, Duration::from_secs(5)).await;
+        assert!(
+            !sent.iter().any(|(m, _)| is_params_error(m, tx)),
+            "a hosted contract is exempt from the bound: {sent:?}"
+        );
+    }
+
+    /// A container whose wire key names a hosted contract, but whose own code
+    /// and parameters do not derive that key, does not get the hosted
+    /// exemption: it is refused and not forwarded.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_put_with_forged_hosted_key_and_oversized_params_is_refused() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("params-bound-relay-forged", 2).await;
+        let upstream = peers[0].socket_addr().unwrap();
+        // A small contract this node hosts, whose key the container claims.
+        let hosted = make_test_contract_with_params(b"params-bound-relay-forged", vec![1u8; 4]);
+        host(&op_manager, hosted.key());
+        // `ContractContainer` is `#[non_exhaustive]`; the test contract is V1.
+        #[allow(clippy::wildcard_enum_match_arm)]
+        let forged = match make_test_contract_with_params(
+            b"params-bound-relay-forged-other",
+            vec![3u8; MAX_PARAMETERS_SIZE + 1],
+        ) {
+            ContractContainer::Wasm(ContractWasmAPIVersion::V1(mut w)) => {
+                w.key = hosted.key();
+                ContractContainer::Wasm(ContractWasmAPIVersion::V1(w))
+            }
+            _ => unreachable!("test contract is V1"),
+        };
+        assert_eq!(
+            forged.key(),
+            hosted.key(),
+            "the wire key claims the hosted one"
+        );
+        let tx = Transaction::new::<PutMsg>();
+
+        start_relay_put(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx,
+            forged,
+            RelatedContracts::default(),
+            WrappedState::new(vec![1u8; 32]),
+            RELAY_HTL,
+            HashSet::new(),
+            upstream,
+            false,
+        )
+        .await
+        .expect("a refused relay PUT returns Ok");
+
+        let sent = drain(&mut rx, Duration::from_secs(5)).await;
+        assert_eq!(sent.len(), 1, "only the refusal is sent, got {sent:?}");
+        assert!(is_params_error(&sent[0].0, tx), "got {:?}", sent[0].0);
+        assert_eq!(sent[0].1, Some(upstream));
+    }
+
+    /// Positive control for the code-hash relay: parameters of exactly
+    /// `MAX_PARAMETERS_SIZE` bytes are not refused by the bound.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn code_hash_relay_put_with_params_at_the_limit_is_not_refused_by_the_bound() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("params-bound-code-hash-at", 2).await;
+        let upstream = peers[0].socket_addr().unwrap();
+        let params = vec![4u8; MAX_PARAMETERS_SIZE];
+        let contract = make_test_contract_with_params(b"params-bound-code-hash-at", params.clone());
+        let tx = Transaction::new::<PutMsg>();
+
+        start_relay_put_code_hash(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx,
+            contract.key(),
+            Parameters::from(params),
+            RelatedContracts::new(),
+            WrappedState::new(vec![1u8; 32]),
+            RELAY_HTL,
+            HashSet::new(),
+            upstream,
+        )
+        .await
+        .expect("code-hash relay PUT returns Ok");
+
+        let sent = drain(&mut rx, Duration::from_secs(5)).await;
+        assert!(
+            !sent.iter().any(|(m, _)| is_params_error(m, tx)),
+            "a PUT at the limit must not be refused by the bound: {sent:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn code_hash_relay_put_with_oversized_params_is_refused() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("params-bound-code-hash", 2).await;
+        let upstream = peers[0].socket_addr().unwrap();
+        let params = vec![4u8; MAX_PARAMETERS_SIZE + 1];
+        let contract = make_test_contract_with_params(b"params-bound-code-hash", params.clone());
+        let key = contract.key();
+        let tx = Transaction::new::<PutMsg>();
+
+        start_relay_put_code_hash(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx,
+            key,
+            Parameters::from(params),
+            RelatedContracts::new(),
+            WrappedState::new(vec![1u8; 32]),
+            RELAY_HTL,
+            HashSet::new(),
+            upstream,
+        )
+        .await
+        .expect("a refused code-hash relay PUT returns Ok");
+
+        let sent = drain(&mut rx, Duration::from_secs(5)).await;
+        assert_eq!(sent.len(), 1, "only the refusal is sent, got {sent:?}");
+        assert!(is_params_error(&sent[0].0, tx), "got {:?}", sent[0].0);
+        assert_eq!(sent[0].1, Some(upstream));
+        assert!(!op_manager.ring.is_hosting_contract(&key));
     }
 }

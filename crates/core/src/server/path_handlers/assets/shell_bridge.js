@@ -1,13 +1,31 @@
-function freenetBridge(authToken, userToken, hostedMode) {
+function freenetBridge(authToken, userToken, hostedMode, options) {
   'use strict';
   var LOCAL_API_ORIGIN = location.origin;
+  // Custom-domain clean-URL mode. The node passes `options` only when it
+  // served this shell on a verified custom domain (shell_page_for in
+  // path_handlers.rs); on every other host the call has at most three
+  // arguments and both values below stay off. In this mode the address bar
+  // shows paths inside the contract (`/about`), not the routing prefix, and a
+  // link to another contract leaves for the public origin, because a custom
+  // domain serves exactly one contract.
+  var CLEAN_URLS = !!(options && options.cleanUrls === true);
+  var PUBLIC_ORIGIN =
+    options && typeof options.publicOrigin === 'string'
+      ? options.publicOrigin
+      : null;
   var MAX_CONNECTIONS = 32;
   var iframe = document.getElementById('app');
+  // The URL the shell last sent the app's frame to. `iframe.src` is set only
+  // for the first load: later hops navigate the frame with
+  // `location.replace` (see navigateFrame), which leaves the attribute as it
+  // was, so this is what relative links resolve against.
+  var iframeUrl = null;
   var connections = new Map();
   var lastClipboard = 0;
   var lastDownload = 0;
   // Peer-restart recovery signal: the node closes a socket whose auth token is
-  // stale (e.g. after a restart wiped its in-memory token map) with the trusted
+  // stale (e.g. after a restart wiped its in-memory token map), or a hosted
+  // node at its active-user cap refuses a new user (#5773), with the trusted
   // WebSocket application close code 4401 (AUTH_TOKEN_INVALID_CLOSE_CODE in
   // client_events/websocket.rs; matched in isTrustedStaleTokenClose below). It
   // rides the close frame of a socket the shell opened to the node, so a
@@ -243,6 +261,7 @@ function freenetBridge(authToken, userToken, hostedMode) {
       iframeSrc += location.hash.slice(0, 8192);
     }
     iframe.src = iframeSrc;
+    iframeUrl = iframe.src;
     // Seed history state so that back-navigating to the initial entry still
     // has an identifiable __freenet_nav__ record. Using replaceState avoids
     // adding a new entry — we just tag the existing one.
@@ -259,6 +278,33 @@ function freenetBridge(authToken, userToken, hostedMode) {
   function sendToIframe(msg) {
     if (!iframe || !iframe.contentWindow) return;
     iframe.contentWindow.postMessage(msg, '*');
+  }
+
+  // Load `path` into the app's frame WITHOUT adding a session-history entry.
+  // Setting `iframe.src` on a frame that has already loaded is a push
+  // navigation of the frame, which adds a joint-history entry of its own
+  // with the top-level URL unchanged (#6550). A same-contract hop then made
+  // two entries (the shell's pushState plus the frame's own), so Back
+  // stepped only the frame back and the address bar kept the later URL; and
+  // the popstate restore's own `iframe.src` push cut off the Forward entry.
+  // The shell's pushState is the only history the hop should make, so the
+  // frame is navigated with `location.replace`, which a parent may call on a
+  // cross-origin (sandboxed, opaque-origin) child.
+  function navigateFrame(path) {
+    var abs = new URL(path, location.href).href;
+    iframeUrl = abs;
+    try {
+      iframe.contentWindow.location.replace(abs);
+    } catch (e) {
+      // Not expected in any engine we test. This fallback is a push, so it
+      // brings back the extra history entry #6550 removed: say so.
+      console.warn(
+        'freenet shell: location.replace on the app frame failed; ' +
+          'falling back to iframe.src, Back may step the frame only',
+        e,
+      );
+      iframe.src = abs;
+    }
   }
 
   // --- Browser notifications proxy ---------------------------------------
@@ -281,7 +327,21 @@ function freenetBridge(authToken, userToken, hostedMode) {
     // (v1 and v2) so a v2 load isn't stranded. This is a looser, unanchored
     // match than CONTRACT_PREFIX_RE (which is anchored), which is fine because
     // `location.pathname` is server-controlled and can't contain `?`/`#`.
-    var m = location.pathname.match(/\/v[12]\/contract\/web\/([^/?#]+)/);
+    //
+    // In clean-URL mode the address bar carries no prefix (`/about`), so the
+    // key comes from the iframe's `data-src`, which the server rendered with
+    // the full prefix. `consentKeyFor` stops at `?`, so the `__sandbox=1`
+    // query on data-src does not reach the key.
+    var path = CLEAN_URLS
+      ? (iframe && iframe.getAttribute('data-src')) || ''
+      : location.pathname;
+    return consentKeyFor(path);
+  }
+
+  // clean-urls:BEGIN — pure; extracted verbatim and unit-tested by
+  // shell_bridge_clean_urls.test.mjs. Keep it pure (params/locals only).
+  function consentKeyFor(path, prefix) {
+    var m = path.match(/\/v[12]\/contract\/web\/([^/?#]+)/);
     if (!m) return null;
     // Canonicalise: percent-encoded spellings of one key (`%41` vs `A`) must
     // share one consent / rate / snooze entry. Fall back to the raw segment
@@ -290,8 +350,57 @@ function freenetBridge(authToken, userToken, hostedMode) {
     try {
       seg = decodeURIComponent(seg);
     } catch (_) {}
-    return 'freenet_notify:' + seg;
+    return (prefix || 'freenet_notify:') + seg;
   }
+
+  // What the address bar shows for a same-contract page. Unchanged outside
+  // clean-URL mode; inside it, the contract prefix is replaced by `/`
+  // (`/v1/contract/web/<id>/about` -> `/about`), which the node routes back
+  // to the same page.
+  function addressBarPath(path, prefix, cleanUrls) {
+    if (!cleanUrls || !prefix || path.indexOf(prefix) !== 0) return path;
+    // Collapse leading slashes and backslashes to one `/`: a result starting
+    // `//` or `/\` would be read as a protocol-relative URL (another host).
+    return '/' + path.slice(prefix.length).replace(/^[/\\]+/, '');
+  }
+
+  // Where a cross-contract link navigates. A custom domain serves only its
+  // own contract (the node 404s any other), so in clean-URL mode the hop goes
+  // to the public origin, where that contract is served under its prefix.
+  function crossContractTarget(path, search, hash, cleanUrls, publicOrigin) {
+    var rel = path + search + hash;
+    return cleanUrls && publicOrigin ? publicOrigin + rel : rel;
+  }
+
+  // The path a same-origin link from the app navigates to. In clean-URL mode
+  // the app's own pages are at the root of the domain, so a root-relative
+  // link inside the app (`<a href="/about">`) names a page of this contract:
+  // it gets the contract prefix, exactly as the node rewrites the same
+  // request. Two kinds of path are returned unchanged, because the node does
+  // not rewrite them on a custom host either:
+  //   - contract-web space (`/v{1,2}/contract/web...`), which the caller
+  //     handles as a same- or cross-contract hop;
+  //   - the node's reserved API paths, which are endpoints, not pages, so the
+  //     caller's shape check then refuses them as navigations. KEEP IN SYNC
+  //     with `is_reserved_path` in custom_domains.rs (the unit test reads that
+  //     list from the Rust source).
+  // Outside clean-URL mode the path is returned unchanged.
+  function inAppPath(path, prefix, cleanUrls) {
+    if (!cleanUrls || !prefix) return path;
+    if (/^\/v[12]\/contract\/web(\/|$)/.test(path)) return path;
+    if (
+      /^\/v[12]\/(contract\/command|version|hosted\/export|hosted\/migrate\/(mint|pull))$/.test(
+        path,
+      ) ||
+      path === '/freenet-notify-sw.js' ||
+      path.indexOf('/permission/') === 0
+    ) {
+      return path;
+    }
+    // Collapse leading slashes and backslashes, as addressBarPath does.
+    return prefix + path.replace(/^[/\\]+/, '');
+  }
+  // clean-urls:END
 
   function contractSnoozeKey() {
     var k = contractConsentKey();
@@ -595,6 +704,32 @@ function freenetBridge(authToken, userToken, hostedMode) {
     u.searchParams.set('__sandbox', '1');
     u.searchParams.delete('_freload');
     return u.pathname + u.search + hash;
+  }
+
+  // The query the address bar shows for a SAME-CONTRACT navigation: the
+  // link's own query without the params the node treats as its own, which
+  // must not be reloaded from the address bar: `__sandbox*` and
+  // `authToken*` (prefix match, as `is_sensitive_query_param` in
+  // client_api.rs) and the shell's recovery stamp `_freload`. Names are
+  // compared percent-decoded. Filtered pair by pair, as dropFreloadPairs
+  // does, so the app's own pairs keep their exact bytes (`%20`, `~`, a bare
+  // `flag`). Returns `''` or a string starting with `?`.
+  function addressBarSearch(href) {
+    var s = new URL(href).search.slice(1);
+    if (!s) return '';
+    var kept = s.split('&').filter(function (p) {
+      if (!p) return false;
+      var name = '';
+      new URLSearchParams('?' + p).forEach(function (_v, k) {
+        name = k;
+      });
+      return !(
+        name.indexOf('__sandbox') === 0 ||
+        name.indexOf('authToken') === 0 ||
+        name === '_freload'
+      );
+    });
+    return kept.length ? '?' + kept.join('&') : '';
   }
   // reload-url-cap:END
 
@@ -1079,10 +1214,1051 @@ function freenetBridge(authToken, userToken, hostedMode) {
   // notification setup. Cheap and inert when no worker ever posts.
   installNotifyClickListener();
 
+  // --- Geolocation proxy -------------------------------------------------
+  // The app frame cannot use navigator.geolocation (opaque origin; see
+  // geolocation_shim.js, injected into every app page). The shim forwards
+  // getCurrentPosition / watchPosition / clearWatch here. The shell is on the
+  // node's real origin, so it can call the real API, but only after THIS
+  // contract has the user's consent, asked in a bar the shell draws (outside
+  // the app's frame, so the app cannot draw or click it).
+  //
+  // Scope: as with notifications, the browser's own geolocation grant is per
+  // ORIGIN and every app on this node shares the shell's origin. The shell's
+  // per-contract consent is what keeps one app's grant from serving another.
+  // The contract key comes from the server-routed path (contractConsentKey),
+  // never from a message.
+  //
+  // geo-broker:BEGIN (extracted verbatim and driven with fakes by
+  // shell_bridge_geolocation.test.mjs). Keep it free of globals: everything
+  // it touches comes in through `deps`.
+  //
+  // deps: {
+  //   geolocation: the real navigator.geolocation, or null,
+  //   storage: { get(key), set(key, value) } (may throw),
+  //   consentKey: 'freenet_geo:<contract>' or null (no contract: always deny),
+  //   denyKey: 'freenet_geo_deny:<contract>' (when the user last chose Deny),
+  //   now: function () returning the time in ms,
+  //   hosted: true on a hosted node ("Always" is not offered there: hosted
+  //     nodes have no page to revoke it from),
+  //   prompt: function (offerAlways, decide) shows the consent bar, calls
+  //     decide('once' | 'always' | 'deny') at most once, and returns a
+  //     function that removes the bar unanswered,
+  //   post: function (msg) sends msg to the app frame,
+  //   setTimer / clearTimer: setTimeout / clearTimeout (injected for tests),
+  // }
+  //
+  // "once" lasts for this shell page (the tab, until it is reloaded or leaves
+  // the app), like a browser's "Allow this time"; the bar says so.
+  //
+  // Limit: consent belongs to the contract in the shell's URL, not to the
+  // document in the frame. A document the frame was navigated to without the
+  // shell (an app's own script, or a form in content the app renders) is
+  // served under the shell's contract, and that includes a page on any other
+  // website (the sandbox lets the frame navigate itself). That needs the
+  // app's own page to do it, as with notification consent and the WebSocket
+  // bridge.
+  function makeGeoBroker(deps) {
+    var MAX_WATCHES = 8;
+    // Equal to MAX_QUEUED, so every request held behind the bar can start
+    // when the user allows.
+    var MAX_GETS_IN_FLIGHT = 16;
+    var MAX_QUEUED = 16;
+    var MAX_TIMEOUT_MS = 10 * 60 * 1000;
+    var DOC_RE = /^[0-9a-zA-Z]{8,64}$/;
+    // A Deny is kept this long, so an app that forces a reload (or the user
+    // pressing F5) does not bring the bar straight back. Locally it is the
+    // notification bar's "Not now" span, and /permission/apps can clear it.
+    // A hosted node or custom domain has no page to clear it from, so a
+    // mistaken Deny there lasts an hour.
+    var DENY_MS = deps.hosted ? 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
+
+    var currentDoc = null;
+    // 'once' | 'deny' | null, for the life of this shell page. A Deny is
+    // remembered here so an app that keeps asking gets PERMISSION_DENIED
+    // without a new bar each time.
+    var session = null;
+    // Set when the user chose "Always" but storage would not keep it (private
+    // window, storage disabled): honoured for this page only.
+    var alwaysThisPage = false;
+    var promptOpen = false;
+    // Removes the bar unanswered (returned by deps.prompt).
+    var closePrompt = null;
+    // Bars taken away before the user answered (the page went away, by the
+    // app or by the user navigating, or the request was cleared). One up
+    // for at least WITHDRAW_MIN_MS (the length of the arming wait, a proxy
+    // for having been clickable) counts towards MAX_WITHDRAWN; every one
+    // counts towards
+    // MAX_QUICK_WITHDRAWN, a looser limit that tolerates a component
+    // mounting twice or a request cleared at once, but stops a bar being
+    // shown and pulled away forever before it can be answered either way.
+    // Past either limit, further requests on this page fail with
+    // POSITION_UNAVAILABLE without a bar. This is not a Deny: nothing is
+    // stored. It ends on a reload, on another tab's Always or cleared Deny,
+    // or WITHDRAW_FORGET_MS after the last withdrawal; the counts are also
+    // forgotten after that long without one, and reset by any answer given
+    // before the limit is reached.
+    var withdrawn = 0;
+    var quickWithdrawn = 0;
+    var lastWithdrawnAt = 0;
+    var throttled = false;
+    var MAX_WITHDRAWN = 3;
+    var MAX_QUICK_WITHDRAWN = 8;
+    var WITHDRAW_MIN_MS = 600;
+    var WITHDRAW_FORGET_MS = 10 * 60 * 1000;
+    function unthrottle() {
+      throttled = false;
+      withdrawn = 0;
+      quickWithdrawn = 0;
+    }
+    var promptShownAt = 0;
+    var queue = [];
+    var watches = new Map(); // id -> realId (ids are per currentDoc)
+    // One-off requests of the current document still waiting on the real
+    // API. A replaced document's requests keep running until they settle or
+    // reach the deadline, so they are counted apart (getsTotal) under a
+    // larger cap, and do not hold the new document's slots.
+    var getsInFlight = 0;
+    var getsGen = 0;
+    var getsTotal = 0;
+    var MAX_GETS_TOTAL = 4 * MAX_GETS_IN_FLIGHT;
+
+    function storedAlways() {
+      if (deps.hosted || !deps.consentKey) return false;
+      try {
+        return deps.storage.get(deps.consentKey) === 'granted';
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function storedDeny() {
+      if (!deps.denyKey) return false;
+      try {
+        var ts = parseInt(deps.storage.get(deps.denyKey), 10);
+        return isFinite(ts) && Math.abs(deps.now() - ts) < DENY_MS;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    // 'allow' | 'deny' | 'throttled' | 'ask'. An answer given in this tab
+    // comes first: a Deny given in another tab does not take back this tab's
+    // "Allow while this tab is open", which is what that button promises.
+    function decision() {
+      if (!deps.consentKey) return 'deny';
+      if (session === 'deny') return 'deny';
+      if (session === 'once' || alwaysThisPage) return 'allow';
+      if (storedDeny()) return 'deny';
+      if (storedAlways()) return 'allow';
+      if (
+        throttled &&
+        Math.abs(deps.now() - lastWithdrawnAt) >= WITHDRAW_FORGET_MS
+      ) {
+        unthrottle();
+      }
+      if (throttled) return 'throttled';
+      return 'ask';
+    }
+
+    function sendError(doc, id, code, message, final) {
+      deps.post({
+        __freenet_geo__: true,
+        doc: doc,
+        id: id,
+        kind: 'error',
+        final: final === true,
+        error: { code: code, message: message },
+      });
+    }
+
+    function plainPosition(p) {
+      var c = (p && p.coords) || {};
+      function num(v) {
+        return typeof v === 'number' && isFinite(v) ? v : null;
+      }
+      return {
+        timestamp: num(p && p.timestamp),
+        coords: {
+          latitude: num(c.latitude),
+          longitude: num(c.longitude),
+          accuracy: num(c.accuracy),
+          altitude: num(c.altitude),
+          altitudeAccuracy: num(c.altitudeAccuracy),
+          heading: num(c.heading),
+          speed: num(c.speed),
+        },
+      };
+    }
+
+    function cleanOptions(o) {
+      var out = {};
+      if (!o || typeof o !== 'object') return out;
+      if (o.enableHighAccuracy === true) out.enableHighAccuracy = true;
+      if (typeof o.timeout === 'number' && o.timeout >= 0) {
+        out.timeout = Math.min(o.timeout, MAX_TIMEOUT_MS);
+      }
+      if (typeof o.maximumAge === 'number' && o.maximumAge >= 0) {
+        out.maximumAge = o.maximumAge;
+      }
+      return out;
+    }
+
+    function stopWatch(id) {
+      var realId = watches.get(id);
+      if (realId === undefined) return;
+      watches.delete(id);
+      try {
+        deps.geolocation.clearWatch(realId);
+      } catch (e) {}
+    }
+
+    function stopAll() {
+      Array.from(watches.keys()).forEach(stopWatch);
+    }
+
+    // A position or error from the real API is delivered only if the
+    // requesting document is still the one in the frame and consent still
+    // holds; otherwise it is dropped (and a watch stopped).
+    function live(doc) {
+      return doc === currentDoc && decision() === 'allow';
+    }
+
+    function start(req) {
+      var doc = req.doc;
+      var id = req.id;
+      if (!deps.geolocation) {
+        sendError(doc, id, 2, 'Location is not available.', true);
+        return;
+      }
+      if (req.type === 'get') {
+        if (getsInFlight >= MAX_GETS_IN_FLIGHT || getsTotal >= MAX_GETS_TOTAL) {
+          sendError(doc, id, 2, 'Too many location requests.', true);
+          return;
+        }
+        getsInFlight++;
+        getsTotal++;
+        var gen = getsGen;
+        var settled = false;
+        var timer = null;
+        var settle = function () {
+          if (settled) return false;
+          settled = true;
+          getsTotal--;
+          if (gen === getsGen) getsInFlight--;
+          if (timer !== null) deps.clearTimer(timer);
+          return true;
+        };
+        // The real API may never call back (a dismissed browser prompt, no
+        // location provider, no timeout given). The shell's own deadline
+        // frees the slot and tells the app, so a stuck request cannot use
+        // up the cap for the rest of the page. It is the cap, not the app's
+        // timeout: the real API applies that itself, and per the spec does
+        // not count the time the browser's own prompt is open, which a
+        // shell timer started here would.
+        var deadline = MAX_TIMEOUT_MS;
+        timer = deps.setTimer(function () {
+          timer = null;
+          if (!settle() || doc !== currentDoc) return;
+          sendError(doc, id, 3, 'Timeout expired', true);
+        }, deadline + 1000);
+        try {
+          deps.geolocation.getCurrentPosition(
+            function (p) {
+              if (!settle() || doc !== currentDoc) return;
+              if (decision() !== 'allow') {
+                sendError(doc, id, 1, 'Location access was revoked.', true);
+                return;
+              }
+              deps.post({
+                __freenet_geo__: true,
+                doc: doc,
+                id: id,
+                kind: 'position',
+                position: plainPosition(p),
+              });
+            },
+            function (err) {
+              if (!settle() || doc !== currentDoc) return;
+              sendError(doc, id, (err && err.code) || 2, '', true);
+            },
+            req.options,
+          );
+        } catch (e) {
+          if (settle()) sendError(doc, id, 2, '', true);
+        }
+        return;
+      }
+      // watch
+      if (watches.has(id)) return;
+      if (watches.size >= MAX_WATCHES) {
+        sendError(doc, id, 2, 'Too many location watches.', true);
+        return;
+      }
+      var realId;
+      try {
+        realId = deps.geolocation.watchPosition(
+          function (p) {
+            if (!live(doc)) {
+              if (doc === currentDoc) {
+                stopWatch(id);
+                sendError(doc, id, 1, 'Location access was revoked.', true);
+              }
+              return;
+            }
+            if (!watches.has(id)) return;
+            deps.post({
+              __freenet_geo__: true,
+              doc: doc,
+              id: id,
+              kind: 'position',
+              position: plainPosition(p),
+            });
+          },
+          function (err) {
+            if (doc !== currentDoc || !watches.has(id)) return;
+            var code = (err && err.code) || 2;
+            // Like the real API, a watch survives TIMEOUT / UNAVAILABLE and
+            // ends on PERMISSION_DENIED.
+            if (code === 1) stopWatch(id);
+            sendError(doc, id, code, '', code === 1);
+          },
+          req.options,
+        );
+      } catch (e) {
+        sendError(doc, id, 2, '', true);
+        return;
+      }
+      watches.set(id, realId);
+    }
+
+    function deny(req) {
+      sendError(req.doc, req.id, 1, 'User denied Geolocation', true);
+    }
+
+    function refuseThrottled(req) {
+      sendError(
+        req.doc,
+        req.id,
+        2,
+        'Location requests were withdrawn too often; reload, or wait ten minutes, to ask again.',
+        true,
+      );
+    }
+
+    // remember: false when the Deny was already stored by another tab.
+    function decide(choice, remember) {
+      if (!promptOpen) return;
+      promptOpen = false;
+      closePrompt = null;
+      unthrottle();
+      if ((choice === 'once' || choice === 'always') && deps.denyKey) {
+        // A Deny recorded by another tab of this app gives way to this
+        // answer; otherwise it would override it.
+        try {
+          if (deps.storage.get(deps.denyKey))
+            deps.storage.set(deps.denyKey, '');
+        } catch (e) {}
+      }
+      if (choice === 'always' && !deps.hosted && deps.consentKey) {
+        var kept = false;
+        try {
+          deps.storage.set(deps.consentKey, 'granted');
+          kept = deps.storage.get(deps.consentKey) === 'granted';
+        } catch (e) {}
+        if (!kept) alwaysThisPage = true;
+      } else if (choice === 'once' || choice === 'always') {
+        session = 'once';
+      } else {
+        session = 'deny';
+        try {
+          if (deps.denyKey && remember !== false) {
+            deps.storage.set(deps.denyKey, String(deps.now()));
+          }
+          // A Deny also ends an Always given earlier (in another tab), so the
+          // grant does not come back when the Deny expires.
+          if (!deps.hosted && deps.consentKey && storedAlways()) {
+            deps.storage.set(deps.consentKey, '');
+          }
+        } catch (e) {}
+      }
+      var pending = queue;
+      queue = [];
+      pending.forEach(function (req) {
+        if (req.doc !== currentDoc) return;
+        if (decision() === 'allow') start(req);
+        else deny(req);
+      });
+    }
+
+    // The document that asked is gone, so nothing is waiting on the bar:
+    // remove it rather than let a later click grant for nobody.
+    function dropQueue() {
+      queue = [];
+      if (promptOpen) {
+        promptOpen = false;
+        var t = deps.now();
+        if (Math.abs(t - lastWithdrawnAt) >= WITHDRAW_FORGET_MS) unthrottle();
+        lastWithdrawnAt = t;
+        quickWithdrawn++;
+        if (t - promptShownAt >= WITHDRAW_MIN_MS) withdrawn++;
+        if (
+          withdrawn >= MAX_WITHDRAWN ||
+          quickWithdrawn >= MAX_QUICK_WITHDRAWN
+        ) {
+          throttled = true;
+        }
+        var close = closePrompt;
+        closePrompt = null;
+        if (close) close();
+      }
+    }
+
+    function adoptDoc(doc) {
+      if (doc === currentDoc) return;
+      // Only one document is in the frame at a time, so a new one saying
+      // hello means the previous one is gone: end everything it started.
+      stopAll();
+      dropQueue();
+      currentDoc = doc;
+      getsGen++;
+      getsInFlight = 0;
+    }
+
+    // The shell's own per-app decision. The browser's permission for the
+    // node origin is separate: if the user blocked it there, this can say
+    // 'granted' and requests still fail with PERMISSION_DENIED.
+    function permissionState() {
+      var d = decision();
+      return d === 'allow' ? 'granted' : d === 'deny' ? 'denied' : 'prompt';
+    }
+
+    function onMessage(msg) {
+      if (!msg || typeof msg.doc !== 'string' || !DOC_RE.test(msg.doc)) {
+        return;
+      }
+      var doc = msg.doc;
+      var type = msg.type;
+      if (type === 'hello') {
+        adoptDoc(doc);
+        return;
+      }
+      if (type === 'bye') {
+        if (doc === currentDoc) {
+          stopAll();
+          dropQueue();
+          currentDoc = null;
+          getsGen++;
+          getsInFlight = 0;
+        }
+        return;
+      }
+      var id = msg.id;
+      if (typeof id !== 'number' || !(id >= 1 && id <= 1e9) || id % 1 !== 0) {
+        return;
+      }
+      if (type === 'clear') {
+        if (doc !== currentDoc) return;
+        stopWatch(id);
+        queue = queue.filter(function (r) {
+          return r.id !== id;
+        });
+        // Nothing left waiting on the bar: remove it, so a later click does
+        // not grant for an app that no longer asks.
+        if (!queue.length) dropQueue();
+        return;
+      }
+      if (type === 'perm') {
+        // navigator.permissions.query({name: 'geolocation'}) in the frame.
+        // Answered for any document of this frame, so the app's promise
+        // always settles; the answer is this app's own state.
+        deps.post({
+          __freenet_geo__: true,
+          doc: doc,
+          id: id,
+          kind: 'perm',
+          state: deps.geolocation ? permissionState() : 'denied',
+        });
+        return;
+      }
+      // Only the document that said hello last may act. A late message from
+      // a replaced document must not take the frame back from its successor.
+      if (doc !== currentDoc) return;
+      if (type !== 'get' && type !== 'watch') return;
+      if (!deps.geolocation) {
+        // No real API (e.g. an insecure http origin): say so without asking.
+        sendError(doc, id, 2, 'Location is not available.', true);
+        return;
+      }
+      var req = {
+        type: type,
+        doc: doc,
+        id: id,
+        options: cleanOptions(msg.options),
+      };
+      var d = decision();
+      if (d === 'allow') {
+        start(req);
+      } else if (d === 'deny') {
+        deny(req);
+      } else if (d === 'throttled') {
+        refuseThrottled(req);
+      } else {
+        if (queue.length >= MAX_QUEUED) {
+          sendError(doc, id, 2, 'Too many location requests.', true);
+          return;
+        }
+        queue.push(req);
+        if (!promptOpen) {
+          promptOpen = true;
+          promptShownAt = deps.now();
+          closePrompt = deps.prompt(!deps.hosted, decide) || null;
+        }
+      }
+    }
+
+    // Consent changed in another tab (the /permission/apps page revoking it,
+    // or site data being cleared). Re-check, and stop everything if this page
+    // no longer has consent. An "Allow once" on this page is revoked too:
+    // revoking means stop now.
+    function onStorage(key) {
+      if (key !== null && key === deps.denyKey) {
+        if (storedDeny()) {
+          // Deny chosen in another tab: answer this tab's open bar the same.
+          if (promptOpen) {
+            var closeBar = closePrompt;
+            if (closeBar) closeBar();
+            decide('deny', false);
+          }
+        } else {
+          // A Deny cleared on /permission/apps (or by an Allow in another
+          // tab, the user's newer answer for this app) lets this page ask
+          // again too.
+          if (session === 'deny') session = null;
+          unthrottle();
+        }
+        return;
+      }
+      if (key === null && session === 'deny' && !storedDeny()) session = null;
+      if (key !== null && key !== deps.consentKey) return;
+      if (storedAlways()) {
+        unthrottle();
+        // Always chosen in another tab: answer this tab's open bar the same.
+        if (promptOpen) {
+          var close = closePrompt;
+          if (close) close();
+          decide('always');
+        }
+        return;
+      }
+      // An Always removed because another tab chose Deny leaves this tab's
+      // own answer in place; one revoked on /permission/apps (or by
+      // clearing site data) ends it: revoking means stop now.
+      if (!storedDeny()) {
+        alwaysThisPage = false;
+        if (session === 'once') session = null;
+      }
+      if (decision() !== 'allow') {
+        Array.from(watches.keys()).forEach(function (id) {
+          stopWatch(id);
+          if (currentDoc) {
+            sendError(currentDoc, id, 1, 'Location access was revoked.', true);
+          }
+        });
+      }
+    }
+
+    return {
+      onMessage: onMessage,
+      onStorage: onStorage,
+      watchCount: function () {
+        return watches.size;
+      },
+    };
+  }
+  // geo-broker:END
+
+  // Shell side of the consent bar for makeGeoBroker. Drawn in the shell's own
+  // document, above the app frame, styled like the notifications bar. The
+  // buttons ignore clicks for GEO_PROMPT_ARM_MS after the bar appears, so an
+  // app cannot get a user to click Allow by having them click quickly where
+  // the bar is about to appear.
+  var GEO_PROMPT_ARM_MS = 600;
+  function showGeoPrompt(offerAlways, decide) {
+    var bar = document.createElement('div');
+    bar.setAttribute('role', 'dialog');
+    bar.setAttribute('aria-label', 'Location request');
+    bar.style.cssText =
+      'position:fixed;left:50%;bottom:16px;transform:translateX(-50%);' +
+      // One below the notification bar and the delegate permission
+      // overlay (both 2147483647): the overlay must stay on top.
+      'z-index:2147483646;display:flex;align-items:center;gap:12px;' +
+      'flex-wrap:wrap;max-width:calc(100% - 32px);padding:10px 14px;' +
+      'border-radius:10px;background:#1b1f24;color:#fff;' +
+      'font:14px/1.3 system-ui,sans-serif;' +
+      'box-shadow:0 4px 20px rgba(0,0,0,0.35);';
+    var text = document.createElement('div');
+    text.style.cssText = 'flex:1;min-width:200px;';
+    var line = document.createElement('div');
+    line.textContent = 'This app wants to know your location.';
+    var who = document.createElement('div');
+    who.style.cssText =
+      'font:12px/1.3 monospace;color:#9aa4b2;word-break:break-all;';
+    var key = geoConsentKey();
+    var appId = key ? key.slice(GEO_KEY_PREFIX.length) : '?';
+    who.textContent =
+      'Freenet app ' +
+      (appId.length > 20 ? appId.slice(0, 8) + '...' + appId.slice(-8) : appId);
+    // The title is set by the app, so it is shown as its claim, in its own
+    // isolated span with its own colour and no quote marks around it, so
+    // there is no quote for a lookalike character (modifier letters
+    // included) to close. Letters with their marks, digits, spaces, plain
+    // punctuation and the joiners some scripts need (ZWNJ, ZWJ) are kept;
+    // Hangul fillers, which draw nothing, are not. Runs of combining marks
+    // and joiners together are cut to two, so a joiner cannot split a pile
+    // of marks into runs that each pass. A title with no letter or digit
+    // left (only emoji, say) shows no claim. The span is one line, clipped
+    // across but not up and down, so a very wide title cannot push the
+    // shell's own text off the screen and the marks above and below a
+    // letter are still drawn.
+    var title = Array.from(
+      (document.title || '')
+        .normalize('NFC')
+        .replace(/(?!\u200C|\u200D)[^\p{L}\p{M}\p{N} .,:;!?&()'+#@/_-]/gu, '')
+        .replace(/[\u115F\u1160\u3164\uFFA0]/gu, '')
+        .replace(/((?:\p{M}|\u200C|\u200D){2})(?:\p{M}|\u200C|\u200D)+/gu, '$1')
+        .replace(/^(?:\p{M}|\u200C|\u200D)+/u, ''),
+    )
+      .slice(0, 64)
+      .join('')
+      .replace(/(?:\u200C|\u200D)+$/u, '');
+    if (/[\p{L}\p{N}]/u.test(title) && title !== 'Freenet') {
+      who.appendChild(document.createTextNode(' - calls itself '));
+      var claim = document.createElement('span');
+      claim.setAttribute('data-geo-title', '');
+      claim.style.cssText =
+        'unicode-bidi:isolate;font-style:italic;color:#e6edf3;' +
+        'background:#2d333b;border-radius:3px;padding:0 4px;' +
+        'display:inline-block;max-width:100%;box-sizing:border-box;' +
+        'vertical-align:bottom;white-space:nowrap;word-break:normal;' +
+        'text-overflow:ellipsis;overflow:hidden;' +
+        'overflow-x:clip;overflow-y:visible;';
+      claim.setAttribute('dir', 'auto');
+      claim.textContent = title;
+      who.appendChild(claim);
+    }
+    // Says why a click did not count (the buttons are dimmed until armed;
+    // a mouse click also needs the pointer to have moved onto the button).
+    var hint = document.createElement('div');
+    hint.setAttribute('data-geo-hint', '');
+    hint.setAttribute('aria-live', 'polite');
+    // Shown above the bar so that it never changes the bar's layout: a
+    // button moving out from under the pointer would refuse the next click.
+    hint.style.cssText =
+      'position:absolute;left:0;right:0;bottom:calc(100% + 6px);' +
+      'font-size:12px;color:#f0c674;text-align:center;pointer-events:none;';
+    text.appendChild(line);
+    text.appendChild(who);
+    text.appendChild(hint);
+    bar.appendChild(text);
+
+    // Event timestamps (ev.timeStamp) and performance.now() share a clock.
+    // The wait starts only once the bar has been painted (two animation
+    // frames after it is added), and each press is judged by when the input
+    // happened, not when its handler ran. Otherwise an app on the shell's
+    // thread (Firefox and Safari run same-site frames there) could block the
+    // thread past the wait, and clicks queued meanwhile would land on a bar
+    // the user never saw.
+    function clock() {
+      return performance.now();
+    }
+    var armedAt = Infinity;
+    var done = false;
+    // Re-arm whenever something else may have covered or uncovered the bar:
+    // another shell overlay (the notification bar sits in the same place;
+    // the delegate permission overlay is shown and hidden by style) added,
+    // removed, shown or hidden; the tab coming back into view; the window
+    // regaining focus (an app's popup placed over the bar). And a press or
+    // key on the bar before it is armed, or a held key repeating, starts the
+    // wait again, so a stream of taps never reaches an armed button.
+    // Otherwise the click that dismisses whatever covered the bar could be
+    // followed by one on an already-armed button.
+    // data-armed mirrors whether a click would count now (tests wait on it
+    // instead of guessing how long painting takes); the buttons are dimmed
+    // until then, so an ignored click is visible.
+    var armTimer = null;
+    var buttons = [];
+    function showArmed(on) {
+      // A "wait" hint is out of date once the bar arms.
+      if (on && hint.textContent.indexOf('Wait') === 0) hint.textContent = '';
+      if (on) bar.setAttribute('data-armed', '1');
+      else bar.removeAttribute('data-armed');
+      buttons.forEach(function (b) {
+        b.style.opacity = on ? '1' : '0.5';
+      });
+    }
+    function setArmedAt(t) {
+      armedAt = t;
+      // Whatever re-armed the bar may have covered it: a mouse press needs
+      // fresh movement inside the bar again, away from where the pointer
+      // was when it re-armed.
+      hoverAt = lastAt;
+      hoverMoved = false;
+      hoverSince = Infinity;
+      showArmed(false);
+      if (armTimer !== null) clearTimeout(armTimer);
+      armTimer = null;
+      if (t === Infinity) return;
+      armTimer = setTimeout(
+        function () {
+          armTimer = null;
+          if (!done && armedAt === t) showArmed(true);
+        },
+        Math.max(0, t - clock()) + 1,
+      );
+    }
+    function rearm() {
+      if (armedAt === Infinity) return; // not painted yet; armed after paint
+      setArmedAt(clock() + GEO_PROMPT_ARM_MS);
+    }
+    function armAfterPaint() {
+      setArmedAt(Infinity);
+      requestAnimationFrame(function () {
+        requestAnimationFrame(function () {
+          if (!done) setArmedAt(clock() + GEO_PROMPT_ARM_MS);
+        });
+      });
+    }
+    // Fullscreen puts the app frame in the top layer, above the bar: no click
+    // counts while anything is fullscreen, and leaving fullscreen re-arms.
+    function onFullscreen() {
+      rearm();
+    }
+    // Only a fixed-position element (a shell overlay) can cover this one.
+    function isOverlay(n) {
+      if (!n || n.nodeType !== 1 || n === bar || bar.contains(n)) return false;
+      try {
+        return getComputedStyle(n).position === 'fixed';
+      } catch (e) {
+        return n.style && n.style.position === 'fixed';
+      }
+    }
+    // Fixed elements present now or added later, so that removing one is
+    // noticed even when it was fixed by a stylesheet (a detached node has
+    // no computed style).
+    var fixedSeen = new Set();
+    Array.prototype.forEach.call(document.body.children, function (n) {
+      if (isOverlay(n)) fixedSeen.add(n);
+    });
+    var observer = null;
+    try {
+      observer = new MutationObserver(function (records) {
+        for (var i = 0; i < records.length; i++) {
+          var r = records[i];
+          var nodes = Array.prototype.slice
+            .call(r.addedNodes)
+            .concat(Array.prototype.slice.call(r.removedNodes));
+          // A removed node has no computed style; judge it by its own.
+          var removedFixed = Array.prototype.some.call(
+            r.removedNodes,
+            function (n) {
+              return (
+                n.nodeType === 1 &&
+                n !== bar &&
+                (fixedSeen.has(n) || (n.style && n.style.position === 'fixed'))
+              );
+            },
+          );
+          Array.prototype.forEach.call(r.addedNodes, function (n) {
+            if (isOverlay(n)) fixedSeen.add(n);
+          });
+          // An element that is fixed now, or was (it may have stopped
+          // covering the bar).
+          var changed =
+            r.type === 'attributes' &&
+            (isOverlay(r.target) || fixedSeen.has(r.target));
+          if (r.type === 'attributes' && isOverlay(r.target)) {
+            fixedSeen.add(r.target);
+          }
+          if (removedFixed || nodes.some(isOverlay) || changed) {
+            rearm();
+            return;
+          }
+        }
+      });
+      observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['style', 'class', 'hidden'],
+      });
+    } catch (e) {}
+    document.addEventListener('visibilitychange', rearm);
+    // The page or the visual viewport changing size moves things relative
+    // to the bar (a soft keyboard closing, for one).
+    window.addEventListener('resize', rearm);
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', rearm);
+    }
+    // Focus leaving this browser window (an app's popup over the bar) and
+    // coming back re-arms. The app usually asks from a click in its own
+    // frame, so focus is in the frame and the shell window gets no blur or
+    // focus event for it; document.hasFocus() is true while any frame of
+    // this window has focus, so it is polled while the bar is up, and
+    // checked again on every press. Focus moving between the shell and the
+    // app frame does not change it, so the user's click on the bar counts.
+    var hadFocus = document.hasFocus();
+    function checkFocus() {
+      var f = document.hasFocus();
+      if (f && !hadFocus) rearm();
+      hadFocus = f;
+    }
+    var focusTimer = setInterval(checkFocus, 100);
+    window.addEventListener('focus', checkFocus);
+    document.addEventListener('fullscreenchange', onFullscreen);
+    document.addEventListener('webkitfullscreenchange', onFullscreen);
+    bar.addEventListener(
+      'pointerdown',
+      function (ev) {
+        checkFocus();
+        if (pressTime(ev) < armedAt) rearm();
+      },
+      true,
+    );
+    bar.addEventListener(
+      'keydown',
+      function (ev) {
+        checkFocus();
+        if (ev.repeat || pressTime(ev) < armedAt) rearm();
+      },
+      true,
+    );
+    // Focus arriving on a button re-arms it, so a quick "Tab, Tab, Enter"
+    // (which an app can talk a user through) does not grant: the user has
+    // to pause on the button. A mouse press never focuses a button (its
+    // mousedown is cancelled below), so this does not cost a mouse click.
+    bar.addEventListener('focusin', function () {
+      rearm();
+    });
+    // A mouse press counts only if the pointer moved inside the bar since
+    // it was last armed, at least HOVER_MIN_MS before the press. Something
+    // that covered the bar and closes under a still pointer (an app's popup,
+    // or a dropdown or picker from the app frame, none of which the shell
+    // can see) leaves the pointer over a button without it having moved
+    // there, and a quick second click would otherwise count. Touch and pen
+    // have no hover, so they are not held to this.
+    var HOVER_MIN_MS = 250;
+    var hoverAt = null;
+    var lastAt = null;
+    var hoverMoved = false;
+    var hoverSince = Infinity;
+    function onEnter(ev) {
+      hoverAt = lastAt = ev.clientX + ',' + ev.clientY;
+      hoverMoved = false;
+      hoverSince = Infinity;
+    }
+    // The dwell counts from the first movement, not from the pointer
+    // entering: a covering picker that closes may make the browser report
+    // the pointer as entering the bar where it already was.
+    function onMove(ev) {
+      var at = ev.clientX + ',' + ev.clientY;
+      lastAt = at;
+      if (hoverAt === null) hoverAt = at;
+      else if (at !== hoverAt && !hoverMoved) {
+        hoverMoved = true;
+        hoverSince = pressTime(ev);
+      }
+    }
+    function onLeave() {
+      hoverAt = lastAt = null;
+      hoverMoved = false;
+      hoverSince = Infinity;
+    }
+    bar.addEventListener('pointerenter', onEnter);
+    bar.addEventListener('pointermove', onMove);
+    bar.addEventListener('pointerleave', onLeave);
+    function pressTime(ev) {
+      var t = ev && typeof ev.timeStamp === 'number' ? ev.timeStamp : 0;
+      // Some engines once used epoch milliseconds for timeStamp; fall back
+      // to the handler time there.
+      return t > 0 && t < 1e12 ? t : clock();
+    }
+    function fullscreen() {
+      return !!(document.fullscreenElement || document.webkitFullscreenElement);
+    }
+    function close() {
+      done = true;
+      if (armTimer !== null) clearTimeout(armTimer);
+      if (observer) observer.disconnect();
+      document.removeEventListener('visibilitychange', rearm);
+      window.removeEventListener('resize', rearm);
+      if (window.visualViewport) {
+        window.visualViewport.removeEventListener('resize', rearm);
+      }
+      clearInterval(focusTimer);
+      window.removeEventListener('focus', checkFocus);
+      document.removeEventListener('fullscreenchange', onFullscreen);
+      document.removeEventListener('webkitfullscreenchange', onFullscreen);
+      try {
+        document.body.removeChild(bar);
+      } catch (e) {}
+    }
+    function button(label, choice, primary) {
+      var b = document.createElement('button');
+      b.textContent = label;
+      b.setAttribute('data-geo-choice', choice);
+      b.style.cssText =
+        'cursor:pointer;border:none;border-radius:6px;padding:6px 12px;' +
+        'font:inherit;' +
+        (primary
+          ? 'background:#2e65a0;color:#fff;font-weight:600;'
+          : 'background:transparent;color:#9aa4b2;');
+      // A click counts only if the press that made it (pointerdown, or the
+      // Enter / Space keydown for a keyboard activation, detail 0) started
+      // after the bar was armed, so a press already in progress when the bar
+      // appears or is uncovered cannot land on a button.
+      // A click with no key behind it and no pointer (a screen reader's
+      // or voice control's activate action) needs only the bar to be armed;
+      // the app cannot send events into the shell.
+      var pressedAt = -Infinity;
+      var pressMoved = false;
+      var keyAt = null;
+      var pressDwelt = true;
+      b.addEventListener('pointerdown', function (ev) {
+        var t = pressTime(ev);
+        pressedAt = t;
+        pressMoved = ev.pointerType !== 'mouse' || hoverMoved;
+        pressDwelt =
+          ev.pointerType !== 'mouse' || t - hoverSince >= HOVER_MIN_MS;
+      });
+      // A mouse press never moves focus into the bar. Otherwise a click
+      // the bar refuses (a still pointer, a double click as it appears)
+      // would leave a button focused, and a following Space or Enter would
+      // be judged only by the key rule and grant. Keyboard users reach the
+      // bar by Tab, which re-arms it (the focusin handler above).
+      b.addEventListener('mousedown', function (ev) {
+        ev.preventDefault();
+      });
+      b.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          keyAt = ev.repeat ? -Infinity : pressTime(ev);
+          // A pointer press that never became a click (dragged off,
+          // cancelled) must not make this key's click count as a pointer's.
+          pressedAt = -Infinity;
+        }
+      });
+      b.addEventListener('click', function (ev) {
+        checkFocus();
+        var key = keyAt;
+        var pressed = pressedAt;
+        keyAt = null;
+        pressedAt = -Infinity;
+        if (done) return;
+        var ok = !fullscreen() && pressTime(ev) >= armedAt;
+        var why = 'Wait a moment, then try again.';
+        // A click that followed a pointer press is judged as one, whatever
+        // its detail says.
+        if (ok && ((ev && ev.detail > 0) || pressed !== -Infinity)) {
+          ok = pressed >= armedAt && pressMoved && pressDwelt;
+          if (pressed >= armedAt && !pressMoved) {
+            why = 'Move the pointer onto the button, then click.';
+          } else if (pressed >= armedAt && !pressDwelt) {
+            why = 'Hold the pointer on the button a moment, then click.';
+          }
+        } else if (ok && key !== null) {
+          ok = key >= armedAt;
+        }
+        if (!ok) {
+          hint.textContent = why;
+          return;
+        }
+        close();
+        decide(choice);
+      });
+      b.style.opacity = '0.5';
+      buttons.push(b);
+      return b;
+    }
+    // Deny comes first in the DOM, so a Tab out of the app lands on it; the
+    // flex order keeps it last on screen.
+    var deny = button('Deny', 'deny', false);
+    deny.style.order = '3';
+    bar.appendChild(deny);
+    var once = button('Allow while this tab is open', 'once', true);
+    once.style.order = '1';
+    bar.appendChild(once);
+    if (offerAlways) {
+      var always = button('Always allow this app', 'always', false);
+      always.style.order = '2';
+      bar.appendChild(always);
+    }
+    document.body.appendChild(bar);
+    armAfterPaint();
+    return close;
+  }
+
+  // Version-less per-contract key, from the same trusted path as the
+  // notification consent key (contractConsentKey) but under its own prefix.
+  // apps_permissions.html lists and revokes keys with this prefix: keep the
+  // two in step.
+  var GEO_KEY_PREFIX = 'freenet_geo:';
+  var GEO_DENY_PREFIX = 'freenet_geo_deny:';
+  function geoConsentKey() {
+    var path = CLEAN_URLS
+      ? (iframe && iframe.getAttribute('data-src')) || ''
+      : location.pathname;
+    return consentKeyFor(path, GEO_KEY_PREFIX);
+  }
+
+  var geoBroker = makeGeoBroker({
+    // Without a secure context the real API exists but always fails, so the
+    // broker answers POSITION_UNAVAILABLE without showing the bar.
+    geolocation:
+      window.isSecureContext && navigator.geolocation
+        ? navigator.geolocation
+        : null,
+    storage: {
+      get: function (k) {
+        return localStorage.getItem(k);
+      },
+      set: function (k, v) {
+        localStorage.setItem(k, v);
+      },
+    },
+    consentKey: geoConsentKey(),
+    denyKey: (function () {
+      var k = geoConsentKey();
+      return k ? GEO_DENY_PREFIX + k.slice(GEO_KEY_PREFIX.length) : null;
+    })(),
+    now: function () {
+      return Date.now();
+    },
+    // A custom domain (clean-URL mode) is treated like a hosted node: its
+    // grants would live in that domain's storage, which the node's
+    // /permission/apps page cannot see or revoke.
+    hosted: hostedMode === true || CLEAN_URLS,
+    prompt: showGeoPrompt,
+    post: sendToIframe,
+    setTimer: function (fn, ms) {
+      return setTimeout(fn, ms);
+    },
+    clearTimer: function (t) {
+      clearTimeout(t);
+    },
+  });
+  window.addEventListener('storage', function (e) {
+    geoBroker.onStorage(e.key);
+  });
+
   window.addEventListener('message', function (event) {
     if (event.source !== iframe.contentWindow) return;
     var msg = event.data;
     if (!msg) return;
+
+    // Geolocation requests from geolocation_shim.js (see makeGeoBroker).
+    if (msg.__freenet_geo__ === true) {
+      geoBroker.onMessage(msg);
+      return;
+    }
 
     // Handle shell-level messages (title, favicon) from iframe
     if (msg.__freenet_shell__) {
@@ -1118,6 +2294,14 @@ function freenetBridge(authToken, userToken, hostedMode) {
             typeof curState.iframePath === 'string'
           ) {
             var basePath = curState.iframePath.split('#')[0];
+            // Keep iframeUrl in step: the frame is already on this fragment,
+            // so a later popstate onto this entry must not reload it.
+            if (
+              iframeUrl &&
+              iframeUrl.split('#')[0] === new URL(basePath, location.href).href
+            ) {
+              iframeUrl = new URL(basePath + h, location.href).href;
+            }
             history.replaceState(
               { __freenet_nav__: true, iframePath: basePath + h },
               '',
@@ -1281,7 +2465,7 @@ function freenetBridge(authToken, userToken, hostedMode) {
         // one of two things:
         //
         //   1. SAME-CONTRACT hop (subpage inside the current contract's
-        //      webapp): update iframe.src in place. This preserves the
+        //      webapp): navigate the frame in place. This preserves the
         //      running shell, auth token, and in-memory state — matching
         //      what a multi-page webapp expects for client-side routing.
         //
@@ -1320,10 +2504,17 @@ function freenetBridge(authToken, userToken, hostedMode) {
         // history.state or the address bar with arbitrarily large URLs.
         if (msg.href.length > 4096) return;
         try {
-          var resolved = new URL(msg.href, iframe.src);
+          var resolved = new URL(msg.href, iframeUrl || iframe.src);
           // Same-origin only.
           if (resolved.origin !== location.origin) return;
-          var cleanPath = resolved.pathname;
+          // In clean-URL mode, a root-relative in-app link (`/about`) is a
+          // page of this contract; see inAppPath. Elsewhere a no-op.
+          var cleanPath = inAppPath(
+            resolved.pathname,
+            contractPrefix,
+            CLEAN_URLS,
+          );
+          if (cleanPath !== resolved.pathname) resolved.pathname = cleanPath;
           // Contract-webapp shape check. This is the security boundary
           // that prevents the handler from being used to navigate to
           // gateway internals (/v1/node/..., /v1/delegate/...) or to
@@ -1342,7 +2533,7 @@ function freenetBridge(authToken, userToken, hostedMode) {
           var cappedHash = resolved.hash ? resolved.hash.slice(0, 8192) : '';
 
           if (newContractPrefix === contractPrefix) {
-            // SAME-CONTRACT: update iframe.src in place. This preserves
+            // SAME-CONTRACT: navigate the frame in place. This preserves
             // the running shell, auth token, and client-side state.
             //
             // Close any open WebSocket connections from the previous
@@ -1361,17 +2552,21 @@ function freenetBridge(authToken, userToken, hostedMode) {
               resolved.href,
               cappedHash,
             );
-            iframe.src = newIframePath;
+            navigateFrame(newIframePath);
             // Push a history entry so back/forward navigate between
             // visited subpages, and update the address bar to the
             // non-sandbox URL. The sandbox flag is intentionally omitted
             // from the outer URL; the shell always re-adds it when
-            // loading the iframe. See issue #3839.
+            // loading the iframe. See issue #3839. The link's query is
+            // kept (minus the node's routing params) so a reload of the
+            // address bar serves the same page (#6550).
             try {
               history.pushState(
                 { __freenet_nav__: true, iframePath: newIframePath },
                 '',
-                cleanPath + cappedHash,
+                addressBarPath(cleanPath, contractPrefix, CLEAN_URLS) +
+                  addressBarSearch(resolved.href) +
+                  cappedHash,
               );
             } catch (e) {}
           } else {
@@ -1393,7 +2588,15 @@ function freenetBridge(authToken, userToken, hostedMode) {
             // a shell that issues an auth token and forwards `invite`
             // into the iframe.
             try {
-              window.location.assign(cleanPath + resolved.search + cappedHash);
+              window.location.assign(
+                crossContractTarget(
+                  cleanPath,
+                  resolved.search,
+                  cappedHash,
+                  CLEAN_URLS,
+                  PUBLIC_ORIGIN,
+                ),
+              );
             } catch (e) {}
           }
         } catch (e) {}
@@ -1583,6 +2786,9 @@ function freenetBridge(authToken, userToken, hostedMode) {
           // codes, so a contract can't forge 4401 by asking the shell to close
           // its own socket. On a genuine 4401 the shell re-mints its token by
           // reloading itself (bounded, fail-closed) — no iframe request needed.
+          // A hosted node at its active-user cap (#5773) closes a new user's
+          // connection with the same code; that reload then gets the node's
+          // busy page instead of the shell.
           if (isTrustedStaleTokenClose(e.code, ws._clientClosed)) {
             triggerRecoveryReload();
           }
@@ -1646,14 +2852,19 @@ function freenetBridge(authToken, userToken, hostedMode) {
         // fired from a bfcache restore where iframe state was retained).
         // This avoids a spurious reload that would tear down live WebSocket
         // connections unnecessarily.
-        if (iframe.src.indexOf(state.iframePath) === -1) {
+        if (
+          (iframeUrl || iframe.src) !==
+          new URL(state.iframePath, location.href).href
+        ) {
           connections.forEach(function (ws) {
             try {
               ws.close();
             } catch (e) {}
           });
           connections.clear();
-          iframe.src = state.iframePath;
+          // Replace, not push: an entry added here would cut off the
+          // Forward entry the user just stepped back from (#6550).
+          navigateFrame(state.iframePath);
         }
         return;
       }
@@ -1676,7 +2887,10 @@ function freenetBridge(authToken, userToken, hostedMode) {
   // a pushed channel eliminates both the polling-floor latency and the
   // visibility race. It was Server-Sent Events until #5213, when per-tab SSE
   // turned out to exhaust the browser's per-origin HTTP connection budget --
-  // see the full explanation at `openPermSocket` below.
+  // see the full explanation at `openPermSocket` below. When the socket is
+  // unavailable, fallback polling backs off and pauses while `document.hidden`
+  // is true, reconciling immediately on `visibilitychange` (pushed socket
+  // events are never gated on visibility).
   // perm-overlay-flow:BEGIN — the delegate permission-prompt overlay and its
   // event channel. #3836 requires that NOTHING in this whole region
   // constructs a browser Notification: delegate permission prompts must render
@@ -1706,7 +2920,7 @@ function freenetBridge(authToken, userToken, hostedMode) {
     'justify-content:center;padding:20px;overflow:auto;' +
     'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;}' +
     '#__freenet_perm_overlay .fn-card{--bg:#0f1419;--fg:#e6e8eb;--card:#1a2028;' +
-    '--accent:#3b82f6;--border:#2d3748;--warn:#f59e0b;--muted:#9ca3af;' +
+    '--accent:#2563eb;--border:#2d3748;--warn:#f59e0b;--muted:#9ca3af;' +
     'background:var(--card);color:var(--fg);border:1px solid var(--border);' +
     'border-radius:14px;padding:28px;max-width:520px;width:100%;margin:12px 0;' +
     'box-shadow:0 12px 40px rgba(0,0,0,0.5);box-sizing:border-box;}' +
@@ -1748,9 +2962,11 @@ function freenetBridge(authToken, userToken, hostedMode) {
     'SFMono-Regular,Menlo,Consolas,monospace;word-break:break-all;user-select:all;}' +
     '#__freenet_perm_overlay .fn-timer{margin-top:14px;font-size:12px;' +
     'color:var(--muted);text-align:center;}';
-  // Auto-deny duration in seconds, mirroring the standalone /permission/{nonce}
-  // fallback page. Tracked client-side only; the server enforces the real
-  // timeout and will clear the nonce regardless.
+  // Default and ceiling auto-deny duration in seconds (the standalone
+  // /permission/{nonce} fallback page still counts down from a fixed 60s).
+  // The server enforces the real timeout and sends `remaining_secs` on each
+  // prompt payload so overlay cards discovered late start from the remaining
+  // window instead of a full 60s.
   var OVERLAY_AUTO_DENY_SECONDS = 60;
   function ensureOverlayRoot() {
     if (overlayRoot) return overlayRoot;
@@ -1829,6 +3045,74 @@ function freenetBridge(authToken, userToken, hostedMode) {
     return p && p.author === 'node' ? 'Freenet asks:' : 'Delegate says:';
   }
   // perm-label:END
+
+  // perm-countdown:BEGIN
+  // Extracted verbatim by shell_bridge_permission_ws.test.mjs. Keep the markers.
+  // Initial countdown value (in seconds) for a permission card. Uses the
+  // server-supplied `remaining_secs` when present so cards discovered via
+  // backed-off fallback polling or after a tab returns from hidden do not
+  // overstate the time left; falls back to OVERLAY_AUTO_DENY_SECONDS otherwise.
+  function overlayInitialRemaining(p) {
+    if (
+      p &&
+      typeof p.remaining_secs === 'number' &&
+      isFinite(p.remaining_secs)
+    ) {
+      var secs = Math.floor(p.remaining_secs);
+      if (secs < 0) return 0;
+      if (secs > OVERLAY_AUTO_DENY_SECONDS) return OVERLAY_AUTO_DENY_SECONDS;
+      return secs;
+    }
+    return OVERLAY_AUTO_DENY_SECONDS;
+  }
+
+  function attachCardCountdown(card, nonce, p) {
+    // Countdown anchored to a monotonic deadline (`permNow() + remaining*1000`)
+    // rather than decrementing per tick, so browser timer throttling (such as
+    // in a hidden tab) does not leave an existing card
+    // overstating the time left. The real timeout lives server-side; on the
+    // WebSocket path `prompt_removed` dismisses the card immediately on expiry,
+    // while on backed-off fallback polling we schedule a single reconcile 1s
+    // after reaching 0 so a dead card does not linger until the next poll
+    // (up to 36s away).
+    var timer = document.createElement('div');
+    timer.className = 'fn-timer';
+    var initial = overlayInitialRemaining(p);
+    var deadline = permNow() + initial * 1000;
+    function scheduleExpiryReconcile() {
+      if (!fallbackPollActive || isFallbackPollPaused()) return;
+      card._fnExpireReconcileId = setTimeout(function () {
+        card._fnExpireReconcileId = null;
+        if (
+          overlayCards[nonce] === card &&
+          fallbackPollActive &&
+          !isFallbackPollPaused()
+        ) {
+          reconcileFromPending();
+        }
+      }, 1000);
+    }
+    if (initial <= 0) {
+      timer.textContent = 'Auto-denied';
+      scheduleExpiryReconcile();
+    } else {
+      timer.textContent = 'Auto-deny in ' + initial + 's';
+      card._fnTimerId = setInterval(function () {
+        var remaining = Math.max(0, Math.ceil((deadline - permNow()) / 1000));
+        if (remaining <= 0) {
+          clearInterval(card._fnTimerId);
+          card._fnTimerId = null;
+          timer.textContent = 'Auto-denied';
+          scheduleExpiryReconcile();
+          return;
+        }
+        timer.textContent = 'Auto-deny in ' + remaining + 's';
+      }, 1000);
+    }
+    card.appendChild(timer);
+    return timer;
+  }
+  // perm-countdown:END
 
   function createCard(p) {
     var card = document.createElement('div');
@@ -1968,24 +3252,7 @@ function freenetBridge(authToken, userToken, hostedMode) {
     details.appendChild(dl);
     card.appendChild(details);
 
-    // Countdown mirroring the standalone permission page. The real timeout
-    // lives server-side; this is a hint for the user that the prompt won't
-    // wait forever. On expiry the next poll drops the card via the
-    // reconciliation path, so we don't need a local hide here.
-    var timer = document.createElement('div');
-    timer.className = 'fn-timer';
-    var remaining = OVERLAY_AUTO_DENY_SECONDS;
-    timer.textContent = 'Auto-deny in ' + remaining + 's';
-    card._fnTimerId = setInterval(function () {
-      remaining -= 1;
-      if (remaining <= 0) {
-        clearInterval(card._fnTimerId);
-        timer.textContent = 'Auto-denied';
-        return;
-      }
-      timer.textContent = 'Auto-deny in ' + remaining + 's';
-    }, 1000);
-    card.appendChild(timer);
+    attachCardCountdown(card, p.nonce, p);
     return card;
   }
   // Monotonic millisecond clock for the causal-ordering comparison in
@@ -2008,7 +3275,7 @@ function freenetBridge(authToken, userToken, hostedMode) {
   // of ANY nonce suppressed the add of EVERY nonce, and on the `resync` path
   // that loss is permanent: resync exists precisely because the server DROPPED
   // `prompt_added` frames, so the socket will never resend them; the socket is
-  // healthy, so the 3s poll is stopped and there is no retry; and a
+  // healthy, so fallback polling is stopped and there is no retry; and a
   // `prompt_removed` arriving in the few ms while resync's `/permission/pending`
   // fetch is in flight would skip the dropped prompt forever. It would sit
   // invisible until the server auto-denied it. A backgrounded tab draining a
@@ -2024,7 +3291,7 @@ function freenetBridge(authToken, userToken, hostedMode) {
   //
   // A fixed window alone would be wrong in exactly the case that matters: a
   // wedged node leaves `/permission/pending` fetches outstanding for minutes
-  // (they carry no timeout, and the poll keeps firing every 3s), so a removal
+  // (they carry no timeout, and fallback polling keeps firing), so a removal
   // could be pruned while a request older than it was still in flight — and
   // that request landing afterwards would resurrect the answered prompt, the
   // very bug this map exists to prevent. The window is kept as a backstop for
@@ -2117,6 +3384,8 @@ function freenetBridge(authToken, userToken, hostedMode) {
       } catch (e) {}
     }
   }
+  // perm-hide-card:BEGIN
+  // Extracted verbatim by shell_bridge_permission_ws.test.mjs. Keep the markers.
   function hideCard(nonce) {
     // Note the removal BEFORE the early return. Every removal path funnels
     // here — the socket's `prompt_removed`, the 404 from `/respond` meaning
@@ -2132,12 +3401,17 @@ function freenetBridge(authToken, userToken, hostedMode) {
       clearInterval(card._fnTimerId);
       card._fnTimerId = null;
     }
+    if (card._fnExpireReconcileId) {
+      clearTimeout(card._fnExpireReconcileId);
+      card._fnExpireReconcileId = null;
+    }
     if (card.parentNode) card.parentNode.removeChild(card);
     delete overlayCards[nonce];
     if (overlayRoot && Object.keys(overlayCards).length === 0) {
       overlayRoot.style.display = 'none';
     }
   }
+  // perm-hide-card:END
   // perm-respond:BEGIN
   // Extracted verbatim by shell_bridge_permission_ws.test.mjs. Keep the markers.
   function respondToPrompt(nonce, index, card) {
@@ -2185,7 +3459,7 @@ function freenetBridge(authToken, userToken, hostedMode) {
   //   1. socket closes -> startFallbackPoll() issues fetch F1 (node is
   //      restarting, so F1 is slow)
   //   2. socket reconnects -> onopen calls stopFallbackPoll(), which clears
-  //      the INTERVAL but cannot cancel F1, still in flight
+  //      the poll timer but cannot cancel F1, still in flight
   //   3. prompt X is raised and arrives over the socket -> showCard(X)
   //   4. F1 resolves carrying the PRE-restart list, which has no X -> X is
   //      hidden, with a healthy socket and no poll running to re-add it
@@ -2198,8 +3472,21 @@ function freenetBridge(authToken, userToken, hostedMode) {
   // perm-reconcile:BEGIN
   // Extracted verbatim by shell_bridge_permission_ws.test.mjs, which runs it
   // against injected `fetch` / `permNow` / card helpers. Keep the markers.
+  // Monotonic sequence numbers for /permission/pending reconciles. Ordering
+  // snapshots by an integer counter (rather than permNow() timestamps) avoids
+  // same-tick ties under coarse browser timers and backward Date.now() steps.
+  // If an older in-flight fetch (for example, started just before a tab hid)
+  // lands after a newer reconcile (on visibilitychange) has already applied,
+  // discard the stale snapshot so it cannot resurrect a prompt that expired
+  // while hidden without ever being rendered on this tab. Only valid array
+  // responses advance `lastAppliedReconcileSeq`, so a failed newer fetch cannot
+  // suppress an older valid snapshot.
+  var reconcileSeq = 0;
+  var lastAppliedReconcileSeq = 0;
+
   function reconcileFromPending() {
     var issuedAt = permNow();
+    var seq = ++reconcileSeq;
     var pending;
     try {
       pending = fetch('/permission/pending', {
@@ -2220,6 +3507,8 @@ function freenetBridge(authToken, userToken, hostedMode) {
       })
       .then(function (prompts) {
         if (!Array.isArray(prompts)) return;
+        if (seq < lastAppliedReconcileSeq) return;
+        lastAppliedReconcileSeq = seq;
         var seen = Object.create(null);
         // The ADD pass needs the mirror of the hide pass's causal check. A
         // stale snapshot can otherwise RESURRECT a prompt that was answered
@@ -2280,38 +3569,99 @@ function freenetBridge(authToken, userToken, hostedMode) {
   //
   // Unlike EventSource, a WebSocket does NOT auto-reconnect, so we reconnect
   // ourselves with exponential backoff plus jitter. While disconnected we run
-  // the same 3-second /permission/pending poll the SSE path used, so a tab
-  // whose socket fails (node restart, cap rejection, transient error) still
-  // receives prompt updates. The poll stops as soon as the socket re-opens,
-  // and every (re)connect re-bootstraps from /permission/pending so nothing
-  // is missed across the gap.
+  // a /permission/pending fallback poll with exponential backoff (3s to 30s
+  // nominal, at most 36s with +/-20% jitter) while visible, and pause while
+  // the tab is hidden (reconciling
+  // immediately on visibilitychange), so a tab whose socket fails (node
+  // restart, cap rejection, transient error) still receives prompt updates
+  // without hammering the server. The poll stops as soon as the socket
+  // re-opens, and every (re)connect re-bootstraps from /permission/pending so
+  // nothing is missed across the gap.
   // Reconnect state. Backoff starts at 1s and doubles to a 30s ceiling,
-  // reset to 1s once the socket has proved stable.
+  // reset to 1s once the socket has proved stable. A hosted shell that has
+  // failed many times in a row backs off further; see permReconnectCeiling.
   // perm-ws-machine:BEGIN — the stateful half of the permission-event socket:
   // connection state, reconnect scheduling, and the open/close transitions.
   // shell_bridge_permission_ws.test.mjs extracts this whole region and runs it
   // against stubbed `WebSocket`/timers/`fetch`, so the reconnect behaviour is
   // tested rather than merely name-pinned. Everything this region needs from
   // outside (showCard/hideCard/createCard/overlayCards/reconcileFromPending/
-  // startFallbackPoll/stopFallbackPoll/location) is referenced but not
-  // defined here, and the test supplies those.
-  // The idempotency guard here is load-bearing as of #5213: openPermSocket
+  // document/location/permUserToken) is referenced but not defined here, and
+  // the test supplies those.
+  // The idempotency guard in startFallbackPoll is load-bearing: openPermSocket
   // starts the poll before the handshake resolves AND onclose starts it again,
-  // so every retry cycle calls this twice. Without the guard each cycle would
-  // leak a fresh interval hammering /permission/pending forever — an unbounded
-  // silent loop of exactly the shape this file's comments warn about. Kept
-  // inside the marker region so the test drives the REAL interval bookkeeping
-  // rather than a stub that cannot express the leak.
+  // so every retry cycle calls this twice. scheduleNextFallbackPoll's handle
+  // guard prevents overlapping timers, while startFallbackPoll's active guard
+  // prevents each retry cycle from firing a redundant immediate reconcile.
+  // stopFallbackPoll must also clear any armed timer so an open/close flap
+  // cannot leave an orphaned chain running. Kept inside the marker region so
+  // the test drives the REAL timer bookkeeping rather than a stub.
+  //
+  // Backoff and visibility pausing: while disconnected (or refused at a hosted
+  // node's subscriber cap), polling chains setTimeout with exponential backoff
+  // from 3s up to 30s nominal (at most 36s with +/-20% jitter, still below the
+  // 60s prompt auto-deny timeout). Polling pauses while document.hidden is true
+  // so background tabs issue zero fallback polls (a socket that actually opens
+  // still runs its one-shot onopen bootstrap reconcile); when the tab becomes
+  // visible again it reconciles immediately and resumes from 3s.
   var fallbackPollHandle = null;
+  var fallbackPollActive = false;
+  var FALLBACK_POLL_INITIAL = 3000;
+  var FALLBACK_POLL_MAX = 30000;
+  var fallbackPollDelay = FALLBACK_POLL_INITIAL;
+
+  function isFallbackPollPaused() {
+    return typeof document !== 'undefined' && document.hidden === true;
+  }
+
+  function scheduleNextFallbackPoll() {
+    if (
+      !fallbackPollActive ||
+      fallbackPollHandle !== null ||
+      isFallbackPollPaused()
+    ) {
+      return;
+    }
+    var jittered = permReconnectJitter(fallbackPollDelay, Math.random());
+    fallbackPollDelay = nextPermReconnectDelay(
+      fallbackPollDelay,
+      FALLBACK_POLL_MAX,
+    );
+    fallbackPollHandle = setTimeout(function () {
+      fallbackPollHandle = null;
+      if (!fallbackPollActive || isFallbackPollPaused()) return;
+      scheduleNextFallbackPoll();
+      reconcileFromPending();
+    }, jittered);
+  }
+
   function startFallbackPoll() {
-    if (fallbackPollHandle !== null) return;
-    fallbackPollHandle = setInterval(reconcileFromPending, 3000);
+    if (fallbackPollActive) return;
+    fallbackPollActive = true;
+    if (isFallbackPollPaused()) return;
+    scheduleNextFallbackPoll();
     reconcileFromPending();
   }
+
   function stopFallbackPoll() {
+    fallbackPollActive = false;
     if (fallbackPollHandle === null) return;
-    clearInterval(fallbackPollHandle);
+    clearTimeout(fallbackPollHandle);
     fallbackPollHandle = null;
+  }
+
+  function handleFallbackVisibilityChange() {
+    if (isFallbackPollPaused()) {
+      if (fallbackPollHandle !== null) {
+        clearTimeout(fallbackPollHandle);
+        fallbackPollHandle = null;
+      }
+      return;
+    }
+    if (!fallbackPollActive || fallbackPollHandle !== null) return;
+    fallbackPollDelay = FALLBACK_POLL_INITIAL;
+    scheduleNextFallbackPoll();
+    reconcileFromPending();
   }
   var permSocket = null;
   var permReconnectDelay = 1000;
@@ -2323,6 +3673,11 @@ function freenetBridge(authToken, userToken, hostedMode) {
   var PERM_STABLE_AFTER = 10000;
   var permConsecutiveFailures = 0;
   var PERM_WARN_AFTER_FAILURES = 5;
+  // The tenth failure comes about two and a half minutes after the first, and
+  // the first wait longer than 30s starts 30s after that: longer than a node
+  // restart takes.
+  var PERM_REFUSED_AFTER_FAILURES = 10;
+  var PERM_RECONNECT_REFUSED_MAX = 300000;
 
   // perm-ws-decisions:BEGIN — pure helpers for the permission WebSocket,
   // extracted so shell_bridge_permission_ws.test.mjs can exercise them
@@ -2370,6 +3725,23 @@ function freenetBridge(authToken, userToken, hostedMode) {
   // growth curve can be asserted without a stubbed RNG.
   function nextPermReconnectDelay(current, max) {
     return Math.min(current * 2, max);
+  }
+
+  // The backoff ceiling. A hosted node at its subscriber limit refuses every
+  // extra tab for as long as it is open, and there can be thousands, so a
+  // hosted shell that keeps failing slows to one try in five minutes. While
+  // visible it still polls with backoff up to 30s nominal (at most 36s with
+  // jitter), so while polls succeed, prompts still arrive before the 60s
+  // timeout. The browser does not
+  // say why a socket failed, so an outage of several minutes slows it too, and
+  // the tab then polls for up to six minutes after the node is back. A shell on the
+  // user's own node keeps 30s: that node opens a browser window for a prompt
+  // when it sees no tab connected, so its tabs must come back soon after a
+  // restart.
+  function permReconnectCeiling(hosted, failures) {
+    return hosted && failures >= PERM_REFUSED_AFTER_FAILURES
+      ? PERM_RECONNECT_REFUSED_MAX
+      : PERM_RECONNECT_MAX;
   }
 
   // +/-20% jitter so every tab recovering from one node restart doesn't
@@ -2423,19 +3795,20 @@ function freenetBridge(authToken, userToken, hostedMode) {
 
   function schedulePermReconnect() {
     if (permReconnectHandle !== null) return;
-    // Make a persistently degraded tab diagnosable. A tab stuck on the 3s poll
-    // (a proxy eating the upgrade, a node stuck at the subscriber cap, a
-    // downgraded node with no /ws route) still shows prompts, so it is
-    // otherwise indistinguishable from a healthy one. #5213 was hard to find
-    // for exactly that reason: nothing errored, so nothing surfaced. One line
-    // at a threshold, not per attempt, so it cannot become its own noise.
+    // Make a persistently degraded tab diagnosable. A tab stuck on fallback
+    // polling (a proxy eating the upgrade, a node stuck at the subscriber cap,
+    // a downgraded node with no /ws route) still shows prompts while visible,
+    // so it is otherwise indistinguishable from a healthy one. #5213 was hard
+    // to find for exactly that reason: nothing errored, so nothing surfaced.
+    // One line at a threshold, not per attempt, so it cannot become its own
+    // noise.
     permConsecutiveFailures++;
     if (permConsecutiveFailures === PERM_WARN_AFTER_FAILURES) {
       try {
         console.warn(
           'Freenet: permission-event WebSocket has failed ' +
             PERM_WARN_AFTER_FAILURES +
-            ' times; falling back to polling. Prompts still work but arrive up to 3s late.',
+            ' times; falling back to polling. Prompts still work while this tab is visible, with backoff up to 30s.',
         );
       } catch (e) {}
     }
@@ -2446,13 +3819,13 @@ function freenetBridge(authToken, userToken, hostedMode) {
     }, jittered);
     permReconnectDelay = nextPermReconnectDelay(
       permReconnectDelay,
-      PERM_RECONNECT_MAX,
+      permReconnectCeiling(permUserToken !== null, permConsecutiveFailures),
     );
   }
 
   function openPermSocket() {
-    // Poll FIRST, and let `onopen` stop it. The poll is the always-on safety
-    // net and the socket is the accelerator, which is what this design claims
+    // Poll FIRST, and let `onopen` stop it. The poll is the fallback safety
+    // net while visible and the socket is the accelerator, which is what this design claims
     // to be. Starting it only from `onclose` left one gap: if the upgrade
     // HANGS rather than fails — a reverse proxy swallowing `Upgrade:`, the
     // common WebSocket-through-proxy failure — no close event fires, so a tab
@@ -2477,15 +3850,15 @@ function freenetBridge(authToken, userToken, hostedMode) {
     //
     //   clearing it   — a hung upgrade (no open, no close: the common
     //                   WebSocket-through-proxy failure this file names above)
-    //                   leaves no pending retry at all, so the tab sits on the
-    //                   3s poll for the rest of its life.
+    //                   leaves no pending retry at all, so the tab sits on
+    //                   fallback polling for the rest of its life.
     //   leaving it    — the stale timer may fire and close a HEALTHY socket,
     //                   which immediately triggers onclose -> reconnect. One
     //                   wasted cycle, then back to normal.
     //
     // Permanent degradation loses to a transient blip, so the timer stays. The
-    // completing half, if a `visibilitychange`/`online` trigger is ever added,
-    // is a handshake watchdog rather than clearing this.
+    // completing half, if a socket-opening `visibilitychange` or `online`
+    // trigger is ever added, is a handshake watchdog rather than clearing this.
     if (permSocket !== null) {
       var stale = permSocket;
       permSocket = null;
@@ -2516,6 +3889,7 @@ function freenetBridge(authToken, userToken, hostedMode) {
       permStableTimer = setTimeout(function () {
         permStableTimer = null;
         permReconnectDelay = 1000;
+        fallbackPollDelay = FALLBACK_POLL_INITIAL;
         // Reset the failure counter HERE, with the backoff, not on bare open.
         // Resetting it the instant the socket opened meant the accept-then-drop
         // case — the exact scenario the stability window exists for — grew the
@@ -2534,8 +3908,9 @@ function freenetBridge(authToken, userToken, hostedMode) {
     // halve the effective backoff.
     //
     // Everything here is inside the identity guard. Only the CURRENT socket's
-    // close may drive recovery: if a future trigger (a `visibilitychange` or
-    // `online` handler, the natural next addition) ever opens a second socket,
+    // close may drive recovery: if a future trigger that opens a socket (such
+    // as an `online` handler or a socket-opening `visibilitychange` handler)
+    // ever opens a second socket,
     // a stale socket's close would otherwise schedule a reconnect that
     // orphans the live one, leaking a server-side slot until its send timeout.
     sock.onclose = function () {
@@ -2549,6 +3924,12 @@ function freenetBridge(authToken, userToken, hostedMode) {
       schedulePermReconnect();
     };
   }
+  if (typeof document !== 'undefined' && document.addEventListener) {
+    document.addEventListener(
+      'visibilitychange',
+      handleFallbackVisibilityChange,
+    );
+  }
   // perm-ws-machine:END
 
   if (typeof WebSocket !== 'undefined') {
@@ -2557,8 +3938,8 @@ function freenetBridge(authToken, userToken, hostedMode) {
     // here and no redundant fetch per retry.
     openPermSocket();
   } else {
-    // WebSocket missing in some embedded webviews -- fall back to the
-    // legacy 3-second poll so users on those clients still see prompts.
+    // WebSocket missing in some embedded webviews; use the fallback poll so
+    // users on those clients still see prompts while the tab is visible.
     startFallbackPoll();
   }
   // perm-overlay-flow:END

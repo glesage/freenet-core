@@ -31,10 +31,7 @@ use crate::wasm_runtime::{
     ContractRuntimeInterface, ContractStore, DelegateRuntimeInterface, DelegateStore, Runtime,
     SecretsStore, SharedStores, StateStorage, StateStore, StateStoreError, UserSecretContext,
 };
-use crate::{
-    client_events::{ClientId, HostResult},
-    operations,
-};
+use crate::{client_events::ClientId, operations};
 
 pub(super) mod init_tracker;
 pub(super) mod mock_runtime;
@@ -67,7 +64,39 @@ pub(crate) const DELEGATE_NOTIFICATION_CHANNEL_SIZE: usize = 1000;
 
 /// Maximum number of subscriber clients per contract.
 /// Prevents unbounded WASM amplification and memory growth from notification fan-out.
+///
+/// On a hosted node this is what one user may hold; the contract as a whole is
+/// bounded by [`MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT`].
 pub(crate) const MAX_SUBSCRIBERS_PER_CONTRACT: usize = 256;
+
+/// Maximum number of subscriber clients, over all users, that may subscribe to
+/// a single contract on a hosted node.
+///
+/// Every visitor of a hosted node subscribes to the same popular contracts
+/// (such as River rooms or hosted webapps), so the ordinary 256 cap caps
+/// concurrent visitors on those contracts. Matches
+/// `MAX_HOSTED_APPS_PER_DELEGATE` and the hosted permission-socket cap (4096).
+///
+/// Each hosted user token is still bounded to [`MAX_SUBSCRIBERS_PER_CONTRACT`]
+/// (256) subscriptions on any single contract, and WASM delta computations per
+/// fan-out remain capped at [`MAX_DELTA_COMPUTATIONS_PER_FANOUT`] (32).
+///
+/// Trade-offs and boundaries:
+/// - **Per-token cap:** Because hosted user tokens are free to mint, a
+///   deliberate client minting 16 tokens with 256 subscriptions each can still
+///   fill all 4096 slots unless `--hosted-max-active-users` is configured
+///   (default 0, disabled), mirroring `delegate_app_registry` and
+///   `permission_prompts`.
+/// - **Tokenless (`user: None`) callers:** The `user: None` branch keeps the
+///   256 cap for non-hosted nodes and is defensive on hosted nodes, where
+///   tokenless client-API WebSocket upgrades are refused with HTTP 403.
+/// - **Outbound egress:** Full-state fan-out shares one `Arc<SharedNotification>`
+///   and caches the inner wire encoding once, bounding WASM work and state
+///   cloning, but outbound bytes still scale with subscriber count when more
+///   than 32 subscribers need updates (up to 4064 full-state sends per update),
+///   and payloads above `CHUNK_THRESHOLD` (512 KiB) frame `StreamChunk`
+///   envelopes per connection.
+pub(crate) const MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT: usize = 4096;
 
 /// Maximum total subscriptions a single client may hold across all contracts.
 /// Prevents a single client from spreading thin across many contracts to exhaust resources.
@@ -87,12 +116,14 @@ pub(crate) const MAX_SUBSCRIBERS_PER_CONTRACT: usize = 256;
 /// This constant does not bound per-subscription memory, so raising it is safe by the
 /// same argument at any value: each subscription's notification channel
 /// (`SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE`) is bounded by message COUNT, not bytes, and
-/// is drained lossily (`try_send`, dropped when full) rather than growing unbounded. A
-/// queued message can itself carry a full contract-state clone up to `MAX_STATE_SIZE`
-/// (see `wasm_runtime::state_store`), so the per-subscription worst case is already
-/// governed by that channel depth and state-size cap, not by this constant — raising
-/// this value only scales an exposure that exists independently of it. See the PR that
-/// raised this constant to 500 for the full numeric worked example.
+/// is drained lossily (`try_send`, dropped when full) rather than growing unbounded.
+/// Full-state fan-out messages share one `Arc<SharedNotification>` across recipients
+/// (caching inner Flatbuffers and Native wire bytes lazily, so one stalled client on a
+/// mixed-encoding node can pin up to ~3 copies per distinct queued update, while
+/// aggregate memory across many subscribers stays bounded by distinct queued updates
+/// rather than subscriber count). Delta notifications still carry a per-subscriber
+/// payload. Thus the per-subscription worst case is governed by channel depth and
+/// `MAX_STATE_SIZE` (see `wasm_runtime::state_store`), not by this constant.
 ///
 /// Note: the tokio mpsc channel behind each subscription eagerly allocates its first
 /// block (32 slots by default) at creation and allocates further blocks on demand — it
@@ -113,6 +144,27 @@ pub(crate) const MAX_DELTA_COMPUTATIONS_PER_FANOUT: usize = 32;
 /// This is below `MAX_SUBSCRIBERS_PER_CONTRACT` to provide early visibility into
 /// contracts with high fan-out before they hit the hard cap.
 pub(crate) const FANOUT_WARNING_THRESHOLD: usize = 50;
+
+/// Subscriber count above which a warning is logged during notification fan-out
+/// on a hosted node. Below `MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT` to provide
+/// early visibility before hitting the hosted hard cap without warning at
+/// ordinary hosted visitor counts.
+pub(crate) const HOSTED_FANOUT_WARNING_THRESHOLD: usize = 1024;
+
+/// Rate-limit subscriber cap refusal, high-fanout, and channel-full warning logs
+/// so retries at capacity or frequent updates on a popular contract stay visible
+/// without flooding logs. One limiter per reason (shared across contracts, matching
+/// `delegate_app_registry`) so a common line does not hide a rare one.
+pub(in crate::contract::executor) static CONTRACT_CAP_LOG: crate::util::log_limiter::LogLimiter =
+    crate::util::log_limiter::LogLimiter::once_a_minute();
+pub(in crate::contract::executor) static USER_CONTRACT_CAP_LOG:
+    crate::util::log_limiter::LogLimiter = crate::util::log_limiter::LogLimiter::once_a_minute();
+pub(in crate::contract::executor) static CLIENT_CAP_LOG: crate::util::log_limiter::LogLimiter =
+    crate::util::log_limiter::LogLimiter::once_a_minute();
+pub(in crate::contract::executor) static HIGH_FANOUT_LOG: crate::util::log_limiter::LogLimiter =
+    crate::util::log_limiter::LogLimiter::once_a_minute();
+pub(in crate::contract::executor) static CHANNEL_FULL_LOG: crate::util::log_limiter::LogLimiter =
+    crate::util::log_limiter::LogLimiter::once_a_minute();
 
 /// Maximum delegate creation chain depth (A creates B creates C...).
 /// Prevents recursive fork-bomb attacks via delegate spawning.
@@ -274,7 +326,6 @@ impl std::fmt::Display for DeferRelatedFetch {
 
 impl std::error::Error for DeferRelatedFetch {}
 
-#[derive(Debug)]
 pub struct ExecutorError {
     inner: Either<Box<RequestError>, anyhow::Error>,
     fatal: bool,
@@ -303,6 +354,40 @@ pub struct ExecutorError {
     /// [`Self::is_unregister_hosted`] and
     /// [`Self::is_hosted_run_without_user`].
     refusal: Option<DelegateRefusal>,
+    /// Set ONLY by [`ExecutorError::execution`] from the typed
+    /// `RuntimeInnerError::DelegateExecError(DelegateExecError::DelegateError(DelegateError::Deser(_)))`
+    /// variant so guest `Other` error text cannot spoof it.
+    delegate_deser: bool,
+}
+
+// `Display` remains untruncated for client-facing error propagation; `Debug`
+// preserves structured `RequestError` variants and `ContractKey` code hashes
+// while bounding cause strings and redacting `SecretsId` bytes.
+impl std::fmt::Debug for ExecutorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::{DisplayPreview, RequestErrorSummary};
+        let Self {
+            inner,
+            fatal,
+            host_timeout,
+            refusal,
+            delegate_deser,
+        } = self;
+        let mut ds = f.debug_struct("ExecutorError");
+        match inner {
+            Either::Left(req_err) => {
+                ds.field("inner", &RequestErrorSummary(req_err.as_ref()));
+            }
+            Either::Right(other) => {
+                ds.field("inner", &DisplayPreview(&format_args!("{other:#}")));
+            }
+        }
+        ds.field("fatal", fatal)
+            .field("host_timeout", host_timeout)
+            .field("refusal", refusal)
+            .field("delegate_deser", delegate_deser)
+            .finish()
+    }
 }
 
 /// A delegate request the node refused because of the request itself, before
@@ -376,6 +461,7 @@ impl ExecutorError {
             fatal: false,
             host_timeout: None,
             refusal: None,
+            delegate_deser: false,
         }
     }
 
@@ -386,6 +472,7 @@ impl ExecutorError {
             fatal: false,
             host_timeout: None,
             refusal: None,
+            delegate_deser: false,
         }
     }
 
@@ -395,6 +482,7 @@ impl ExecutorError {
             fatal: false,
             host_timeout: None,
             refusal: None,
+            delegate_deser: false,
         }
     }
 
@@ -438,9 +526,18 @@ impl ExecutorError {
             }
             _ => None,
         };
+        let delegate_deser = matches!(
+            outer_error.deref(),
+            RuntimeInnerError::DelegateExecError(
+                crate::wasm_runtime::DelegateExecError::DelegateError(
+                    freenet_stdlib::prelude::DelegateError::Deser(_)
+                )
+            )
+        );
         let mut err = Self::execution_classified(outer_error, op);
         err.host_timeout = host_timeout;
         err.refusal = refusal;
+        err.delegate_deser = delegate_deser;
         err
     }
 
@@ -782,6 +879,7 @@ impl ExecutorError {
             fatal: false,
             host_timeout: None,
             refusal: None,
+            delegate_deser: false,
         }
     }
 
@@ -797,6 +895,7 @@ impl ExecutorError {
                     fatal: self.fatal,
                     host_timeout: self.host_timeout,
                     refusal: self.refusal,
+                    delegate_deser: self.delegate_deser,
                 }),
             },
             inner @ Either::Left(_) => Err(Self {
@@ -804,6 +903,7 @@ impl ExecutorError {
                 fatal: self.fatal,
                 host_timeout: self.host_timeout,
                 refusal: self.refusal,
+                delegate_deser: self.delegate_deser,
             }),
         }
     }
@@ -863,6 +963,13 @@ impl ExecutorError {
     /// itself, before running or changing anything: any refusal above.
     pub(crate) fn is_delegate_refusal(&self) -> bool {
         self.refusal.is_some()
+    }
+
+    /// Whether the delegate returned `DelegateError::Deser` (typed guest
+    /// deserialization failure). Stamped from the typed `RuntimeInnerError`
+    /// variant so guest `Other` error text cannot spoof it.
+    pub(crate) fn is_delegate_deser(&self) -> bool {
+        self.delegate_deser
     }
 
     pub fn unwrap_request(self) -> RequestError {
@@ -938,6 +1045,7 @@ impl From<RequestError> for ExecutorError {
             fatal: false,
             host_timeout: None,
             refusal: None,
+            delegate_deser: false,
         }
     }
 }
@@ -945,7 +1053,7 @@ impl From<RequestError> for ExecutorError {
 impl Display for ExecutorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.inner {
-            Either::Left(l) => write!(f, "{}", &**l),
+            Either::Left(l) => write!(f, "{}", **l),
             Either::Right(r) => write!(f, "{}", &**r),
         }
     }
@@ -958,6 +1066,7 @@ impl From<Box<RequestError>> for ExecutorError {
             fatal: false,
             host_timeout: None,
             refusal: None,
+            delegate_deser: false,
         }
     }
 }
@@ -1011,6 +1120,25 @@ pub(crate) enum UpsertResult {
     CurrentWon(WrappedState),
 }
 
+/// Controls whether a committed upsert emits the network `BroadcastStateChange`
+/// fan-out leg (leg 4 of `finalize_state_commit`). Local fan-out legs
+/// (telemetry, WebSocket clients, subscribed delegates) always run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum UpsertBroadcastPolicy {
+    /// Always emit `BroadcastStateChange` when state is stored or updated.
+    #[default]
+    Always,
+    /// Suppress `BroadcastStateChange` only on a fresh initial install
+    /// (`is_new_contract`) whose committed state is byte-identical to the
+    /// incoming full state AND for which `!ring.contract_in_use(&key)` at
+    /// commit time (e.g. cold `PutOrigin::GetCacheWrite`, where the network
+    /// already holds that state and no local client or downstream peer is
+    /// subscribed to this node for the contract). Overwrites, CRDT merges,
+    /// corrupted-state recoveries, and installs for already-subscribed
+    /// contracts always broadcast so downstream subscribers do not stay stuck.
+    SuppressFreshInstall,
+}
+
 /// Outcome of a *deferrable* upsert (see
 /// [`ContractExecutor::upsert_contract_state_deferrable`]).
 ///
@@ -1032,6 +1160,13 @@ pub(crate) enum UpsertOutcome {
 }
 
 pub(crate) trait ContractExecutor: Send + 'static {
+    /// Resident memory profile of the node owning this executor. Production
+    /// `RuntimePool` returns `self.config.memory_profile()`; test/mock
+    /// executors default to `Server`.
+    fn memory_profile(&self) -> crate::config::MemoryProfile {
+        crate::config::MemoryProfile::Server
+    }
+
     /// Look up the full ContractKey from a ContractInstanceId.
     /// Returns None if the contract is not known to this node.
     fn lookup_key(&self, instance_id: &ContractInstanceId) -> Option<ContractKey>;
@@ -1068,6 +1203,22 @@ pub(crate) trait ContractExecutor: Send + 'static {
         code: Option<ContractContainer>,
     ) -> impl Future<Output = Result<UpsertResult, ExecutorError>> + Send;
 
+    /// Like [`upsert_contract_state`](Self::upsert_contract_state), with an explicit
+    /// [`UpsertBroadcastPolicy`] controlling leg 4 (`BroadcastStateChange`) of
+    /// `finalize_state_commit`. Local fan-out legs (telemetry, WebSocket clients,
+    /// subscribed delegates) always run.
+    ///
+    /// Required (no default body) so no `ContractExecutor` implementation can
+    /// silently drop `broadcast_policy`.
+    fn upsert_contract_state_with_policy(
+        &mut self,
+        key: ContractKey,
+        update: Either<WrappedState, StateDelta<'static>>,
+        related_contracts: RelatedContracts<'static>,
+        code: Option<ContractContainer>,
+        broadcast_policy: UpsertBroadcastPolicy,
+    ) -> impl Future<Output = Result<UpsertResult, ExecutorError>> + Send;
+
     /// Like [`upsert_contract_state`](Self::upsert_contract_state), but when the
     /// upsert needs related contracts that are not held locally, it does NOT
     /// await the network GET inline. Instead it rolls back any partial work and
@@ -1095,12 +1246,37 @@ pub(crate) trait ContractExecutor: Send + 'static {
         }
     }
 
+    /// Like [`upsert_contract_state_deferrable`](Self::upsert_contract_state_deferrable),
+    /// with an explicit [`UpsertBroadcastPolicy`] controlling leg 4
+    /// (`BroadcastStateChange`) of `finalize_state_commit`.
+    fn upsert_contract_state_deferrable_with_policy(
+        &mut self,
+        key: ContractKey,
+        update: Either<WrappedState, StateDelta<'static>>,
+        related_contracts: RelatedContracts<'static>,
+        code: Option<ContractContainer>,
+        broadcast_policy: UpsertBroadcastPolicy,
+    ) -> impl Future<Output = Result<UpsertOutcome, ExecutorError>> + Send {
+        async move {
+            self.upsert_contract_state_with_policy(
+                key,
+                update,
+                related_contracts,
+                code,
+                broadcast_policy,
+            )
+            .await
+            .map(UpsertOutcome::Completed)
+        }
+    }
+
     fn register_contract_notifier(
         &mut self,
         key: ContractInstanceId,
         cli_id: ClientId,
-        notification_ch: tokio::sync::mpsc::Sender<HostResult>,
+        notification_ch: tokio::sync::mpsc::Sender<crate::client_events::HostNotification>,
         summary: Option<StateSummary<'_>>,
+        user: Option<crate::wasm_runtime::UserId>,
     ) -> Result<(), Box<RequestError>>;
 
     /// Execute a delegate request.
@@ -1288,7 +1464,21 @@ pub(crate) trait ContractExecutor: Send + 'static {
     /// Remove all subscriptions for a disconnected client.
     ///
     /// Default implementation is a no-op (for mock executors that don't track subscriptions).
-    fn remove_client(&self, _client_id: ClientId) {}
+    fn remove_client(&mut self, _client_id: ClientId) {}
+
+    /// Remove one client's subscription to one contract (the client's
+    /// `ContractRequest::Unsubscribe`): drop its notification channel and
+    /// stored summary, and release its slot toward
+    /// [`MAX_SUBSCRIPTIONS_PER_CLIENT`]. Returns whether it was subscribed.
+    ///
+    /// Default implementation is a no-op (for mock executors that don't track subscriptions).
+    fn remove_client_subscription(
+        &mut self,
+        _instance_id: ContractInstanceId,
+        _client_id: ClientId,
+    ) -> bool {
+        false
+    }
 
     /// Reclaim a contract's on-disk storage (persisted state + parameters and
     /// the WASM code blob) after the contract was evicted from the hosting
@@ -1380,6 +1570,18 @@ pub(crate) trait ContractExecutor: Send + 'static {
     /// for executors without a delegate store.
     fn delegate_code(&self, _key: &DelegateKey) -> Option<Vec<u8>> {
         None
+    }
+
+    /// The apps whose delegate created `key` (its inherited origins, written
+    /// by the node at `create_delegate` from the parent run's attested
+    /// origin), first one first. Empty for a delegate no delegate created,
+    /// and for executors without the map. A plain read: no last-used refresh.
+    ///
+    /// Read by the contract loop for two decisions: the origin a run the
+    /// NODE starts presents to such a delegate, and which apps that
+    /// delegate's pushed output may reach.
+    fn inherited_origins_of(&self, _key: &DelegateKey) -> Vec<ContractInstanceId> {
+        Vec::new()
     }
 
     /// The parameters `key` was registered with on this node, for a run the
@@ -1490,10 +1692,33 @@ impl StoredStateVerified {
 /// process rather than once per executor.
 pub(crate) type SharedStoredStateVerified = Arc<std::sync::Mutex<StoredStateVerified>>;
 
-// Type alias for shared notification storage (used by RuntimePool).
+/// One subscribed client's notification channel and (in hosted mode) user owner.
+#[derive(Clone)]
+pub(crate) struct SubscriberEntry {
+    pub(crate) client_id: ClientId,
+    pub(crate) sender: mpsc::Sender<crate::client_events::HostNotification>,
+    /// Hosted-mode user that owns this subscription, if any.
+    /// `Some` only when a hosted connection presented a user token; `None`
+    /// outside hosted mode or for tokenless connections.
+    pub(crate) user: Option<crate::wasm_runtime::UserId>,
+}
+
+impl SubscriberEntry {
+    pub(crate) fn new(
+        client_id: ClientId,
+        sender: mpsc::Sender<crate::client_events::HostNotification>,
+        user: Option<crate::wasm_runtime::UserId>,
+    ) -> Self {
+        Self {
+            client_id,
+            sender,
+            user,
+        }
+    }
+}
+
 // Uses DashMap for fine-grained per-key locking instead of a global RwLock.
-type SharedNotifications =
-    Arc<dashmap::DashMap<ContractInstanceId, Vec<(ClientId, mpsc::Sender<HostResult>)>>>;
+type SharedNotifications = Arc<dashmap::DashMap<ContractInstanceId, Vec<SubscriberEntry>>>;
 
 // Type alias for shared subscriber summaries (used by RuntimePool).
 type SharedSummaries =
@@ -1550,9 +1775,10 @@ type SharedClientCounts = Arc<dashmap::DashMap<ClientId, usize>>;
 //
 // Both per-executor budgets are derived from a pool size that comes from CPU
 // count — which `MemoryMax` does not constrain. So the RAM-scaled clamps alone were not
-// a bound on what the node commits: a 20-core laptop inside the shipped 2 GiB
-// cgroup got 16 workers × (32 MiB summary + 64 MiB delta) = 1.5 GiB of declared
-// ceiling out of a 2 GiB limit, and no code anywhere composed the two (#5268
+// a bound on what the node commits: a 20-core laptop inside the 2 GiB cgroup
+// that service units then shipped got 16 workers × (32 MiB summary + 64 MiB
+// delta) = 1.5 GiB of declared ceiling out of a 2 GiB limit, and no code
+// anywhere composed the two (#5268
 // defect 3). Each budget is therefore additionally capped by its share of
 // `per_executor_cache_envelope_bytes`, the node-wide envelope divided by the pool
 // size. That cap binds only on memory-constrained many-core hosts; a single-worker
@@ -1715,39 +1941,16 @@ pub(crate) fn delta_budget_for(total_ram: usize, pool_size: usize) -> usize {
     compose_against_envelope(ram_scaled, DELTA_CACHE_ENVELOPE_SHARE, total_ram, pool_size)
 }
 
-/// Byte budget of the ONE summary cache a `RuntimePool` of `pool_size`
-/// executors shares: the per-executor budget times the pool, i.e. exactly the
-/// summary term of [`declared_cache_ceiling`]. The declared ceiling does not
-/// grow, but resident memory can now actually reach it (before, only one
-/// executor's slice ever filled).
-pub(crate) fn pool_summary_cache_budget_bytes(pool_size: usize) -> usize {
-    pool_summary_budget_for(live_total_ram_bytes(), pool_size)
-}
-
-/// ONE executor's summary budget for a pool of `pool_size`: the largest single
-/// entry the pool-shared summary cache admits (`with_max_entry_bytes`), so the
-/// bigger aggregate does not admit a value a per-executor cache would refuse.
-pub(crate) fn per_executor_summary_cache_budget_bytes(pool_size: usize) -> usize {
-    summary_budget_for(live_total_ram_bytes(), pool_size.max(1))
-}
-
-/// Delta twin of [`per_executor_summary_cache_budget_bytes`].
-pub(crate) fn per_executor_delta_cache_budget_bytes(pool_size: usize) -> usize {
-    delta_budget_for(live_total_ram_bytes(), pool_size.max(1))
-}
-
-/// Pure sizing math behind [`pool_summary_cache_budget_bytes`].
+/// Pure sizing math for the ONE summary cache a `RuntimePool` of `pool_size`
+/// executors shares: the per-executor budget times the pool, i.e. the summary
+/// term of `declared_cache_ceiling`.
 pub(crate) fn pool_summary_budget_for(total_ram: usize, pool_size: usize) -> usize {
     let pool_size = pool_size.max(1);
     summary_budget_for(total_ram, pool_size).saturating_mul(pool_size)
 }
 
-/// Delta twin of [`pool_summary_cache_budget_bytes`].
-pub(crate) fn pool_delta_cache_budget_bytes(pool_size: usize) -> usize {
-    pool_delta_budget_for(live_total_ram_bytes(), pool_size)
-}
-
-/// Pure sizing math behind [`pool_delta_cache_budget_bytes`].
+/// Pure sizing math for the ONE delta cache a `RuntimePool` of `pool_size`
+/// executors shares.
 pub(crate) fn pool_delta_budget_for(total_ram: usize, pool_size: usize) -> usize {
     let pool_size = pool_size.max(1);
     delta_budget_for(total_ram, pool_size).saturating_mul(pool_size)
@@ -1767,10 +1970,11 @@ pub(crate) type DeltaCache = ByteBoundedLruCache<(ContractKey, u64, u64), StateD
 ///
 /// The mutex is held ONLY for one lookup (with the clone of the hit) or one
 /// insert — never across a WASM call, a state load, or an `.await`. Nothing else
-/// is locked while it is held, so there is no ordering to violate. In
-/// production every access comes from the serialized contract loop, so the lock
-/// is uncontended; it exists so the shared cache is sound regardless (off-loop
-/// work such as the hosted secret export also holds an executor).
+/// is locked while it is held, so there is no ordering to violate. Most writes
+/// and reads come from the serialized contract loop; `OpManager::cached_summary_for_state`
+/// also takes a brief read-only `peek` + clone on the network loop for
+/// pre-enqueue convergence filtering, and off-loop work such as the hosted
+/// secret export also holds an executor.
 pub(crate) type SharedSummaryCache = Arc<std::sync::Mutex<SummaryCache>>;
 
 /// Delta twin of [`SharedSummaryCache`]; same locking rule.
@@ -1973,7 +2177,7 @@ pub(crate) fn declared_cache_ceiling_terms(
 
 /// Fallback total-RAM estimate (1 GiB) when the OS query fails — mirrors the
 /// module cache's `FALLBACK_TOTAL_RAM_BYTES`, yielding a mid-range budget.
-const SUMMARY_CACHE_FALLBACK_TOTAL_RAM_BYTES: usize = 1024 * 1024 * 1024;
+pub(crate) const SUMMARY_CACHE_FALLBACK_TOTAL_RAM_BYTES: usize = 1024 * 1024 * 1024;
 
 /// Fraction of the memory the node may use that ALL summary and delta caches
 /// together may declare. An eighth leaves the other seven eighths for the module
@@ -2021,7 +2225,7 @@ pub struct Executor<R = Runtime, S: StateStorage = Storage> {
     pub state_store: StateStore<S>,
     /// Notification channels for any clients subscribed to updates for a given contract.
     /// Used when executor is standalone (not in a pool).
-    update_notifications: HashMap<ContractInstanceId, Vec<(ClientId, mpsc::Sender<HostResult>)>>,
+    update_notifications: HashMap<ContractInstanceId, Vec<SubscriberEntry>>,
     /// Per-client subscription counts for O(1) limit enforcement (standalone executor).
     client_subscription_counts: HashMap<ClientId, usize>,
     /// Summaries of the state of all clients subscribed to a given contract.
@@ -2036,6 +2240,9 @@ pub struct Executor<R = Runtime, S: StateStorage = Storage> {
     /// registrations, and is refused for a client with no user token. Set by the
     /// constructors that read the node config.
     hosted_mode: bool,
+    /// Resident memory profile of the node owning this executor (`Desktop` vs
+    /// `Server`), set by constructors that read `Config`.
+    memory_profile: crate::config::MemoryProfile,
     /// Tracks contracts that are being initialized and operations queued for them
     init_tracker: ContractInitTracker,
 
@@ -2139,6 +2346,7 @@ where
             subscriber_summaries: HashMap::default(),
             delegate_origin_ids: HashMap::default(),
             hosted_mode: false,
+            memory_profile: crate::config::MemoryProfile::Server,
             init_tracker: ContractInitTracker::new(),
             op_manager,
             shared_notifications: None,
@@ -2265,6 +2473,15 @@ where
     > {
         const MAX_MEM_CACHE: u32 = 10_000_000;
 
+        #[cfg(feature = "redb")]
+        let db = Storage::new_with_memory_limit(
+            &config.db_dir(),
+            config.effective_memory_limit_bytes(
+                crate::contract::storages::redb::PAGE_CACHE_FALLBACK_TOTAL_RAM_BYTES,
+            ),
+        )
+        .await?;
+        #[cfg(all(feature = "sqlite", not(feature = "redb")))]
         let db = Storage::new(&config.db_dir()).await?;
         let state_store = StateStore::new(db.clone(), MAX_MEM_CACHE).unwrap();
         // Standalone executor: no pool, so its ContractStore owns a fresh
@@ -2334,7 +2551,8 @@ where
         // tracker inside SecretsStore — so accounting is shared even though each
         // executor builds its own store.
         let secret_store = SecretsStore::new(config.secrets_dir(), config.secrets.clone(), db)?
-            .with_user_quota(config.per_user_secret_quota_bytes);
+            .with_user_quota(config.per_user_secret_quota_bytes)
+            .with_local_delegate_quota(config.local_delegate_secret_quota_bytes);
 
         Ok((contract_store, delegate_store, secret_store))
     }
@@ -2342,10 +2560,10 @@ where
     pub fn get_subscription_info(&self) -> Vec<crate::message::SubscriptionInfo> {
         let mut subscriptions = Vec::new();
         for (instance_id, client_list) in &self.update_notifications {
-            for (client_id, _channel) in client_list {
+            for entry in client_list {
                 subscriptions.push(crate::message::SubscriptionInfo {
                     instance_id: *instance_id,
-                    client_id: *client_id,
+                    client_id: entry.client_id,
                     last_update: None,
                 });
             }
@@ -2396,10 +2614,45 @@ pub(crate) mod test_fixtures {
 mod tests {
     use super::*;
 
+    /// The operator's `local-delegate-secret-quota` (including `0`, which
+    /// disables it) reaches the secrets store the runtime builds. Fails if the
+    /// builder call is dropped from `get_runtime_stores`.
+    #[tokio::test]
+    async fn configured_local_delegate_secret_quota_reaches_the_runtime_store() {
+        use crate::config::{ConfigArgs, ConfigPathsArgs};
+        for configured in [Some(0u64), Some(12_345_678), None] {
+            let temp = tempfile::tempdir().unwrap();
+            let args = ConfigArgs {
+                mode: Some(crate::local_node::OperationMode::Local),
+                config_paths: ConfigPathsArgs {
+                    config_dir: Some(temp.path().to_path_buf()),
+                    data_dir: Some(temp.path().to_path_buf()),
+                    log_dir: Some(temp.path().to_path_buf()),
+                },
+                local_delegate_secret_quota_bytes: configured,
+                ..Default::default()
+            };
+            let config = args.build().await.unwrap();
+            let db_dir = temp.path().join("test-db");
+            std::fs::create_dir_all(&db_dir).unwrap();
+            let db = crate::contract::storages::Storage::new(&db_dir)
+                .await
+                .unwrap();
+            let (_, _, secrets) =
+                Executor::<Runtime>::get_runtime_stores(&config, db, None).unwrap();
+            assert_eq!(
+                secrets.local_delegate_quota_limit_bytes(),
+                configured
+                    .unwrap_or(crate::wasm_runtime::DEFAULT_LOCAL_DELEGATE_SECRET_QUOTA_BYTES),
+                "configured {configured:?}"
+            );
+        }
+    }
+
     /// The per-executor byte budgets stay within their documented clamps, and the
     /// aggregate of EVERY declared cache ceiling stays a safe fraction of the
-    /// node's memory — on a production gateway AND on a peer running under the
-    /// shipped 2 GiB `MemoryMax`.
+    /// node's memory — on a production gateway AND on a peer running under a
+    /// 2 GiB `MemoryMax` (older service units, and small hosts).
     ///
     /// REGRESSION (issue #5268 defect 3): this test previously modelled only a
     /// 7600 MiB gateway and multiplied the per-executor budgets by a hardcoded
@@ -2427,7 +2680,8 @@ mod tests {
         // Worst case is the MAXIMUM pool size, because every per-executor budget
         // is multiplied by it.
         const MAX_POOL_SIZE: usize = 16;
-        // The shipped systemd `MemoryMax=2G`, which 87.5% of peers report.
+        // A 2 GiB systemd `MemoryMax`: the value older service units set (87.5%
+        // of peers reported it) and the floor small hosts still get.
         let peer_limit: usize = 2 * 1024 * 1024 * 1024;
         // Reference gateway RAM (7600 MiB ≈ 7.42 GiB; 7_600 * 1024 * 1024 is
         // 7600 MiB, not 7.6 GiB).
@@ -2873,8 +3127,20 @@ mod tests {
                 "digest-first Interests hash cache (#5157), flat 2 MiB ceiling at any host size (like VERDICT_CACHE_MAX_BYTES), so there is no host-size scaling to sum and LRU eviction fails safe to InterestsRequest",
             ),
             (
+                "PENDING_RESULTS_MAX_BYTES",
+                "session actor's recent operation results, one flat 2 MiB ceiling per node at any host size (like VERDICT_CACHE_MAX_BYTES); a 1 GiB host with 4 workers has almost none of the half-limit left (`the_aggregate_margin_on_a_small_host_is_stated_not_assumed` prints it), so summing it means shrinking another budget first",
+            ),
+            (
                 "BROADCAST_COALESCE_MAX_BYTES",
                 "leading-edge BroadcastStateChange coalescer buffer in p2p_protoc, flat 2 MiB ceiling across buffered states (like VERDICT_CACHE_MAX_BYTES); exceeding the cap flushes the incoming or growing update immediately",
+            ),
+            (
+                "VERSION_PROBE_MAX_BYTES",
+                "transient read cap on one `/v1/version` probe response in the `freenet://` link handler, which runs in the `freenet open` CLI or the macOS tray/wrapper process, never in the node",
+            ),
+            (
+                "SMALL_LEG_BYTES",
+                "per-leg size cutoff for the broadcast budget's small-leg fast path (#6841), an admission threshold on egress, not memory",
             ),
             (
                 "MIN_DEFAULT_MODULE_CACHE_BUDGET_BYTES",
@@ -2958,9 +3224,9 @@ mod tests {
             ),
             (
                 "VERDICT_CACHE_MAX_BYTES",
-                "the compile-refusal cache at its entry capacity, under 2 MiB at any \
-                 host size (4,096 entries, each cut to a few hundred bytes), so there is \
-                 no host-size scaling to sum; pinned by \
+                "the compile-refusal cache at its entry capacity, under 2 MiB per backend \
+                 engine (contract + delegate, 4,096 entries each cut to a few hundred \
+                 bytes), so there is no host-size scaling to sum; pinned by \
                  the_largest_entry_fits_the_byte_bound",
             ),
             (
@@ -2969,12 +3235,12 @@ mod tests {
                  used to read it; not memory held",
             ),
             (
-                "DEFAULT_DATA_FLOOR_BYTES",
+                "MAX_THREADS_DATA_FLOOR_BYTES",
                 "memory limit given to a separate compile-check process, not node memory; the node-side figure is reserved from the service memory limit, less the node's current resident memory and the other reservations, by compile_worker::budget, which keeps the whole service under 90% of it",
             ),
             (
                 "DEFAULT_DATA_CEILING_BYTES",
-                "the most memory one compile-check process is given; see DEFAULT_DATA_FLOOR_BYTES",
+                "the most memory one compile-check process is given; see MAX_THREADS_DATA_FLOOR_BYTES",
             ),
             (
                 "usable",
@@ -3058,6 +3324,26 @@ mod tests {
                 "per-user on-DISK secret quota, not RAM",
             ),
             (
+                "DEFAULT_LOCAL_DELEGATE_SECRET_QUOTA_BYTES",
+                "per-delegate on-DISK secret quota, not RAM",
+            ),
+            (
+                "MAX_KEY_REGISTRY_FILE_BYTES",
+                "upper bound on the `.keys` file this code writes, not a resident budget",
+            ),
+            (
+                "MAX_LEGACY_KEY_REGISTRY_FILE_BYTES",
+                "per-read bound on one `.keys` file, held only while it is read",
+            ),
+            (
+                "MAX_SECRET_KEY_BYTES",
+                "per-call bound on a delegate secret key, not a resident budget",
+            ),
+            (
+                "MAX_SECRET_VALUE_BYTES",
+                "per-call bound on a delegate secret value, not a resident budget",
+            ),
+            (
                 "PUT_TERMINAL_CAUSE_MAX_BYTES",
                 "truncation limit for a log field",
             ),
@@ -3136,6 +3422,32 @@ mod tests {
                 "OUTBOUND_PAYLOAD_FALLBACK_TOTAL_RAM_BYTES",
                 "RAM fallback for outbound_payload_budget_for",
             ),
+            // Chunked client requests still arriving. Transfer memory like the
+            // outbound budget above: normally near zero, and dropped when a
+            // request has taken `STREAM_TTL`. Not a cache, but its limit is
+            // checked beside the summed budgets in
+            // `declared_caches_plus_hosting_budget_leave_room_for_the_runtime`.
+            (
+                "chunk_reassembly_budget_for",
+                "node-wide bound on unfinished chunked client requests; transfer \
+                 memory, not a cache (see comment)",
+            ),
+            (
+                "CHUNK_REASSEMBLY_MAX_BYTES",
+                "clamp inside chunk_reassembly_budget_for",
+            ),
+            (
+                "PER_CONNECTION_BYTES",
+                "floor of, and one connection's limit within, chunk_reassembly_budget_for",
+            ),
+            (
+                "PER_USER_MAX_BYTES",
+                "one hosted user's limit within chunk_reassembly_budget_for",
+            ),
+            (
+                "LARGEST_UPLOAD_BYTES",
+                "floor of one hosted user's limit within chunk_reassembly_budget_for",
+            ),
             // Functions.
             ("disk_budget_for", "DISK, not resident memory"),
             (
@@ -3185,8 +3497,8 @@ mod tests {
                 "clamp inside the hosting state-byte budget, on the consumer side",
             ),
             (
-                "MAX_DEFAULT_HOSTING_BUDGET_BYTES",
-                "clamp inside the hosting state-byte budget, on the consumer side",
+                "MIN_STATE_DISK_FLOOR_BYTES",
+                "minimum on-disk state floor when non-state disk usage exceeds disk_budget (#6636), not RAM",
             ),
             (
                 "LEGACY_FLAT_HOSTING_BUDGET_BYTES",
@@ -3213,6 +3525,30 @@ mod tests {
                 "DISK cap for hosted contracts, not resident memory",
             ),
             (
+                "DESKTOP_DEFAULT_MAX_HOSTING_DISK_BYTES",
+                "DISK cap for hosted contracts on desktop peers, not resident memory",
+            ),
+            (
+                "LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES",
+                "old persisted DISK-cap default recognised on upgrade, not a budget",
+            ),
+            (
+                "SHRINK_PACE_MIN_STEP_BYTES",
+                "per-sweep step of a paced hosting shrink, on disk, not memory",
+            ),
+            (
+                "SHRINK_PACE_MIN_FREE_DISK_BYTES",
+                "free-DISK threshold below which a hosting shrink is not paced",
+            ),
+            (
+                "WRITE_ADMISSION_HEADROOM_BYTES",
+                "DISK pre-write admission headroom over the hosting disk budget, not memory",
+            ),
+            (
+                "DEFAULT_MAX_TOTAL_SNAPSHOT_BYTES",
+                "on-disk aggregate cap for delegate secret snapshots across all delegates/secrets, not resident memory",
+            ),
+            (
                 "WEBAPP_CACHE_MAX_BYTES",
                 "unpacked-webapp cache under the XDG CACHE dir; on disk, and by its own \
                  doc outside the node's disk accounting too, so it is not resident memory",
@@ -3227,7 +3563,12 @@ mod tests {
             ),
             (
                 "TAR_ENTRY_OVERHEAD_BYTES",
-                "per-entry allowance used to derive the web-app decompressed-stream cap",
+                "per-entry allowance used to derive the web-app decompressed-stream cap and \
+                 charged per entry by the on-disk webapp cache; not resident memory",
+            ),
+            (
+                "MAX_ARCHIVE_PATH_BYTES",
+                "per-entry path-length limit in a web-app archive, not a memory budget",
             ),
             (
                 "MAX_DECOMPRESSED_STREAM_BYTES",
@@ -3246,6 +3587,14 @@ mod tests {
             (
                 "MIN_COMPACTION_RECLAIM_BYTES",
                 "threshold that decides whether redb compaction is worth running, not a budget",
+            ),
+            (
+                "MIN_COMPACTION_FREE_DISK_BYTES",
+                "minimum free disk headroom required before running redb startup compaction, not memory",
+            ),
+            (
+                "MAX_COMPACTION_FREE_DISK_BYTES",
+                "ceiling on free disk headroom required before running redb startup compaction, not memory",
             ),
             // Test-support harness, not a running node.
             (
@@ -3472,12 +3821,35 @@ mod tests {
                  adds to these caches and the hosting budget",
             ),
             (
+                "FLOOR_GATE_STATE_BYTES",
+                "the bound on ONE FloorGate's estimator state (one QUIC connection's \
+                 congestion controller); the node holds at most quic_floor_slots of them, \
+                 paid for out of the QUIC buffer budget (quic_window_budget_for)",
+            ),
+            (
                 "quic_buffer_budget_for",
                 "the node-wide QUIC buffer budget (memory / 16): the data paths' \
                  window growth above their floor grants (quic::budget), which are \
                  not in it; summed in the QUIC transport share \
                  (quic::config::quic_memory_ceiling) with the fixed charge and floor \
                  grant per connection at the QUIC connection cap",
+            ),
+            (
+                "quic_floor_slots",
+                "a COUNT of FloorGate slots, not bytes; their bytes are \
+                 quic_floor_pool_bytes",
+            ),
+            (
+                "quic_floor_pool_bytes",
+                "the FloorGate slot pool's bytes, taken out of quic_buffer_budget_for \
+                 (quic_window_budget_for is the rest), so already inside the QUIC \
+                 transport share",
+            ),
+            (
+                "quic_window_budget_for",
+                "the part of quic_buffer_budget_for the data paths' windows grow into \
+                 (the budget less the FloorGate pool); a split of that budget, not \
+                 memory on top of it",
             ),
             (
                 "QUIC_ACK_WAIT_BYTES",
@@ -3594,6 +3966,64 @@ mod tests {
                 "MAX_API_ERROR_BODY_BYTES",
                 "64 KiB transient body cap for one non-2xx GitHub API error response \
                  during freenet update (bin::commands::update), not a resident node cache",
+            ),
+            (
+                "DESKTOP_MEMORY_LIMIT_BYTES",
+                "effective RAM cap applied by MemoryProfile::Desktop before feeding the \
+                 summed cache budget functions (config::MemoryProfile); never applied to \
+                 the hosting budget (ring::hosting::hosting_memory_limit); not a separate \
+                 budget on top of them",
+            ),
+            (
+                "DESKTOP_QUIC_MEMORY_LIMIT_BYTES",
+                "effective RAM cap applied by MemoryProfile::Desktop before feeding \
+                 quic_buffer_budget_for and quic_connection_cap (config::MemoryProfile); \
+                 not a separate budget on top of the QUIC transport share",
+            ),
+            (
+                "new_delegate_context_cache_with_memory_limit",
+                "DelegateContextCache constructor wrapping delegate_context_budget_for, \
+                 which is already summed",
+            ),
+            (
+                "MIN_RUNTIME_COMPILE_CACHE_FLOOR_BYTES",
+                "on-disk wasmtime compile-cache retention floor during tight-disk reclamation \
+                 (ring::hosting::disk_usage), disk cache threshold, not resident memory",
+            ),
+            (
+                "COMPILE_CACHE_PRUNE_HEADROOM_BYTES",
+                "on-disk hysteresis headroom trimmed when reclaiming the wasmtime compile cache \
+                 under sustained tight disk (ring::hosting::disk_usage), not resident memory",
+            ),
+            (
+                "WASM_MEMORY_RESERVATION_BYTES",
+                "per-instance virtual address space reservation for bounded contract wasmtime \
+                 memories (PROT_NONE / MEM_RESERVE, zero physical/resident memory charge; \
+                 accessible memory is capped by ResourceLimiter and retired RSS is budgeted by \
+                 store_arena_budget_for)",
+            ),
+            (
+                "WASM_MEMORY_GUARD_BYTES",
+                "per-instance virtual guard region (64 KiB PROT_NONE) for bounded contract \
+                 wasmtime memories; virtual address space only, zero resident memory charge",
+            ),
+            (
+                "DELEGATE_MEMORY_RESERVATION_BYTES",
+                "per-instance 4 GiB virtual address space reservation for guard-elided delegate \
+                 wasmtime memories (PROT_NONE / MEM_RESERVE, zero resident/commit charge; \
+                 accessible memory stays capped at 256 MiB and the Store refreshes after every \
+                 call via DELEGATE_STORE_REFRESH_THRESHOLD = 1, #6690)",
+            ),
+            (
+                "DELEGATE_MEMORY_GUARD_BYTES",
+                "per-instance 32 MiB virtual pre/post guard region (PROT_NONE / PAGE_NOACCESS) \
+                 for guard-elided delegate wasmtime memories; virtual address space only, zero \
+                 resident memory charge (#6690)",
+            ),
+            (
+                "HTTP_PROBE_MAX_BYTES",
+                "transient 8 KiB read cap for the startup client-API port conflict probe; \
+                 allocated only when a bind fails and dropped before the node starts (#6842)",
             ),
         ];
 
@@ -3773,6 +4203,57 @@ mod tests {
                  describing the code it is meant to constrain — remove it."
             );
         }
+    }
+
+    #[test]
+    fn desktop_memory_profile_declared_ceiling_stays_compact() {
+        const MIB: usize = 1024 * 1024;
+        let limit = crate::config::DESKTOP_MEMORY_LIMIT_BYTES;
+        let pool_size = crate::config::DESKTOP_MAX_RUNTIME_POOL_SIZE;
+        let caches = declared_cache_ceiling(limit, pool_size);
+        // At 512 MiB / 2 workers, declared caches (~260 MiB) stay compact
+        // compared to multi-GiB ceilings on an uncapped 64 GiB server.
+        assert!(
+            caches <= 270 * MIB,
+            "desktop declared cache ceiling ({caches}) must stay under 270 MiB"
+        );
+        assert!(
+            caches < declared_cache_ceiling(64 * 1024 * MIB, 16),
+            "desktop cache ceiling must be strictly smaller than an uncapped 64 GiB server"
+        );
+    }
+
+    #[cfg(feature = "redb")]
+    #[tokio::test]
+    async fn get_stores_wires_desktop_memory_profile_to_redb_page_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = crate::config::ConfigArgs {
+            mode: Some(OperationMode::Local),
+            config_paths: crate::config::ConfigPathsArgs {
+                config_dir: Some(dir.path().to_path_buf()),
+                data_dir: Some(dir.path().to_path_buf()),
+                log_dir: Some(dir.path().to_path_buf()),
+            },
+            ..Default::default()
+        };
+        let desktop_cfg = args.build().await.unwrap();
+        assert_eq!(
+            desktop_cfg.memory_profile(),
+            crate::config::MemoryProfile::Desktop
+        );
+        let (_, _, _, state_store) = Executor::<Runtime>::get_stores(&desktop_cfg)
+            .await
+            .expect("open desktop stores");
+        assert_eq!(
+            state_store.storage().page_cache_bytes(),
+            crate::contract::storages::redb::page_cache_size_for(
+                desktop_cfg.effective_memory_limit_bytes(
+                    crate::contract::storages::redb::PAGE_CACHE_FALLBACK_TOTAL_RAM_BYTES,
+                )
+            ),
+            "Executor::get_stores must wire the desktop memory profile into ReDb's page cache"
+        );
+        assert_eq!(state_store.storage().page_cache_bytes(), 16 * 1024 * 1024);
     }
 
     /// Below roughly a 1 GiB limit the aggregate is dominated by floors this PR
@@ -4050,6 +4531,35 @@ mod tests {
             assert!(
                 !err.is_contract_exec_rejection(),
                 "Non-request errors should NOT be recognized as exec rejections"
+            );
+        }
+
+        #[test]
+        fn delegate_deser_is_classified_from_typed_variant_not_text() {
+            use crate::wasm_runtime::{ContractError, DelegateExecError, RuntimeInnerError};
+            use freenet_stdlib::prelude::{CodeHash, DelegateError as StdExecDelegateError};
+            let key = DelegateKey::new([0x61; 32], CodeHash::new([0x62; 32]));
+            let deser_ce: ContractError = RuntimeInnerError::DelegateExecError(
+                DelegateExecError::DelegateError(StdExecDelegateError::Deser("bad cbor".into())),
+            )
+            .into();
+            let deser_err =
+                ExecutorError::execution(deser_ce, Some(InnerOpError::Delegate(key.clone())));
+            assert!(
+                deser_err.is_delegate_deser(),
+                "typed DelegateError::Deser must classify as is_delegate_deser()"
+            );
+
+            let spoofed_ce: ContractError =
+                RuntimeInnerError::DelegateExecError(DelegateExecError::DelegateError(
+                    StdExecDelegateError::Other("de/serialization error: bad cbor".into()),
+                ))
+                .into();
+            let spoofed_err =
+                ExecutorError::execution(spoofed_ce, Some(InnerOpError::Delegate(key)));
+            assert!(
+                !spoofed_err.is_delegate_deser(),
+                "DelegateError::Other text must NOT spoof is_delegate_deser()"
             );
         }
 

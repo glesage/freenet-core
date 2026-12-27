@@ -8,8 +8,10 @@
 
 pub(crate) mod app_packaging;
 pub(crate) mod client_api;
+pub(crate) mod custom_domains;
 pub(crate) mod errors;
 mod home_page;
+pub(crate) mod identity_handoff;
 pub(crate) mod path_handlers;
 
 use std::collections::HashSet;
@@ -18,6 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
+#[cfg(test)]
 use dashmap::DashMap;
 
 use freenet_stdlib::{
@@ -30,15 +33,17 @@ use client_api::HttpClientApi;
 use tower_http::trace::TraceLayer;
 
 use crate::{
-    client_events::{AuthToken, BoxedClient, ClientId, HostResult, websocket::WebSocketProxy},
+    client_events::{AuthToken, BoxedClient, ClientId, websocket::WebSocketProxy},
     config::{GlobalExecutor, WebsocketApiConfig},
     wasm_runtime::UserSecretContext,
 };
 
-pub use app_packaging::{MAX_XZ_DECODER_MEM_BYTES, WebApp};
+pub use app_packaging::{MAX_DECOMPRESSED_STREAM_BYTES, MAX_XZ_DECODER_MEM_BYTES, WebApp};
 
 // Export types needed for integration testing
-pub use client_api::{OriginContract, OriginContractMap};
+pub use client_api::{
+    FREENET_INSTANCE_HEADER, FREENET_NODE_HEADER, OriginContract, OriginContractMap,
+};
 
 /// API version for websocket and HTTP client API **routing**.
 ///
@@ -79,7 +84,6 @@ impl ApiVersion {
 /// `try_send` rather than blocking the event loop.
 pub(crate) const CLIENT_RESPONSE_CHANNEL_CAPACITY: usize = 1024;
 
-#[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum ClientConnection {
     NewConnection {
@@ -112,7 +116,46 @@ pub(crate) enum ClientConnection {
     },
 }
 
-#[derive(Debug)]
+impl std::fmt::Debug for ClientConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::ClientRequestSummary;
+        match self {
+            Self::NewConnection {
+                callbacks,
+                assigned_token,
+                evict,
+            } => f
+                .debug_struct("NewConnection")
+                .field("callbacks", callbacks)
+                .field("assigned_token", assigned_token)
+                .field("evict", evict)
+                .finish(),
+            Self::Request {
+                client_id,
+                req,
+                auth_token,
+                origin_contract,
+                connection_scope,
+                user_context,
+                api_version,
+            } => f
+                .debug_struct("Request")
+                .field("client_id", client_id)
+                .field("req", &ClientRequestSummary(req))
+                .field("auth_token", auth_token)
+                .field("origin_contract", origin_contract)
+                .field("connection_scope", connection_scope)
+                .field("user_context", user_context)
+                .field("api_version", api_version)
+                .finish(),
+        }
+    }
+}
+
+// `Result` is the dominant variant (>99% of messages on this channel), so
+// keeping `result` inline avoids a heap allocation on every response frame.
+// `delegate_origin` is boxed so non-delegate responses pay only 8 bytes.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum HostCallbackResult {
     NewId {
         id: ClientId,
@@ -120,6 +163,11 @@ pub(crate) enum HostCallbackResult {
     Result {
         id: ClientId,
         result: Result<HostResponse, ClientError>,
+        /// Originating `(delegate_key_bytes, is_register)` when this response
+        /// answers a `ClientRequest::DelegateOp`, so the WebSocket layer can
+        /// arm and escalate `DelegateRateLimiter` even for errors flattened to
+        /// `OperationError` or keyless `DelegateError::ExecutionError`.
+        delegate_origin: Option<Box<([u8; 32], bool)>>,
     },
     SubscriptionChannel {
         id: ClientId,
@@ -127,8 +175,136 @@ pub(crate) enum HostCallbackResult {
         /// a delegate key for delegate app-message routing — #3275). Used only
         /// for logging; the callback receiver is what actually delivers messages.
         key: String,
-        callback: tokio::sync::mpsc::Receiver<HostResult>,
+        callback: tokio::sync::mpsc::Receiver<crate::client_events::HostNotification>,
     },
+}
+
+impl std::fmt::Debug for HostCallbackResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::HostResultSummary;
+        match self {
+            Self::NewId { id } => f.debug_struct("NewId").field("id", id).finish(),
+            Self::Result {
+                id,
+                result,
+                delegate_origin,
+            } => f
+                .debug_struct("Result")
+                .field("id", id)
+                .field("result", &HostResultSummary(result))
+                .field("has_delegate_origin", &delegate_origin.is_some())
+                .finish(),
+            Self::SubscriptionChannel { id, key, callback } => f
+                .debug_struct("SubscriptionChannel")
+                .field("id", id)
+                .field("key", key)
+                .field("callback", callback)
+                .finish(),
+        }
+    }
+}
+
+/// Typed error attached as the inner source of an `io::Error` when binding or
+/// listening on the HTTP/WebSocket client API fails because the port is
+/// already occupied (on either the primary or dual-stack companion address).
+///
+/// `bin/freenet.rs` inspects `anyhow::Error::chain()` for this marker so a
+/// bind conflict can classify the live occupant on [`ClientApiPortInUse::addr`]
+/// and name it in the error message. The exit code is always 1 and the
+/// message keeps v0.2.178's wording, so supervisors handle it as they did then
+/// (see `classify_bind_conflict_exit`, #6842).
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct ClientApiPortInUse {
+    addr: SocketAddr,
+    error_kind: std::io::ErrorKind,
+    message: String,
+}
+
+impl ClientApiPortInUse {
+    /// The socket address whose bind/listen failed with a port conflict.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Underlying `std::io::ErrorKind` (`AddrInUse`, or `PermissionDenied` for
+    /// Windows `WSAEACCES` / excluded port ranges).
+    pub fn error_kind(&self) -> std::io::ErrorKind {
+        self.error_kind
+    }
+
+    /// Returns the first [`ClientApiPortInUse`] in `err`'s cause chain, whether
+    /// present directly or wrapped as a custom `std::io::Error` payload
+    /// (`std::io::Error::source()` delegates past its custom inner error, so a
+    /// plain `downcast_ref::<ClientApiPortInUse>()` on `chain()` misses it).
+    pub fn find_in_chain(err: &anyhow::Error) -> Option<&Self> {
+        err.chain().find_map(|cause| {
+            cause.downcast_ref::<Self>().or_else(|| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(std::io::Error::get_ref)
+                    .and_then(|inner| inner.downcast_ref::<Self>())
+            })
+        })
+    }
+
+    /// Returns `true` if `err` (or any cause in its `anyhow::Error::chain()`)
+    /// carries a [`ClientApiPortInUse`] marker.
+    pub fn is_in_chain(err: &anyhow::Error) -> bool {
+        Self::find_in_chain(err).is_some()
+    }
+}
+
+/// Whether a `bind()` or `listen()` error indicates the client API port is
+/// already occupied by another listener rather than an unsupported/unavailable
+/// address family.
+///
+/// On Windows, `WSAEACCES` (`ErrorKind::PermissionDenied`) is returned when
+/// another process holds the port with `SO_EXCLUSIVEADDRUSE` or when the port
+/// falls in a Hyper-V / WinNAT excluded port range, so it is treated as a bind
+/// conflict there. On Unix, `EACCES` on a low port is a privilege error, not a
+/// port conflict.
+fn is_port_conflict_io_error(e: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        e.kind() == std::io::ErrorKind::AddrInUse
+    }
+}
+
+fn wrap_port_conflict(e: std::io::Error, socket: SocketAddr) -> std::io::Error {
+    if !is_port_conflict_io_error(&e) {
+        return e;
+    }
+    let kind = e.kind();
+    let message = if kind == std::io::ErrorKind::PermissionDenied {
+        let family = if socket.is_ipv6() { "ipv6" } else { "ipv4" };
+        format!(
+            "Port {} ({}) cannot be bound (permission denied). On Windows this can mean another process holds it exclusively or the port is in a Hyper-V/WinNAT excluded range (check `netsh int {family} show excludedportrange protocol=tcp`). Stop that process or specify a different port with --ws-api-port.",
+            socket.port(),
+            socket
+        )
+    } else {
+        format!(
+            "Port {} ({}) is already in use. Another process (or another freenet instance) may be using it. Stop that process or specify a different port with --ws-api-port.",
+            socket.port(),
+            socket
+        )
+    };
+    std::io::Error::new(
+        kind,
+        ClientApiPortInUse {
+            addr: socket,
+            error_kind: kind,
+            message,
+        },
+    )
 }
 
 /// For a wildcard or loopback bind address, returns the equivalent address in
@@ -138,14 +314,14 @@ pub(crate) enum HostCallbackResult {
 /// This is what makes `http://127.0.0.1:7509/` AND `http://[::1]:7509/` (and
 /// `localhost`, which resolves to either) work on every OS. A single IPv6
 /// socket is not enough: IPv4-mapped acceptance (`IPV6_V6ONLY=false`) applies
-/// only to the `::` wildcard — never to a specific address like `::1` — and is
+/// only to the `::` wildcard (never to a specific address like `::1`) and is
 /// unreliable on Windows even for `::`, so the literal IPv4 loopback is refused
 /// there. See issue #4330.
 ///
 /// Returns `None` for any specific (non-wildcard, non-loopback) address: an
 /// operator who binds the API to a particular interface IP gets exactly that
 /// one socket, with no companion in the other family.
-fn companion_bind_addr(addr: IpAddr) -> Option<IpAddr> {
+pub fn companion_bind_addr(addr: IpAddr) -> Option<IpAddr> {
     match addr {
         IpAddr::V6(v6) if v6 == Ipv6Addr::UNSPECIFIED => Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
         IpAddr::V6(v6) if v6 == Ipv6Addr::LOCALHOST => Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
@@ -158,19 +334,16 @@ fn companion_bind_addr(addr: IpAddr) -> Option<IpAddr> {
     }
 }
 
-async fn serve_with_listener(
+fn bind_tcp_listener(
     socket: SocketAddr,
-    router: axum::Router,
     pre_bound: Option<std::net::TcpListener>,
-) -> std::io::Result<tokio::task::AbortHandle> {
-    let listener = match pre_bound {
+) -> std::io::Result<tokio::net::TcpListener> {
+    match pre_bound {
         Some(std_listener) => {
             std_listener.set_nonblocking(true)?;
-            tokio::net::TcpListener::from_std(std_listener)?
+            tokio::net::TcpListener::from_std(std_listener)
         }
         None => {
-            // Use SO_REUSEADDR so we can rebind immediately if the previous
-            // process exited but the socket is still in TIME_WAIT.
             let std_listener = {
                 let is_ipv6 = socket.is_ipv6();
                 let sock = socket2::Socket::new(
@@ -199,28 +372,31 @@ async fn serve_with_listener(
                 if is_ipv6 {
                     sock.set_only_v6(true)?;
                 }
+                // On Unix, SO_REUSEADDR allows immediate rebind over TIME_WAIT
+                // while still rejecting a second simultaneous listener on the
+                // same address and port. On Windows, SO_REUSEADDR permits
+                // co-binding an actively listening port and suppresses
+                // AddrInUse when another non-exclusive listener holds the port,
+                // so never enable it on Windows.
+                #[cfg(unix)]
                 sock.set_reuse_address(true)?;
                 sock.set_nonblocking(true)?;
-                sock.bind(&socket.into()).map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::AddrInUse {
-                        std::io::Error::new(
-                            std::io::ErrorKind::AddrInUse,
-                            format!(
-                                "Port {} is already in use. Another freenet process may be running. \
-                                 Use 'pkill freenet' to stop it, or specify a different port with --ws-api-port.",
-                                socket.port()
-                            ),
-                        )
-                    } else {
-                        e
-                    }
-                })?;
-                sock.listen(128)?;
+                sock.bind(&socket.into())
+                    .map_err(|e| wrap_port_conflict(e, socket))?;
+                sock.listen(128)
+                    .map_err(|e| wrap_port_conflict(e, socket))?;
                 std::net::TcpListener::from(sock)
             };
-            tokio::net::TcpListener::from_std(std_listener)?
+            tokio::net::TcpListener::from_std(std_listener)
         }
-    };
+    }
+}
+
+fn spawn_http_server(
+    socket: SocketAddr,
+    listener: tokio::net::TcpListener,
+    router: axum::Router,
+) -> tokio::task::AbortHandle {
     tracing::info!("HTTP client API listening on {}", socket);
     // Retain the spawn's AbortHandle so the node can tear the server down on
     // graceful shutdown (issue #4401). Dropping the JoinHandle alone does NOT
@@ -236,7 +412,7 @@ async fn serve_with_listener(
             tracing::error!("Error while running HTTP client API server: {e}");
         })
     });
-    Ok(handle.abort_handle())
+    handle.abort_handle()
 }
 
 /// Returns `true` if the IP is a private/local address suitable for LAN access.
@@ -345,8 +521,66 @@ pub(crate) async fn serve_client_api_in_with_listener(
     serve_client_api_in_impl(config, Some(listener)).await
 }
 
-/// Hostnames and IPs accepted in the HTTP `Host` header for WebSocket connections.
-pub(crate) type AllowedHosts = Arc<HashSet<String>>;
+/// Hostnames and IPs accepted in the HTTP `Host` header.
+///
+/// The static allowlist (localhost, the bound IP, `allowed-host` entries) plus,
+/// when the operator configured `custom-domain-targets`, the custom-domain
+/// resolver: a custom domain with a verified, unexpired DNS mapping is accepted
+/// exactly like an `allowed-host` entry. Every Host-trust decision goes through
+/// [`crate::client_events::websocket::is_allowed_host`], which consults both.
+///
+/// Deliberately not `Deref<Target = HashSet<String>>`: a caller that tested the
+/// set directly would silently skip the custom-domain half (and anything added
+/// here later), so the only ways in are [`Self::contains`] and
+/// [`Self::contains_static`].
+#[derive(Clone, Default, Debug)]
+pub(crate) struct AllowedHosts {
+    static_hosts: Arc<HashSet<String>>,
+    custom: Option<Arc<custom_domains::CustomDomains>>,
+}
+
+impl AllowedHosts {
+    pub(crate) fn new(static_hosts: HashSet<String>) -> Self {
+        Self {
+            static_hosts: Arc::new(static_hosts),
+            custom: None,
+        }
+    }
+
+    pub(crate) fn with_custom_domains(
+        mut self,
+        custom: Arc<custom_domains::CustomDomains>,
+    ) -> Self {
+        self.custom = Some(custom);
+        self
+    }
+
+    /// The static allowlist, for building the custom-domain resolver's
+    /// exclusion set.
+    pub(crate) fn static_hosts(&self) -> &Arc<HashSet<String>> {
+        &self.static_hosts
+    }
+
+    /// Exact match (lowercase) against the static allowlist only.
+    pub(crate) fn contains_static(&self, host_lower: &str) -> bool {
+        self.static_hosts.contains(host_lower)
+    }
+
+    /// Static allowlist, or a verified custom domain.
+    pub(crate) fn contains(&self, host_lower: &str) -> bool {
+        self.contains_static(host_lower)
+            || self
+                .custom
+                .as_ref()
+                .is_some_and(|c| c.is_verified(host_lower))
+    }
+}
+
+impl From<HashSet<String>> for AllowedHosts {
+    fn from(set: HashSet<String>) -> Self {
+        Self::new(set)
+    }
+}
 
 /// Whether this node runs in hosted mode (P2 of #4381). Injected as an axum
 /// `Extension` so the `connection_info` middleware can decide whether to honor
@@ -593,7 +827,7 @@ async fn serve_client_api_in_impl(
     let mut server_aborts = crate::util::AbortOnDrop::new();
 
     // Create a shared origin_contracts map with token expiration support
-    let origin_contracts: OriginContractMap = Arc::new(DashMap::new());
+    let origin_contracts: OriginContractMap = Arc::new(crate::util::compact_dashmap());
 
     // Spawn background task to clean up expired tokens
     server_aborts.push(spawn_token_cleanup_task(
@@ -612,12 +846,21 @@ async fn serve_client_api_in_impl(
     let (ws_proxy, ws_router) =
         WebSocketProxy::create_router_with_origin_contracts(gw_router, origin_contracts);
 
-    let allowed_hosts: AllowedHosts = Arc::new(build_allowed_hosts(
+    let mut allowed_hosts = AllowedHosts::new(build_allowed_hosts(
         config.address,
         config.port,
         &config.allowed_hosts,
     ));
     tracing::info!(?allowed_hosts, "WebSocket Host header allowlist built");
+    let custom_domains = build_custom_domains(
+        &config.custom_domain_targets,
+        config.hosted_mode,
+        &allowed_hosts,
+        &config.secrets_dir,
+    );
+    if let Some(custom) = &custom_domains {
+        allowed_hosts = allowed_hosts.with_custom_domains(custom.clone());
+    }
 
     let allowed_source_cidrs = AllowedSourceCidrs(Arc::new(config.allowed_source_cidrs.clone()));
     // Log each range on its own line so ops journald/grep output stays
@@ -689,46 +932,55 @@ async fn serve_client_api_in_impl(
     // covers the WebSocket routes merged on top of it.
     let ws_router = ws_router.layer(Extension(gw.app_grants()));
 
-    let needs_lan_filter = !config.address.is_loopback();
-    let router = if needs_lan_filter {
-        // Layer ordering matters: axum executes layers bottom-to-top per
-        // `Router::layer` docs, so the LAST `.layer(..)` call is the
-        // OUTERMOST and runs first in request flow. `private_network_filter`
-        // uses an `Extension<AllowedSourceCidrs>` extractor, so that
-        // Extension layer must be applied AFTER the `from_fn` layer here —
-        // otherwise the extension is injected after the filter runs and
-        // every request 500s because the extractor finds nothing. Docker
-        // NAT tests caught this (see regression in this module's `tests`
-        // submodule, `middleware_has_extension_injected`).
-        //
-        // `connection_info` (inside the WebSocket router) also extracts
-        // `Extension<AllowedSourceCidrs>` for the Host-header CIDR check.
-        ws_router
-            .layer(Extension(hosted_mode))
-            .layer(Extension(op_rate_limiter))
-            .layer(Extension(activity_secrets_dir))
-            .layer(Extension(allowed_hosts))
-            .layer(axum::middleware::from_fn(private_network_filter))
-            .layer(Extension(allowed_source_cidrs))
-            .layer(
-                TraceLayer::new_for_http()
-                    .make_span_with(client_api::app_grants::make_request_span),
-            )
-    } else {
-        // Loopback binds still inject an (empty) `AllowedSourceCidrs` so
-        // `connection_info` always finds the extractor; missing it would
-        // 500 every WS upgrade.
-        ws_router
-            .layer(Extension(hosted_mode))
-            .layer(Extension(op_rate_limiter))
-            .layer(Extension(activity_secrets_dir))
-            .layer(Extension(allowed_hosts))
-            .layer(Extension(allowed_source_cidrs))
-            .layer(
-                TraceLayer::new_for_http()
-                    .make_span_with(client_api::app_grants::make_request_span),
-            )
+    let router = ws_router
+        .layer(Extension(hosted_mode))
+        .layer(Extension(op_rate_limiter))
+        .layer(Extension(activity_secrets_dir))
+        .layer(Extension(allowed_hosts));
+    // Active-user cap (#5773): installed only on a hosted node with the cap
+    // on. Absent, the shell is always served and every connection admitted,
+    // which is the single-user node's behaviour.
+    let router =
+        match client_api::hosted_admission::for_node(hosted_mode.0, config.hosted_max_active_users)
+        {
+            Some(admission) => {
+                tracing::info!(
+                    max_active_users = config.hosted_max_active_users,
+                    "Hosted active-user cap enabled: new visitors past it get the busy page"
+                );
+                router.layer(Extension(admission))
+            }
+            None => {
+                if config.hosted_max_active_users > 0 {
+                    tracing::warn!(
+                        max_active_users = config.hosted_max_active_users,
+                        "hosted-max-active-users is set but this node is not in hosted mode, \
+                         so it has no effect"
+                    );
+                }
+                router
+            }
+        };
+    // Present only when the identity handoff is configured and valid; the
+    // handoff page and the shell read it tolerantly (absent = off).
+    let identity_handoff = identity_handoff::build(
+        config.identity_handoff_source.as_deref(),
+        &config.identity_handoff_origins,
+        config.hosted_mode,
+    );
+    let router = match identity_handoff {
+        Some(handoff) => router.layer(Extension(handoff)),
+        None => router,
     };
+    // Custom domains wrap the router so their host-based rewrite runs before
+    // route matching, which an ordinary `.layer` cannot do. The source filter
+    // and the trace layer go on OUTSIDE that wrapper, so they still see every
+    // request first, custom host or not.
+    let router = match custom_domains {
+        Some(custom) => custom_domains::wrap_router(router, custom),
+        None => router,
+    };
+    let router = apply_outer_layers(router, !config.address.is_loopback(), allowed_source_cidrs);
 
     serve_dual_stack(ws_socket, router, pre_bound, &mut server_aborts).await?;
 
@@ -738,16 +990,146 @@ async fn serve_client_api_in_impl(
     Ok((gw, ws_proxy))
 }
 
-/// Serve `router` on `primary`, and — when `primary` is a wildcard/loopback
-/// address whose bind we own — also on a companion socket in the other IP
+/// The layers that must see every request before anything else: the source
+/// filter (non-loopback binds only), the source-CIDR extension it and
+/// `connection_info` read, and request tracing.
+///
+/// Layer ordering matters: axum executes layers bottom-to-top per
+/// `Router::layer` docs, so the LAST `.layer(..)` call is the OUTERMOST and
+/// runs first in request flow. `private_network_filter` uses an
+/// `Extension<AllowedSourceCidrs>` extractor, so that Extension layer must be
+/// applied AFTER the `from_fn` layer here — otherwise the extension is
+/// injected after the filter runs and every request 500s because the
+/// extractor finds nothing. Docker NAT tests caught this (see regression in
+/// this module's `tests` submodule, `middleware_has_extension_injected`).
+///
+/// `connection_info` (inside the WebSocket router) also extracts
+/// `Extension<AllowedSourceCidrs>` for the Host-header CIDR check, so loopback
+/// binds still inject an (empty) one; missing it would 500 every WS upgrade.
+pub(crate) fn apply_outer_layers(
+    router: axum::Router,
+    needs_lan_filter: bool,
+    allowed_source_cidrs: AllowedSourceCidrs,
+) -> axum::Router {
+    let router = if needs_lan_filter {
+        router.layer(axum::middleware::from_fn(private_network_filter))
+    } else {
+        router
+    };
+    router
+        .layer(Extension(allowed_source_cidrs))
+        .layer(TraceLayer::new_for_http().make_span_with(client_api::app_grants::make_request_span))
+}
+
+/// Build the custom-domain resolver when `custom-domain-targets` is set.
+/// `None` (feature off) when it is empty, and also when hosted mode is off,
+/// the targets are invalid or the system DNS configuration cannot be read:
+/// refusing every custom domain is the safe failure, and it is logged at
+/// `error!`.
+///
+/// Hosted mode is required because the security model assumes it: each
+/// custom domain is its own browser origin with its own per-user secret
+/// namespace. Without hosted mode every origin shares the node's one
+/// identity, so a domain owner (or a DNS rebinding) could act as the node's
+/// user.
+///
+/// `secrets_dir` is where hosted-mode state lives; the approved certificate
+/// names are kept there. Empty (test composition) keeps them in memory only.
+fn build_custom_domains(
+    targets: &[String],
+    hosted_mode: bool,
+    allowed_hosts: &AllowedHosts,
+    secrets_dir: &std::path::Path,
+) -> Option<Arc<custom_domains::CustomDomains>> {
+    if targets.is_empty() {
+        return None;
+    }
+    if !hosted_mode {
+        tracing::error!(
+            targets = ?targets,
+            "Custom domains DISABLED: custom-domain-targets requires hosted mode"
+        );
+        return None;
+    }
+    let dns: Arc<dyn custom_domains::DnsResolver> = match custom_domains_test_dns() {
+        Some(dns) => dns,
+        None => match custom_domains::HickoryDns::from_system_config() {
+            Ok(dns) => Arc::new(dns),
+            Err(e) => {
+                tracing::error!(error = %e, "Custom domains DISABLED: no DNS resolver");
+                return None;
+            }
+        },
+    };
+    match custom_domains::CustomDomains::new(targets, allowed_hosts.static_hosts().clone(), dns) {
+        Ok(custom) => {
+            let custom = if secrets_dir.as_os_str().is_empty() {
+                custom
+            } else {
+                custom
+                    .with_approved_names_file(secrets_dir.join(custom_domains::APPROVED_NAMES_FILE))
+            };
+            if !custom
+                .targets()
+                .first()
+                .is_some_and(|t| allowed_hosts.static_hosts().contains(t))
+            {
+                // Not fatal: the verification page and cross-contract links are
+                // served for the targets anyway (see `is_own_host`), but the
+                // public host's own requests are refused by the Host checks.
+                tracing::error!(
+                    target_host = ?custom.targets().first(),
+                    "Custom domains: the first custom-domain-target is not an allowed \
+                     host, so the node's own pages refuse requests for it; add it \
+                     with --allowed-host"
+                );
+            }
+            tracing::warn!(
+                targets = ?custom.targets(),
+                "Custom domains ENABLED: any hostname whose `_freenet` TXT record \
+                 names a contract and that resolves to a target address is served \
+                 that contract"
+            );
+            Some(Arc::new(custom))
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "Custom domains DISABLED: invalid configuration");
+            None
+        }
+    }
+}
+
+/// The browser tests' static DNS, when one is installed. Only debug builds
+/// with the `testing` feature can have one.
+#[cfg(all(debug_assertions, feature = "testing"))]
+fn custom_domains_test_dns() -> Option<Arc<dyn custom_domains::DnsResolver>> {
+    let dns = custom_domains::test_dns::installed()?;
+    tracing::warn!("Custom domains: using the TEST DNS installed by the test harness");
+    Some(dns)
+}
+
+#[cfg(not(all(debug_assertions, feature = "testing")))]
+fn custom_domains_test_dns() -> Option<Arc<dyn custom_domains::DnsResolver>> {
+    None
+}
+
+/// Serve `router` on `primary`, and (when `primary` is a wildcard/loopback
+/// address whose bind we own) also on a companion socket in the other IP
 /// family (see [`companion_bind_addr`]). This is what makes the client API
 /// reachable over both `127.0.0.1` and `::1`/`localhost` on every OS (#4330).
 ///
 /// A caller-provided `pre_bound` listener is used as-is, with no companion: the
-/// caller chose that exact socket. The companion bind is best-effort — if the
-/// other family is unavailable on this host (e.g. IPv4 or IPv6 disabled), the
-/// node keeps serving on the primary rather than failing to start. A failure to
-/// bind the primary is still fatal.
+/// caller chose that exact socket. Binding the primary is always fatal.
+///
+/// The companion bind is best-effort for EVERY error, including `AddrInUse`
+/// (and Windows `WSAEACCES`): the node warns and keeps serving on the primary
+/// family, as it did up to v0.2.178. Do not make a companion conflict fatal.
+/// An IPv4-only `ssh -L 7509:...`, a docker-proxy or a Windows excluded port
+/// range on the other family is common, and a node that exits on it exits with
+/// a port-conflict code (43/47) that no supervisor follows with
+/// `freenet update`, so it could never be reached by a later fix (#6842
+/// regression). Losing `127.0.0.1` or `[::1]` reachability is a warning, not a
+/// reason to stop a node that can serve.
 async fn serve_dual_stack(
     primary: SocketAddr,
     router: axum::Router,
@@ -759,23 +1141,28 @@ async fn serve_dual_stack(
     } else {
         None
     };
+    let primary_listener = bind_tcp_listener(primary, pre_bound)?;
     match companion {
-        Some(companion) => {
-            aborts.push(serve_with_listener(primary, router.clone(), pre_bound).await?);
-            match serve_with_listener(companion, router, None).await {
-                Ok(handle) => aborts.push(handle),
-                Err(e) => tracing::warn!(
+        Some(companion) => match bind_tcp_listener(companion, None) {
+            Ok(companion_listener) => {
+                aborts.push(spawn_http_server(primary, primary_listener, router.clone()));
+                aborts.push(spawn_http_server(companion, companion_listener, router));
+            }
+            Err(e) => {
+                tracing::warn!(
                     %companion,
                     primary = %primary,
                     error = %e,
+                    port_conflict = is_port_conflict_io_error(&e),
                     "Could not bind companion {} listener for the client API; \
                      continuing with the primary listener only",
                     if companion.is_ipv4() { "IPv4" } else { "IPv6" },
-                ),
+                );
+                aborts.push(spawn_http_server(primary, primary_listener, router));
             }
-        }
+        },
         None => {
-            aborts.push(serve_with_listener(primary, router, pre_bound).await?);
+            aborts.push(spawn_http_server(primary, primary_listener, router));
         }
     }
     Ok(())
@@ -895,6 +1282,29 @@ fn spawn_token_cleanup_task(
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    /// Custom domains assume hosted mode's per-origin user namespaces, so
+    /// targets without hosted mode leave the feature off (fail closed).
+    #[tokio::test]
+    async fn custom_domains_require_hosted_mode() {
+        let allowed = AllowedHosts::new(build_allowed_hosts(
+            Ipv4Addr::LOCALHOST.into(),
+            7530,
+            &["try.freenet.org".to_string()],
+        ));
+        let targets = ["try.freenet.org".to_string()];
+        assert!(
+            build_custom_domains(&targets, false, &allowed, std::path::Path::new("")).is_none()
+        );
+        assert!(build_custom_domains(&[], true, &allowed, std::path::Path::new("")).is_none());
+        // The same configuration with hosted mode on starts the feature,
+        // where the machine has a usable DNS configuration.
+        if custom_domains::HickoryDns::from_system_config().is_ok() {
+            assert!(
+                build_custom_domains(&targets, true, &allowed, std::path::Path::new("")).is_some()
+            );
+        }
+    }
 
     #[test]
     fn test_is_private_ip_v4() {
@@ -1111,10 +1521,10 @@ mod tests {
             axum::http::header::HOST,
             "foo-macbook.local:7509".parse().unwrap(),
         );
+        let hosts: AllowedHosts = crate::server::AllowedHosts::from(hosts);
         assert!(!crate::client_events::websocket::is_host_acceptable(
             &headers, &hosts, &cidrs
         ));
-        let hosts: AllowedHosts = Arc::new(hosts);
         assert!(!crate::server::client_api::is_origin_trusted(
             &headers,
             "http://foo-macbook.local:7509",
@@ -1130,7 +1540,7 @@ mod tests {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             |_, _| vec![],
         );
-        let hosts = builder.build();
+        let hosts = AllowedHosts::from(builder.build());
         assert!(crate::client_events::websocket::is_host_acceptable(
             &headers, &hosts, &cidrs
         ));
@@ -1505,7 +1915,7 @@ mod tests {
         }
 
         // Grab an OS-assigned port on the IPv6 loopback, then reuse it for the
-        // dual-family bind (serve_with_listener sets SO_REUSEADDR).
+        // dual-family bind (bind_tcp_listener sets SO_REUSEADDR on Unix).
         let probe = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
         let port = probe.local_addr().unwrap().port();
         drop(probe);
@@ -1538,6 +1948,152 @@ mod tests {
                 .unwrap();
             assert_eq!(body, MARKER, "wrong server answered {url}");
         }
+    }
+
+    /// Bind a listener on `holder_ip` whose port is free on `primary_ip`, so a
+    /// test can occupy the companion address while the primary stays free.
+    fn companion_holder(holder_ip: IpAddr, primary_ip: IpAddr) -> (std::net::TcpListener, u16) {
+        (0..16)
+            .find_map(|_| {
+                let holder = std::net::TcpListener::bind((holder_ip, 0)).ok()?;
+                let p = holder.local_addr().ok()?.port();
+                let check = std::net::TcpListener::bind((primary_ip, p)).ok()?;
+                drop(check);
+                Some((holder, p))
+            })
+            .expect("should find an ephemeral port free on the primary family")
+    }
+
+    /// Regression for the #6842 fatal-companion change: a companion address
+    /// already held by another listener (e.g. `127.0.0.1:7509` taken by an
+    /// IPv4-only `ssh -L` or docker-proxy while the primary `[::1]:7509` is
+    /// free) must NOT stop the node. As on v0.2.178, `serve_dual_stack` warns
+    /// and keeps serving on the primary. Failing here made the node exit 47,
+    /// which no supervisor follows with `freenet update`, so such a node could
+    /// never be reached by a later fix. Checks both families.
+    #[tokio::test]
+    async fn serve_dual_stack_keeps_serving_on_primary_when_companion_addr_in_use() {
+        use axum::{Router, routing::get};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const MARKER: &str = "primary-still-serving-6842";
+        for (holder_ip, primary_ip) in [
+            (
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+            ),
+            (
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            ),
+        ] {
+            if std::net::TcpListener::bind((holder_ip, 0)).is_err()
+                || std::net::TcpListener::bind((primary_ip, 0)).is_err()
+            {
+                // A family is unavailable on this host: nothing to test.
+                eprintln!("skipping {holder_ip} -> {primary_ip}: family unavailable");
+                continue;
+            }
+            let (holder, port) = companion_holder(holder_ip, primary_ip);
+            let primary = SocketAddr::from((primary_ip, port));
+            let router = Router::new().route("/", get(|| async { MARKER }));
+            let mut aborts = crate::util::AbortOnDrop::new();
+
+            serve_dual_stack(primary, router, None, &mut aborts)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("companion {holder_ip} AddrInUse must not fail startup: {e:?}")
+                });
+
+            let mut stream = tokio::net::TcpStream::connect(primary)
+                .await
+                .expect("primary must be listening");
+            stream
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                stream.read_to_string(&mut resp),
+            )
+            .await
+            .expect("primary must answer")
+            .unwrap();
+            assert!(
+                resp.contains(MARKER),
+                "primary {primary} must serve the router; got: {resp}"
+            );
+            drop(aborts);
+            drop(holder);
+        }
+    }
+
+    /// A primary-address bind conflict must carry `ClientApiPortInUse` with the
+    /// exact conflicting address through `serve_client_api_in` into
+    /// `anyhow::Error`; a companion-address conflict must not fail at all.
+    #[tokio::test]
+    async fn serve_client_api_in_marks_primary_conflict_and_survives_companion_conflict() {
+        // 1. Primary bind conflict on 127.0.0.1:<port>
+        let primary_holder = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let primary_addr = primary_holder.local_addr().unwrap();
+        let primary_cfg = WebsocketApiConfig {
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: primary_addr.port(),
+            ..Default::default()
+        };
+        let primary_err: anyhow::Error = serve_client_api_in(primary_cfg)
+            .await
+            .err()
+            .expect("primary AddrInUse must fail serve_client_api_in")
+            .into();
+        let found_primary = ClientApiPortInUse::find_in_chain(&primary_err)
+            .expect("primary bind conflict must preserve ClientApiPortInUse through anyhow");
+        assert_eq!(found_primary.addr(), primary_addr);
+        drop(primary_holder);
+
+        // 2. Companion bind conflict: primary [::1]:<port> free, companion
+        // 127.0.0.1:<port> held. Not fatal (#6842 regression): the node keeps
+        // serving on the primary.
+        if std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok() {
+            let (companion_holder, port) = companion_holder(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+            );
+            let companion_cfg = WebsocketApiConfig {
+                address: IpAddr::V6(Ipv6Addr::LOCALHOST),
+                port,
+                ..Default::default()
+            };
+            let served = serve_client_api_in(companion_cfg).await;
+            assert!(
+                served.is_ok(),
+                "a companion bind conflict must not fail serve_client_api_in: {:?}",
+                served.err()
+            );
+            drop(served);
+            drop(companion_holder);
+        }
+    }
+
+    #[test]
+    fn is_port_conflict_io_error_matches_only_bind_conflicts() {
+        assert!(is_port_conflict_io_error(&std::io::Error::from(
+            std::io::ErrorKind::AddrInUse
+        )));
+        assert!(!is_port_conflict_io_error(&std::io::Error::from(
+            std::io::ErrorKind::AddrNotAvailable
+        )));
+        assert!(!ClientApiPortInUse::is_in_chain(&anyhow::Error::from(
+            std::io::Error::from(std::io::ErrorKind::AddrInUse)
+        )));
+        assert!(!is_port_conflict_io_error(&std::io::Error::from(
+            std::io::ErrorKind::Unsupported
+        )));
+        assert_eq!(
+            is_port_conflict_io_error(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            cfg!(windows)
+        );
     }
 
     /// The router must be built from the NODE'S configured webapp cache root.
@@ -1740,5 +2296,38 @@ mod tests {
         let extreme_handle = spawn_token_cleanup_task(map, 60, u64::MAX);
         tokio::task::yield_now().await;
         extreme_handle.abort();
+    }
+
+    #[test]
+    fn wrap_port_conflict_formats_clean_single_spaced_messages() {
+        let addr_v4: SocketAddr = "127.0.0.1:7509".parse().unwrap();
+        let addr_v6: SocketAddr = "[::1]:7509".parse().unwrap();
+
+        let in_use = wrap_port_conflict(
+            std::io::Error::new(std::io::ErrorKind::AddrInUse, "in use"),
+            addr_v4,
+        );
+        let in_use_msg = in_use.to_string();
+        assert!(
+            !in_use_msg.contains("  "),
+            "AddrInUse message must not contain runs of spaces: {in_use_msg:?}"
+        );
+        assert!(in_use_msg.contains("--ws-api-port"));
+
+        #[cfg(windows)]
+        {
+            let denied = wrap_port_conflict(
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+                addr_v6,
+            );
+            let denied_msg = denied.to_string();
+            assert!(
+                !denied_msg.contains("  "),
+                "PermissionDenied message must not contain runs of spaces: {denied_msg:?}"
+            );
+            assert!(denied_msg.contains("netsh int ipv6 show excludedportrange"));
+        }
+        #[cfg(not(windows))]
+        let _ = addr_v6;
     }
 }

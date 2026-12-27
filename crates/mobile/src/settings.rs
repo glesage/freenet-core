@@ -401,7 +401,7 @@ pub(crate) fn config_args(
         ..Default::default()
     };
     // No usage reports leave the phone.
-    args.telemetry.enabled = false;
+    args.telemetry.enabled = Some(false);
 
     args.network_api = match settings.mode {
         NodeMode::Local => {

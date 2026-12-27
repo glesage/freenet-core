@@ -15,13 +15,18 @@
 # most reliable on the servers/VPS that dominate the node population - and
 # otherwise installs a user service WITH lingering enabled (so it still runs
 # when nobody is logged in). It only leaves a node unsupervised when you
-# explicitly opt out.
+# explicitly opt out, or on a Linux system that does not run systemd (Void,
+# Alpine, Devuan and others). There the installer skips the service and names
+# the init system it detected. On runit (Void) and OpenRC (Alpine, Gentoo) it
+# prints the one command that installs a service; elsewhere it prints how to
+# run the node by hand (#5125).
 #
 # Options (via environment variables):
 #   FREENET_INSTALL_DIR  - Installation directory (default: ~/.local/bin)
 #   FREENET_NO_SERVICE   - Set to 1 to install WITHOUT a service. The node
 #                          will NOT auto-update until you set one up.
 #   FREENET_VERSION      - Specific version to install (default: latest)
+#   FREENET_TELEMETRY_ENABLED - Set to true/false to skip the telemetry prompt
 #
 # NOTE: This file is mirrored at hugo-site/static/install.sh in
 # freenet/web (served from https://freenet.org/install.sh). Keep the
@@ -40,6 +45,17 @@ set -eu
 # in .github/workflows/cross-compile.yml.
 # Assigned unconditionally, never from the environment.
 RELEASE_PUBKEY_HEX="eb2986604e34a3f985279a7e70852f3764d3347fe82074d92b1e4bc6336f8664"
+
+# The same Ed25519 public key in OpenSSH form (the base64 of the
+# "ssh-ed25519" wire blob), used to check SHA256SUMS.txt.sshsig with
+# `ssh-keygen -Y verify` when OpenSSL >= 3.0 is unavailable. It MUST encode the
+# same 32 bytes as RELEASE_PUBKEY_HEX; scripts/test-install-sh.sh decodes it
+# and fails if they drift. The namespace and principal must match
+# scripts/release-sshsig-sign.sh. Assigned unconditionally, never from the
+# environment.
+RELEASE_PUBKEY_SSH_ED25519="AAAAC3NzaC1lZDI1NTE5AAAAIOsphmBONKP5hSeafnCFLzdk0zR/6CB02SseS8Yzb4Zk"
+RELEASE_SSHSIG_NAMESPACE="freenet-release"
+RELEASE_SSHSIG_PRINCIPAL="freenet-release"
 
 # Colors for output (if terminal supports it)
 if [ -t 1 ]; then
@@ -337,6 +353,12 @@ find_openssl_v3() {
         printf '%s\n' "openssl"
         return 0
     fi
+    # RHEL/Rocky/Alma 8 provide OpenSSL 3 as the `openssl3` package (EPEL),
+    # whose binary is `openssl3`, beside a 1.1.1 `openssl`.
+    if has_cmd openssl3 && is_openssl_v3 openssl3; then
+        printf '%s\n' "openssl3"
+        return 0
+    fi
     for candidate in \
         /opt/homebrew/opt/openssl@3/bin/openssl \
         /usr/local/opt/openssl@3/bin/openssl
@@ -388,22 +410,31 @@ write_release_pubkey_der() {
     fi
 }
 
-# Verify detached ed25519 signature over SHA256SUMS.txt.
-# Fails closed if the manifest is missing/empty, if the signature is missing
-# or not exactly 64 bytes, or if OpenSSL >= 3.0 rejects the signature.
-# Only when OpenSSL >= 3.0 is unavailable (e.g. stock macOS with LibreSSL)
-# does this warn clearly and continue with SHA256 checksum verification.
-verify_manifest_signature() {
-    manifest_file=$1
-    sig_file=$2
+# Return 0 if `ssh-keygen` exists and supports `-Y verify` (OpenSSH >= 8.1).
+# OpenSSH 8.0 answers `-Y verify` with "Unsupported operation", and older
+# versions reject `-Y` as an unknown option. If this guesses wrong (reports
+# support that is not there), a working .sshsig fails verification, and that is
+# fatal by design: it cannot be told apart from a bad signature.
+ssh_keygen_supports_verify() {
+    has_cmd ssh-keygen || return 1
+    probe=$(ssh-keygen -Y verify 2>&1 </dev/null || true)
+    case "$probe" in
+        *[Uu]nsupported*|*"illegal option"*|*"unknown option"*|*"invalid option"*)
+            return 1
+            ;;
+    esac
+    return 0
+}
 
-    if [ ! -s "$manifest_file" ]; then
-        error "SHA256SUMS.txt is missing or empty; refusing to install."
-    fi
+# Verify the raw 64-byte Ed25519 signature SHA256SUMS.txt.sig with OpenSSL >= 3.0.
+verify_manifest_signature_openssl() {
+    ossl=$1
+    manifest_file=$2
+    sig_file=$3
+
     if [ ! -f "$sig_file" ]; then
         error "SHA256SUMS.txt.sig is missing; refusing to install an unverified release."
     fi
-
     sig_size=$(wc -c < "$sig_file" | tr -d '[:space:]')
     case "$sig_size" in
         ''|*[!0-9]*)
@@ -412,13 +443,6 @@ verify_manifest_signature() {
     esac
     if [ "$sig_size" -ne 64 ]; then
         error "SHA256SUMS.txt.sig has invalid length (${sig_size} bytes, expected 64); refusing to install."
-    fi
-
-    ossl=$(find_openssl_v3 || true)
-    if [ -z "$ossl" ]; then
-        warn "OpenSSL >= 3.0 not found; skipping ed25519 signature verification of SHA256SUMS.txt."
-        warn "Install OpenSSL 3 (e.g. 'brew install openssl@3' on macOS) to verify release signatures."
-        return 0
     fi
 
     key_dir=$(mktemp -d)
@@ -438,29 +462,174 @@ verify_manifest_signature() {
     fi
 }
 
-# Get the latest version from GitHub API
-get_latest_version() {
-    url="https://api.github.com/repos/freenet/freenet-core/releases/latest"
+# Verify the OpenSSH signature SHA256SUMS.txt.sshsig with `ssh-keygen -Y verify`
+# against the pinned release key, namespace and principal.
+verify_manifest_signature_sshsig() {
+    manifest_file=$1
+    sshsig_file=$2
+
+    if [ -z "$sshsig_file" ] || [ ! -e "$sshsig_file" ]; then
+        warn_unverified "OpenSSL >= 3.0 was not found, and SHA256SUMS.txt.sshsig is not published for this release, so ssh-keygen cannot verify it either."
+        return 0
+    fi
+
+    key_dir=$(mktemp -d)
+    allowed="$key_dir/allowed_signers"
+    printf '%s namespaces="%s" ssh-ed25519 %s\n' \
+        "$RELEASE_SSHSIG_PRINCIPAL" "$RELEASE_SSHSIG_NAMESPACE" "$RELEASE_PUBKEY_SSH_ED25519" > "$allowed"
+
+    if ssh-keygen -Y verify -f "$allowed" -I "$RELEASE_SSHSIG_PRINCIPAL" \
+        -n "$RELEASE_SSHSIG_NAMESPACE" -s "$sshsig_file" < "$manifest_file" >/dev/null 2>&1; then
+        rm -rf "$key_dir"
+        info "Verified SHA256SUMS.txt.sshsig with ssh-keygen (OpenSSL >= 3.0 not found)."
+        info "Release manifest signature verified."
+    else
+        rm -rf "$key_dir"
+        error "Release signature verification failed for SHA256SUMS.txt (checked SHA256SUMS.txt.sshsig with ssh-keygen). The release may be corrupted or tampered with; refusing to install."
+    fi
+}
+
+# Where to get a verifier, by platform. Debian 10 and Ubuntu 18.04 ship
+# neither OpenSSL 3 nor OpenSSH 8.1; they need a newer OS or a newer container.
+VERIFIER_INSTALL_HINT="Install a verifier: OpenSSL 3 (macOS: 'brew install openssl@3'; RHEL/Rocky/Alma 8: 'dnf install openssl3' from EPEL, which provides the 'openssl3' binary; Amazon Linux 2 has no openssl3 package, so use OpenSSH >= 8.1 or Amazon Linux 2023; Debian 12+ and Ubuntu 22.04+: the 'openssl' package) or OpenSSH >= 8.1 for 'ssh-keygen -Y verify' (Debian 11+ and Ubuntu 20.04+: the 'openssh-client' package), then re-run. Debian 10 and Ubuntu 18.04 have neither; use a newer OS."
+
+# The install continues, but the release signature was NOT checked. Say so
+# plainly, and say how to get a verifier. $1 = why nothing could verify.
+warn_unverified() {
+    warn "!!! The release signature was NOT verified !!!"
+    warn "$1"
+    warn "The downloaded files are checked only against a checksum list that is itself"
+    warn "unauthenticated, so anyone able to alter the download can make this install"
+    warn "run their code. Continuing without verification."
+    warn "$VERIFIER_INSTALL_HINT"
+}
+
+# Verify the release signature over SHA256SUMS.txt.
+#   1. OpenSSL >= 3.0 present and a SHA256SUMS.txt.sig present: verify the raw
+#      Ed25519 signature. A malformed, empty or wrong one is fatal. A missing
+#      one continues with step 2 (then 3), as if OpenSSL were absent.
+#   2. Otherwise, `ssh-keygen -Y verify` available (OpenSSH >= 8.1, e.g. stock
+#      macOS, or Linux distributions still on OpenSSL 1.1.1): verify
+#      SHA256SUMS.txt.sshsig, the same key's OpenSSH signature. A signature
+#      that is published but does not verify is fatal.
+#   3. Otherwise (no verifier, or a release that does not publish a .sshsig):
+#      warn loudly (warn_unverified) and continue with SHA256 checksum
+#      verification. This never refuses an install for lack of a verifier.
+#   $1 = SHA256SUMS.txt, $2 = SHA256SUMS.txt.sig, $3 = SHA256SUMS.txt.sshsig
+#   ($3 may be empty or a missing file when the release does not publish one).
+verify_manifest_signature() {
+    manifest_file=$1
+    sig_file=$2
+    sshsig_file=${3:-}
+
+    if [ ! -s "$manifest_file" ]; then
+        error "SHA256SUMS.txt is missing or empty; refusing to install."
+    fi
+
+    ossl=$(find_openssl_v3 || true)
+    # A raw .sig that is there is checked, and a bad one is fatal. One that is
+    # missing (the release does not publish it, or it could not be downloaded)
+    # is not a bad signature: fall through to the other verifier.
+    if [ -n "$ossl" ] && [ -f "$sig_file" ]; then
+        verify_manifest_signature_openssl "$ossl" "$manifest_file" "$sig_file"
+        return 0
+    fi
+
+    if ssh_keygen_supports_verify; then
+        verify_manifest_signature_sshsig "$manifest_file" "$sshsig_file"
+        return 0
+    fi
+
+    if [ -n "$ossl" ]; then
+        warn_unverified "SHA256SUMS.txt.sig is not available, and ssh-keygen with '-Y verify' (OpenSSH >= 8.1) was not found."
+    else
+        warn_unverified "Neither OpenSSL >= 3.0 nor ssh-keygen with '-Y verify' (OpenSSH >= 8.1) was found."
+    fi
+    return 0
+}
+
+# Extract a strict-semver version string from a GitHub release tag URL
+# (e.g. https://github.com/freenet/freenet-core/releases/tag/v0.2.174 -> 0.2.174).
+# Prints nothing and returns 1 if the URL does not point at a semver release tag
+# so callers can fall back to the REST API.
+parse_tag_from_release_url() {
+    raw_url=$1
+    clean_url=$(printf '%s' "$raw_url" | tr -d '\r')
+    clean_url=${clean_url%%[?#]*}
+    clean_url=${clean_url%/}
+    case "$clean_url" in
+        https://github.com/freenet/freenet-core/releases/tag/*)
+            tag=${clean_url#https://github.com/freenet/freenet-core/releases/tag/}
+            case "$tag" in
+                ''|*/*) return 1 ;;
+            esac
+            ver=${tag#v}
+            if ! LC_ALL=C FREENET_VER="$ver" awk 'BEGIN { exit (ENVIRON["FREENET_VER"] ~ /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?(\+[0-9A-Za-z.-]+)?$/ ? 0 : 1) }'; then
+                return 1
+            fi
+            printf '%s\n' "$ver"
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+# Resolve latest release tag via GitHub's web redirect (avoids unauthenticated
+# api.github.com 60 req/hr IP rate limits on shared networks).
+fetch_latest_version_redirect() {
+    latest_url="https://github.com/freenet/freenet-core/releases/latest"
 
     if has_cmd curl; then
-        version=$(curl --proto '=https' --tlsv1.2 -fsSL "$url" | grep '"tag_name"' | sed -E 's/.*"tag_name": *"v?([^"]+)".*/\1/')
+        effective_url=$(curl --proto '=https' --tlsv1.2 -fsSIL -o /dev/null -w '%{url_effective}' "$latest_url" 2>/dev/null || true)
+        parse_tag_from_release_url "$effective_url" || true
     elif has_cmd wget; then
-        version=$(wget -qO- "$url" | grep '"tag_name"' | sed -E 's/.*"tag_name": *"v?([^"]+)".*/\1/')
+        loc_url=$(wget -S --spider "$latest_url" 2>&1 | LC_ALL=C awk '
+            tolower($1) == "location:" && $2 ~ /\/releases\/tag\// { url = $2 }
+            END { if (url != "") print url }
+        ' || true)
+        parse_tag_from_release_url "$loc_url" || true
+    fi
+}
+
+# Fallback: resolve latest release tag via GitHub REST API.
+fetch_latest_version_api() {
+    api_url="https://api.github.com/repos/freenet/freenet-core/releases/latest"
+
+    if has_cmd curl; then
+        body=$(curl --proto '=https' --tlsv1.2 -fsSL "$api_url" 2>/dev/null || true)
+    elif has_cmd wget; then
+        body=$(wget -qO- "$api_url" 2>/dev/null || true)
     else
+        return 0
+    fi
+
+    printf '%s\n' "$body" | grep '"tag_name"' | head -n1 | sed -E 's/.*"tag_name": *"v?([^"]+)".*/\1/' || true
+}
+
+# Get the latest version from GitHub (web redirect first, REST API fallback)
+get_latest_version() {
+    if ! has_cmd curl && ! has_cmd wget; then
         error "Neither curl nor wget found. Please install one of them."
+    fi
+
+    version=$(fetch_latest_version_redirect || true)
+    if [ -z "$version" ]; then
+        version=$(fetch_latest_version_api || true)
     fi
 
     if [ -z "$version" ]; then
         error "Failed to fetch latest version from GitHub"
     fi
 
-    echo "$version"
+    printf '%s\n' "$version"
 }
 
 # Check if directory is in PATH
 check_path() {
     dir=$1
-    case ":$PATH:" in
+    case ":${PATH:-}:" in
         *":$dir:"*)
             return 0
             ;;
@@ -470,34 +639,105 @@ check_path() {
     esac
 }
 
+# Print $1 as a single shell word that can be pasted as is: unchanged when it
+# holds only safe characters, otherwise single-quoted (an embedded ' becomes
+# '\''). A trailing newline in $1 is lost to the command substitution; install
+# paths do not end in one.
+shell_word() {
+    case "$1" in
+        *[!A-Za-z0-9_./+-]*)
+            printf "'%s'\n" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+            ;;
+        *)
+            printf '%s\n' "$1"
+            ;;
+    esac
+}
+
+# Name to show in follow-up instructions for the installed binary $1 (an
+# absolute path). The bare command is shown only when `freenet` on PATH
+# resolves to exactly this binary: if the install dir is not on PATH a bare
+# `freenet` fails with "command not found", and if an older copy (e.g. from
+# `cargo install`) comes earlier on PATH it would run that one instead.
+# Otherwise the full path is shown, as a single shell word.
+freenet_cmd() {
+    if [ "$(command -v freenet 2>/dev/null || true)" = "$1" ]; then
+        printf '%s\n' freenet
+        return 0
+    fi
+    shell_word "$1"
+}
+
 # Provide shell-specific PATH instructions
 print_path_instructions() {
     dir=$1
-    shell=$(basename "$SHELL")
+    shell=${SHELL:-}
+    shell=${shell%/}
+    shell=${shell##*/}
+
+    # The line to add to a POSIX shell's config, and the argument for fish.
+    # The default dir keeps the portable $HOME form; any other dir is named
+    # as is, quoted when it holds characters a shell would split or expand.
+    # `append` is 1 when the dir needs no quoting, so the line can be shown
+    # inside a single-quoted `echo '...' >> ~/.bashrc` one-liner; a quoted
+    # dir would nest quotes there, so the line to add is shown instead.
+    append=1
+    if [ -n "${HOME:-}" ] && [ "$dir" = "$HOME/.local/bin" ]; then
+        # Literal text for the user to paste; must not expand here.
+        # shellcheck disable=SC2016
+        rc_line='export PATH="$HOME/.local/bin:$PATH"'
+        # shellcheck disable=SC2088
+        fish_dir='~/.local/bin'
+    else
+        word=$(shell_word "$dir")
+        case "$word" in
+            "'"*)
+                rc_line="export PATH=$word:\"\$PATH\""
+                append=0
+                ;;
+            *)
+                rc_line="export PATH=\"$word:\$PATH\""
+                ;;
+        esac
+        # fish reads \\ and \' as escapes inside single quotes, so it gets
+        # its own quoting rather than the POSIX '\'' form.
+        case "$dir" in
+            *[!A-Za-z0-9_./+-]*)
+                fish_dir="'$(printf '%s' "$dir" | sed -e 's/\\/\\\\/g' -e "s/'/\\\\'/g")'"
+                ;;
+            *)
+                fish_dir=$dir
+                ;;
+        esac
+    fi
 
     warn "$dir is not in your PATH"
     echo ""
-    echo "Add it to your PATH by adding this line to your shell configuration:"
-    echo ""
 
     case "$shell" in
-        bash)
-            echo "  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc"
+        bash|zsh)
+            if [ "$append" = "1" ]; then
+                echo "Add it to your PATH by running:"
+                echo ""
+                printf "  echo '%s' >> ~/.%src\n" "$rc_line" "$shell"
+            else
+                printf 'Add it to your PATH by adding this line to ~/.%src:\n' "$shell"
+                echo ""
+                printf '  %s\n' "$rc_line"
+            fi
             echo ""
             echo "Then reload your shell:"
-            echo "  source ~/.bashrc"
-            ;;
-        zsh)
-            echo "  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc"
-            echo ""
-            echo "Then reload your shell:"
-            echo "  source ~/.zshrc"
+            printf '  source ~/.%src\n' "$shell"
             ;;
         fish)
-            echo "  fish_add_path ~/.local/bin"
+            echo "Add it to your PATH by running:"
+            echo ""
+            printf '  fish_add_path %s\n' "$fish_dir"
             ;;
         *)
-            echo "  export PATH=\"\$HOME/.local/bin:\$PATH\""
+            echo "Add it to your PATH by adding this line to your shell configuration:"
+            echo ""
+            printf '  %s\n' "$rc_line"
             echo ""
             echo "Add this line to your shell's configuration file."
             ;;
@@ -712,7 +952,9 @@ resolve_service_action() {
     decide_linux_service_mode "$am_root" "$can_elevate" "$install_dir" "$selinux"
 }
 
-# Loud warning printed whenever a node is left unsupervised.
+# Loud warning printed whenever a node is left unsupervised. $2 = "warn-only"
+# skips the `service install` commands, for callers where they cannot work.
+# No command line carries a trailing `# ...` comment (see print_closing_hints).
 warn_unsupervised() {
     bin=$1
     echo ""
@@ -720,25 +962,434 @@ warn_unsupervised() {
     warn "An unsupervised node detects new releases, exits to update, and does"
     warn "NOT restart on the new version - so it silently STOPS auto-updating."
     echo ""
-    echo "To set up auto-updating supervision later, run ONE of:"
-    echo "  sudo $bin service install --system   # system service (best on servers)"
-    echo "  $bin service install                 # user service (enables lingering)"
+    if [ "${2:-}" = "warn-only" ]; then
+        return 0
+    fi
+    echo "To set up auto-updating supervision later, run ONE of these."
+    echo "A system service (best on servers):"
+    printf '  sudo %s service install --system\n' "$(shell_word "$bin")"
+    echo "A user service (enables lingering):"
+    printf '  %s service install\n' "$(shell_word "$bin")"
     echo ""
+}
+
+# True if systemd is the running init system AND systemctl is available.
+#   $1 = filesystem root (optional; tests pass a fake tree)
+# `/run/systemd/system` is the marker sd_booted(3) checks: it exists only when
+# systemd booted the machine. systemctl alone is not enough - a container, or a
+# Devuan box with the package installed, can have it without systemd as PID 1.
+# Without both of these the installer does not run `freenet service install`:
+# on Linux it supports systemd, and runit and OpenRC through a separate
+# root-only path that warn_no_systemd points to (#5125).
+systemd_running() {
+    has_cmd systemctl && [ -d "${1:-}/run/systemd/system" ]
+}
+
+# Best-effort name of the running init system, shown to the user when systemd
+# is missing so the message (and any bug report) says what they actually run.
+#   $1 = filesystem root (optional; tests pass a fake tree)
+# Echoes systemd, runit, openrc, s6, dinit, sysvinit, or unknown. Only paths
+# are probed, never commands, so nothing here can print to stdout except the
+# answer. Only runtime markers under /run count for runit, OpenRC, s6 and
+# dinit: their /etc directories also exist where the package is merely
+# installed (Debian, Devuan, Artix). OpenRC (Alpine, Gentoo, Devuan's option) can sit on
+# top of a sysvinit-style /etc/inittab, so inittab is the last guess.
+detect_init_system() {
+    r=${1:-}
+    if [ -d "$r/run/systemd/system" ]; then
+        echo "systemd"
+    elif [ -d "$r/run/runit" ]; then
+        echo "runit"
+    elif [ -d "$r/run/openrc" ]; then
+        echo "openrc"
+    elif [ -d "$r/run/s6-rc" ] || [ -d "$r/run/s6" ]; then
+        echo "s6"
+    elif [ -e "$r/run/dinitctl" ]; then
+        echo "dinit"
+    elif [ -f "$r/etc/inittab" ]; then
+        echo "sysvinit"
+    else
+        echo "unknown"
+    fi
+}
+
+# True if `freenet service install --system` already wrote a runit service
+# (Void and Debian keep it in /etc/sv, Artix in /etc/runit/sv).
+#   $1 = filesystem root (optional; tests pass a fake tree)
+has_runit_service() {
+    [ -f "${1:-}/etc/sv/freenet/run" ] || [ -f "${1:-}/etc/runit/sv/freenet/run" ]
+}
+
+# True if `freenet service install --system` already wrote an OpenRC service.
+# Checks our supervisor helper or our marker line in /etc/init.d/freenet so a
+# foreign /etc/init.d/freenet is not mistaken for ours.
+#   $1 = filesystem root (optional; tests pass a fake tree)
+has_openrc_service() {
+    [ -f "${1:-}/etc/freenet/openrc-supervisor" ] ||
+        { [ -f "${1:-}/etc/init.d/freenet" ] &&
+            grep -q '^# Managed by freenet service install$' "${1:-}/etc/init.d/freenet" 2>/dev/null; }
+}
+
+# The command that runs another as root here: Alpine ships doas, not sudo.
+root_cmd() {
+    if ! has_cmd sudo && has_cmd doas; then echo doas; else echo sudo; fi
+}
+
+# Explain, on a Linux host without systemd, why no service was set up and how
+# to keep the node running and updating (#5125). On runit and OpenRC that is
+# `sudo freenet service install --system`, which writes the host's service; the
+# installer does not run it itself because it needs root and must run the node
+# as the invoking user. The full binary path is printed because sudo's PATH
+# usually lacks ~/.local/bin. Every other init system gets the loop below.
+#   $1 = installed binary, $2 = detected init system (detect_init_system)
+# The printed loop follows the same contract as the systemd unit and
+# nix/freenet-node.sh: FREENET_SUPERVISED=1 tells the node a supervisor will
+# apply its update (#4580); exit 0 or 43 (another node already holds the port)
+# stops without updating, as the unit's ExecStopPost skips them. Exit 47 (a
+# non-Freenet process holds the client API port) checks for a newer release
+# and stops unless one was installed: a release can cause a 47 itself
+# (#6842), and a loop that stopped at once left the node on that release for
+# good. That update gets FREENET_POST_STOP_EXIT_CODE set but empty: with 47
+# in it the updater skips the check, and an empty one still marks the run as
+# the supervisor's, so an auto-update opt-out (#6664) recorded by an earlier
+# start that held the port still applies. The
+# runit and OpenRC scripts do the same at their give-up cap; the systemd unit and
+# the other wrappers still never update on 47. The node catches TERM and INT
+# and exits 0, so `kill <pid>` ends the loop too. Any other exit, including
+# a signal the node does not catch (KILL gives 137), runs `freenet update` with the stop status in FREENET_POST_STOP_EXIT_CODE so
+# crash-loop rollback still works. Ctrl-C at the terminal ends the whole loop.
+# Unlike the unit it has no growing restart delay or start limit: it is a
+# stopgap for s6, dinit, sysvinit and the rest until #5125 adds service support
+# for them. It is meant for a terminal multiplexer, not a runit/s6/OpenRC
+# service: those signal the shell running the loop, not the node, so stopping
+# the service would orphan the node.
+# printf, not echo, for lines carrying the path: dash's echo expands
+# backslashes.
+warn_no_systemd() {
+    cmd=$(freenet_cmd "$1")
+    echo ""
+    case "$2" in
+        systemd)
+            # systemd is booted but systemctl is not on PATH (a restricted
+            # PATH under sudo or cron). Supported; only the PATH is wrong.
+            warn "systemd is running but 'systemctl' was not found on PATH, so the"
+            warn "Freenet service could not be set up. Re-run the installer from a"
+            warn "normal login shell to get an auto-updating service."
+            warn "Until then Freenet is installed but NOT running under a service"
+            warn "manager. A node started by hand exits when a new release is out"
+            warn "and does not restart on its own."
+            ;;
+        runit)
+            if has_runit_service ""; then
+                # An upgrade: the service already runs the binary just
+                # replaced, but the running node is still the old version.
+                # The service is system-wide, so the closing hints must say
+                # uninstalling needs sudo (print_closing_hints).
+                installed_service_mode=system
+                echo "The Freenet runit service is installed. To run the new version now:"
+                printf '  sudo %s service restart\n' "$(shell_word "$1")"
+                echo ""
+                return 0
+            fi
+            warn "This system uses runit, not systemd, so the installer did not set up"
+            warn "a service. Freenet is installed but NOT running under a service"
+            warn "manager. A node started by hand exits when a new release is out"
+            warn "and does not restart on its own."
+            echo ""
+            echo "To run Freenet as a runit service that restarts and updates it, run:"
+            printf '  sudo %s service install --system\n' "$(shell_word "$1")"
+            echo ""
+            return 0
+            ;;
+        openrc)
+            if has_openrc_service ""; then
+                installed_service_mode=system
+                echo "The Freenet OpenRC service is installed. To run the new version now:"
+                printf '  %s %s service restart\n' "$(root_cmd)" "$(shell_word "$1")"
+                echo ""
+                return 0
+            fi
+            warn "This system uses OpenRC, not systemd, so the installer did not set up"
+            warn "a service. Freenet is installed but NOT running under a service"
+            warn "manager. A node started by hand exits when a new release is out"
+            warn "and does not restart on its own."
+            echo ""
+            echo "To run Freenet as an OpenRC service that restarts and updates it, run:"
+            printf '  %s %s service install --system\n' "$(root_cmd)" "$(shell_word "$1")"
+            echo ""
+            return 0
+            ;;
+        unknown)
+            warn "This system does not use systemd, and the installer could not tell"
+            warn "which init system it uses."
+            ;;
+        *)
+            warn "This system does not use systemd (init system looks like: $2)."
+            ;;
+    esac
+    if [ "$2" != "systemd" ]; then
+        warn "Freenet's service setup supports systemd, runit and OpenRC on Linux, so"
+        warn "Freenet is installed but NOT running under a service manager. A node"
+        warn "started by hand exits when a new release is out and does not restart"
+        warn "on its own."
+    fi
+    echo ""
+    echo "To keep it running and updating, run this loop (sh/bash syntax) in a"
+    echo "terminal that stays open, such as a tmux or screen session (not as an"
+    echo "init script: stopping that would stop the loop but leave the node running):"
+    echo "  while :; do"
+    printf '    FREENET_SUPERVISED=1 %s network; s=$?\n' "$cmd"
+    # shellcheck disable=SC2016  # $s is for the user's shell, not ours
+    echo '    case $s in'
+    echo '      0|43) break ;;'
+    printf '      47) FREENET_POST_STOP_EXIT_CODE= %s update --quiet || break ;;\n' "$cmd"
+    # shellcheck disable=SC2016  # $s is for the user's shell, not ours
+    printf '      *) FREENET_POST_STOP_EXIT_CODE=$s %s update --quiet ;;\n' "$cmd"
+    echo '    esac'
+    echo "    sleep 10"
+    echo "  done"
+    echo "Start the loop again after a reboot; nothing restarts it for you."
+    echo ""
+    if [ "$2" != "systemd" ]; then
+        echo "Service support for init systems other than systemd is tracked at:"
+        echo "  https://github.com/freenet/freenet-core/issues/5125"
+        echo ""
+    fi
+}
+
+# True if the Linux systemd freenet service ("system" or "user") is active.
+linux_service_is_active() {
+    has_cmd systemctl || return 1
+    if [ "$1" = "system" ]; then
+        systemctl is-active --quiet freenet 2>/dev/null
+    else
+        systemctl --user is-active --quiet freenet 2>/dev/null
+    fi
+}
+
+# Decide whether to start, restart, or leave stopped a Linux systemd service
+# after `service install` succeeds. Pure function so it is unit-testable.
+#   $1 = had_existing_unit ("1"/"0")
+#   $2 = was_active        ("1"/"0")
+# Echoes "start", "restart", or "none".
+decide_linux_service_start_action() {
+    if [ "$1" != "1" ]; then
+        echo "start"
+    elif [ "$2" = "1" ]; then
+        echo "restart"
+    else
+        echo "none"
+    fi
+}
+
+# Register the freenet:// URL handler for the desktop user after a --system
+# service install (user service install already registers it inside the binary).
+# Skips silently on headless servers without xdg-open and honors any prior
+# `freenet service url-handler unregister` opt-out, including when running
+# against pre-#6714 binaries that predate `--respect-opt-out`. Never fails the install.
+register_linux_url_handler() {
+    bin=$1
+    has_cmd xdg-open || return 0
+    if is_root; then
+        if [ -z "${SUDO_USER:-}" ] || ! has_cmd sudo; then
+            return 0
+        fi
+        if reg_out=$(sudo -H -u "$SUDO_USER" -- "$bin" service url-handler register --respect-opt-out 2>&1); then
+            if [ -n "$reg_out" ]; then
+                printf '%s\n' "$reg_out"
+            fi
+        else
+            case "$reg_out" in
+                *"unexpected argument"*)
+                    # Older binary without --respect-opt-out: check opt-out markers
+                    # in SUDO_USER's home before registering.
+                    if ! sudo -H -u "$SUDO_USER" -- sh -c '[ -f "$HOME/.local/share/freenet/.url-handler-opt-out" ] || { [ -n "${XDG_DATA_HOME:-}" ] && [ -f "$XDG_DATA_HOME/freenet/.url-handler-opt-out" ]; }' 2>/dev/null; then
+                        sudo -H -u "$SUDO_USER" -- "$bin" service url-handler register || true
+                    fi
+                    ;;
+                *"unrecognized subcommand"*)
+                    ;;
+                *)
+                    ;;
+            esac
+        fi
+    else
+        if reg_out=$("$bin" service url-handler register --respect-opt-out 2>&1); then
+            if [ -n "$reg_out" ]; then
+                printf '%s\n' "$reg_out"
+            fi
+        else
+            case "$reg_out" in
+                *"unexpected argument"*)
+                    if [ ! -f "${HOME:-}/.local/share/freenet/.url-handler-opt-out" ] \
+                        && { [ -z "${XDG_DATA_HOME:-}" ] || [ ! -f "$XDG_DATA_HOME/freenet/.url-handler-opt-out" ]; }; then
+                        "$bin" service url-handler register || true
+                    fi
+                    ;;
+                *"unrecognized subcommand"*)
+                    ;;
+                *)
+                    ;;
+            esac
+        fi
+    fi
+}
+
+# Closing instructions printed at the end of every install, for the install
+# dir $1; $2 is "1" when a service started the node; $3 is "1" when
+# warn_no_systemd already printed a restart loop; $4 is "system" when a
+# system service was installed, so uninstalling needs sudo. The first lines say
+# whether the service started Freenet and where the dashboard is, then the PATH fix
+# (if needed), then how to uninstall. No command line carries a trailing
+# `# ...` comment, so a pasted line runs as is (zsh does not treat `#` as a
+# comment in an interactive shell unless `interactivecomments` is set).
+print_closing_hints() {
+    freenet_bin=$(freenet_cmd "$1/freenet")
+    # printf, not echo: dash's echo would expand backslashes in the path.
+    echo ""
+    if [ "${2:-0}" = "1" ]; then
+        success "Freenet service started. Open http://127.0.0.1:7509/ to see your dashboard."
+        echo "  (The dashboard can take a few seconds to come up.)"
+    elif [ "${3:-0}" = "1" ]; then
+        # warn_no_systemd just printed the restart loop; a bare
+        # `freenet network` here would contradict it (#5125).
+        echo "Once running, open http://127.0.0.1:7509/ to view your Freenet dashboard."
+    else
+        echo "To run Freenet manually instead:"
+        printf '  %s network\n' "$freenet_bin"
+        echo ""
+        echo "Once running, open http://127.0.0.1:7509/ to view your Freenet dashboard."
+    fi
+    echo ""
+    if ! check_path "$1"; then
+        print_path_instructions "$1"
+    fi
+    if [ "${4:-}" = "system" ]; then
+        # A system service: without sudo, `freenet uninstall` fails with
+        # "Permission denied". Always the full path, even when `freenet` is on
+        # the user's PATH: sudo's secure_path typically excludes the install
+        # dir, so a bare `sudo freenet` fails with "command not found".
+        echo "Freenet is installed as a system service, so uninstalling it needs sudo."
+        echo "To uninstall Freenet completely, run:"
+        printf '  sudo %s uninstall\n' "$(shell_word "$1/freenet")"
+        return
+    fi
+    echo "To uninstall Freenet completely, run:"
+    printf '  %s uninstall\n' "$freenet_bin"
+    echo "If that does not work, use:"
+    echo "  curl -fsSL https://freenet.org/uninstall.sh | sh"
+    echo ""
+    echo "Do NOT prefix these commands with 'sudo'. This installer placed Freenet"
+    printf '%s\n' "under $1, which is typically not on sudo's PATH, and under sudo"
+    echo "it would act on root's files instead of yours. Only use sudo if you"
+    echo "originally installed with 'freenet service install --system'."
 }
 
 # Install a supervised service for the freenet binary "$1", choosing system vs
 # user (Linux) and falling back to an unsupervised install with a loud warning
-# only as a last resort. "$2" = interactive ("1"/"0").
+# only as a last resort.
+#   $1 = bin
+#   $2 = interactive ("1"/"0")
+#   $3 = system_was_active ("1"/"0", optional, defaults to "0")
+#   $4 = user_was_active   ("1"/"0", optional, defaults to "0")
+save_telemetry_preference() {
+    bin=$1
+    enabled=$2
+    if is_root && [ -n "${SUDO_USER:-}" ]; then
+        sudo -H -u "$SUDO_USER" "$bin" set-telemetry-preference --enabled="$enabled"
+    else
+        "$bin" set-telemetry-preference --enabled="$enabled"
+    fi
+}
+
+telemetry_already_prompted() {
+    bin=$1
+    if is_root && [ -n "${SUDO_USER:-}" ]; then
+        sudo -H -u "$SUDO_USER" "$bin" set-telemetry-preference --check-prompted >/dev/null 2>&1
+    else
+        "$bin" set-telemetry-preference --check-prompted >/dev/null 2>&1
+    fi
+}
+
+# Configure opt-in telemetry before starting the service (#6516).
+#   $1 = bin
+#   $2 = answer_src ("tty", "stdin", or "")
+#   $3 = has_tty ("1" if interactive terminal or /dev/tty is available, "0" otherwise)
+# Only prompts when has_tty=1 so piped automation such as
+# `printf 'n\n' | sh install.sh` still feeds its answer to the service prompt.
+configure_telemetry() {
+    bin=$1
+    src=$2
+    tty_ok=${3:-0}
+
+    if [ -n "${FREENET_TELEMETRY_ENABLED:-}" ]; then
+        case "$FREENET_TELEMETRY_ENABLED" in
+            true|TRUE|1|yes|YES)
+                if save_telemetry_preference "$bin" true; then
+                    info "Telemetry enabled (FREENET_TELEMETRY_ENABLED=$FREENET_TELEMETRY_ENABLED)."
+                else
+                    warn "Could not save telemetry preference; you can set it in the node dashboard or config.toml."
+                fi
+                ;;
+            *)
+                if save_telemetry_preference "$bin" false; then
+                    info "Telemetry kept off (FREENET_TELEMETRY_ENABLED=$FREENET_TELEMETRY_ENABLED)."
+                else
+                    warn "Could not save telemetry preference; you can set it in the node dashboard or config.toml."
+                fi
+                ;;
+        esac
+        return
+    fi
+
+    if [ -z "$src" ] || [ "$tty_ok" != "1" ]; then
+        info "Telemetry is off by default. You can turn it on anytime in the node dashboard or config.toml."
+        return
+    fi
+
+    if telemetry_already_prompted "$bin"; then
+        return
+    fi
+
+    echo ""
+    echo "Freenet can send node telemetry to the public dashboard at https://telemetry.freenet.org to help improve the network."
+    echo "This includes your node's public IP address and port, public key, peer connections, contract keys, OS/architecture, version, and operation timings. Contract content is never sent."
+    printf "Share node telemetry? [y/N] "
+    tel_response=""
+    if [ "$src" = "tty" ]; then
+        read -r tel_response </dev/tty || tel_response=""
+    else
+        read -r tel_response || tel_response=""
+    fi
+    case "$tel_response" in
+        [yY]|[yY][eE][sS])
+            if save_telemetry_preference "$bin" true; then
+                info "Telemetry enabled. You can change this anytime in the node dashboard or config.toml."
+            else
+                warn "Could not save telemetry preference; you can enable it in the node dashboard or config.toml."
+            fi
+            ;;
+        *)
+            if save_telemetry_preference "$bin" false; then
+                info "Telemetry kept off. You can turn it on anytime in the node dashboard or config.toml."
+            else
+                warn "Could not save telemetry preference; telemetry remains off by default."
+            fi
+            ;;
+    esac
+}
+
 setup_service() {
     bin=$1
     interactive=$2
+    system_was_active=${3:-0}
+    user_was_active=${4:-0}
 
     if [ "$os" = "macos" ]; then
         # launchd user agent; no system/lingering distinction on macOS.
         info "Setting up the Freenet service (launchd user agent)..."
         if "$bin" service install; then
-            success "Service installed. Start it with: freenet service start"
-            echo "  Once running, open http://127.0.0.1:7509/ to view your dashboard."
+            success "Service installed. Start it with: $(freenet_cmd "$bin") service start"
         else
             warn "Service installation failed."
             warn_unsupervised "$bin"
@@ -746,7 +1397,23 @@ setup_service() {
         return
     fi
 
-    # Linux.
+    # Linux. `main` already checks this before offering a service; checking
+    # again here keeps every caller from running a `service install` that can
+    # only fail without systemd (#5125).
+    if ! systemd_running ""; then
+        warn_no_systemd "$bin" "$(detect_init_system "")"
+        return
+    fi
+
+    had_system_unit=0
+    if has_system_unit; then
+        had_system_unit=1
+    fi
+    had_user_unit=0
+    if has_user_unit; then
+        had_user_unit=1
+    fi
+
     action=$(resolve_service_action "$interactive" "$(dirname "$bin")")
 
     # The existing-system-unit early return in resolve_service_action keeps the
@@ -762,7 +1429,7 @@ setup_service() {
         warn "A system service running a home-directory binary inherits init_t"
         warn "and can be denied by SELinux (see issue #4924)."
         warn "To switch to a user service:"
-        warn "    sudo $bin service uninstall --system"
+        warn "    sudo $(shell_word "$bin") service uninstall --system"
         warn "    then re-run this installer"
     fi
 
@@ -809,10 +1476,15 @@ setup_service() {
                 # the non-root service user; a pure-root login has no such user
                 # and the binary refuses to run the node as root.
                 if [ -z "${SUDO_USER:-}" ]; then
+                    # Name the curl command, not a local file: someone who ran
+                    # `curl ... | sh` has no install.sh on disk.
                     warn "Running as root with no SUDO_USER set: the service must"
-                    warn "run as a non-root user. Re-run the installer as that user"
-                    warn "(e.g. 'sudo -u <user> sh install.sh') for a supervised setup."
-                    warn_unsupervised "$bin"
+                    warn "run as a non-root user. Log in as that user (for example"
+                    warn "with 'su - <user>') and re-run the installer there:"
+                    warn "  curl -fsSL https://freenet.org/install.sh | sh"
+                    # Both `service install` commands fail from a root login
+                    # with no SUDO_USER, so print only the warning.
+                    warn_unsupervised "$bin" warn-only
                     return
                 fi
                 # The system unit runs as $SUDO_USER and points ExecStart at
@@ -827,7 +1499,9 @@ setup_service() {
                     warn "home). A system service pointing there would fail to start."
                     warn "Re-run the installer as '$SUDO_USER' WITHOUT sudo:"
                     warn "  curl -fsSL https://freenet.org/install.sh | sh"
-                    warn_unsupervised "$bin"
+                    # A `sudo ... service install --system` here would create
+                    # the unit that cannot start, so print only the warning.
+                    warn_unsupervised "$bin" warn-only
                     return
                 fi
                 # Executing the binary is not enough: the auto-update path
@@ -851,12 +1525,16 @@ setup_service() {
                     warn "e.g. re-run as '$SUDO_USER' WITHOUT sudo (which defaults"
                     warn "to a writable directory under their home):"
                     warn "  curl -fsSL https://freenet.org/install.sh | sh"
-                    warn_unsupervised "$bin"
+                    # A `sudo ... service install --system` here would create
+                    # the unit that cannot update, so print only the warning.
+                    warn_unsupervised "$bin" warn-only
                     return
                 fi
                 info "Setting up a system service (running as \$SUDO_USER=$SUDO_USER)..."
                 if "$bin" service install --system; then
-                    print_service_success "system" "$bin"
+                    register_linux_url_handler "$bin"
+                    start_action=$(decide_linux_service_start_action "$had_system_unit" "$system_was_active")
+                    apply_linux_service_start "system" "$bin" "$start_action"
                 else
                     warn "System service installation failed."
                     warn_unsupervised "$bin"
@@ -864,9 +1542,11 @@ setup_service() {
                 return
             fi
             info "Setting up a system service (requires sudo)..."
-            if sudo "$bin" service install --system; then
-                print_service_success "system" "$bin"
-            elif has_system_unit; then
+            if sudo -- "$bin" service install --system; then
+                register_linux_url_handler "$bin"
+                start_action=$(decide_linux_service_start_action "$had_system_unit" "$system_was_active")
+                apply_linux_service_start "system" "$bin" "$start_action"
+            elif [ "$had_system_unit" = "1" ]; then
                 # We picked "system" to REFRESH an existing system unit, but the
                 # sudo refresh failed (e.g. no passwordless sudo in a scripted
                 # rerun). Do NOT fall back to a user service - that would leave
@@ -874,13 +1554,15 @@ setup_service() {
                 # existing-install routing exists to prevent). The freshly
                 # downloaded binary is already in place at $bin and takes effect
                 # on the next restart of the existing service.
+                installed_service_mode=system
                 warn "Could not refresh the existing system service (needs sudo)."
                 warn "The updated binary is in place and takes effect on the next restart."
-                warn "To refresh the unit now, run: sudo $bin service install --system"
+                warn "To refresh the unit now, run: sudo $(shell_word "$bin") service install --system"
             else
                 warn "System service install via sudo failed; falling back to a user service."
                 if "$bin" service install; then
-                    print_service_success "user" "$bin"
+                    start_action=$(decide_linux_service_start_action "$had_user_unit" "$user_was_active")
+                    apply_linux_service_start "user" "$bin" "$start_action"
                 else
                     warn "User service installation failed."
                     warn_unsupervised "$bin"
@@ -890,7 +1572,8 @@ setup_service() {
         user)
             info "Setting up a user service (with lingering, so it runs when logged out)..."
             if "$bin" service install; then
-                print_service_success "user" "$bin"
+                start_action=$(decide_linux_service_start_action "$had_user_unit" "$user_was_active")
+                apply_linux_service_start "user" "$bin" "$start_action"
             else
                 warn "User service installation failed."
                 warn_unsupervised "$bin"
@@ -909,22 +1592,104 @@ setup_service() {
     esac
 }
 
-# Print the post-install success blurb.
+# Print the post-install success blurb when the service is installed but not started.
 #   $1 = "system" or "user"
 #   $2 = absolute path to the installed freenet binary
+#   $3 = action verb ("start" or "restart", optional, defaults to "start")
 # The system start command uses the ABSOLUTE binary path: it runs under sudo,
 # whose secure_path typically excludes ~/.local/bin, so a bare `sudo freenet`
 # would fail with "command not found".
 print_service_success() {
     bin=$2
+    verb=${3:-start}
+    if [ "$verb" = "restart" ]; then
+        verb_cap="Restart"
+    else
+        verb_cap="Start"
+    fi
     echo ""
     if [ "$1" = "system" ]; then
-        success "System service installed! Start it with: sudo $bin service start --system"
-        echo "  (equivalently: sudo systemctl start freenet)"
+        success "System service installed! $verb_cap it with: sudo $(shell_word "$bin") service $verb --system"
+        echo "  (equivalently: sudo systemctl $verb freenet)"
     else
-        success "Service installed! Start it with: freenet service start"
+        success "Service installed! $verb_cap it with: $(freenet_cmd "$bin") service $verb"
     fi
-    echo "  Once running, open http://127.0.0.1:7509/ to view your Freenet dashboard."
+}
+
+# Print the post-install success blurb when the service is running.
+#   $1 = "system" or "user"
+#   $2 = "start" or "restart"
+print_service_running() {
+    svc_mode=$1
+    start_action=$2
+    echo ""
+    if [ "$svc_mode" = "system" ]; then
+        if [ "$start_action" = "restart" ]; then
+            success "System service restarted!"
+        else
+            success "System service installed and started!"
+        fi
+    else
+        if [ "$start_action" = "restart" ]; then
+            success "Service restarted!"
+        else
+            success "Service installed and started!"
+        fi
+    fi
+    # Read by print_closing_hints, which leads with "Freenet service started".
+    freenet_running=1
+}
+
+# Start or restart the Linux systemd service after `service install` succeeds,
+# falling back to manual start/restart instructions if systemd cannot start the
+# unit (e.g. inside a container without PID 1 systemd). Never fails the install.
+#   $1 = "system" or "user"
+#   $2 = absolute path to the installed freenet binary
+#   $3 = start action ("start", "restart", or "none")
+apply_linux_service_start() {
+    svc_mode=$1
+    bin=$2
+    start_action=$3
+    # Read by main's print_closing_hints call: a system service needs
+    # `sudo <full path> uninstall`. Set before any start attempt, because the
+    # unit is installed whether or not the start below succeeds.
+    installed_service_mode=$svc_mode
+
+    if [ "$start_action" = "none" ]; then
+        print_service_success "$svc_mode" "$bin" "start"
+        return 0
+    fi
+
+    if [ "$start_action" = "restart" ]; then
+        verb="Restarting"
+    else
+        verb="Starting"
+    fi
+
+    if [ "$svc_mode" = "system" ]; then
+        info "$verb Freenet system service..."
+        if is_root; then
+            if "$bin" service "$start_action" --system; then
+                print_service_running "system" "$start_action"
+                return 0
+            fi
+        else
+            if sudo -- "$bin" service "$start_action" --system; then
+                print_service_running "system" "$start_action"
+                return 0
+            fi
+        fi
+        warn "Could not $start_action the system service automatically."
+        print_service_success "system" "$bin" "$start_action"
+    else
+        info "$verb Freenet user service..."
+        if "$bin" service "$start_action"; then
+            print_service_running "user" "$start_action"
+            return 0
+        fi
+        warn "Could not $start_action the user service automatically."
+        print_service_success "user" "$bin" "$start_action"
+    fi
 }
 
 # Main installation logic
@@ -976,10 +1741,21 @@ main() {
 
     info "Downloading release signature..."
     sig_url="https://github.com/freenet/freenet-core/releases/download/v${version}/SHA256SUMS.txt.sig"
-    if ! download "$sig_url" "$tmp_dir/SHA256SUMS.txt.sig"; then
-        error "Failed to download SHA256SUMS.txt.sig for version $version; refusing to install an unverified release."
+    # A signature that cannot be downloaded is not a bad signature: the
+    # verifier below warns and carries on. Only one that is present and does
+    # not verify stops the install.
+    if ! try_download "$sig_url" "$tmp_dir/SHA256SUMS.txt.sig"; then
+        rm -f "$tmp_dir/SHA256SUMS.txt.sig"
+        warn "Could not download SHA256SUMS.txt.sig for version $version."
     fi
-    verify_manifest_signature "$tmp_dir/SHA256SUMS.txt" "$tmp_dir/SHA256SUMS.txt.sig"
+    # The OpenSSH signature is used only when OpenSSL >= 3.0 is unavailable.
+    # Releases before it was introduced do not publish it; a missing file is
+    # handled by verify_manifest_signature.
+    sshsig_url="https://github.com/freenet/freenet-core/releases/download/v${version}/SHA256SUMS.txt.sshsig"
+    if ! try_download "$sshsig_url" "$tmp_dir/SHA256SUMS.txt.sshsig"; then
+        rm -f "$tmp_dir/SHA256SUMS.txt.sshsig"
+    fi
+    verify_manifest_signature "$tmp_dir/SHA256SUMS.txt" "$tmp_dir/SHA256SUMS.txt.sig" "$tmp_dir/SHA256SUMS.txt.sshsig"
 
     # Download freenet (try musl first, fall back to gnu for older releases)
     info "Downloading freenet..."
@@ -1046,6 +1822,19 @@ main() {
     chmod +x "$tmp_dir/freenet" "$tmp_dir/fdev"
     verify_extracted_version "$tmp_dir/freenet" "$version"
 
+    # Snapshot whether Linux systemd services were already active BEFORE we
+    # stop the user service for binary replacement below.
+    system_service_was_active=0
+    user_service_was_active=0
+    if [ "$os" = "linux" ]; then
+        if linux_service_is_active "system"; then
+            system_service_was_active=1
+        fi
+        if linux_service_is_active "user"; then
+            user_service_was_active=1
+        fi
+    fi
+
     # Check if freenet is already installed and running
     if [ -f "$install_dir/freenet" ]; then
         # Check if freenet is running
@@ -1082,11 +1871,10 @@ main() {
 
     success "Freenet $version installed successfully!"
     echo ""
-
-    # Check PATH
-    if ! check_path "$install_dir"; then
-        print_path_instructions "$install_dir"
-    fi
+    # Set to 1 by print_service_running when a service started the node.
+    freenet_running=0
+    # "system" or "user" once setup_service installs a Linux service.
+    installed_service_mode=""
 
     # Set up a supervised service so the node auto-updates, UNLESS the user
     # opted out with FREENET_NO_SERVICE=1. Supervision is the default because
@@ -1111,37 +1899,53 @@ main() {
     #
     # `read -r response || response=""` keeps EOF (e.g. Ctrl-D, closed stdin)
     # from aborting the script under `set -eu`.
-    if [ "${FREENET_NO_SERVICE:-0}" = "1" ]; then
+    # answer_src: where to read y/n answers from ("tty", "stdin", or ""
+    # for none). has_tty: whether a real terminal exists, used to decide
+    # whether an interactive sudo password prompt is possible.
+    answer_src=""
+    has_tty=0
+    case "${0##*/}" in
+        sh|bash|dash|ash|zsh|ksh|mksh|pdksh|yash|busybox|-sh|-bash|-dash|-ash|-zsh|-ksh|-mksh|-yash)
+            # `curl | sh` form: the script source is on stdin, so the only
+            # place an answer can come from is the controlling terminal.
+            if { true </dev/tty; } 2>/dev/null; then
+                answer_src="tty"
+                has_tty=1
+            fi
+            ;;
+        *)
+            # Script ran as a file: stdin carries the answer (a terminal OR
+            # a pipe), preserving automation like
+            # `printf 'n\n' | sh install.sh`. An empty/EOF read keeps the
+            # supervised default.
+            answer_src="stdin"
+            if [ -t 0 ]; then
+                has_tty=1
+            fi
+            ;;
+    esac
+
+    # Ask about node telemetry before starting the service so the first boot
+    # picks up the user's choice (#6516). Only prompts on a real TTY so piped
+    # stdin like `printf 'n\n' | sh install.sh` still reaches the service prompt.
+    configure_telemetry "$install_dir/freenet" "$answer_src" "$has_tty"
+
+    # Set to 1 when warn_no_systemd printed the hand-run loop.
+    loop_hint_shown=0
+    if [ "$os" = "linux" ] && ! systemd_running ""; then
+        # Void (runit), Alpine (OpenRC), Devuan (sysvinit) and similar: the
+        # installer's service setup is systemd-only, so do not offer a service
+        # that can only fail. Say what was detected, and either the runit/OpenRC
+        # service command or how to run by hand (#5125).
+        # First, so FREENET_NO_SERVICE=1 here also gets this advice rather
+        # than warn_unsupervised's `service install` commands, which would fail.
+        warn_no_systemd "$install_dir/freenet" "$(detect_init_system "")"
+        loop_hint_shown=1
+    elif [ "${FREENET_NO_SERVICE:-0}" = "1" ]; then
         info "FREENET_NO_SERVICE is set: installing without a service."
         warn_unsupervised "$install_dir/freenet"
     else
         echo ""
-        # answer_src: where to read the y/n answer from ("tty", "stdin", or ""
-        # for none). has_tty: whether a real terminal exists, used to decide
-        # whether an interactive sudo password prompt is possible.
-        answer_src=""
-        has_tty=0
-        case "${0##*/}" in
-            sh|bash|dash|ash|zsh|ksh|mksh|pdksh|yash|busybox|-sh|-bash|-dash|-ash|-zsh|-ksh|-mksh|-yash)
-                # `curl | sh` form: the script source is on stdin, so the only
-                # place an answer can come from is the controlling terminal.
-                if { true </dev/tty; } 2>/dev/null; then
-                    answer_src="tty"
-                    has_tty=1
-                fi
-                ;;
-            *)
-                # Script ran as a file: stdin carries the answer (a terminal OR
-                # a pipe), preserving automation like
-                # `printf 'n\n' | sh install.sh`. An empty/EOF read keeps the
-                # supervised default.
-                answer_src="stdin"
-                if [ -t 0 ]; then
-                    has_tty=1
-                fi
-                ;;
-        esac
-
         decline=0
         if [ -n "$answer_src" ]; then
             # Default is YES (supervision) - note the [Y/n].
@@ -1165,24 +1969,11 @@ main() {
             info "Skipping service installation at your request."
             warn_unsupervised "$install_dir/freenet"
         else
-            setup_service "$install_dir/freenet" "$has_tty"
+            setup_service "$install_dir/freenet" "$has_tty" "$system_service_was_active" "$user_service_was_active"
         fi
     fi
 
-    echo ""
-    echo "To run Freenet manually instead:"
-    echo "  freenet network"
-    echo ""
-    echo "Once running, open http://127.0.0.1:7509/ to view your Freenet dashboard."
-    echo ""
-    echo "To uninstall Freenet completely:"
-    echo "  freenet uninstall                                       # preferred"
-    echo "  curl -fsSL https://freenet.org/uninstall.sh | sh        # fallback"
-    echo ""
-    echo "Do NOT prefix either command with 'sudo'. This installer placed Freenet"
-    echo "under $install_dir, which is typically not on sudo's PATH - sudo would"
-    echo "fail with 'command not found' and leave your install untouched. Only"
-    echo "use sudo if you originally installed with 'freenet service install --system'."
+    print_closing_hints "$install_dir" "$freenet_running" "$loop_hint_shown" "$installed_service_mode"
     echo ""
     echo "For more information, visit: https://freenet.org"
 }

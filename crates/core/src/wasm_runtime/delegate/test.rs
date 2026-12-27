@@ -898,6 +898,62 @@ async fn test_context_persists_between_calls() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_unregister_delegate_clears_secret_store_cipher_and_recovers()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::wasm_runtime::SecretScope;
+    use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
+    use zeroize::Zeroizing;
+
+    let (delegate, mut runtime, temp_dir) = setup_runtime(TEST_DELEGATE_2).await?;
+    let key = delegate.key().clone();
+    assert!(
+        runtime.secret_store.has_delegate_cipher(&key),
+        "register_delegate must populate the in-memory cipher cache"
+    );
+
+    let secret_id = SecretsId::new(b"unregister-cipher-test".to_vec());
+    runtime.secret_store.store_secret(
+        &key,
+        &secret_id,
+        SecretScope::Local,
+        Zeroizing::new(b"secret-payload".to_vec()),
+    )?;
+
+    // Indexed branch: unregistering removes the cached in-memory cipher while
+    // preserving the encrypted secret on disk.
+    runtime.unregister_delegate(&key)?;
+    assert!(
+        !runtime.secret_store.has_delegate_cipher(&key),
+        "unregister_delegate (indexed branch) must evict the cached cipher"
+    );
+
+    // Deterministic HKDF re-derivation still decrypts the on-disk secret after
+    // cipher eviction (and re-registration works cleanly).
+    let recovered = runtime
+        .secret_store
+        .get_secret(&key, &secret_id, SecretScope::Local)?;
+    assert_eq!(recovered.as_slice(), b"secret-payload");
+
+    // Unindexed branch: a key present in `secret_store.ciphers` without a
+    // delegate_store index entry must also be evicted on unregister.
+    let unindexed_key = DelegateKey::new([0x99; 32], CodeHash::from_code(b"unindexed-delegate"));
+    let dummy_cipher = XChaCha20Poly1305::new(&[0x55; 32].into());
+    let dummy_nonce = XNonce::from([0x66; 24]);
+    runtime
+        .secret_store
+        .register_delegate(unindexed_key.clone(), dummy_cipher, dummy_nonce)?;
+    assert!(runtime.secret_store.has_delegate_cipher(&unindexed_key));
+    runtime.unregister_delegate(&unindexed_key)?;
+    assert!(
+        !runtime.secret_store.has_delegate_cipher(&unindexed_key),
+        "unregister_delegate (unindexed branch) must evict the cached cipher"
+    );
+
+    std::mem::drop(temp_dir);
+    Ok(())
+}
+
 /// A delegate's context is kept per delegate and hosted user: each user, and
 /// a run with no user (any request on a node that is not hosted), has its own.
 /// `IncrementCounter` keeps a counter in the context, so each (delegate, user)
@@ -3992,7 +4048,8 @@ async fn test_notification_application_message_routed_to_registered_app()
     // client_events.rs does for an ApplicationMessages request carrying a
     // notification channel).
     let app_client = ClientId::FIRST;
-    let (app_tx, mut app_rx) = tokio::sync::mpsc::channel::<HostResult>(8);
+    let (app_tx, mut app_rx) =
+        tokio::sync::mpsc::channel::<crate::client_events::HostNotification>(8);
     assert!(
         delegate_app_registry::register_app(
             &delegate_key,
@@ -4037,9 +4094,9 @@ async fn test_notification_application_message_routed_to_registered_app()
     let received = app_rx
         .try_recv()
         .expect("registered app must receive the ApplicationMessage");
-    match received {
+    match received.as_result() {
         Ok(HostResponse::DelegateResponse { key, values }) => {
-            assert_eq!(key, delegate_key);
+            assert_eq!(*key, delegate_key);
             assert_eq!(values.len(), 1);
             match &values[0] {
                 OutboundDelegateMsg::ApplicationMessage(msg) => {
@@ -4334,7 +4391,7 @@ async fn test_delegate_receives_delegate_message() -> Result<(), Box<dyn std::er
         | OutboundDelegateMsg::SubscribeContractRequest(_)
         | OutboundDelegateMsg::UnsubscribeContractRequest(_)
         | OutboundDelegateMsg::SendDelegateMessage(_) => {
-            panic!("Expected ApplicationMessage, got {:?}", &outbound[0])
+            panic!("Expected ApplicationMessage, got {:?}", outbound[0])
         }
     };
 
@@ -4497,7 +4554,7 @@ async fn test_delegate_to_delegate_roundtrip() -> Result<(), Box<dyn std::error:
         | OutboundDelegateMsg::SendDelegateMessage(_) => {
             panic!(
                 "Expected ApplicationMessage from B, got {:?}",
-                &outbound_b[0]
+                outbound_b[0]
             )
         }
     };
@@ -4792,7 +4849,7 @@ mod hosted_user_secrets {
             )
             .expect("inbound_app_message");
         let OutboundDelegateMsg::ApplicationMessage(m) = &outbound[0] else {
-            panic!("Expected ApplicationMessage reply, got {:?}", &outbound[0]);
+            panic!("Expected ApplicationMessage reply, got {:?}", outbound[0]);
         };
         bincode::deserialize(&m.payload).expect("decode outbound")
     }
@@ -5090,7 +5147,7 @@ mod hosted_user_secrets {
             )
             .expect("inbound_app_message");
         let OutboundDelegateMsg::ApplicationMessage(m) = &outbound[0] else {
-            panic!("Expected ApplicationMessage reply, got {:?}", &outbound[0]);
+            panic!("Expected ApplicationMessage reply, got {:?}", outbound[0]);
         };
         let resp: OutboundAppMessage = bincode::deserialize(&m.payload).expect("decode");
         assert!(

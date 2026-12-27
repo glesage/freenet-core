@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 
-use dashmap::{DashMap, DashSet};
+use dashmap::DashMap;
 use either::Either;
 use freenet_stdlib::prelude::{
     CodeHash, ContractCode, ContractInstanceId, ContractKey, WrappedState,
@@ -48,7 +48,6 @@ use super::{
     network_bridge::EventLoopNotificationsSender,
 };
 
-#[derive(Default)]
 struct Ops {
     // No per-op DashMaps remain. CONNECT, GET, PUT, UPDATE, and
     // SUBSCRIBE all run on drivers that own state in task
@@ -56,7 +55,17 @@ struct Ops {
     // set used by the GC sweep. There is deliberately no `completed` set:
     // nothing read it, and since #4110 nothing removed from it, so every
     // finished transaction stayed in memory (ANT-2026-OZWLXLHH).
-    under_progress: DashSet<Transaction>,
+    under_progress: crate::util::CompactDashSet<Transaction>,
+}
+
+impl Default for Ops {
+    fn default() -> Self {
+        Self {
+            under_progress: crate::util::CompactDashSet::with_shard_amount(
+                crate::util::HOT_DASHMAP_SHARDS,
+            ),
+        }
+    }
 }
 
 /// Snapshot of per-map sizes held by `Ops`. Emitted periodically from
@@ -111,7 +120,7 @@ const CONNECTION_DROP_SHADOW_SCAN_CAP: usize = 1024;
 /// storm the #3763 firefight fought. The prompt path re-roots at most this many
 /// contracts per drop; the remainder are re-rooted by the ordinary ~30s renewal
 /// loop at ITS own rate cap (`MAX_RECOVERY_ATTEMPTS_PER_INTERVAL`), so a mass
-/// disconnect degrades to a bounded trickle instead of an O(contracts) burst.
+/// disconnect degrades to bounded, spread-out batches instead of an O(contracts) burst.
 /// Kept below the renewal loop's per-tick cap: a drop is a spikier trigger than a
 /// scheduled tick, so its prompt burst is deliberately smaller. Per-contract
 /// backoff (`can_request_subscription`) and pending-dedup
@@ -169,6 +178,28 @@ pub(crate) struct OpManager {
     /// Operations can register to be notified when a specific contract is stored.
     contract_waiters:
         Arc<Mutex<std::collections::HashMap<ContractInstanceId, Vec<oneshot::Sender<()>>>>>,
+    /// Tracks contracts with an active local or relayed PUT on this node (#6513).
+    ///
+    /// Relay SUBSCRIBE hops consult this map so they only wait up to
+    /// `CONTRACT_WAIT_TIMEOUT_MS` when a PUT for the requested contract is
+    /// actually in flight locally, and forward immediately otherwise.
+    ///
+    /// Bounded-exemption invariant: every guard is held across local storage
+    /// (dropped before downstream forwarding after `relay_put_store_or_skip`
+    /// and before `maybe_subscribe_child` on client PUTs) or by `put_contract`
+    /// bounded by handler timeouts, and removed unconditionally on drop.
+    inflight_puts: Arc<DashMap<ContractInstanceId, InflightPutEntry>>,
+    /// Per-client bound on concurrent streaming client PUTs (#6679). Per node,
+    /// so simulated nodes in one process do not share permits.
+    pub(crate) client_put_admission:
+        Arc<crate::client_events::client_put_admission::ClientPutAdmission>,
+    /// Contracts that delegates on this node PUT and that are still being
+    /// published (#6409).
+    pub(crate) delegate_puts: Arc<crate::operations::put::delegate_put::DelegatePuts>,
+    /// Monotonic counter incremented on every `notify_contract_stored` call
+    /// (#6513) so `wait_for_inflight_put_for_relay` detects a PUT that both
+    /// started and finished storing during poll 1 at two atomic loads cost.
+    contract_store_seq: Arc<std::sync::atomic::AtomicU64>,
     /// Neighbor hosting manager for tracking neighbor contract hosting
     pub neighbor_hosting: Arc<NeighborHostingManager>,
     /// Fan-out payload-mix accumulator (#3335): which arm of the broadcast
@@ -240,6 +271,11 @@ pub(crate) struct OpManager {
     /// Verify-soon checks of this node's own originated UPDATEs (#6143),
     /// driven by `verify_soon::run_verify_soon`.
     pub(crate) verify_soon: Arc<crate::operations::update::verify_soon::VerifySoon>,
+    /// Read-only handle to the `RuntimePool`'s shared contract summary cache
+    /// (`ContractKey -> (state_hash, StateSummary)`), used for non-blocking
+    /// pre-enqueue summary checks in broadcast dispatch without touching the
+    /// serialized contract loop.
+    summary_cache: Arc<OnceLock<crate::contract::executor::SharedSummaryCache>>,
     /// Bounded per-contract UPDATE-propagation counters. Fed from the
     /// broadcast fan-out path and drained by a periodic background task that
     /// emits an INFO `update_propagation_summary` line per window. Restores
@@ -323,6 +359,9 @@ pub(crate) struct OpManager {
     /// Used by connection_maintenance to directly attempt gateway connections
     /// when the node has zero ring connections (#3219).
     pub configured_gateways: Arc<Vec<PeerKeyLocation>>,
+    /// When the last dial to each configured gateway failed; lets a client
+    /// GET say "not connected" instead of waiting out its retries (#4166).
+    pub(crate) gateway_dials: Arc<crate::operations::bootstrap::GatewayDials>,
     /// Tracks contracts for which a self-healing GET has been triggered
     /// (e.g., when an UPDATE broadcast fails due to missing contract parameters).
     /// Maps contract instance ID to the timestamp (ms since epoch via GlobalSimulationTime)
@@ -352,7 +391,11 @@ pub(crate) struct OpManager {
     /// already has a live relay driver — prevents the 3^HTL spawn
     /// amplification observed in workflow run 24600634908 (6.8M spawns
     /// in 100s, 63GB RSS).
-    pub(crate) active_relay_get_txs: Arc<DashSet<Transaction>>,
+    pub(crate) active_relay_get_txs: Arc<crate::util::CompactDashSet<Transaction>>,
+    /// The code of each code-hash GET stream this relay is piping, as its own
+    /// code fetch receives it, so the `FetchCode` responder can answer the
+    /// upstream the body went to (#6606).
+    pub(crate) piped_code: Arc<crate::operations::get::piped_code::PipedCodeSlots>,
     /// Bytes of GET responses this node has serialized and not yet finished
     /// sending, per recipient source and node-wide. The relay dedup above
     /// does not bound how many responses one peer can have queued; this does.
@@ -363,7 +406,7 @@ pub(crate) struct OpManager {
     /// amplification risk is structurally lower than GET — the gate
     /// exists primarily for robustness against GC-spawned re-entries
     /// and routing-bloom false-positive retransmissions.
-    pub(crate) active_relay_update_txs: Arc<DashSet<Transaction>>,
+    pub(crate) active_relay_update_txs: Arc<crate::util::CompactDashSet<Transaction>>,
     /// `RequestUpdate*` transactions this node has relayed, remembered past
     /// the driver's lifetime so a request that comes back around a routing
     /// cycle is dropped (#3911). See
@@ -384,7 +427,7 @@ pub(crate) struct OpManager {
     /// — no per-hop retry), so amplification risk is comparable.
     /// Rejects duplicate inbound `PutMsg::Request` for a tx that
     /// already has a live driver.
-    pub(crate) active_relay_put_txs: Arc<DashSet<Transaction>>,
+    pub(crate) active_relay_put_txs: Arc<crate::util::CompactDashSet<Transaction>>,
     /// Related-contract fetches this node has in flight on behalf of other
     /// work (deferred PUT/UPDATE upserts and the last hop of a relayed PUT),
     /// bounded by one node-wide cap with a per-source share and a reserve for
@@ -394,16 +437,18 @@ pub(crate) struct OpManager {
     /// SUBSCRIBE relay forwards once — no per-hop retry — because
     /// the client driver owns cross-peer retry. Rejects duplicate
     /// inbound `SubscribeMsg::Request`.
-    pub(crate) active_relay_subscribe_txs: Arc<DashSet<Transaction>>,
-    /// Same role as `active_relay_get_txs` but for CONNECT relay.
-    /// Rejects duplicate inbound `ConnectMsg::Request` — prevents
-    /// bloom-filter rekey re-entries and uphill-retry false-positive
-    /// retransmissions from spawning
-    /// redundant drivers. The driver covers the Request→Response
-    /// forward path; Rejected within-relay retries and ConnectFailed
-    /// downstream propagation stay on legacy `process_message`, gated
-    /// by the dedup set's absence on those branches.
-    pub(crate) active_relay_connect_txs: Arc<DashSet<Transaction>>,
+    pub(crate) active_relay_subscribe_txs: Arc<crate::util::CompactDashSet<Transaction>>,
+    /// In-flight CONNECT relay drivers keyed by transaction ID, storing the
+    /// `upstream_addr` each active driver is serving. Same-upstream duplicates
+    /// are dropped silently while distinct-upstream sibling branches receive an
+    /// immediate `Rejected` instead of stalling until `OPERATION_TTL` (#6512).
+    pub(crate) active_relay_connect_txs: Arc<DashMap<Transaction, SocketAddr>>,
+    /// CONNECT transactions this node has already relayed, remembered past the
+    /// driver's lifetime so DFS backtracking branches that reach an already
+    /// exhausted relay reject immediately instead of spawning a new relay
+    /// driver and re-exploring the neighbor table (#6512).
+    pub(crate) recent_relay_connect_requests:
+        Arc<crate::operations::update::recent_requests::RecentRelayedRequests>,
     /// Count of client-originated operation drivers currently running.
     /// Bumped by `ClientOpGuard::new` (held inside each `run_client_*`
     /// task) and decremented when the guard is dropped. Read by the
@@ -432,11 +477,20 @@ pub(crate) struct OpManager {
     /// as shutdown begins — any in-flight op already past the
     /// check at that moment is still covered by the drain wait.
     pub(crate) shutting_down: Arc<AtomicBool>,
+    /// Target peer info (including public key) for outbound self-initiated
+    /// CONNECT transactions that may need to dial an unconnected peer absent
+    /// from `connection_manager` and `configured_gateways` (such as cached
+    /// peer fast-reconnects). Registered before sending and removed via an
+    /// RAII guard on exit or in `completed()`.
+    outbound_target_peers: Arc<DashMap<Transaction, PeerKeyLocation>>,
     /// Per-node live upload bandwidth cap controller (#6375), populated when
     /// `P2pConnManager` builds and wired to the socket's `EgressCap` on bind.
     live_bandwidth: Arc<
         parking_lot::RwLock<Option<Arc<crate::transport::live_bandwidth::LiveBandwidthControl>>>,
     >,
+    /// Per-node dashboard telemetry preference controller (#6516).
+    telemetry_control:
+        Arc<parking_lot::RwLock<Option<Arc<crate::tracing::telemetry::TelemetryControl>>>>,
 }
 
 impl Clone for OpManager {
@@ -452,6 +506,10 @@ impl Clone for OpManager {
             peer_ready: self.peer_ready.clone(),
             is_gateway: self.is_gateway,
             contract_waiters: self.contract_waiters.clone(),
+            inflight_puts: self.inflight_puts.clone(),
+            client_put_admission: self.client_put_admission.clone(),
+            delegate_puts: self.delegate_puts.clone(),
+            contract_store_seq: self.contract_store_seq.clone(),
             neighbor_hosting: self.neighbor_hosting.clone(),
             payload_mix: self.payload_mix.clone(),
             outbound_mix: self.outbound_mix.clone(),
@@ -465,6 +523,7 @@ impl Clone for OpManager {
             broadcast_spacing: self.broadcast_spacing.clone(),
             broadcast_budget: self.broadcast_budget.clone(),
             verify_soon: self.verify_soon.clone(),
+            summary_cache: self.summary_cache.clone(),
             update_propagation_stats: self.update_propagation_stats.clone(),
             pending_broadcasts: self.pending_broadcasts.clone(),
             request_router: self.request_router.clone(),
@@ -479,11 +538,13 @@ impl Clone for OpManager {
             bootstrap_pacer: self.bootstrap_pacer.clone(),
             blocked_addresses: self.blocked_addresses.clone(),
             configured_gateways: self.configured_gateways.clone(),
+            gateway_dials: self.gateway_dials.clone(),
             pending_contract_fetches: self.pending_contract_fetches.clone(),
             // The SAME node, so the same identity. A fresh id here would make
             // one node look like two to the delegate-interest hold map.
             node_identity: self.node_identity,
             active_relay_get_txs: self.active_relay_get_txs.clone(),
+            piped_code: self.piped_code.clone(),
             outbound_payload_budget: self.outbound_payload_budget.clone(),
             active_relay_update_txs: self.active_relay_update_txs.clone(),
             recent_relay_update_requests: self.recent_relay_update_requests.clone(),
@@ -493,10 +554,13 @@ impl Clone for OpManager {
             related_fetches: self.related_fetches.clone(),
             active_relay_subscribe_txs: self.active_relay_subscribe_txs.clone(),
             active_relay_connect_txs: self.active_relay_connect_txs.clone(),
+            recent_relay_connect_requests: self.recent_relay_connect_requests.clone(),
             inflight_client_ops: self.inflight_client_ops.clone(),
             inflight_client_op_deadlines: self.inflight_client_op_deadlines.clone(),
             shutting_down: self.shutting_down.clone(),
+            outbound_target_peers: self.outbound_target_peers.clone(),
             live_bandwidth: self.live_bandwidth.clone(),
+            telemetry_control: self.telemetry_control.clone(),
         }
     }
 }
@@ -517,6 +581,61 @@ pub(crate) struct ClientOpGuard {
     counter: Arc<AtomicUsize>,
     deadlines: Arc<ClientOpDeadlines>,
     id: u64,
+}
+
+struct InflightPutEntry {
+    count: usize,
+    /// Dropped when `count` reaches 0, waking any `watch::Receiver<()>`
+    /// waiting for in-flight PUTs on this contract to complete.
+    done_tx: tokio::sync::watch::Sender<()>,
+}
+
+/// RAII guard tracking an in-flight PUT for a specific contract on this node
+/// (#6513).
+///
+/// Construct via [`OpManager::track_inflight_put`] before spawning a PUT
+/// driver (or entering `put_contract`) and hold it for the driver's lifetime.
+/// Dropping the last guard for a contract removes the map entry and closes its
+/// completion watch channel so waiting SUBSCRIBE relays wake promptly.
+#[must_use = "dropping InflightPutGuard immediately clears the in-flight PUT entry"]
+pub(crate) struct InflightPutGuard {
+    inflight_puts: Arc<DashMap<ContractInstanceId, InflightPutEntry>>,
+    instance_id: ContractInstanceId,
+    /// The client's streaming-PUT permit (#6679), when the PUT took one.
+    /// Riding on this guard releases it wherever the guard is dropped: before
+    /// the follow-up subscription, or when the driver ends.
+    client_put_permit: Option<crate::client_events::client_put_admission::ClientPutPermit>,
+}
+
+impl InflightPutGuard {
+    /// Hold `permit` until this guard is dropped.
+    pub(crate) fn hold_client_put_permit(
+        &mut self,
+        permit: crate::client_events::client_put_admission::ClientPutPermit,
+    ) {
+        self.client_put_permit = Some(permit);
+    }
+}
+
+impl Drop for InflightPutGuard {
+    fn drop(&mut self) {
+        let removed = match self.inflight_puts.entry(self.instance_id) {
+            dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+                debug_assert!(entry.get().count > 0);
+                let next = entry.get().count.saturating_sub(1);
+                if next == 0 {
+                    Some(entry.remove())
+                } else {
+                    entry.get_mut().count = next;
+                    None
+                }
+            }
+            dashmap::mapref::entry::Entry::Vacant(_) => None,
+        };
+        // Drop `done_tx` outside the DashMap shard guard so waking waiters
+        // never runs while holding the tracker shard lock.
+        drop(removed);
+    }
 }
 
 /// How long the shutdown drain may still wait for each in-flight
@@ -794,12 +913,27 @@ impl OpManager {
             Mutex<std::collections::HashMap<ContractInstanceId, Vec<oneshot::Sender<()>>>>,
         > = Arc::new(Mutex::new(std::collections::HashMap::new()));
         let pending_contract_fetches: Arc<DashMap<ContractInstanceId, u64>> =
-            Arc::new(DashMap::new());
-        let active_relay_get_txs: Arc<DashSet<Transaction>> = Arc::new(DashSet::new());
-        let active_relay_update_txs: Arc<DashSet<Transaction>> = Arc::new(DashSet::new());
-        let active_relay_put_txs: Arc<DashSet<Transaction>> = Arc::new(DashSet::new());
-        let active_relay_subscribe_txs: Arc<DashSet<Transaction>> = Arc::new(DashSet::new());
-        let active_relay_connect_txs: Arc<DashSet<Transaction>> = Arc::new(DashSet::new());
+            Arc::new(crate::util::compact_dashmap());
+        let active_relay_get_txs: Arc<crate::util::CompactDashSet<Transaction>> = Arc::new(
+            crate::util::CompactDashSet::with_shard_amount(crate::util::HOT_DASHMAP_SHARDS),
+        );
+        let active_relay_update_txs: Arc<crate::util::CompactDashSet<Transaction>> = Arc::new(
+            crate::util::CompactDashSet::with_shard_amount(crate::util::HOT_DASHMAP_SHARDS),
+        );
+        let active_relay_put_txs: Arc<crate::util::CompactDashSet<Transaction>> =
+            Arc::new(crate::util::CompactDashSet::new());
+        let active_relay_subscribe_txs: Arc<crate::util::CompactDashSet<Transaction>> =
+            Arc::new(crate::util::CompactDashSet::new());
+        let active_relay_connect_txs: Arc<DashMap<Transaction, SocketAddr>> =
+            Arc::new(crate::util::compact_dashmap());
+        let broadcast_dedup_cache = Arc::new(crate::operations::update::BroadcastDedupCache::new());
+        // The InterestManager and BroadcastDedupCache sweep draw their clock from
+        // the same injectable source as HostingManager so simulations advancing
+        // `hosting_time_source_override` keep dedup insertion and expiry aligned.
+        let interest_time_source: crate::util::time_source::DynTimeSource = config
+            .hosting_time_source_override
+            .clone()
+            .unwrap_or_else(|| Arc::new(InstantTimeSrc::new()));
 
         // Verify-soon checks of this node's own originated UPDATEs (#6143).
         // Started here so every node builder gets it; the task reaches the
@@ -834,6 +968,8 @@ impl OpManager {
                     active_relay_put_txs.clone(),
                     active_relay_subscribe_txs.clone(),
                     active_relay_connect_txs.clone(),
+                    broadcast_dedup_cache.clone(),
+                    interest_time_source.clone(),
                 )
                 .instrument(garbage_span),
             ),
@@ -851,24 +987,23 @@ impl OpManager {
         }
 
         let neighbor_hosting = Arc::new(NeighborHostingManager::new());
-        // The InterestManager draws its clock from the same injectable source as the
-        // HostingManager, so subscription/interest-lease expiry and hosting-cache TTL
-        // read the same clock. Production (`hosting_time_source_override == None`)
-        // installs a fresh `Arc<InstantTimeSrc>` here — a distinct instance from the
-        // HostingManager's, but the identical stateless wall clock (zero skew),
-        // behavior-identical to the previous hardcoded `InstantTimeSrc::new()`. Sims
-        // clone the same injected clock (mirrors the `Ring::new` →
-        // `HostingManager::with_time_source` path). See #4642 piece A.
-        let interest_time_source: crate::util::time_source::DynTimeSource = config
-            .hosting_time_source_override
-            .clone()
-            .unwrap_or_else(|| Arc::new(InstantTimeSrc::new()));
-        let interest_manager = Arc::new(crate::ring::interest::InterestManager::new(
-            interest_time_source,
-        ));
+        // `interest_time_source` was constructed above so `garbage_cleanup_task`
+        // sweeps `broadcast_dedup_cache` on the exact same clock as `InterestManager`.
+        // See #4642 piece A.
+        let interest_manager = Arc::new(
+            crate::ring::interest::InterestManager::new_with_memory_limit(
+                interest_time_source,
+                config.effective_memory_limit_bytes(
+                    crate::ring::interest::INTEREST_DELTA_CACHE_FALLBACK_TOTAL_RAM_BYTES,
+                ),
+            ),
+        );
 
         // Start background sweep task for interest expiration
-        crate::ring::interest::InterestManager::start_sweep_task(interest_manager.clone());
+        task_monitor.register(
+            "interest_sweep",
+            crate::ring::interest::InterestManager::start_sweep_task(interest_manager.clone()),
+        );
 
         // Extract streaming config from NodeConfig
         let streaming_threshold = config.config.network_api.streaming_threshold;
@@ -880,7 +1015,10 @@ impl OpManager {
 
         // Create orphan stream registry and start GC task
         let orphan_stream_registry = Arc::new(OrphanStreamRegistry::new());
-        OrphanStreamRegistry::start_gc_task(orphan_stream_registry.clone());
+        task_monitor.register(
+            "orphan_stream_gc",
+            OrphanStreamRegistry::start_gc_task(orphan_stream_registry.clone()),
+        );
 
         // Bounded periodic UPDATE-propagation summary emitter (#4281). The
         // background task drains the per-contract counters and logs a single
@@ -895,6 +1033,11 @@ impl OpManager {
             "update_propagation_summary",
             update_propagation_stats.clone().start_summary_task(),
         );
+        let configured_gateways: Vec<PeerKeyLocation> = config
+            .gateways
+            .iter()
+            .map(|gw| gw.peer_key_location.clone())
+            .collect();
         let bootstrap_pacer = Arc::new(Mutex::new(
             crate::operations::connect::bootstrap::BootstrapPacer::new(
                 ring.connection_manager.transient_ttl(),
@@ -912,6 +1055,10 @@ impl OpManager {
             peer_ready,
             is_gateway,
             contract_waiters,
+            inflight_puts: Arc::new(crate::util::compact_dashmap()),
+            client_put_admission: Arc::new(Default::default()),
+            delegate_puts: Arc::new(Default::default()),
+            contract_store_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             neighbor_hosting,
             outbound_mix: Arc::new(
                 crate::node::network_bridge::outbound_message_mix::OutboundMix::new(),
@@ -920,7 +1067,7 @@ impl OpManager {
                 crate::node::network_bridge::broadcast_payload_mix::PayloadMix::new(),
             ),
             interest_manager,
-            broadcast_dedup_cache: Arc::new(crate::operations::update::BroadcastDedupCache::new()),
+            broadcast_dedup_cache,
             stream_offers: Arc::new(
                 crate::operations::update::stream_offer::StreamOfferRegistry::new(),
             ),
@@ -935,6 +1082,7 @@ impl OpManager {
                 crate::ring::broadcast_coverage::BroadcastCoverageStore::new(),
             ),
             verify_soon: Arc::new(crate::operations::update::verify_soon::VerifySoon::new()),
+            summary_cache: Arc::new(OnceLock::new()),
             // The spacing waits on tokio time (`tokio::time::sleep`), so
             // it reads the same clock rather than the hosting override, which
             // sims advance by hand.
@@ -954,7 +1102,9 @@ impl OpManager {
             ),
             request_router,
             delegate_capabilities: Arc::new(OnceLock::new()),
+            outbound_target_peers: Arc::new(crate::util::compact_dashmap()),
             live_bandwidth: Arc::new(parking_lot::RwLock::new(None)),
+            telemetry_control: Arc::new(parking_lot::RwLock::new(None)),
             orphan_stream_registry,
             stream_progress_registry: Arc::new(StreamProgressRegistry::new()),
             attempt_hop_registry: Arc::new(
@@ -971,19 +1121,18 @@ impl OpManager {
                 .blocked_addresses
                 .as_ref()
                 .map(|a| Arc::new(a.clone())),
-            configured_gateways: Arc::new(
-                config
-                    .gateways
-                    .iter()
-                    .map(|gw| gw.peer_key_location.clone())
-                    .collect(),
-            ),
+            gateway_dials: Arc::new(crate::operations::bootstrap::GatewayDials::new(
+                &configured_gateways,
+                config.key_pair.public(),
+            )),
+            configured_gateways: Arc::new(configured_gateways),
             pending_contract_fetches,
             node_identity,
             active_relay_get_txs,
+            piped_code: Arc::default(),
             outbound_payload_budget:
                 super::outbound_budget::OutboundPayloadBudget::for_memory_limit(
-                    crate::wasm_runtime::read_total_ram_bytes().unwrap_or(
+                    config.effective_memory_limit_bytes(
                         super::outbound_budget::OUTBOUND_PAYLOAD_FALLBACK_TOTAL_RAM_BYTES,
                     ),
                 ),
@@ -1001,6 +1150,12 @@ impl OpManager {
             related_fetches: Arc::new(crate::contract::related_fetch::RelatedFetches::default()),
             active_relay_subscribe_txs,
             active_relay_connect_txs,
+            recent_relay_connect_requests: Arc::new(
+                crate::operations::update::recent_requests::RecentRelayedRequests::with_limits(
+                    crate::operations::connect::CONNECT_RECENT_TX_RETENTION,
+                    crate::operations::connect::CONNECT_RECENT_TX_GENERATION_CAP,
+                ),
+            ),
             inflight_client_ops: Arc::new(AtomicUsize::new(0)),
             inflight_client_op_deadlines: Arc::new(ClientOpDeadlines::default()),
             shutting_down: Arc::new(AtomicBool::new(false)),
@@ -1219,6 +1374,21 @@ impl OpManager {
         &self,
     ) -> Option<Arc<crate::transport::live_bandwidth::LiveBandwidthControl>> {
         self.live_bandwidth.read().clone()
+    }
+
+    /// Wire this node's dashboard telemetry preference controller (#6516).
+    pub(crate) fn set_telemetry_control(
+        &self,
+        control: Arc<crate::tracing::telemetry::TelemetryControl>,
+    ) {
+        *self.telemetry_control.write() = Some(control);
+    }
+
+    /// Return this node's dashboard telemetry preference controller, if wired.
+    pub(crate) fn telemetry_control(
+        &self,
+    ) -> Option<Arc<crate::tracing::telemetry::TelemetryControl>> {
+        self.telemetry_control.read().clone()
     }
 
     /// Set the request router for cleaning up stale entries when operations complete.
@@ -1499,9 +1669,9 @@ impl OpManager {
                 .has_farther_downstream_subscriber(contract, my_location),
             // Recent local GET/PUT access is REAL demand (invariant 3): a
             // read-only / PUT-only contract (River UI container, web/UI
-            // containers) is emitted by `contracts_needing_renewal()` branch 3
-            // but has no subscription, so without this the P6 renewal gate would
-            // drop its lease and it would leave the update mesh.
+            // containers) has no subscription, so without this the collapse
+            // gate would tear it out of the update mesh. The renewal gate
+            // (`reconcile_wants_renewal`) reads the same signal itself.
             has_recent_local_client_access: self.ring.has_recent_local_client_access(contract),
             state_present: self.ring.contract_state_present(contract),
             is_subscribed: self.ring.is_subscribed(contract),
@@ -1552,53 +1722,14 @@ impl OpManager {
         has_strictly_farther(my_distance, subscriber_distances)
     }
 
-    /// Record one reconcile-controller SHADOW comparison at a single-aspect EDGE
-    /// site (keystone step-2 completion, #4642): inbound-unsubscribe collapse,
-    /// connection-drop re-root, or host-formation announce.
-    ///
-    /// DRIVES NOTHING. Builds the [`reconcile::ReconcileInputs`] snapshot,
-    /// computes what the controller WOULD do, maps the caller's per-event actual
-    /// behavior (`actual_of(&inputs)`), and records the divergence FOCUSED on the
-    /// `relevant` action class(es) — so level-triggered actions the event does
-    /// not decide (notably `Renew`, which is the renewal site's concern) can't
-    /// pollute this site's signal. Skipped (no record) when the snapshot is
-    /// distance-blind (`build_reconcile_inputs` returns `None`: own-location
-    /// unknown), same as the maintenance sites.
-    pub(crate) fn record_reconcile_shadow_event(
-        &self,
-        site: crate::node::network_status::ReconcileShadowSite,
-        contract: &ContractKey,
-        relevant: &[reconcile::Action],
-        actual_of: impl FnOnce(&reconcile::ReconcileInputs) -> Vec<reconcile::Action>,
-    ) {
-        let Some(inputs) = self.build_reconcile_inputs(contract) else {
-            return;
-        };
-        let reconcile_actions = reconcile::reconcile(&inputs);
-        let actual = actual_of(&inputs);
-        let divergence =
-            reconcile::action_set_divergence_focused(&reconcile_actions, &actual, relevant);
-        crate::node::network_status::record_reconcile_shadow_comparison(site, divergence);
-        if divergence.any() {
-            tracing::debug!(
-                contract = %contract,
-                ?site,
-                ?reconcile_actions,
-                ?actual,
-                "reconcile shadow diverges from actual behavior (#4642 keystone step-2)"
-            );
-        }
-    }
-
     /// Reconcile-controller FLIP of the RENEWAL-site interest gate (#4642
     /// keystone, sub-task 3 "the flip"; demand-driven-hosting design doc §5a).
     ///
     /// This is the first driver-backed reconcile decision: it no longer records a
     /// shadow divergence, it DRIVES. Given a contract the renewal loop is about to
-    /// renew, it builds a FRESH [`reconcile::ReconcileInputs`] snapshot AT EMISSION
-    /// time (the TOCTOU revalidation guard — the decision is made from the live
-    /// maps at the instant the renewal would fire, never a stale earlier read) and
-    /// applies the controller's interest gate [`reconcile::wants_renewal`] =
+    /// renew, it reads the demand signals from the live maps in the same tick that
+    /// spawns the renewal (the TOCTOU revalidation guard) and
+    /// applies the controller's interest gate [`reconcile::in_demand`] =
     /// design §5a `contract_in_use`: renew iff a **local client**, a
     /// **STRICTLY-farther** downstream subscriber (piece D: a downstream counts
     /// only when strictly farther from the key, so two mutual co-hosts cannot renew
@@ -1637,14 +1768,42 @@ impl OpManager {
     /// `Unsubscribe` wire action when it is later flipped, since that path does not
     /// pass through `can_request_subscription`.)
     pub(crate) fn reconcile_wants_renewal(&self, contract: &ContractKey) -> bool {
-        let Some(inputs) = self.build_reconcile_inputs(contract) else {
-            // Distance-blind snapshot: never collapse a chain on a blind read.
+        let Some(my_location) = self.ring.connection_manager.own_location().location() else {
+            // Distance-blind: never collapse a chain on a blind read.
             return true;
         };
-        // The controller's interest gate (design §5a `contract_in_use`), computed
-        // from the fresh at-emission snapshot. This wrapper only supplies the
-        // snapshot; the decision lives in the pure reconcile core.
-        reconcile::wants_renewal(&inputs)
+        // The controller's interest gate (design §5a `contract_in_use`). This
+        // wrapper only supplies the three demand signals; the decision lives in
+        // the pure reconcile core. It builds no `ReconcileInputs`: the other
+        // fields play no part here and cost a redb read per contract, while the
+        // renewal loop runs this for every due candidate (#5564).
+        reconcile::in_demand(
+            self.ring.has_client_subscriptions(contract),
+            || self.ring.has_recent_local_client_access(contract),
+            || self.has_farther_downstream_subscriber(contract, my_location),
+        )
+    }
+
+    /// Whether a lease that just expired was still needed (#5564): a local
+    /// client or a strictly farther downstream subscriber depended on it. A
+    /// lease held only by closer co-hosts is meant to lapse (that is how a
+    /// chain collapses), so it does not count. Neither does recent local
+    /// GET/PUT access alone: `contracts_needing_renewal` does not renew such a
+    /// lease ahead of expiry, it re-subscribes the contract afterwards. (With a
+    /// closer downstream as well it is renewed ahead, and its lapse goes
+    /// uncounted.) A
+    /// banned contract is never renewed, so its lease does not count either.
+    pub(crate) fn lapsed_lease_was_needed(&self, contract: &ContractKey) -> bool {
+        if self.ring.contract_ban_list.is_banned(contract.id()) {
+            return false;
+        }
+        self.ring.has_client_subscriptions(contract)
+            || self
+                .ring
+                .connection_manager
+                .own_location()
+                .location()
+                .is_some_and(|mine| self.has_farther_downstream_subscriber(contract, mine))
     }
 
     /// Reconcile-controller FLIP of the COLLAPSE-site interest gate (keystone P6,
@@ -1975,18 +2134,80 @@ impl OpManager {
 
     /// Fire-and-forget notification to the contract handler at an explicit
     /// priority class (#4534). Used for maintenance events (e.g. EvictContract)
-    /// where no response is needed and the caller must not block.
+    /// where no response is needed and the caller must not block. Returns
+    /// whether the event was queued.
+    #[must_use = "a refused event is lost unless the caller re-queues it"]
     pub fn notify_contract_handler_fire_and_forget_prioritized(
         &self,
         ev: ContractHandlerEvent,
         priority: crate::contract::Priority,
-    ) {
-        if let Err(e) = self
+    ) -> bool {
+        let sent = self
             .ch_outbound
-            .send_to_handler_fire_and_forget_prioritized(ev, priority)
-        {
-            tracing::warn!(error = %e, "failed to send fire-and-forget event to contract handler");
+            .send_to_handler_fire_and_forget_prioritized(ev, priority);
+        match &sent {
+            Ok(()) => {}
+            // A full lane: already counted, and logged at powers of two.
+            Err(e @ ContractError::NoEvHandlerResponse) => {
+                tracing::debug!(error = %e, "contract handler refused a fire-and-forget event");
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to send fire-and-forget event to contract handler");
+            }
         }
+        sent.is_ok()
+    }
+
+    /// Install the executor's shared summary cache for non-blocking
+    /// pre-enqueue summary lookups in broadcast dispatch. First call wins.
+    pub(crate) fn set_summary_cache(&self, cache: crate::contract::executor::SharedSummaryCache) {
+        if self.summary_cache.set(cache).is_err() {
+            tracing::debug!("summary_cache was already initialized");
+        }
+    }
+
+    /// Return the installed shared summary cache handle for tests.
+    #[cfg(test)]
+    pub(crate) fn summary_cache_handle(
+        &self,
+    ) -> Option<&crate::contract::executor::SharedSummaryCache> {
+        self.summary_cache.get()
+    }
+
+    /// Look up our cached summary for `(key, state)` without blocking on the
+    /// contract loop or invoking WASM.
+    ///
+    /// Narrow cache-warmth scope: this hits only when the executor's shared
+    /// summary cache ALREADY holds an entry matching `state_hash(state)` (for
+    /// example, from an earlier summarize call for the same state during a
+    /// re-broadcast, retry, re-emit, or earlier leg). On a brand-new mutation
+    /// whose summary has not yet been computed, this misses cleanly and returns
+    /// `None` so callers fall back conservatively without invoking WASM.
+    ///
+    /// Event-loop bounds:
+    /// - Refuses states larger than `ASYNC_HASH_OFFLOAD_THRESHOLD` so hashing
+    ///   never stalls the caller.
+    /// - Hashes `state` BEFORE acquiring the shared summary-cache mutex, and
+    ///   compares hashes under the lock so misses never clone a summary.
+    /// - Refuses cached summaries larger than `ASYNC_HASH_OFFLOAD_THRESHOLD`
+    ///   so an oversized summary is never cloned under the mutex.
+    pub(crate) fn cached_summary_for_state(
+        &self,
+        key: &ContractKey,
+        state: &WrappedState,
+    ) -> Option<freenet_stdlib::prelude::StateSummary<'static>> {
+        let limit = crate::operations::update::stream_offer::ASYNC_HASH_OFFLOAD_THRESHOLD;
+        if state.as_ref().len() > limit {
+            return None;
+        }
+        let cache = self.summary_cache.get()?;
+        let hash = crate::wasm_runtime::state_hash(state);
+        let guard = crate::contract::executor::lock_fast_path_cache(cache);
+        let (cached_hash, summary) = guard.peek(key)?;
+        if *cached_hash != hash || summary.as_ref().len() > limit {
+            return None;
+        }
+        Some(summary.clone())
     }
 
     /// Record the on-disk `contracts/` directory owned by `RuntimePool` so
@@ -2104,7 +2325,10 @@ impl OpManager {
                 );
                 LocalCodeLookup::Miss
             }
-            Err(crate::contract::ContractError::NoEvHandlerResponse) => LocalCodeLookup::Overloaded,
+            Err(
+                crate::contract::ContractError::NoEvHandlerResponse
+                | crate::contract::ContractError::HandlerTimeout(_),
+            ) => LocalCodeLookup::Overloaded,
             Err(error) => {
                 tracing::debug!(
                     code_hash = %code_hash,
@@ -2128,16 +2352,29 @@ impl OpManager {
         None
     }
 
+    /// Register the target peer (including public key) for an outbound
+    /// self-initiated CONNECT transaction so `p2p_protoc` can dial an
+    /// unconnected non-gateway peer (such as a cached peer).
+    pub(crate) fn register_target_peer(&self, id: Transaction, peer: PeerKeyLocation) {
+        self.outbound_target_peers.insert(id, peer);
+    }
+
+    /// Remove any registered target peer for `id`.
+    pub(crate) fn unregister_target_peer(&self, id: &Transaction) {
+        self.outbound_target_peers.remove(id);
+    }
+
     /// Peek at the full target peer (including public key) for an
     /// outbound initial request.
     ///
-    /// Always returns `None` — same rationale as
-    /// [`Self::peek_next_hop_addr`]. The caller in `p2p_protoc` falls
-    /// back to `connection_manager.get_peer_location_by_addr` and the
-    /// configured-gateway list to recover the public key needed for
-    /// the handshake.
-    pub fn peek_target_peer(&self, _id: &Transaction) -> Option<PeerKeyLocation> {
-        None
+    /// Returns the peer registered via [`Self::register_target_peer`], if any.
+    /// When absent, `p2p_protoc` falls back to
+    /// `connection_manager.get_peer_location_by_addr` and the configured
+    /// gateway list to recover the public key needed for the handshake.
+    pub fn peek_target_peer(&self, id: &Transaction) -> Option<PeerKeyLocation> {
+        self.outbound_target_peers
+            .get(id)
+            .map(|entry| entry.value().clone())
     }
 
     /// Emit a `NodeEvent::TransactionCompleted(tx)` to the event loop,
@@ -2173,7 +2410,7 @@ impl OpManager {
     ///
     /// The `p2p_protoc::handle_notification_message` branch for
     /// `TransactionCompleted` (lines 2030–2036) also calls
-    /// `state.tx_to_client.remove(&tx)`. For per-attempt txs this
+    /// `state.tx_to_client.pop(&tx)`. For per-attempt txs this
     /// is a tolerated no-op: `tx_to_client` is only populated on
     /// client-visible txs via `ch_outbound.waiting_for_subscription_result`
     /// / `waiting_for_transaction_result`. If a future change starts
@@ -2196,6 +2433,7 @@ impl OpManager {
     pub fn completed(&self, id: Transaction) {
         self.ring.live_tx_tracker.remove_finished_transaction(id);
         self.ops.under_progress.remove(&id);
+        self.outbound_target_peers.remove(&id);
 
         // Clean up request router to prevent stale entries from blocking subsequent requests
         if let Some(router) = self.request_router.get() {
@@ -2237,6 +2475,8 @@ impl OpManager {
     /// here when we remove all senders for the key. The send() will fail silently
     /// for dropped receivers, which is harmless.
     pub fn notify_contract_stored(&self, key: &ContractKey) {
+        self.contract_store_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         let mut waiters = self.contract_waiters.lock();
         if let Some(senders) = waiters.remove(key.id()) {
             let count = senders.len();
@@ -2266,6 +2506,73 @@ impl OpManager {
     /// Returns the number of entries in the contract_waiters map.
     pub fn contract_waiters_count(&self) -> u32 {
         self.contract_waiters.lock().len() as u32
+    }
+
+    pub(crate) fn contract_store_seq(&self) -> u64 {
+        self.contract_store_seq
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether this node's own clients may read its copy of `key`: it has local
+    /// interest in the contract, or a delegate here has just PUT it and the
+    /// publish that makes this node a host is still on its way (#6409).
+    pub(crate) fn has_local_interest_or_pending_put(&self, key: &ContractKey) -> bool {
+        self.interest_manager.has_local_interest(key)
+            || (self.delegate_puts.is_pending(key.id())
+                && !self.ring.contract_ban_list.is_banned(key.id()))
+    }
+
+    /// Mark a PUT for `instance_id` as in flight on this node until the
+    /// returned [`InflightPutGuard`] is dropped (#6513).
+    ///
+    /// Concurrent PUTs for the same contract share a refcounted entry; the
+    /// entry is removed and its completion watch channel closed only when the
+    /// last guard drops.
+    pub(crate) fn track_inflight_put(&self, instance_id: ContractInstanceId) -> InflightPutGuard {
+        match self.inflight_puts.entry(instance_id) {
+            dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+                entry.get_mut().count = entry
+                    .get()
+                    .count
+                    .checked_add(1)
+                    .expect("inflight_puts refcount overflow");
+            }
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                let (done_tx, _rx) = tokio::sync::watch::channel(());
+                entry.insert(InflightPutEntry { count: 1, done_tx });
+            }
+        }
+        InflightPutGuard {
+            inflight_puts: self.inflight_puts.clone(),
+            instance_id,
+            client_put_permit: None,
+        }
+    }
+
+    /// Returns `true` if at least one PUT for `instance_id` is currently in
+    /// flight on this node (#6513).
+    pub(crate) fn has_inflight_put(&self, instance_id: &ContractInstanceId) -> bool {
+        self.inflight_puts.contains_key(instance_id)
+    }
+
+    /// Subscribe to completion of the currently in-flight PUT(s) for
+    /// `instance_id`, if any (#6513).
+    ///
+    /// Returns `None` when no PUT for `instance_id` is in flight. When `Some`,
+    /// `rx.changed().await` resolves as soon as the last guard for that entry
+    /// drops (closing the sender).
+    pub(crate) fn subscribe_inflight_put_done(
+        &self,
+        instance_id: &ContractInstanceId,
+    ) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.inflight_puts
+            .get(instance_id)
+            .map(|entry| entry.done_tx.subscribe())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inflight_puts_len(&self) -> usize {
+        self.inflight_puts.len()
     }
 
     /// Returns a reference to the orphan stream registry.
@@ -2456,29 +2763,66 @@ impl OpManager {
         wants
     }
 
-    /// Re-root a contract this peer just started hosting through a stranded-holder
-    /// recovery (#5846, design §5d(b)), so the chain toward the key keeps
-    /// forming without waiting for the lease to come due (~6 min per hop).
+    /// Re-root a contract a stranded-holder recovery just made this peer a host
+    /// of (#5846, design §5d(b)), so the chain toward the key keeps forming
+    /// without waiting for the lease to come due (~6 min per hop).
     ///
     /// The recovery made the stranded holder our downstream, so the contract is
     /// in use here; if no connected co-host is closer to the key and we are not
-    /// the root, we are now the stranded one and re-root the same way. Same
-    /// guards as [`select_prompt_reroots`](Self::select_prompt_reroots) for one
-    /// key (connections, ban, per-contract backoff and in-flight dedup, the
-    /// reconcile `ReRootSearch` gate) and the same shared spawn path, so its
-    /// jitter and outer deadline apply. One recovery spawns at most one re-root.
+    /// the root, we are now the stranded one and re-root the same way (the
+    /// reconcile `ReRootSearch` gate). Bounded by the recovery rate limit (at
+    /// most one re-root per recovery, so 20 a minute node-wide). Returns whether
+    /// a re-root was spawned; see [`spawn_host_reroot`](Self::spawn_host_reroot).
+    pub(crate) fn spawn_stranded_recovery_reroot(self: &Arc<Self>, key: ContractKey) -> bool {
+        self.spawn_host_reroot(key, None)
+    }
+
+    /// Link a host toward the key promptly after it answered a relay SUBSCRIBE
+    /// from `requester` out of its local copy (#6841).
     ///
-    /// These re-roots are bounded by the recovery rate limit (at most one per
-    /// recovery, so 20 a minute node-wide), not by the renewal loop's
-    /// per-cycle cap, and they back off under the same event-loop pressure.
+    /// That copy is often a transit PUT store with no link toward the key, and
+    /// answering stamps it subscribed with a fresh lease, so without this the
+    /// host does not subscribe anywhere until that lease comes due (~6 min).
+    /// Until then every update the requester sends stays on the requester and
+    /// this host. The requester is now our downstream, which is demand, so act
+    /// now unless we are the verified root or already hold an upstream link:
+    /// with no closer co-host we re-root (`ReRootSearch`); with a closer co-host
+    /// but no upstream interest registered (it is just another unlinked copy)
+    /// we subscribe toward it, which is a local hit there and links it the same
+    /// way, one hop at a time.
+    ///
+    /// Rate limited per requester and node-wide
+    /// ([`try_admit_local_hit_reroot`](crate::ring::stranded_recovery::StrandedRecoveryLimiter::try_admit_local_hit_reroot)),
+    /// so one peer subscribing to many cached contracts cannot fan out a re-root
+    /// per contract; a refused one waits for the lease renewal as before.
+    pub(crate) fn spawn_local_hit_reroot(
+        self: &Arc<Self>,
+        key: ContractKey,
+        requester: std::net::SocketAddr,
+    ) -> bool {
+        self.spawn_host_reroot(key, Some(requester))
+    }
+
+    /// Shared body of the two prompt host re-roots above. Same guards as
+    /// [`select_prompt_reroots`](Self::select_prompt_reroots) for one key
+    /// (connections, ban, event-loop pressure, per-contract backoff and
+    /// in-flight dedup, the reconcile gate) and the same shared spawn path, so
+    /// its jitter and outer deadline apply. Neither caller is bounded by the
+    /// renewal loop's per-cycle cap; each has its own rate limit, and the
+    /// per-contract dedup keeps a contract to one re-root at a time however many
+    /// subscribes arrive. `local_hit` is the requester of a local-hit SUBSCRIBE,
+    /// `None` for a recovery.
     ///
     /// The reconcile gate is evaluated here directly rather than through
     /// [`reconcile_wants_reroot`](Self::reconcile_wants_reroot), which records
-    /// every evaluation on the connection-drop counter. Returns whether a
-    /// re-root was spawned.
-    pub(crate) fn spawn_stranded_recovery_reroot(self: &Arc<Self>, key: ContractKey) -> bool {
+    /// every evaluation on the connection-drop counter.
+    fn spawn_host_reroot(
+        self: &Arc<Self>,
+        key: ContractKey,
+        local_hit: Option<std::net::SocketAddr>,
+    ) -> bool {
         let skip = |reason: &str| {
-            tracing::debug!(contract = %key, reason, "stranded-holder recovery: no re-root");
+            tracing::debug!(contract = %key, reason, ?local_hit, "stranded host re-root: skipped");
             false
         };
         if self.ring.open_connections() == 0 {
@@ -2504,17 +2848,49 @@ impl OpManager {
         let Some(inputs) = self.build_reconcile_inputs(&key) else {
             return skip("own location unknown");
         };
-        if !reconcile::reconcile(&inputs).contains(&reconcile::Action::ReRootSearch) {
-            // Root, or a closer co-host already exists: nothing to re-root.
-            tracing::debug!(contract = %key, ?inputs, "stranded-holder recovery: reconcile inputs");
-            return skip("reconcile does not want a re-root");
+        let wants_reroot = reconcile::reconcile(&inputs).contains(&reconcile::Action::ReRootSearch);
+        // A local hit with a closer co-host still needs a link if that co-host
+        // is not our upstream: answering stamped us subscribed, so reconcile
+        // sees `is_subscribed` and emits neither `Subscribe` nor `ReRootSearch`.
+        // Same demand gate as reconcile (`contract_in_use`: a local client,
+        // recent local access or a strictly farther downstream; a requester
+        // closer to the key is not demand) and the same holding guard.
+        let unlinked_below_cohost = local_hit.is_some()
+            && reconcile::contract_in_use(&inputs)
+            && (inputs.state_present || inputs.is_subscribed)
+            && !inputs.is_verified_root
+            && !inputs.actively_acquiring
+            && inputs.computed_upstream.as_ref().is_some_and(|upstream| {
+                !self
+                    .interest_manager
+                    .get_peer_interest(
+                        &key,
+                        &crate::ring::PeerKey::from(upstream.pub_key().clone()),
+                    )
+                    .is_some_and(|interest| interest.is_upstream)
+            });
+        if !wants_reroot && !unlinked_below_cohost {
+            // Root, or linked toward a closer co-host already.
+            tracing::debug!(contract = %key, ?inputs, "stranded host re-root: reconcile inputs");
+            return skip("already linked toward the key, or the root");
+        }
+        if let Some(requester) = local_hit {
+            if !self
+                .ring
+                .stranded_recovery_limiter
+                .try_admit_local_hit_reroot(requester)
+            {
+                return skip("local-hit re-root rate limited");
+            }
         }
         if !self.ring.mark_subscription_pending(key) {
             return skip("already in flight");
         }
         tracing::info!(
             contract = %key,
-            "stranded-holder recovery: hosting with no closer co-host, re-rooting toward the key"
+            ?local_hit,
+            unlinked_below_cohost,
+            "stranded host re-root: in use with no link toward the key, linking (re-root, or subscribe to a closer unlinked co-host)"
         );
         crate::ring::Ring::spawn_renewal_subscribe_task(
             self.clone(),
@@ -3039,11 +3415,13 @@ async fn garbage_cleanup_task(
         Mutex<std::collections::HashMap<ContractInstanceId, Vec<oneshot::Sender<()>>>>,
     >,
     pending_contract_fetches: Arc<DashMap<ContractInstanceId, u64>>,
-    active_relay_get_txs: Arc<DashSet<Transaction>>,
-    active_relay_update_txs: Arc<DashSet<Transaction>>,
-    active_relay_put_txs: Arc<DashSet<Transaction>>,
-    active_relay_subscribe_txs: Arc<DashSet<Transaction>>,
-    active_relay_connect_txs: Arc<DashSet<Transaction>>,
+    active_relay_get_txs: Arc<crate::util::CompactDashSet<Transaction>>,
+    active_relay_update_txs: Arc<crate::util::CompactDashSet<Transaction>>,
+    active_relay_put_txs: Arc<crate::util::CompactDashSet<Transaction>>,
+    active_relay_subscribe_txs: Arc<crate::util::CompactDashSet<Transaction>>,
+    active_relay_connect_txs: Arc<DashMap<Transaction, SocketAddr>>,
+    broadcast_dedup_cache: Arc<crate::operations::update::BroadcastDedupCache>,
+    interest_time_source: crate::util::time_source::DynTimeSource,
 ) {
     const CLEANUP_INTERVAL: Duration = Duration::from_secs(5);
     /// How often to clean up stale contract_waiters entries (every N ticks).
@@ -3058,8 +3436,19 @@ async fn garbage_cleanup_task(
     loop {
         crate::deterministic_select! {
             tx = new_transactions.recv() => {
-                if let Some(tx) = tx {
-                    ttl_set.insert(Reverse(tx));
+                match tx {
+                    Some(tx) => {
+                        ttl_set.insert(Reverse(tx));
+                    }
+                    // Every `OpManager` (each holds a sender) has been dropped,
+                    // so nothing is left to clean up for. `recv()` would return
+                    // `None` immediately on every later poll, so staying in the
+                    // loop would spin at 100% CPU (#6766). Stop the loop and
+                    // park below.
+                    None => {
+                        tracing::debug!("OpManager dropped; garbage cleanup loop ending (parking)");
+                        break;
+                    }
                 }
             },
             _ = tick.tick() => {
@@ -3189,44 +3578,53 @@ async fn garbage_cleanup_task(
                 }
 
 
-                // Periodically clean up stale pending_contract_fetches entries.
-                // Entries older than 2x cooldown are removed to prevent unbounded growth.
+                // Periodically clean up stale pending_contract_fetches,
+                // expired BroadcastDedupCache entries, and live-tracker
+                // entries for transactions that never completed, every 60s.
                 if tick_count % 12 == 0 {
                     let cooldown_ms = crate::operations::update::CONTRACT_FETCH_COOLDOWN_MS;
                     let now_ms = crate::config::GlobalSimulationTime::read_time_ms();
                     pending_contract_fetches.retain(|_, ts| {
                         now_ms.saturating_sub(*ts) < cooldown_ms * 2
                     });
+                    broadcast_dedup_cache.sweep_expired(interest_time_source.now());
+                    // #4565: the only removal path for transactions that are
+                    // sent but never reach `completed()` (relayed UPDATE
+                    // broadcasts, gossip's `Transaction::NULL`) on a peer that
+                    // stays connected.
+                    let swept = live_tx_tracker.sweep_expired();
+                    if swept > 0 {
+                        tracing::debug!(
+                            swept,
+                            tracked = live_tx_tracker.tracked_transaction_count(),
+                            "Swept live transactions past their retention"
+                        );
+                    }
                 }
 
                 let old_missing = std::mem::take(&mut delayed);
+                // An op deferred last tick (still `under_progress`, inside the
+                // 5x TTL cutoff) is timed out now. Every op runs on a driver
+                // that owns its own timeout reporting (via
+                // `Relay*InflightGuard` failure paths or
+                // `RetryLoopOutcome::Exhausted`), so nothing is re-deferred.
                 for tx in old_missing {
-                    // Every op runs on a driver and owns
-                    // its own timeout reporting (via
-                    // `Relay*InflightGuard` failure paths or
-                    // `RetryLoopOutcome::Exhausted`). Nothing for the
-                    // GC sweep to remove per-op anymore.
-                    let still_waiting = false;
-                    if still_waiting {
-                        delayed.push(tx);
-                    } else {
-                        ops.under_progress.remove(&tx);
-                        tracing::info!(
-                            tx = %tx,
-                            tx_type = ?tx.transaction_type(),
-                            elapsed_ms = tx.elapsed().as_millis(),
-                            ttl_ms = crate::config::OPERATION_TTL.as_millis(),
-                            "Transaction timed out"
-                        );
+                    ops.under_progress.remove(&tx);
+                    tracing::info!(
+                        tx = %tx,
+                        tx_type = ?tx.transaction_type(),
+                        elapsed_ms = tx.elapsed().as_millis(),
+                        ttl_ms = crate::config::OPERATION_TTL.as_millis(),
+                        "Transaction timed out"
+                    );
 
-                        notify_transaction_timeout(&event_loop_notifier, tx);
-                        live_tx_tracker.remove_finished_transaction(tx);
+                    notify_transaction_timeout(&event_loop_notifier, tx);
+                    live_tx_tracker.remove_finished_transaction(tx);
 
-                        // Clean up request router to prevent stale entries from blocking
-                        // subsequent requests for the same resource after timeout
-                        if let Some(router) = request_router.get() {
-                            router.complete_operation(tx);
-                        }
+                    // Clean up request router to prevent stale entries from blocking
+                    // subsequent requests for the same resource after timeout
+                    if let Some(router) = request_router.get() {
+                        router.complete_operation(tx);
                     }
                 }
 
@@ -3235,7 +3633,9 @@ async fn garbage_cleanup_task(
                 // Absolute cutoff for under_progress ops: 5× normal TTL (5 minutes).
                 // Without this, operations stuck in under_progress are exempt from GC forever.
                 let absolute_cutoff: Reverse<Transaction> =
-                    Reverse(Transaction::ttl_transaction_with_multiplier(5));
+                    Reverse(Transaction::ttl_transaction_with_multiplier(
+                        crate::config::UNDER_PROGRESS_TTL_MULTIPLIER,
+                    ));
                 for Reverse(tx) in ttl_set.split_off(&older_than).into_iter() {
                     if ops.under_progress.contains(&tx) {
                         // Allow extended lifetime unless absolute timeout exceeded.
@@ -3247,34 +3647,19 @@ async fn garbage_cleanup_task(
                         }
                         tracing::warn!(tx = %tx, "Cleaning up under_progress op that exceeded absolute timeout (5× TTL)");
                         ops.under_progress.remove(&tx);
-                        // Fall through to normal cleanup below
                     }
-                    // Same as above: every op owns its own timeout
-                    // reporting; the GC sweep has nothing per-op to
-                    // remove.
-                    let removed = false;
-                    if removed {
-                        tracing::info!(
-                            tx = %tx,
-                            tx_type = ?tx.transaction_type(),
-                            elapsed_ms = tx.elapsed().as_millis(),
-                            ttl_ms = crate::config::OPERATION_TTL.as_millis(),
-                            "Transaction timed out"
-                        );
-
-                        notify_transaction_timeout(&event_loop_notifier, tx);
-                        live_tx_tracker.remove_finished_transaction(tx);
-
-                        // Clean up request router to prevent stale entries from blocking
-                        // subsequent requests for the same resource after timeout
-                        if let Some(router) = request_router.get() {
-                            router.complete_operation(tx);
-                        }
-                    }
+                    // Every op owns its own timeout reporting, so the GC
+                    // sweep has nothing else to remove per op. Live-tracker
+                    // entries are swept by age above (#4565).
                 }
             },
         }
     }
+    // Do NOT return: this task is registered with `BackgroundTaskMonitor`,
+    // whose `wait_for_any_exit` treats a clean return as a fatal "task exited
+    // unexpectedly". Per the #4292 convention a monitored task whose work has
+    // ended parks on a future that never completes and holds no CPU.
+    std::future::pending::<()>().await;
 }
 
 #[cfg(test)]
@@ -3453,10 +3838,6 @@ mod tests {
              send_unsubscribe_upstream must no longer build a reconcile snapshot"
         );
         assert!(
-            !body.contains("action_set_divergence(&reconcile_actions"),
-            "the record-only collapse action-set shadow must be removed after the flip"
-        );
-        assert!(
             !body.contains("ReconcileShadowSite::Collapse"),
             "send_unsubscribe_upstream must no longer record the Collapse shadow — \
              the repurposed Collapse counter is recorded in reconcile_wants_collapse"
@@ -3540,9 +3921,10 @@ mod tests {
     /// recent local GET/PUT access into `has_recent_local_client_access`, and the
     /// collapse-gate legibility baseline MUST factor it out. Without the builder
     /// wiring, `contract_in_use` (which now ORs the field) would always see it
-    /// `false` and the P6 flip would drop a read-only / PUT-only contract's lease
-    /// even though `contracts_needing_renewal()` branch 3 keeps emitting it — the
-    /// regression this fix closes (invariant 3: reads/PUTs are permanent demand).
+    /// `false` and the P6 flip would collapse a read-only / PUT-only contract —
+    /// the regression this fix closes (invariant 3: reads/PUTs are permanent
+    /// demand). The renewal gate reads the signal without the builder; see
+    /// `renewal_gate_honours_each_demand_signal` in `ring.rs`.
     #[test]
     fn build_reconcile_inputs_wires_recent_local_client_access() {
         const SRC: &str = include_str!("op_state_manager.rs");
@@ -3551,8 +3933,8 @@ mod tests {
             builder.contains("has_recent_local_client_access: self")
                 && builder.contains("has_recent_local_client_access(contract)"),
             "build_reconcile_inputs must populate has_recent_local_client_access from \
-             ring.has_recent_local_client_access(contract) so the P6 renewal/collapse \
-             gate honors read/PUT demand (invariant 3)"
+             ring.has_recent_local_client_access(contract) so the P6 collapse gate \
+             honors read/PUT demand (invariant 3)"
         );
         let gate = braced_block_after(SRC, "pub(crate) fn reconcile_wants_collapse(");
         assert!(
@@ -3562,61 +3944,10 @@ mod tests {
         );
     }
 
-    /// Hardening pin (keystone step-2 completion, #4642): the shared edge-site
-    /// helper `record_reconcile_shadow_event` DRIVES NOTHING — reconcile's output
-    /// flows only into the focused divergence comparator + the per-site counter.
-    /// One pin covers the still-SHADOW edge sites (connection-drop, host-formation)
-    /// since they route through this helper. (The inbound-unsubscribe collapse was
-    /// FLIPPED to driving in P6 and no longer uses this record-only helper.)
+    /// Connection-drop disconnect bookkeeping pin: `on_ring_connection_lost`
+    /// keeps its production disconnect bookkeeping alongside its driven re-root.
     #[test]
-    fn record_reconcile_shadow_event_drives_nothing() {
-        const SRC: &str = include_str!("op_state_manager.rs");
-        let body = braced_block_after(SRC, "pub(crate) fn record_reconcile_shadow_event(");
-        assert!(
-            body.contains("action_set_divergence_focused"),
-            "the edge-site helper must compare via action_set_divergence_focused"
-        );
-        assert!(
-            body.contains("record_reconcile_shadow_comparison"),
-            "the edge-site helper must record the per-site divergence"
-        );
-        for driver in [
-            ".send(",
-            "self.ring.subscribe",
-            "self.ring.unsubscribe",
-            "send_unsubscribe",
-            "mark_subscription_pending",
-            "announce_contract_hosted",
-            "on_contract_hosted",
-            "on_contract_unhosted",
-            "notify_node_event",
-        ] {
-            assert!(
-                !body.contains(driver),
-                "record_reconcile_shadow_event must not drive `{driver}` — it records only"
-            );
-        }
-    }
-
-    /// Hardening pin (keystone step-2 completion, #4642): the still-SHADOW EDGE
-    /// decision site (host-formation) is wired to the record-only helper with its
-    /// own `ReconcileShadowSite`. A future edit that drops its shadow fails here.
-    /// (Inbound-unsubscribe was FLIPPED to driving in P6 — covered by
-    /// `collapse_decision_is_reconcile_driven`. Connection-drop was FLIPPED to
-    /// driving in piece F — covered by `connection_drop_re_root_is_driven`, no
-    /// longer a shadow site.)
-    #[test]
-    fn edge_sites_wire_the_record_only_helper() {
-        // Host-formation lives in operations/subscribe.rs.
-        let sub = include_str!("../operations/subscribe.rs");
-        assert!(sub.contains("ReconcileShadowSite::HostFormation"));
-        assert!(sub.contains("record_reconcile_shadow_event"));
-        // Host-formation GET path lives in operations/get/op_ctx_task.rs.
-        let get = include_str!("../operations/get/op_ctx_task.rs");
-        assert!(get.contains("ReconcileShadowSite::HostFormation"));
-        assert!(get.contains("record_reconcile_shadow_event"));
-        // Connection-drop still runs its production disconnect bookkeeping
-        // (behavior-preserving) even though its re-root now DRIVES.
+    fn on_ring_connection_lost_keeps_disconnect_bookkeeping() {
         const SRC: &str = include_str!("op_state_manager.rs");
         let drop_body = braced_block_after(SRC, "pub(crate) fn on_ring_connection_lost(");
         assert!(
@@ -3631,10 +3962,8 @@ mod tests {
     /// counterpart to `collapse_decision_is_reconcile_driven` for the piece-F flip.
     ///
     /// Asserts, by source scrape:
-    /// - `on_ring_connection_lost` no longer records the ConnectionDrop shadow
-    ///   (`record_reconcile_shadow_event` gone from its body) and instead drives a
-    ///   PROMPT re-root via `spawn_prompt_reroots` — i.e. the old
-    ///   record-only-with-`|_| Vec::new()` arm is gone.
+    /// - `on_ring_connection_lost` drives a prompt re-root via
+    ///   `spawn_prompt_reroots` (the old record-only `|_| Vec::new()` arm is gone).
     /// - `spawn_prompt_reroots` carries every storm-safety guard: the zero-connection
     ///   guard, the bounded candidate scan, the per-drop cap
     ///   (`MAX_PROMPT_REROOTS_PER_DROP`), the per-contract backoff/dedup
@@ -3649,11 +3978,6 @@ mod tests {
         assert!(
             drop_body.contains("spawn_prompt_reroots"),
             "on_ring_connection_lost must DRIVE a prompt re-root via spawn_prompt_reroots"
-        );
-        assert!(
-            !drop_body.contains("record_reconcile_shadow_event"),
-            "the connection-drop re-root must DRIVE, not record a shadow — the \
-             record-only helper must be gone from on_ring_connection_lost"
         );
         assert!(
             !drop_body.contains("|_| Vec::new()"),
@@ -4708,16 +5032,10 @@ mod tests {
             holder.public().clone(),
             false,
         ));
-        crate::operations::subscribe::register_downstream_subscriber(
-            &op_manager,
+        op_manager.ring.add_downstream_subscriber(
             &key,
-            holder_addr,
-            Some(holder.public()),
-            None,
-            &crate::message::Transaction::new::<crate::operations::subscribe::SubscribeMsg>(),
-            "",
-        )
-        .await;
+            crate::ring::interest::PeerKey::from(holder.public().clone()),
+        );
         assert!(
             op_manager
                 .build_reconcile_inputs(&key)
@@ -4913,6 +5231,168 @@ mod tests {
 
         assert!(!op_manager.spawn_stranded_recovery_reroot(key));
         assert!(op_manager.ring.can_request_subscription(&key));
+    }
+
+    // ===== Local-hit re-root (#6841) =====
+
+    /// Connect a co-host strictly closer to the key than we are and register it
+    /// as hosting `key`, as in
+    /// `stranded_recovery_reroot_skips_when_a_closer_cohost_exists`.
+    fn add_closer_cohost(
+        op_manager: &OpManager,
+        key: &ContractKey,
+    ) -> crate::ring::interest::PeerKey {
+        let key_loc = crate::ring::Location::from(key);
+        let own_dist = op_manager
+            .ring
+            .connection_manager
+            .own_location()
+            .location()
+            .expect("own location")
+            .distance(key_loc);
+        let cohost_addr = (35000u16..36000)
+            .map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+            .find(|addr| crate::ring::Location::from_address(addr).distance(key_loc) < own_dist)
+            .expect("an address closer to the key");
+        let cohost = crate::transport::TransportKeypair::new();
+        assert!(op_manager.ring.connection_manager.add_connection(
+            crate::ring::Location::from_address(&cohost_addr),
+            cohost_addr,
+            cohost.public().clone(),
+            false,
+        ));
+        register_hub_cohosting(op_manager, cohost.public(), &[*key.id()]);
+        assert!(
+            op_manager
+                .build_reconcile_inputs(key)
+                .expect("not distance-blind")
+                .computed_upstream
+                .is_some(),
+            "precondition: the co-host is our computed upstream"
+        );
+        crate::ring::interest::PeerKey::from(cohost.public().clone())
+    }
+
+    fn local_hit_requester(n: u8) -> std::net::SocketAddr {
+        std::net::SocketAddr::from(([10, 9, 0, n], 31337))
+    }
+
+    /// A local hit on a host that sees a closer co-host but holds no upstream
+    /// interest (both are unlinked copies, such as transit PUT stores) must
+    /// subscribe toward it now. Answering stamped the host subscribed, so
+    /// reconcile asks for neither a re-root nor a subscribe, and the recovery
+    /// gate alone skips it (two-hop island, review of #6841).
+    #[tokio::test(flavor = "current_thread")]
+    async fn local_hit_reroot_links_a_host_below_an_unlinked_cohost() {
+        let (op_manager, _guards) = build_reroot_test_op_manager("local-hit-unlinked").await;
+        seed_location_and_one_connection(&op_manager);
+        let key = reroot_contract_key(0x62);
+        op_manager.ring.subscribe(key);
+        op_manager
+            .ring
+            .add_client_subscription(key.id(), crate::client_events::ClientId::FIRST);
+        add_closer_cohost(&op_manager, &key);
+
+        assert!(
+            !op_manager.spawn_stranded_recovery_reroot(key),
+            "control: the recovery gate skips a host with a closer co-host"
+        );
+        assert!(
+            op_manager.spawn_local_hit_reroot(key, local_hit_requester(1)),
+            "a local-hit host with no upstream link must subscribe toward its closer co-host"
+        );
+        assert!(
+            !op_manager.ring.can_request_subscription(&key),
+            "the subscribe must claim the per-contract slot"
+        );
+    }
+
+    /// A local hit is not demand by itself: a requester closer to the key (or
+    /// one gone before we check) leaves the contract not in use, and a
+    /// demandless copy below a closer co-host must not subscribe toward it,
+    /// exactly as reconcile would not (review of #6841).
+    #[tokio::test(flavor = "current_thread")]
+    async fn local_hit_reroot_skips_a_demandless_copy_below_a_cohost() {
+        let (op_manager, _guards) = build_reroot_test_op_manager("local-hit-idle").await;
+        seed_location_and_one_connection(&op_manager);
+        let key = reroot_contract_key(0x64);
+        op_manager.ring.subscribe(key);
+        add_closer_cohost(&op_manager, &key);
+        assert!(
+            !reconcile::contract_in_use(
+                &op_manager
+                    .build_reconcile_inputs(&key)
+                    .expect("not distance-blind")
+            ),
+            "precondition: not in use"
+        );
+
+        for _ in 0..10 {
+            assert!(!op_manager.spawn_local_hit_reroot(key, local_hit_requester(1)));
+        }
+        assert!(
+            op_manager.ring.can_request_subscription(&key),
+            "a skipped link must not claim the slot"
+        );
+        // Skips are decided before the rate limit, so they spend no tokens.
+        assert!(
+            op_manager
+                .ring
+                .stranded_recovery_limiter
+                .try_admit_local_hit_reroot(local_hit_requester(1)),
+            "skipped local hits must not drain the requester's bucket"
+        );
+    }
+
+    /// A local-hit host already linked to its closer co-host (an upstream
+    /// interest is registered) has nothing to do.
+    #[tokio::test(flavor = "current_thread")]
+    async fn local_hit_reroot_skips_a_host_linked_to_its_cohost() {
+        let (op_manager, _guards) = build_reroot_test_op_manager("local-hit-linked").await;
+        seed_location_and_one_connection(&op_manager);
+        let key = reroot_contract_key(0x63);
+        op_manager.ring.subscribe(key);
+        op_manager
+            .ring
+            .add_client_subscription(key.id(), crate::client_events::ClientId::FIRST);
+        let cohost = add_closer_cohost(&op_manager, &key);
+        op_manager
+            .interest_manager
+            .register_peer_interest(&key, cohost, None, true);
+
+        assert!(!op_manager.spawn_local_hit_reroot(key, local_hit_requester(1)));
+        assert!(op_manager.ring.can_request_subscription(&key));
+    }
+
+    /// One requester subscribing to many cached contracts cannot fan out a
+    /// re-root per contract: its bucket caps it, and another requester is
+    /// unaffected (review of #6841).
+    #[tokio::test(flavor = "current_thread")]
+    async fn local_hit_reroot_is_rate_limited_per_requester() {
+        let (op_manager, _guards) = build_reroot_test_op_manager("local-hit-rate").await;
+        seed_location_and_one_connection(&op_manager);
+        let burst = crate::ring::stranded_recovery::PER_REQUESTER_BURST as u8;
+        let keys: Vec<_> = (0..burst + 2)
+            .map(|n| reroot_contract_key(0x70 + n))
+            .collect();
+        for key in &keys {
+            op_manager.ring.subscribe(*key);
+            op_manager
+                .ring
+                .add_client_subscription(key.id(), crate::client_events::ClientId::FIRST);
+        }
+        let spawned = keys[..burst as usize + 1]
+            .iter()
+            .filter(|key| op_manager.spawn_local_hit_reroot(**key, local_hit_requester(1)))
+            .count();
+        assert_eq!(
+            spawned, burst as usize,
+            "one requester is capped at its burst"
+        );
+        assert!(
+            op_manager.spawn_local_hit_reroot(keys[burst as usize + 1], local_hit_requester(2)),
+            "another requester is not starved by the first"
+        );
     }
 
     /// With no connections there is nowhere to route a re-root.
@@ -6487,6 +6967,120 @@ mod tests {
         );
     }
 
+    /// #6679: a client's streaming-PUT permit attached to a PUT driver's
+    /// in-flight guard is held exactly as long as the guard, so it is released
+    /// wherever the driver drops the guard (before a follow-up subscription,
+    /// or when the driver ends), and the client's next PUT can start.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn inflight_put_guard_holds_the_client_put_permit() {
+        use futures::FutureExt;
+
+        let (op_manager, _rx, _peers, _guards) =
+            crate::operations::route_attempt::driver_test_support::op_manager_with_peers(
+                "inflight-put-guard-permit",
+                1,
+            )
+            .await;
+        let admission = op_manager.client_put_admission.clone();
+        let client = crate::client_events::ClientId::next();
+        let cap = crate::client_events::client_put_admission::PER_CLIENT_STREAMING_PUTS;
+
+        let mut guards = Vec::new();
+        for i in 0..cap {
+            let mut guard = op_manager.track_inflight_put(ContractInstanceId::new([i as u8; 32]));
+            guard.hold_client_put_permit(
+                admission
+                    .acquire(client, ContractInstanceId::new([0xEE; 32]))
+                    .await
+                    .unwrap(),
+            );
+            guards.push(guard);
+        }
+        let mut next = Box::pin(admission.acquire(client, ContractInstanceId::new([0xEE; 32])));
+        assert!(
+            (&mut next).now_or_never().is_none(),
+            "the guards must keep their permits"
+        );
+
+        drop(guards.pop());
+        assert!(
+            next.now_or_never().is_some(),
+            "dropping a guard must release its permit"
+        );
+        drop(guards);
+        assert_eq!(admission.tracked_clients(), 0);
+    }
+
+    /// `InflightPutGuard` refcounts concurrent PUTs for the same contract,
+    /// isolates distinct contracts, removes the entry and closes its watch
+    /// channel only when the last guard drops, and cleans up on panic (#6513).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn inflight_put_guard_refcounts_isolates_contracts_and_clears_on_panic() {
+        let (op_manager, _rx, _peers, _guards) =
+            crate::operations::route_attempt::driver_test_support::op_manager_with_peers(
+                "inflight-put-guard-raii",
+                1,
+            )
+            .await;
+
+        let id_a = ContractInstanceId::new([0xA1; 32]);
+        let id_b = ContractInstanceId::new([0xB2; 32]);
+
+        assert!(!op_manager.has_inflight_put(&id_a));
+        assert!(op_manager.subscribe_inflight_put_done(&id_a).is_none());
+        assert_eq!(op_manager.inflight_puts_len(), 0);
+
+        let g_a1 = op_manager.track_inflight_put(id_a);
+        let g_a2 = op_manager.track_inflight_put(id_a);
+        let g_b = op_manager.track_inflight_put(id_b);
+
+        assert!(op_manager.has_inflight_put(&id_a));
+        assert!(op_manager.has_inflight_put(&id_b));
+        assert_eq!(op_manager.inflight_puts_len(), 2);
+
+        let mut done_a = op_manager
+            .subscribe_inflight_put_done(&id_a)
+            .expect("id_a has in-flight PUT");
+
+        // Dropping one of two guards for id_a must keep id_a tracked and keep
+        // the completion watch open.
+        drop(g_a1);
+        assert!(op_manager.has_inflight_put(&id_a));
+        assert_eq!(op_manager.inflight_puts_len(), 2);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), done_a.changed())
+                .await
+                .is_err(),
+            "watch must remain pending while a second guard for id_a is still alive"
+        );
+
+        // Dropping the last guard for id_a removes the entry and closes the
+        // watch immediately without disturbing id_b.
+        drop(g_a2);
+        assert!(!op_manager.has_inflight_put(&id_a));
+        assert!(op_manager.has_inflight_put(&id_b));
+        assert_eq!(op_manager.inflight_puts_len(), 1);
+        assert!(
+            done_a.changed().await.is_err(),
+            "watch must close when the last guard for id_a drops"
+        );
+
+        drop(g_b);
+        assert!(!op_manager.has_inflight_put(&id_b));
+        assert_eq!(op_manager.inflight_puts_len(), 0);
+
+        // A panic while holding the guard must still drop and clean up.
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = op_manager.track_inflight_put(id_a);
+            assert!(op_manager.has_inflight_put(&id_a));
+            assert_eq!(op_manager.inflight_puts_len(), 1);
+            panic!("simulated PUT driver panic");
+        }));
+        assert!(panic_res.is_err());
+        assert!(!op_manager.has_inflight_put(&id_a));
+        assert_eq!(op_manager.inflight_puts_len(), 0);
+    }
+
     /// Source-grep pin: the four handshake-participating atomic ops
     /// MUST use `Ordering::SeqCst`. Codex r3 + skeptical r3 finding
     /// — `Relaxed` is insufficient for a two-variable Dekker-style
@@ -7027,6 +7621,408 @@ mod tests {
                 .await,
             LocalCodeLookup::Miss
         ));
+    }
+
+    /// When `FetchCodeByHash` hits `ContractError::HandlerTimeout`,
+    /// `lookup_local_code` returns `LocalCodeLookup::Overloaded` rather than
+    /// misclassifying the timeout as `Miss`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn lookup_local_code_maps_handler_timeout_to_overloaded() {
+        let config_args = crate::config::ConfigArgs {
+            id: Some("lookup-local-code-handler-timeout".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config = crate::node::NodeConfig::new(config_args.build().await.expect("Config"))
+            .await
+            .expect("NodeConfig");
+        let (_notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, mut ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        tokio::spawn(async move {
+            while ch_channel.recv_from_sender().await.is_ok() {
+                // Intentionally keep waiting_responses open until timeout.
+            }
+        });
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = mpsc::channel(16);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = OpManager::new(
+            notification_tx,
+            ops_ch_channel,
+            &node_config,
+            crate::tracing::DynamicRegister::new(vec![]),
+            connection_manager,
+            result_router_tx,
+            &task_monitor,
+        )
+        .expect("OpManager::new");
+
+        let code_hash = CodeHash::new([0xEF; 32]);
+        let start = tokio::time::Instant::now();
+        let res = op_manager
+            .lookup_local_code(code_hash, crate::contract::Priority::NetworkRelay)
+            .await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= RELAY_HANDLER_TIMEOUT,
+            "relay FetchCodeByHash must hit HandlerTimeout, elapsed {elapsed:?}"
+        );
+        assert!(
+            matches!(res, LocalCodeLookup::Overloaded),
+            "HandlerTimeout on FetchCodeByHash must return Overloaded, got {res:?}"
+        );
+
+        let client_start = tokio::time::Instant::now();
+        let client_res = op_manager
+            .lookup_local_code(code_hash, crate::contract::Priority::ClientLocal)
+            .await;
+        let client_elapsed = client_start.elapsed();
+        assert!(
+            client_elapsed >= RELAY_HANDLER_TIMEOUT,
+            "client FetchCodeByHash must hit HandlerTimeout, elapsed {client_elapsed:?}"
+        );
+        assert!(
+            matches!(client_res, LocalCodeLookup::Overloaded),
+            "ClientLocal HandlerTimeout on FetchCodeByHash must return Overloaded, got {client_res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn outbound_target_peer_register_peek_unregister_and_completed() {
+        let config_args = crate::config::ConfigArgs {
+            id: Some("op-mgr-target-peer-test".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config = crate::node::NodeConfig::new(config_args.build().await.expect("Config"))
+            .await
+            .expect("NodeConfig");
+        let (_notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, _ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = mpsc::channel(16);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = OpManager::new(
+            notification_tx,
+            ops_ch_channel,
+            &node_config,
+            crate::tracing::DynamicRegister::new(vec![]),
+            connection_manager,
+            result_router_tx,
+            &task_monitor,
+        )
+        .expect("OpManager");
+        let cloned = op_manager.clone();
+
+        let tx = Transaction::new::<crate::operations::connect::ConnectMsg>();
+        let addr: SocketAddr = "198.51.100.240:9420".parse().unwrap();
+        let peer = PeerKeyLocation::new(
+            crate::transport::TransportKeypair::new().public().clone(),
+            addr,
+        );
+
+        assert_eq!(op_manager.peek_target_peer(&tx), None);
+        op_manager.register_target_peer(tx, peer.clone());
+        assert_eq!(cloned.peek_target_peer(&tx), Some(peer.clone()));
+
+        cloned.unregister_target_peer(&tx);
+        assert_eq!(op_manager.peek_target_peer(&tx), None);
+
+        op_manager.register_target_peer(tx, peer.clone());
+        assert_eq!(op_manager.peek_target_peer(&tx), Some(peer));
+        op_manager.completed(tx);
+        assert_eq!(op_manager.peek_target_peer(&tx), None);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn garbage_cleanup_task_sweeps_broadcast_dedup_cache_with_injected_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_args = crate::config::ConfigArgs {
+            id: Some("gc-sweeps-dedup-cache".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            config_paths: crate::config::ConfigPathsArgs {
+                config_dir: Some(dir.path().to_path_buf()),
+                data_dir: Some(dir.path().to_path_buf()),
+                log_dir: Some(dir.path().to_path_buf()),
+            },
+            ..Default::default()
+        };
+        let mut node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("Config"))
+                .await
+                .expect("NodeConfig");
+        let mock_time = Arc::new(crate::util::time_source::SharedMockTimeSource::new());
+        node_config.hosting_time_source_override = Some(mock_time.clone());
+
+        let (_notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, _ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = mpsc::channel(16);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = OpManager::new(
+            notification_tx,
+            ops_ch_channel,
+            &node_config,
+            crate::tracing::DynamicRegister::new(vec![]),
+            connection_manager,
+            result_router_tx,
+            &task_monitor,
+        )
+        .expect("OpManager::new");
+
+        let old_key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xA1; 32]),
+            CodeHash::new([0xA1; 32]),
+        );
+        let fresh_key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xB2; 32]),
+            CodeHash::new([0xB2; 32]),
+        );
+
+        let t0 = op_manager.interest_manager.now();
+        assert!(
+            !op_manager
+                .broadcast_dedup_cache
+                .check_and_insert(&old_key, b"old", true, t0)
+        );
+        assert_eq!(op_manager.broadcast_dedup_cache.len(), 1);
+
+        // Advance tokio time past TWO 60s GC cycles (125s -> tick 24 at T0 + 120s > DEDUP_TTL)
+        // WITHOUT advancing mock_time: if GC mistakenly used `tokio::time::Instant::now()`,
+        // tick 24 would see age 120s > 60s and prematurely evict `old_key`.
+        tokio::time::advance(Duration::from_secs(125)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            op_manager.broadcast_dedup_cache.len(),
+            1,
+            "GC must not prematurely expire entries when injected clock has not advanced"
+        );
+
+        // Now advance the injected clock past DEDUP_TTL (60s), record `fresh_key`
+        // at the new time, and let the next 60s GC tick run.
+        mock_time.advance_time(Duration::from_secs(61));
+        let t1 = op_manager.interest_manager.now();
+        assert!(
+            !op_manager
+                .broadcast_dedup_cache
+                .check_and_insert(&fresh_key, b"fresh", true, t1)
+        );
+        assert_eq!(op_manager.broadcast_dedup_cache.len(), 2);
+
+        tokio::time::advance(Duration::from_secs(65)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            op_manager.broadcast_dedup_cache.len(),
+            1,
+            "GC must sweep expired `old_key` while retaining `fresh_key`"
+        );
+        assert!(
+            op_manager
+                .broadcast_dedup_cache
+                .check_and_insert(&fresh_key, b"fresh", true, t1)
+        );
+
+        op_manager.ring.trigger_shutdown();
+    }
+
+    /// #4565: a transaction that is sent but never reaches `completed()`
+    /// (relayed UPDATE broadcasts, the gossip `Transaction::NULL`, a CONNECT
+    /// whose driver ended elsewhere) stayed in the live transaction tracker
+    /// until its peer disconnected, so a node with long-lived connections
+    /// leaked about one entry per relayed UPDATE (see #4565 and its PR for the
+    /// heap profile). The GC task must sweep entries that
+    /// have not been registered again within the retention window, while
+    /// leaving recent ones, and the `has_live_connection` signal they feed,
+    /// in place.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn garbage_cleanup_task_sweeps_live_transactions_that_never_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_args = crate::config::ConfigArgs {
+            id: Some("gc-live-tx-sweep".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            config_paths: crate::config::ConfigPathsArgs {
+                config_dir: Some(dir.path().to_path_buf()),
+                data_dir: Some(dir.path().to_path_buf()),
+                log_dir: Some(dir.path().to_path_buf()),
+            },
+            ..Default::default()
+        };
+        let node_config = crate::node::NodeConfig::new(config_args.build().await.expect("Config"))
+            .await
+            .expect("NodeConfig");
+        let (_notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, _ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = mpsc::channel(16);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = OpManager::new(
+            notification_tx,
+            ops_ch_channel,
+            &node_config,
+            crate::tracing::DynamicRegister::new(vec![]),
+            connection_manager,
+            result_router_tx,
+            &task_monitor,
+        )
+        .expect("OpManager::new");
+
+        let tracker = &op_manager.ring.live_tx_tracker;
+        let peer: std::net::SocketAddr = "10.0.0.1:31337".parse().unwrap();
+        let other: std::net::SocketAddr = "10.0.0.2:31337".parse().unwrap();
+        // A relayed UPDATE broadcast to two peers: the second registration
+        // rebinds the reverse index and leaves the first peer's entry behind.
+        let update = Transaction::new::<crate::operations::update::UpdateMsg>();
+        tracker.add_transaction(peer, update);
+        tracker.add_transaction(other, update);
+        // Gossip and control messages carry `Transaction::NULL`.
+        tracker.add_transaction(peer, *Transaction::NULL);
+        assert!(tracker.has_live_connection(peer));
+        assert!(tracker.has_live_connection(other));
+
+        // Drive the GC task's 5 s ticks (it sweeps the tracker every 12th).
+        async fn run_gc_for(d: Duration) {
+            for _ in 0..(d.as_secs() / 5) {
+                tokio::time::advance(Duration::from_secs(5)).await;
+                tokio::task::yield_now().await;
+            }
+        }
+        let retention = crate::ring::LIVE_TX_RETENTION;
+
+        // Inside the retention window nothing is swept, though several
+        // sweeps run.
+        run_gc_for(retention - Duration::from_secs(120)).await;
+        assert!(
+            tracker.has_live_connection(peer) && tracker.has_live_connection(other),
+            "entries younger than the retention window must survive the sweep"
+        );
+
+        // A transaction registered again stays; one that is not is swept.
+        let fresh = Transaction::new::<crate::operations::get::GetMsg>();
+        tracker.add_transaction(other, fresh);
+        // Past the retention for the first entries (with a sweep after it),
+        // well inside it for `fresh`.
+        run_gc_for(Duration::from_secs(180)).await;
+        assert!(
+            !tracker.has_live_connection(peer),
+            "never-completed transactions must not pin a peer forever"
+        );
+        assert_eq!(
+            tracker.active_transaction_count(),
+            1,
+            "only the transaction registered within the window may remain"
+        );
+        assert!(tracker.has_live_connection(other));
+
+        op_manager.ring.trigger_shutdown();
+    }
+
+    /// #6766: once every `OpManager` (and so every `new_transactions`
+    /// sender) is dropped, `garbage_cleanup_task` must neither spin nor
+    /// return. Before the fix `recv()` returned `None` on every poll and the
+    /// loop never broke, so the task spun at 100% CPU. Returning instead
+    /// would trip `BackgroundTaskMonitor::wait_for_any_exit`, which treats a
+    /// clean return as a fatal exit (#4292), so the task must park.
+    ///
+    /// Spinning is detected with a paused clock: tokio advances it only when
+    /// no task is runnable, so the long `sleep` below completes only if the
+    /// cleanup task has stopped polling. A spinning task keeps the runtime
+    /// busy forever, so the runtime runs on its own thread and this thread
+    /// fails the test when it does not finish within the real-time limit.
+    #[test]
+    fn garbage_cleanup_task_parks_without_spinning_when_op_manager_is_dropped() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let runner = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .expect("runtime");
+            let outcome = rt.block_on(async {
+                let dir = tempfile::tempdir().unwrap();
+                let config_args = crate::config::ConfigArgs {
+                    id: Some("gc-parks-on-drop".to_string()),
+                    mode: Some(crate::contract::OperationMode::Local),
+                    config_paths: crate::config::ConfigPathsArgs {
+                        config_dir: Some(dir.path().to_path_buf()),
+                        data_dir: Some(dir.path().to_path_buf()),
+                        log_dir: Some(dir.path().to_path_buf()),
+                    },
+                    ..Default::default()
+                };
+                let node_config =
+                    crate::node::NodeConfig::new(config_args.build().await.expect("Config"))
+                        .await
+                        .expect("NodeConfig");
+
+                let (_notification_rx, notification_tx) =
+                    crate::node::event_loop_notification_channel();
+                let (ops_ch_channel, _ch_channel, _wait_for_event) =
+                    crate::contract::contract_handler_channel();
+                let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+                let (result_router_tx, _result_router_rx) = mpsc::channel(16);
+                let task_monitor =
+                    crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+                {
+                    let op_manager = OpManager::new(
+                        notification_tx,
+                        ops_ch_channel,
+                        &node_config,
+                        crate::tracing::DynamicRegister::new(vec![]),
+                        connection_manager,
+                        result_router_tx,
+                        &task_monitor,
+                    )
+                    .expect("OpManager::new");
+                    // Exercise the receive arm once before the channel closes.
+                    op_manager
+                        .new_transactions
+                        .try_send(Transaction::new::<crate::operations::get::GetMsg>())
+                        .expect("queue a transaction");
+                }
+
+                // Completes only once no task is runnable (see the doc comment).
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+
+                match tokio::time::timeout(
+                    Duration::from_secs(600),
+                    task_monitor.wait_for_any_exit(),
+                )
+                .await
+                {
+                    Err(_elapsed) => Ok(()),
+                    Ok(exit) => Err(format!(
+                        "a monitored task exited after the OpManager was dropped; \
+                         a monitored task must park, not return (#4292). If it is \
+                         garbage_cleanup, its loop returned instead of parking: {exit}"
+                    )),
+                }
+            });
+            // The receiver is gone only if the test thread already failed
+            // on its timeout, so there is no one left to report to.
+            if done_tx.send(outcome).is_err() {
+                eprintln!("test thread stopped waiting before the runtime finished");
+            }
+        });
+
+        match done_rx.recv_timeout(std::time::Duration::from_secs(60)) {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => panic!("{msg}"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!(
+                "the runtime never went idle after the OpManager was dropped: a task \
+                 is spinning (garbage_cleanup_task on its closed channel is the case \
+                 this test exists for, #6766), or a blocking task never finished"
+            ),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if let Err(panic) = runner.join() {
+                    std::panic::resume_unwind(panic);
+                }
+                panic!("runtime thread ended without reporting an outcome");
+            }
+        }
     }
 }
 

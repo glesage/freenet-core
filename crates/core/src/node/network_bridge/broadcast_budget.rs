@@ -15,11 +15,29 @@
 //!   exact wire length (`tokens` may go negative down to `-MAX_DEBT_BYTES` so
 //!   a legitimate state larger than the burst never deadlocks).
 //! - While `tokens < 0`, `BroadcastQueue::pop_ready` skips that contract's legs
-//!   without blocking healthy contracts in the same lane. Because
+//!   (except small ones, see the next bullet) without blocking healthy
+//!   contracts in the same lane. Because
 //!   `BroadcastQueue` holds at most one pending entry per `(contract, peer)`,
 //!   any newer updates arriving while deferred overwrite the queued state in
 //!   place (`SkipSuperseded`) and coalesce automatically into a single send
 //!   once tokens refill.
+//! - Small-leg fast path (#6841): while `tokens < 0`, a leg whose queued state
+//!   is at most [`SMALL_LEG_BYTES`] may still go, one at a time per contract,
+//!   against a separate per-contract allowance ([`SMALL_LEG_BURST_BYTES`]
+//!   burst, [`SMALL_LEG_RATE_BYTES_PER_SEC`] refill). The allowance is charged
+//!   the leg's real wire bytes in full, so an oversize leg closes the fast
+//!   path until repaid; anything beyond `SMALL_LEG_BYTES` (a larger state
+//!   substituted at send time, a large summary) is also charged to the main
+//!   bucket so it is paced like any large leg. Over any window of `t`
+//!   seconds a contract therefore sends at most `burst + rate x t` bytes this
+//!   way plus one leg. That leg is normally small, but a state written after
+//!   admission and substituted at send time can make it a full state: it is
+//!   charged after the fact, and both clamps sit at `-MAX_DEBT_BYTES`, so
+//!   this can happen once per repayment of the allowance (up to about 28 h
+//!   for a maximum-size state). A leg within `SMALL_LEG_BYTES` on the wire
+//!   never touches the main bucket, so large legs are paced exactly as before.
+//!   Without it, a tombstone queued behind one 5 MB leg on a 100 KB/s relay
+//!   waited out the whole debt, about 20 minutes.
 //! - When a contract has spent over half its burst (`tokens < burst / 2`) or
 //!   when admitting another leg could overshoot remaining tokens based on its
 //!   queued `state_size`, at most one un-debited leg probes at a time so a
@@ -47,15 +65,59 @@ use tokio::time::Instant;
 use crate::transport::global_bandwidth::GlobalBandwidthManager;
 use crate::util::time_source::DynTimeSource;
 
-/// Default sustained per-contract broadcast ceiling: 4 KiB/s (~14.7 MB/h,
-/// ~350 MB/day per contract per node). Offline simulation over 51,791 live
-/// `(peer, contract)` series showed 0% throttling on active chat rooms while
-/// pacing runaway multi-MB contracts that accounted for >60% of broadcast bytes.
-pub(crate) const DEFAULT_CONTRACT_BUDGET_BYTES_PER_SEC: f64 = 4.0 * 1024.0;
+/// Share of the node's configured upload cap (#6375 / #6465) that one
+/// contract's sustained broadcast budget refills at (#6583). The rate is a
+/// quantity the node controls, never one the contract can raise: a contract
+/// choosing a larger state gets the same rate.
+///
+/// At the default 1 MB/s peer cap this is 20,000 B/s, so a relay that ends
+/// 50 MiB in debt (one maximum-size leg) is clear again in about 44 minutes,
+/// where the former flat 4 KiB/s took about 3.6 hours (#6592). The share
+/// binds for caps between about 200 KiB/s and 1.6 MB/s; below that the 4 KiB/s
+/// floor does, above it the 32 KiB/s ceiling. `NODE_CAP_SINGLE_CONTRACT_SHARE`
+/// binds between about 2.5 KiB/s and 20 KiB/s, and
+/// `MIN_CONTRACT_BUDGET_BYTES_PER_SEC` below that.
+///
+/// The bound is per contract, not per node: about 50 contracts paced at the
+/// same time can claim a default peer's whole uplink (about 250 at the former
+/// 4 KiB/s). The offline replay of live traffic behind this choice is in
+/// PR #6628 (which implemented #6583).
+pub(crate) const NODE_CAP_CONTRACT_RATE_SHARE: f64 = 0.02;
 
-/// Default per-contract burst capacity: 2 MiB. Absorbs normal interactive
-/// spikes and full-state syncs for medium contracts with zero added delay.
-pub(crate) const DEFAULT_CONTRACT_BURST_BYTES: f64 = 2.0 * 1024.0 * 1024.0;
+/// Lower floor on the cap-derived rate: 4 KiB/s (~14.7 MB/h, ~350 MB/day per
+/// contract per node), the flat rate #5057 shipped with. It applies to caps
+/// below 200 KiB/s, except that `NODE_CAP_SINGLE_CONTRACT_SHARE` takes a cap
+/// below about 20 KiB/s under it (`total-bandwidth-limit` has no minimum).
+pub(crate) const CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC: f64 = 4.0 * 1024.0;
+
+/// Sustained per-contract rate on a node WITHOUT an upload cap, and the
+/// ceiling for a capped one: 32 KiB/s (~2.8 GB/day per contract per node).
+/// Applying it to capped nodes too means that setting a cap never gives a
+/// contract more than an uncapped node would.
+///
+/// "Without an upload cap" means no total cap: gateways, hosted-mode servers,
+/// `total-bandwidth-limit = 0`, and a peer that set only the per-connection
+/// `bandwidth-limit` (`NetworkApiConfig::effective_total_bandwidth_limit`).
+/// A per-connection limit bounds each connection, not the node's total
+/// uplink, so there is no total for the share to be taken from.
+pub(crate) const UNCAPPED_CONTRACT_BUDGET_BYTES_PER_SEC: f64 = 32.0 * 1024.0;
+
+/// Default per-contract burst capacity: 64 MiB, about 11 full-state legs of a
+/// 5.5 MB web container.
+///
+/// Web containers always send full state (a delta is impractical for them),
+/// so one republish costs `state_size` per co-host. With the former 2 MiB
+/// burst a single 5.5 MB republish could reach one co-host per ~23 minutes
+/// per node, serially, so an update took hours to spread (#6574). 64 MiB lets
+/// an occasional republish reach every co-host immediately. A contract
+/// republishing continuously is still paced to the sustained rate (see
+/// [`NODE_CAP_CONTRACT_RATE_SHARE`]): a full refill takes about 56 minutes at
+/// the default peer's 20,000 B/s and about 34 minutes uncapped. The one-shot
+/// exposure grows from 2 MiB to 64 MiB per contract per node (plus one leg,
+/// which could already be up to `MAX_STATE_SIZE`).
+/// This is the burst of a node WITHOUT an upload cap; a capped node's burst
+/// is sized from its uplink instead (see `BURST_UPLINK_SECONDS`).
+pub(crate) const DEFAULT_CONTRACT_BURST_BYTES: f64 = 64.0 * 1024.0 * 1024.0;
 
 /// Maximum share of a node's configured upload cap (#6375 / #6465) that any
 /// single contract's sustained broadcast budget may claim.
@@ -65,14 +127,73 @@ pub(crate) const NODE_CAP_SINGLE_CONTRACT_SHARE: f64 = 0.20;
 /// cap can never divide by zero or freeze convergence.
 pub(crate) const MIN_CONTRACT_BUDGET_BYTES_PER_SEC: f64 = 512.0;
 
-/// Ratio of burst capacity (in seconds of sustained rate) when scaling burst
-/// down proportionally with a lower node upload cap: 512s * 4 KiB/s = 2 MiB.
-const BURST_SECONDS: f64 = DEFAULT_CONTRACT_BURST_BYTES / DEFAULT_CONTRACT_BUDGET_BYTES_PER_SEC;
+/// Burst capacity, in seconds of sustained rate, on a node with no upload cap:
+/// 16384 s * 4 KiB/s = 64 MiB, so any uncapped rate of at least the floor gets
+/// the full [`DEFAULT_CONTRACT_BURST_BYTES`]. Only a test budget built with a
+/// smaller rate gets a proportionally smaller burst.
+const BURST_SECONDS: f64 = DEFAULT_CONTRACT_BURST_BYTES / CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC;
+
+/// On a node with an upload cap, one contract's burst may use at most this
+/// many seconds of the node's WHOLE uplink, or the pre-#6574 burst
+/// (`LEGACY_BURST_SECONDS` of the per-contract rate) if that is larger: at a
+/// 20 KiB/s cap that floor is 2 MiB, about 102 s. Without it the 64 MiB burst
+/// would occupy a 20 KiB/s uplink for about 55 minutes, because the
+/// per-contract rate sits at its 4 KiB/s floor for any cap between 20 and
+/// 200 KiB/s.
+const BURST_UPLINK_SECONDS: f64 = 100.0;
+
+/// Floor for a capped node's burst, in seconds of its per-contract rate: the
+/// pre-#6574 scaling (2 MiB at the 4 KiB/s floor), so no capped node gets a
+/// smaller burst than it had before.
+const LEGACY_BURST_SECONDS: f64 = 512.0;
 
 /// Hard ceiling on negative token debt per contract (50 MiB, matching
 /// `MAX_STATE_SIZE`). Prevents unbounded debt accumulation while still letting
 /// any valid single state send once its bucket reaches zero.
 const MAX_DEBT_BYTES: f64 = 50.0 * 1024.0 * 1024.0;
+
+/// Largest leg (estimated by its queued state size) that may use the
+/// small-leg fast path while its contract is in debt (#6841).
+///
+/// The budget debits a leg after it is sent, so the NEXT leg of the contract
+/// pays for it. Without a fast path an 8-byte tombstone queued behind one
+/// 5 MB leg on a relay capped at 100 KB/s (4096 B/s per contract) waits the
+/// whole 5 MB of debt, about 20 minutes, although its own cost is
+/// negligible. A leg at most this size is admitted while the contract is in
+/// debt if the contract's separate small-leg allowance is positive and no
+/// other fast-path leg of the contract is in flight; it debits that
+/// allowance by its real wire bytes, not the main bucket, so the pacing of
+/// large legs is unchanged.
+///
+/// The size is only an admission estimate: the wire message also carries the
+/// sender's summary and fan-out list, and the send may substitute a newer
+/// stored state. The allowance is therefore charged the full wire bytes,
+/// wire bytes beyond this size are also charged to the main bucket, and
+/// fast-path legs are serialized per contract so each is charged before the
+/// next is admitted.
+pub(crate) const SMALL_LEG_BYTES: usize = 4 * 1024;
+
+/// Burst of the per-contract small-leg allowance: sixteen maximum-size small
+/// legs, enough to fan a tombstone or a small state out to a relay's
+/// co-hosts at once even with a wide fan-out list on each leg. Small next to
+/// the main bucket's burst (at least `512 s x rate`: 256 KiB at the lowest
+/// rate, 2 MiB from the usual 4 KiB/s floor).
+pub(crate) const SMALL_LEG_BURST_BYTES: f64 = 64.0 * 1024.0;
+
+/// Refill rate of the per-contract small-leg allowance. This bounds what a
+/// contract that keeps itself in debt can send through the fast path: at
+/// most `SMALL_LEG_BURST_BYTES + SMALL_LEG_RATE_BYTES_PER_SEC x t` bytes over
+/// any window of `t` seconds (plus one leg), on top of its main-bucket
+/// pacing: an eighth of the usual 4 KiB/s floor, and equal to the main rate
+/// of a node capped so low that its per-contract rate sits at
+/// [`MIN_CONTRACT_BUDGET_BYTES_PER_SEC`] (so at most doubling that contract's
+/// combined rate). The bound is per contract per node, like the main bucket:
+/// if every one of the `MAX_TRACKED` contracts were in debt and sending small
+/// states the aggregate could reach about 2 MiB/s after a one-off 256 MiB of
+/// bursts (each contract must first spend its own main burst to get into
+/// debt), which the node's own egress cap still bounds. A contract that moves
+/// from the overflow bucket to its own bucket can use both allowances once.
+pub(crate) const SMALL_LEG_RATE_BYTES_PER_SEC: f64 = 512.0;
 
 /// Cap on the sleep duration returned to `drain_lane` for a paced contract.
 /// Ensures that raising or clearing the node's live upload cap in the
@@ -107,6 +228,18 @@ struct ContractBucket {
     /// Reset to `0.0` whenever `in_flight == 0` so floating-point drift never
     /// accumulates.
     in_flight_estimated_bytes: f64,
+    /// Small-leg fast-path allowance (#6841): bytes legs of at most
+    /// [`SMALL_LEG_BYTES`] may spend while `tokens < 0`. Debited at admission
+    /// by the estimate, corrected to the full wire length on commit (it may go
+    /// deeply negative, never forgiven beyond `-MAX_DEBT_BYTES`), refunded if
+    /// the leg is dropped unsent.
+    small_tokens: f64,
+    /// Fast-path legs currently in flight (at most one: they are serialized
+    /// per contract so a leg whose wire size overshoots its estimate is
+    /// charged before the next is admitted). Counted apart from `in_flight` so
+    /// they never serialize or delay main-bucket legs; also keeps the bucket
+    /// from being pruned while a leg is outstanding.
+    fast_in_flight: u32,
     paced: bool,
     /// Set when a sibling leg was parked on `InFlightSerialized` (`wake_in: None`).
     /// Cleared and signaled on the next `finish_claim` regardless of whether
@@ -123,6 +256,8 @@ impl ContractBucket {
             last_refill: now,
             in_flight: 0,
             in_flight_estimated_bytes: 0.0,
+            small_tokens: SMALL_LEG_BURST_BYTES,
+            fast_in_flight: 0,
             paced: false,
             has_serialized_waiter: false,
         }
@@ -134,10 +269,25 @@ impl ContractBucket {
             .as_secs_f64();
         if elapsed > 0.0 {
             self.tokens = (self.tokens + elapsed * rate_bps).min(burst);
+            self.small_tokens = (self.small_tokens + elapsed * SMALL_LEG_RATE_BYTES_PER_SEC)
+                .min(SMALL_LEG_BURST_BYTES);
             self.last_refill = now;
-        } else if self.tokens > burst {
+        } else if now >= self.last_refill && self.tokens > burst {
             self.tokens = burst;
         }
+    }
+
+    /// Whether the small-leg allowance is still repaying anything. `prune`
+    /// keeps such a bucket, so routine pruning does not forgive the debt with
+    /// a fresh burst. Capacity eviction (`evict_idle_positive_batch`) ignores
+    /// it, so an owed allowance can never pin a table slot: a recreated
+    /// bucket's allowance is only usable once its main bucket is back in
+    /// debt, which costs a full main burst of egress first.
+    fn small_allowance_owed(&self, now: Instant) -> bool {
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        self.small_tokens + elapsed * SMALL_LEG_RATE_BYTES_PER_SEC < SMALL_LEG_BURST_BYTES
     }
 
     fn projected_tokens(&self, now: Instant, rate_bps: f64, burst: f64) -> f64 {
@@ -167,7 +317,25 @@ impl ContractBucket {
     ) -> BudgetCheck {
         self.refill(now, rate_bps, burst);
         if self.tokens < 0.0 {
-            let wake_in = clamped_wait(-self.tokens, rate_bps);
+            let mut wake_in = clamped_wait(-self.tokens, rate_bps);
+            if estimated_bytes <= SMALL_LEG_BYTES {
+                let shortfall = estimated_bytes as f64 - self.small_tokens;
+                if shortfall <= 0.0 {
+                    if self.fast_in_flight > 0 {
+                        // Woken by that leg's `finish_fast_path`.
+                        self.has_serialized_waiter = true;
+                        return BudgetCheck::InFlightSerialized;
+                    }
+                    // Small-leg fast path (#6841): `try_acquire` debits the
+                    // small allowance, never the main bucket.
+                    return BudgetCheck::Ready;
+                }
+                wake_in = wake_in.min(clamped_wait(shortfall, SMALL_LEG_RATE_BYTES_PER_SEC));
+            }
+            // Note: `paced` / `newly_paced` mark a deferral episode of this
+            // contract, which can now also be a small leg waiting on the
+            // small allowance. Fast-path admissions do not end the episode:
+            // the main bucket is still in debt.
             let newly_paced = !self.paced;
             self.paced = true;
             return BudgetCheck::Deferred {
@@ -180,6 +348,55 @@ impl ContractBucket {
             return BudgetCheck::InFlightSerialized;
         }
         BudgetCheck::Ready
+    }
+
+    /// Whether a leg admitted by `check_state` right now takes the small-leg
+    /// fast path. Call only after `check_state` returned `Ready` (which
+    /// refilled the bucket under the same lock).
+    fn is_fast_path(&self) -> bool {
+        self.tokens < 0.0
+    }
+
+    fn begin_fast_path(&mut self, estimated_bytes: usize) {
+        self.fast_in_flight = self.fast_in_flight.saturating_add(1);
+        self.small_tokens -= estimated_bytes as f64;
+    }
+
+    /// Settle a fast-path leg. Returns whether a sibling fast-path leg was
+    /// serialized behind it and must be woken.
+    fn finish_fast_path(
+        &mut self,
+        now: Instant,
+        rate_bps: f64,
+        burst: f64,
+        estimated_bytes: usize,
+        wire_bytes: Option<usize>,
+    ) -> bool {
+        self.refill(now, rate_bps, burst);
+        self.fast_in_flight = self.fast_in_flight.saturating_sub(1);
+        // Charge the REAL wire bytes (summary, fan-out list, a substituted
+        // newer state) to the allowance in full: an oversize leg closes the
+        // fast path for this contract until it is repaid at
+        // SMALL_LEG_RATE_BYTES_PER_SEC, so oversize legs cannot follow one
+        // another. Only this contract loses its fast path (it falls back to
+        // main pacing), and capacity eviction ignores an owed allowance, so
+        // the long repayment cannot pin a table slot.
+        let charged = wire_bytes.unwrap_or(0);
+        self.small_tokens = (self.small_tokens + estimated_bytes as f64 - charged as f64)
+            .clamp(-MAX_DEBT_BYTES, SMALL_LEG_BURST_BYTES);
+        // Bytes beyond SMALL_LEG_BYTES were not small at all (for example a
+        // large state written between admission and send and substituted at
+        // send time): charge them to the main bucket as well, so large bytes
+        // never get past main-bucket pacing. A leg within SMALL_LEG_BYTES on
+        // the wire leaves the main bucket untouched.
+        let excess = charged.saturating_sub(SMALL_LEG_BYTES);
+        if excess > 0 {
+            self.tokens = (self.tokens - excess as f64).max(-MAX_DEBT_BYTES);
+        }
+        // `has_serialized_waiter` is shared with main-path serialization: a
+        // settle of either kind wakes both lanes, which costs at most a
+        // spurious rescan (every blocked waiter sets the flag again).
+        std::mem::take(&mut self.has_serialized_waiter)
     }
 
     fn begin_in_flight(&mut self, estimated_bytes: usize) {
@@ -270,11 +487,13 @@ impl BroadcastBudget {
     pub(crate) fn new(time_source: DynTimeSource) -> Self {
         Self::with_limits(
             time_source,
-            DEFAULT_CONTRACT_BUDGET_BYTES_PER_SEC,
+            UNCAPPED_CONTRACT_BUDGET_BYTES_PER_SEC,
             DEFAULT_CONTRACT_BURST_BYTES,
         )
     }
 
+    /// `default_rate_bps` is the uncapped rate and the ceiling of the
+    /// cap-derived rate; `default_burst_bytes` is the uncapped burst.
     pub(crate) fn with_limits(
         time_source: DynTimeSource,
         default_rate_bps: f64,
@@ -283,7 +502,7 @@ impl BroadcastBudget {
         let rate = if default_rate_bps.is_finite() {
             default_rate_bps.max(MIN_CONTRACT_BUDGET_BYTES_PER_SEC)
         } else {
-            DEFAULT_CONTRACT_BUDGET_BYTES_PER_SEC
+            UNCAPPED_CONTRACT_BUDGET_BYTES_PER_SEC
         };
         let burst = if default_burst_bytes.is_finite() {
             default_burst_bytes.max(1.0)
@@ -292,7 +511,7 @@ impl BroadcastBudget {
         };
         let now = time_source.now();
         Self {
-            buckets: DashMap::new(),
+            buckets: crate::util::compact_dashmap(),
             overflow: Mutex::new(ContractBucket::new(burst, now)),
             last_overflow_prune: Mutex::new(None),
             time_source,
@@ -320,26 +539,32 @@ impl BroadcastBudget {
     }
 
     /// Effective `(rate_bps, burst_bytes)` given the node's current live
-    /// upload cap. Lock-free (`AtomicUsize::load`).
+    /// upload cap. Lock-free (`AtomicUsize::load`). A bucket refills lazily,
+    /// so a cap change also applies to the time since that bucket was last
+    /// touched.
     pub(crate) fn effective_limits(&self) -> (f64, f64) {
-        let rate = match self
+        let cap = self
             .global_bandwidth
             .get()
-            .and_then(|mgr| mgr.effective_total_limit())
-        {
-            Some(cap_bps) => (cap_bps as f64 * NODE_CAP_SINGLE_CONTRACT_SHARE)
-                .min(self.default_rate_bps)
-                .max(MIN_CONTRACT_BUDGET_BYTES_PER_SEC),
-            None => self.default_rate_bps,
+            .and_then(|mgr| mgr.effective_total_limit());
+        let rate = contract_rate_for_cap(cap, self.default_rate_bps);
+        let burst = match cap {
+            Some(cap_bps) => (cap_bps as f64 * BURST_UPLINK_SECONDS)
+                .max(rate * LEGACY_BURST_SECONDS)
+                .min(self.default_burst_bytes),
+            None => self.default_burst_bytes.min(rate * BURST_SECONDS),
         };
-        let burst = self.default_burst_bytes.min(rate * BURST_SECONDS).max(1.0);
-        (rate, burst)
+        (rate, burst.max(1.0))
     }
 
     /// Snapshot `(now, rate_bps, burst_bytes)` once for batch queue scans.
+    /// Samples `now` before `effective_limits()` (matching `try_acquire` and
+    /// `finish_claim`) so a snapshot cannot pair a pre-cap-raise burst with a
+    /// post-cap-raise timestamp.
     pub(crate) fn snapshot(&self) -> (Instant, f64, f64) {
+        let now = self.time_source.now();
         let (rate, burst) = self.effective_limits();
-        (self.time_source.now(), rate, burst)
+        (now, rate, burst)
     }
 
     /// Fast read-only check used by `QueueState::evict_oldest` to identify
@@ -449,12 +674,18 @@ impl BroadcastBudget {
                 let mut overflow = self.overflow.lock();
                 match overflow.check_state(now, rate, burst, estimated_bytes) {
                     BudgetCheck::Ready => {
-                        overflow.begin_in_flight(estimated_bytes);
+                        let fast_path = overflow.is_fast_path();
+                        if fast_path {
+                            overflow.begin_fast_path(estimated_bytes);
+                        } else {
+                            overflow.begin_in_flight(estimated_bytes);
+                        }
                         drop(overflow);
                         return BudgetDecision::Ready(BudgetClaim {
                             budget: Arc::clone(self),
                             target: ClaimTarget::Overflow,
                             estimated_bytes,
+                            fast_path,
                             notify_small: Arc::clone(notify_small),
                             notify_large: Arc::clone(notify_large),
                         });
@@ -475,12 +706,18 @@ impl BroadcastBudget {
             .or_insert_with(|| ContractBucket::new(burst, now));
         match bucket.check_state(now, rate, burst, estimated_bytes) {
             BudgetCheck::Ready => {
-                bucket.begin_in_flight(estimated_bytes);
+                let fast_path = bucket.is_fast_path();
+                if fast_path {
+                    bucket.begin_fast_path(estimated_bytes);
+                } else {
+                    bucket.begin_in_flight(estimated_bytes);
+                }
                 drop(bucket);
                 BudgetDecision::Ready(BudgetClaim {
                     budget: Arc::clone(self),
                     target: ClaimTarget::Contract(*contract),
                     estimated_bytes,
+                    fast_path,
                     notify_small: Arc::clone(notify_small),
                     notify_large: Arc::clone(notify_large),
                 })
@@ -495,9 +732,30 @@ impl BroadcastBudget {
         target: ClaimTarget,
         estimated_bytes: usize,
         wire_bytes: Option<usize>,
+        fast_path: bool,
     ) -> bool {
         let now = self.time_source.now();
         let (rate, burst) = self.effective_limits();
+        if fast_path {
+            // A fast-path leg never touched `in_flight`; `finish_fast_path`
+            // settles the allowance (and charges the main bucket any wire
+            // bytes beyond SMALL_LEG_BYTES), then wakes a serialized sibling.
+            return match target {
+                ClaimTarget::Contract(contract) => {
+                    self.buckets.get_mut(&contract).is_some_and(|mut bucket| {
+                        bucket.finish_fast_path(now, rate, burst, estimated_bytes, wire_bytes)
+                    })
+                }
+                ClaimTarget::Overflow => self.overflow.lock().finish_fast_path(
+                    now,
+                    rate,
+                    burst,
+                    estimated_bytes,
+                    wire_bytes,
+                ),
+                ClaimTarget::Noop => false,
+            };
+        }
         match target {
             ClaimTarget::Contract(contract) => {
                 self.buckets.get_mut(&contract).is_some_and(|mut bucket| {
@@ -529,7 +787,7 @@ impl BroadcastBudget {
 
     fn prune(&self, now: Instant, rate: f64, burst: f64) {
         self.buckets.retain(|_, b| {
-            if b.in_flight > 0 {
+            if b.in_flight > 0 || b.fast_in_flight > 0 || b.small_allowance_owed(now) {
                 return true;
             }
             let elapsed = now.saturating_duration_since(b.last_refill).as_secs_f64();
@@ -547,7 +805,7 @@ impl BroadcastBudget {
             .iter()
             .filter_map(|entry| {
                 let b = entry.value();
-                if b.in_flight > 0 {
+                if b.in_flight > 0 || b.fast_in_flight > 0 {
                     return None;
                 }
                 let projected = b.projected_tokens(now, rate, burst);
@@ -565,7 +823,9 @@ impl BroadcastBudget {
         }
         for (cid, _) in candidates {
             self.buckets.remove_if(&cid, |_, b| {
-                b.in_flight == 0 && b.projected_tokens(now, rate, burst) >= 0.0
+                b.in_flight == 0
+                    && b.fast_in_flight == 0
+                    && b.projected_tokens(now, rate, burst) >= 0.0
             });
         }
     }
@@ -601,6 +861,9 @@ pub(crate) struct BudgetClaim {
     budget: Arc<BroadcastBudget>,
     target: ClaimTarget,
     estimated_bytes: usize,
+    /// Admitted through the small-leg fast path (#6841): settles against the
+    /// small allowance, not the main bucket.
+    fast_path: bool,
     notify_small: Arc<Notify>,
     notify_large: Arc<Notify>,
 }
@@ -626,6 +889,7 @@ impl BudgetClaim {
             budget,
             target: ClaimTarget::Noop,
             estimated_bytes: 0,
+            fast_path: false,
             notify_small,
             notify_large,
         }
@@ -638,7 +902,7 @@ impl BudgetClaim {
         }
         if self
             .budget
-            .finish_claim(target, self.estimated_bytes, Some(bytes))
+            .finish_claim(target, self.estimated_bytes, Some(bytes), self.fast_path)
         {
             self.notify_small.notify_one();
             self.notify_large.notify_one();
@@ -652,10 +916,38 @@ impl Drop for BudgetClaim {
         if matches!(target, ClaimTarget::Noop) {
             return;
         }
-        if self.budget.finish_claim(target, self.estimated_bytes, None) {
+        if self
+            .budget
+            .finish_claim(target, self.estimated_bytes, None, self.fast_path)
+        {
             self.notify_small.notify_one();
             self.notify_large.notify_one();
         }
+    }
+}
+
+/// Sustained per-contract rate for a node whose configured upload cap is
+/// `cap` bytes/s (`None` = uncapped): [`NODE_CAP_CONTRACT_RATE_SHARE`] of the
+/// cap, at least [`CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC`] and at most
+/// `ceiling`, then never above [`NODE_CAP_SINGLE_CONTRACT_SHARE`] of the cap
+/// nor below [`MIN_CONTRACT_BUDGET_BYTES_PER_SEC`]. An uncapped node gets
+/// `ceiling`. Its inputs are node configuration only, nothing a contract
+/// controls.
+fn contract_rate_for_cap(cap: Option<usize>, ceiling: f64) -> f64 {
+    debug_assert!(
+        ceiling.is_finite() && ceiling >= MIN_CONTRACT_BUDGET_BYTES_PER_SEC,
+        "ceiling must be finite and at least MIN_CONTRACT_BUDGET_BYTES_PER_SEC"
+    );
+    match cap {
+        Some(cap_bps) => {
+            let cap_bps = cap_bps as f64;
+            (cap_bps * NODE_CAP_CONTRACT_RATE_SHARE)
+                .max(CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC)
+                .min(ceiling)
+                .min(cap_bps * NODE_CAP_SINGLE_CONTRACT_SHARE)
+                .max(MIN_CONTRACT_BUDGET_BYTES_PER_SEC)
+        }
+        None => ceiling,
     }
 }
 
@@ -686,6 +978,135 @@ mod tests {
 
     fn notifies() -> (Arc<Notify>, Arc<Notify>) {
         (Arc::new(Notify::new()), Arc::new(Notify::new()))
+    }
+
+    /// A leg just over the small-leg fast path (#6841), so it is paced by the
+    /// main bucket: what these tests mean by "a leg" when probing deferral.
+    const PROBE: usize = SMALL_LEG_BYTES + 1;
+
+    /// 5.5 MiB, the web-container state size in #6574.
+    const WEB_APP_STATE: usize = 5_767_168;
+
+    /// Admit and commit one full-state leg, the way the queue does when legs
+    /// for one contract run one after another. Returns whether it was admitted.
+    fn send_leg(budget: &Arc<BroadcastBudget>, c: &ContractInstanceId, bytes: usize) -> bool {
+        let (ns, nl) = notifies();
+        match budget.try_acquire(c, bytes, &ns, &nl) {
+            BudgetDecision::Ready(claim) => {
+                claim.commit_wire_bytes(bytes);
+                true
+            }
+            BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => false,
+        }
+    }
+
+    /// #6574: one republish of a 5.5 MB web container (always full state)
+    /// must reach a node's co-hosts without waiting on the budget. With the
+    /// former 2 MiB burst only the first leg went out and each further one
+    /// waited ~23 minutes. FALSIFY: set `DEFAULT_CONTRACT_BURST_BYTES` back to
+    /// 2 MiB and the second leg is deferred.
+    #[test]
+    fn a_web_app_republish_reaches_every_co_host_at_once() {
+        let clock = SharedMockTimeSource::new();
+        let budget = Arc::new(BroadcastBudget::new(Arc::new(clock)));
+        let c = cid(1);
+        for leg in 0..11 {
+            assert!(
+                send_leg(&budget, &c, WEB_APP_STATE),
+                "leg {leg} of a 5.5 MB republish must not be paced"
+            );
+        }
+    }
+
+    /// The other half of #6574's burst change: the sustained rate still bounds
+    /// a contract that republishes continuously. Over six hours it may send at
+    /// most burst + rate * t + one leg (a leg is admitted at `tokens >= 0`),
+    /// and it must keep sending (never frozen).
+    #[test]
+    fn a_continuously_republishing_contract_is_still_paced() {
+        let clock = SharedMockTimeSource::new();
+        let budget = Arc::new(BroadcastBudget::new(Arc::new(clock.clone())));
+        let c = cid(2);
+        let horizon = Duration::from_secs(6 * 3600);
+        let step = Duration::from_secs(60);
+        let mut sent = 0usize;
+        let mut elapsed = Duration::ZERO;
+        while elapsed <= horizon {
+            while send_leg(&budget, &c, WEB_APP_STATE) {
+                sent += WEB_APP_STATE;
+            }
+            clock.advance_time(step);
+            elapsed += step;
+        }
+        let bound = DEFAULT_CONTRACT_BURST_BYTES
+            + UNCAPPED_CONTRACT_BUDGET_BYTES_PER_SEC * elapsed.as_secs_f64()
+            + WEB_APP_STATE as f64;
+        assert!(
+            (sent as f64) <= bound,
+            "sent {sent} bytes in {elapsed:?}, above the {bound} byte bound"
+        );
+        let floor = UNCAPPED_CONTRACT_BUDGET_BYTES_PER_SEC * horizon.as_secs_f64();
+        assert!(
+            (sent as f64) >= floor,
+            "sent {sent} bytes, below the sustained rate's {floor}: pacing froze"
+        );
+
+        // Once the burst is spent, a further two hours carry only the
+        // sustained rate (plus the one leg admitted at `tokens >= 0`), and at
+        // least one leg still goes out.
+        let window = Duration::from_secs(2 * 3600);
+        let mut window_sent = 0usize;
+        let mut waited = Duration::ZERO;
+        while waited < window {
+            while send_leg(&budget, &c, WEB_APP_STATE) {
+                window_sent += WEB_APP_STATE;
+            }
+            clock.advance_time(step);
+            waited += step;
+        }
+        let window_bound =
+            UNCAPPED_CONTRACT_BUDGET_BYTES_PER_SEC * window.as_secs_f64() + WEB_APP_STATE as f64;
+        assert!(
+            (window_sent as f64) <= window_bound,
+            "after the burst, {window_sent} bytes in two hours exceeds {window_bound}"
+        );
+        assert!(window_sent > 0, "pacing must not freeze after the burst");
+    }
+
+    /// #6574 review: on a node with an upload cap the burst is sized from the
+    /// node's uplink (at most `BURST_UPLINK_SECONDS` of it), never below the
+    /// pre-#6574 scaling, and an uncapped node gets the full default. Without
+    /// the uplink bound a 20 KiB/s node would give one contract a 64 MiB burst,
+    /// about 55 minutes of its whole uplink.
+    #[test]
+    fn capped_node_burst_is_bounded_by_its_uplink() {
+        let budget = Arc::new(BroadcastBudget::new(Arc::new(SharedMockTimeSource::new())));
+        let mgr = Arc::new(GlobalBandwidthManager::new(0, None));
+        budget.attach_global_bandwidth(Arc::clone(&mgr));
+
+        assert_eq!(budget.effective_limits().1, DEFAULT_CONTRACT_BURST_BYTES);
+
+        // 20 KiB/s: the rate sits at the 4 KiB/s floor, and the burst stays
+        // at the legacy 2 MiB, not 64 MiB.
+        mgr.set_total_limit(20 * 1024);
+        let (rate, burst) = budget.effective_limits();
+        assert_eq!(rate, CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC);
+        assert_eq!(burst, rate * LEGACY_BURST_SECONDS);
+        assert!(
+            burst <= 20.0 * 1024.0 * 120.0,
+            "burst must not outlast ~100s of uplink (the legacy floor is ~102s)"
+        );
+
+        // 200 KiB/s: 100 s of uplink, between the legacy floor and the default.
+        mgr.set_total_limit(200 * 1024);
+        assert_eq!(
+            budget.effective_limits().1,
+            200.0 * 1024.0 * BURST_UPLINK_SECONDS
+        );
+
+        // 1 MiB/s: capped at the default burst.
+        mgr.set_total_limit(1024 * 1024);
+        assert_eq!(budget.effective_limits().1, DEFAULT_CONTRACT_BURST_BYTES);
     }
 
     #[test]
@@ -737,7 +1158,7 @@ mod tests {
 
         // First deferred check reports newly_paced = true, wake_in = 3s.
         let (now, rate, burst) = budget.snapshot();
-        match budget.check_ready_at(&c, 1024, now, rate, burst) {
+        match budget.check_ready_at(&c, PROBE, now, rate, burst) {
             BudgetCheck::Deferred {
                 wake_in,
                 newly_paced,
@@ -754,7 +1175,7 @@ mod tests {
         }
 
         // Second check in same pacing episode reports newly_paced = false.
-        match budget.try_acquire(&c, 1024, &ns, &nl) {
+        match budget.try_acquire(&c, PROBE, &ns, &nl) {
             BudgetDecision::Deferred { newly_paced } => {
                 assert!(!newly_paced, "repeat scan must not re-flag newly_paced");
             }
@@ -767,7 +1188,7 @@ mod tests {
         // resetting `paced = false`. Dropping without committing debits 0 bytes.
         clock.advance_time(Duration::from_secs(3));
         assert!(!budget.is_deferred(&c));
-        match budget.try_acquire(&c, 1024, &ns, &nl) {
+        match budget.try_acquire(&c, PROBE, &ns, &nl) {
             BudgetDecision::Ready(claim) => drop(claim),
             BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
                 panic!("contract must recover once tokens refill to 0")
@@ -784,7 +1205,7 @@ mod tests {
         };
         claim2.commit_wire_bytes(4096);
         let (now, rate, burst) = budget.snapshot();
-        match budget.check_ready_at(&c, 1024, now, rate, burst) {
+        match budget.check_ready_at(&c, PROBE, now, rate, burst) {
             BudgetCheck::Deferred {
                 newly_paced,
                 wake_in,
@@ -885,24 +1306,274 @@ mod tests {
         let (ns, nl) = notifies();
         let c = cid(5);
 
-        // A 7.7 MiB contract at full 2 MiB burst: first leg is admitted, but
-        // second concurrent leg is serialized so OfferState/upgrade_slots
-        // cannot launch 15 concurrent multi-MB sends before the first debit.
-        let first = match budget.try_acquire(&c, 7_700_000, &ns, &nl) {
+        // A contract whose state is over half the burst, at full burst: first
+        // leg is admitted, but a second concurrent leg would overshoot the
+        // remaining tokens before the first debits, so it is serialized and
+        // OfferState/upgrade_slots cannot launch concurrent multi-MB sends past
+        // the budget. Sized from the burst so the property survives a change
+        // to the default (#6574 raised it from 2 MiB).
+        let large = (DEFAULT_CONTRACT_BURST_BYTES * 0.6) as usize;
+        assert!((large as f64) < DEFAULT_CONTRACT_BURST_BYTES);
+        assert!(2.0 * large as f64 > DEFAULT_CONTRACT_BURST_BYTES);
+        let first = match budget.try_acquire(&c, large, &ns, &nl) {
             BudgetDecision::Ready(c) => c,
             BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
                 panic!("first large leg must be admitted")
             }
         };
         assert!(matches!(
-            budget.try_acquire(&c, 7_700_000, &ns, &nl),
+            budget.try_acquire(&c, large, &ns, &nl),
             BudgetDecision::InFlightSerialized
         ));
         drop(first);
         assert!(matches!(
-            budget.try_acquire(&c, 7_700_000, &ns, &nl),
+            budget.try_acquire(&c, large, &ns, &nl),
             BudgetDecision::Ready(_)
         ));
+    }
+
+    /// #6583 option B: the sustained rate is 2% of the node's configured
+    /// upload cap, at least 4 KiB/s and at most 32 KiB/s; an uncapped node
+    /// gets 32 KiB/s. FALSIFY: set `NODE_CAP_CONTRACT_RATE_SHARE` to `0.0001`
+    /// and the 1 MB/s case falls back to the 4 KiB/s floor.
+    #[test]
+    fn contract_rate_is_two_percent_of_the_cap_between_floor_and_ceiling() {
+        let ceiling = UNCAPPED_CONTRACT_BUDGET_BYTES_PER_SEC;
+        // Uncapped: the ceiling.
+        assert_eq!(contract_rate_for_cap(None, ceiling), 32.0 * 1024.0);
+        // Capped, default peer (1 MB/s): 2% = 20,000 B/s.
+        assert_eq!(contract_rate_for_cap(Some(1_000_000), ceiling), 20_000.0);
+        // Capped, 2% above the ceiling (10 MB/s -> 200 KB/s): the ceiling.
+        assert_eq!(contract_rate_for_cap(Some(10_000_000), ceiling), ceiling);
+        // Below the floor (100 KB/s -> 2,000 B/s): the 4 KiB/s floor.
+        assert_eq!(
+            contract_rate_for_cap(Some(100_000), ceiling),
+            CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC
+        );
+        // Around the two boundaries, derived from the constants so a change
+        // of share moves them with it: the rate rises strictly with the cap
+        // between floor and ceiling, and is clamped outside.
+        let floor_cap =
+            (CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC / NODE_CAP_CONTRACT_RATE_SHARE) as usize;
+        let ceiling_cap = (ceiling / NODE_CAP_CONTRACT_RATE_SHARE) as usize;
+        assert_eq!(
+            contract_rate_for_cap(Some(floor_cap - 1_000), ceiling),
+            CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC
+        );
+        let just_above_floor = contract_rate_for_cap(Some(floor_cap + 1_000), ceiling);
+        assert_eq!(
+            just_above_floor,
+            (floor_cap + 1_000) as f64 * NODE_CAP_CONTRACT_RATE_SHARE
+        );
+        assert!(just_above_floor > CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC);
+        let just_below_ceiling = contract_rate_for_cap(Some(ceiling_cap - 1_000), ceiling);
+        assert_eq!(
+            just_below_ceiling,
+            (ceiling_cap - 1_000) as f64 * NODE_CAP_CONTRACT_RATE_SHARE
+        );
+        assert!(just_below_ceiling < ceiling && just_below_ceiling > just_above_floor);
+        assert_eq!(contract_rate_for_cap(Some(1_600_000), ceiling), 32_000.0);
+        assert_eq!(
+            contract_rate_for_cap(Some(ceiling_cap + 1_000), ceiling),
+            ceiling
+        );
+        // Boundary between the 20% share and the 4 KiB/s floor (20 KiB/s = 20,480 B/s).
+        assert_eq!(
+            contract_rate_for_cap(Some(20 * 1024 - 1), ceiling),
+            (20 * 1024 - 1) as f64 * NODE_CAP_SINGLE_CONTRACT_SHARE
+        );
+        assert_eq!(
+            contract_rate_for_cap(Some(20 * 1024), ceiling),
+            CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC
+        );
+        // A very small cap: 20% of the cap binds below the floor.
+        assert_eq!(contract_rate_for_cap(Some(10_000), ceiling), 2_000.0);
+        // Boundary between the 512 B/s minimum and 20% of the cap (2,560 B/s).
+        assert_eq!(
+            contract_rate_for_cap(Some(2_560), ceiling),
+            MIN_CONTRACT_BUDGET_BYTES_PER_SEC
+        );
+        assert!(contract_rate_for_cap(Some(2_561), ceiling) > MIN_CONTRACT_BUDGET_BYTES_PER_SEC);
+        // Tiny / zero caps clamp safely to the hard 512 B/s minimum; usize::MAX stays finite.
+        assert_eq!(
+            contract_rate_for_cap(Some(100), ceiling),
+            MIN_CONTRACT_BUDGET_BYTES_PER_SEC
+        );
+        assert_eq!(
+            contract_rate_for_cap(Some(0), ceiling),
+            MIN_CONTRACT_BUDGET_BYTES_PER_SEC
+        );
+        assert_eq!(contract_rate_for_cap(Some(usize::MAX), ceiling), ceiling);
+        // A test budget whose ceiling is below the floor keeps its ceiling.
+        assert_eq!(contract_rate_for_cap(Some(1_000_000), 1_000.0), 1_000.0);
+
+        // The live budget reads the node's cap, and follows a live change.
+        // The burst is unchanged by #6583: 64 MiB uncapped and at 1 MB/s
+        // (100 s of uplink exceeds it), 100 s of uplink at 100 KB/s.
+        let budget = Arc::new(BroadcastBudget::new(Arc::new(SharedMockTimeSource::new())));
+        let mgr = Arc::new(GlobalBandwidthManager::new(0, None));
+        budget.attach_global_bandwidth(Arc::clone(&mgr));
+        assert_eq!(
+            budget.effective_limits(),
+            (ceiling, DEFAULT_CONTRACT_BURST_BYTES)
+        );
+        mgr.set_total_limit(1_000_000);
+        assert_eq!(
+            budget.effective_limits(),
+            (20_000.0, DEFAULT_CONTRACT_BURST_BYTES)
+        );
+        mgr.set_total_limit(100_000);
+        assert_eq!(
+            budget.effective_limits(),
+            (
+                CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC,
+                100_000.0 * BURST_UPLINK_SECONDS
+            )
+        );
+        mgr.set_total_limit(usize::MAX);
+        assert_eq!(
+            budget.effective_limits(),
+            (ceiling, DEFAULT_CONTRACT_BURST_BYTES)
+        );
+    }
+
+    /// #6592: a relay that has sent a maximum-size leg sits `MAX_DEBT_BYTES`
+    /// (50 MiB) in debt and defers every further leg for that contract until
+    /// the debt is repaid. At the default 1 MB/s cap that takes
+    /// 50 MiB / 20,000 B/s = 2621.44 s (about 44 minutes); uncapped,
+    /// 50 MiB / 32 KiB/s = 1600 s. The former flat 4 KiB/s took 12,800 s.
+    /// FALSIFY: set `NODE_CAP_CONTRACT_RATE_SHARE` to `0.0001` and the capped
+    /// relay is still deferred at 2622 s.
+    #[test]
+    fn a_maximum_size_relay_debt_clears_in_the_expected_time() {
+        fn assert_clears(cap: Option<usize>, expected_secs: f64) {
+            let clock = SharedMockTimeSource::new();
+            let budget = Arc::new(BroadcastBudget::new(Arc::new(clock.clone())));
+            let mgr = Arc::new(GlobalBandwidthManager::new(cap.unwrap_or(0), None));
+            budget.attach_global_bandwidth(Arc::clone(&mgr));
+            let c = cid(9);
+            let (ns, nl) = notifies();
+            // Spend the whole burst and one maximum-size leg on top of it.
+            let (_, _, burst) = budget.snapshot();
+            match budget.try_acquire(&c, PROBE, &ns, &nl) {
+                BudgetDecision::Ready(claim) => {
+                    claim.commit_wire_bytes(burst as usize + MAX_DEBT_BYTES as usize)
+                }
+                BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                    panic!("a full bucket must admit the first leg")
+                }
+            }
+            assert_eq!(budget.tokens_for_test(&c), Some(-MAX_DEBT_BYTES));
+
+            // One second before the debt is repaid: still deferred.
+            clock.advance_time(Duration::from_secs_f64(expected_secs - 1.0));
+            let (now, rate, burst) = budget.snapshot();
+            assert!(
+                matches!(
+                    budget.check_ready_at(&c, PROBE, now, rate, burst),
+                    BudgetCheck::Deferred { .. }
+                ),
+                "cap {cap:?}: must still be deferred at {}s",
+                expected_secs - 1.0
+            );
+            // One second after: the next main-bucket leg goes out.
+            clock.advance_time(Duration::from_secs(2));
+            let (now, rate, burst) = budget.snapshot();
+            assert!(
+                matches!(
+                    budget.check_ready_at(&c, PROBE, now, rate, burst),
+                    BudgetCheck::Ready
+                ),
+                "cap {cap:?}: debt must be clear by {}s",
+                expected_secs + 1.0
+            );
+            assert!(
+                matches!(
+                    budget.try_acquire(&c, PROBE, &ns, &nl),
+                    BudgetDecision::Ready(_)
+                ),
+                "cap {cap:?}: try_acquire must admit a follow-up main-bucket leg once debt clears"
+            );
+        }
+        assert_clears(Some(1_000_000), MAX_DEBT_BYTES / 20_000.0);
+        assert_clears(None, MAX_DEBT_BYTES / (32.0 * 1024.0));
+        // A high cap hits the 32 KiB/s ceiling and clears in 1600 s, not faster.
+        assert_clears(Some(100_000_000), MAX_DEBT_BYTES / (32.0 * 1024.0));
+        // A cap with 2% below the floor keeps the floor's 12,800 s.
+        assert_clears(Some(100_000), MAX_DEBT_BYTES / (4.0 * 1024.0));
+
+        // Live cap transitions while a bucket is in debt (with a periodic check
+        // standing in for `BroadcastQueue`'s `MAX_WAKE_POLL_INTERVAL` polling):
+        // 1. Cap raised (100 KB/s -> 1 MB/s): remaining debt clears at 20,000 B/s.
+        // 2. Cap lowered (1 MB/s -> 100 KB/s): remaining debt slows to 4 KiB/s.
+        // 3. Cap cleared to uncapped (1 MB/s -> 0): remaining debt clears at 32 KiB/s.
+        fn assert_cap_change_while_in_debt(
+            initial_cap: usize,
+            initial_rate: f64,
+            elapsed_before_change: f64,
+            new_cap: usize,
+            new_rate: f64,
+        ) {
+            let clock = SharedMockTimeSource::new();
+            let budget = Arc::new(BroadcastBudget::new(Arc::new(clock.clone())));
+            let mgr = Arc::new(GlobalBandwidthManager::new(initial_cap, None));
+            budget.attach_global_bandwidth(Arc::clone(&mgr));
+            let c = cid(10);
+            let (ns, nl) = notifies();
+            let (_, _, burst) = budget.snapshot();
+            match budget.try_acquire(&c, PROBE, &ns, &nl) {
+                BudgetDecision::Ready(claim) => {
+                    claim.commit_wire_bytes(burst as usize + MAX_DEBT_BYTES as usize)
+                }
+                BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                    panic!("a full bucket must admit the first leg")
+                }
+            }
+            // While a deferred contract has queued legs, the queue re-checks it
+            // at least every `MAX_WAKE_POLL_INTERVAL`, which refills the bucket
+            // at the rate in force; one check here stands in for those.
+            clock.advance_time(Duration::from_secs_f64(elapsed_before_change));
+            let (now, rate, burst) = budget.snapshot();
+            assert!(matches!(
+                budget.check_ready_at(&c, PROBE, now, rate, burst),
+                BudgetCheck::Deferred { .. }
+            ));
+            mgr.set_total_limit(new_cap);
+            let rest = (MAX_DEBT_BYTES - elapsed_before_change * initial_rate) / new_rate;
+            clock.advance_time(Duration::from_secs_f64(rest - 1.0));
+            let (now, rate, burst) = budget.snapshot();
+            assert!(matches!(
+                budget.check_ready_at(&c, PROBE, now, rate, burst),
+                BudgetCheck::Deferred { .. }
+            ));
+            clock.advance_time(Duration::from_secs(2));
+            let (now, rate, burst) = budget.snapshot();
+            assert!(matches!(
+                budget.check_ready_at(&c, PROBE, now, rate, burst),
+                BudgetCheck::Ready
+            ));
+        }
+        assert_cap_change_while_in_debt(
+            100_000,
+            CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC,
+            1000.0,
+            1_000_000,
+            20_000.0,
+        );
+        assert_cap_change_while_in_debt(
+            1_000_000,
+            20_000.0,
+            1000.0,
+            100_000,
+            CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC,
+        );
+        assert_cap_change_while_in_debt(
+            1_000_000,
+            20_000.0,
+            1000.0,
+            0,
+            UNCAPPED_CONTRACT_BUDGET_BYTES_PER_SEC,
+        );
     }
 
     #[test]
@@ -912,16 +1583,16 @@ mod tests {
         let mgr = Arc::new(GlobalBandwidthManager::new(0, None));
         budget.attach_global_bandwidth(Arc::clone(&mgr));
 
-        // Uncapped -> default 4 KiB/s, 2 MiB burst.
+        // Uncapped -> 32 KiB/s, 64 MiB burst.
         let (rate, burst) = budget.effective_limits();
-        assert_eq!(rate, DEFAULT_CONTRACT_BUDGET_BYTES_PER_SEC);
+        assert_eq!(rate, UNCAPPED_CONTRACT_BUDGET_BYTES_PER_SEC);
         assert_eq!(burst, DEFAULT_CONTRACT_BURST_BYTES);
 
         // Live cap 10,000 B/s -> 20% = 2,000 B/s, burst scaled proportionally.
         mgr.set_total_limit(10_000);
         let (rate_capped, burst_capped) = budget.effective_limits();
         assert_eq!(rate_capped, 2_000.0);
-        assert_eq!(burst_capped, 2_000.0 * BURST_SECONDS);
+        assert_eq!(burst_capped, 2_000.0 * LEGACY_BURST_SECONDS);
 
         // Tiny live cap (100 B/s) clamps to MIN_CONTRACT_BUDGET_BYTES_PER_SEC (512 B/s).
         mgr.set_total_limit(100);
@@ -930,22 +1601,22 @@ mod tests {
             MIN_CONTRACT_BUDGET_BYTES_PER_SEC
         );
 
-        // Huge live cap (100 MB/s) stays capped at default_rate_bps (4 KiB/s).
+        // Huge live cap (100 MiB/s) stays at the uncapped ceiling (32 KiB/s).
         mgr.set_total_limit(100 * 1024 * 1024);
         assert_eq!(
             budget.effective_limits().0,
-            DEFAULT_CONTRACT_BUDGET_BYTES_PER_SEC
+            UNCAPPED_CONTRACT_BUDGET_BYTES_PER_SEC
         );
 
         // Debt clamp at -MAX_DEBT_BYTES and wake_in clamp at MAX_WAKE_POLL_INTERVAL.
         let (ns, nl) = notifies();
         let c = cid(4);
-        if let BudgetDecision::Ready(claim) = budget.try_acquire(&c, 1024, &ns, &nl) {
+        if let BudgetDecision::Ready(claim) = budget.try_acquire(&c, PROBE, &ns, &nl) {
             claim.commit_wire_bytes(200 * 1024 * 1024);
         }
         assert_eq!(budget.tokens_for_test(&c), Some(-MAX_DEBT_BYTES));
         let (now, rate, burst) = budget.snapshot();
-        match budget.check_ready_at(&c, 1024, now, rate, burst) {
+        match budget.check_ready_at(&c, PROBE, now, rate, burst) {
             BudgetCheck::Deferred { wake_in, .. } => {
                 assert_eq!(wake_in, MAX_WAKE_POLL_INTERVAL);
             }
@@ -965,7 +1636,7 @@ mod tests {
             claim.commit_wire_bytes(1001);
         }
         let (now, rate, burst) = tiny_budget.snapshot();
-        match tiny_budget.check_ready_at(&c_tiny, 10, now, rate, burst) {
+        match tiny_budget.check_ready_at(&c_tiny, PROBE, now, rate, burst) {
             BudgetCheck::Deferred { wake_in, .. } => {
                 assert_eq!(wake_in, MIN_NONZERO_WAIT);
             }
@@ -990,7 +1661,7 @@ mod tests {
             Some(DEFAULT_CONTRACT_BURST_BYTES)
         );
         mgr.set_total_limit(10_000);
-        let expected_smaller_burst = 2_000.0 * BURST_SECONDS;
+        let expected_smaller_burst = 2_000.0 * LEGACY_BURST_SECONDS;
         let clamp_claim = match budget.try_acquire(&c_clamp, 100, &ns, &nl) {
             BudgetDecision::Ready(c) => c,
             BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
@@ -999,10 +1670,39 @@ mod tests {
         };
         // Commit 1 byte more than the reduced burst at elapsed == 0; if
         // `refill` failed to clamp `self.tokens` down to `burst`, tokens would
-        // remain positive (~1 MiB) instead of -1.0.
+        // remain positive instead of -1.0.
         clamp_claim.commit_wire_bytes(expected_smaller_burst as usize + 1);
         assert!(budget.is_deferred(&c_clamp));
         assert_eq!(budget.tokens_for_test(&c_clamp), Some(-1.0));
+
+        // A stale `pop_ready` snapshot `(stale_now, old_rate, old_burst)` taken
+        // before a concurrent cap raise must not truncate a bucket refilled at
+        // a later timestamp `t1 > stale_now` back down to `old_burst`.
+        // FALSIFY: remove `now >= self.last_refill` from `ContractBucket::refill`
+        // and `tokens_for_test(&c_stale)` drops to `old_burst`.
+        let stale_clock = SharedMockTimeSource::new();
+        let stale_budget = Arc::new(BroadcastBudget::new(Arc::new(stale_clock.clone())));
+        let stale_mgr = Arc::new(GlobalBandwidthManager::new(100_000, None));
+        stale_budget.attach_global_bandwidth(Arc::clone(&stale_mgr));
+        let (stale_now, old_rate, old_burst) = stale_budget.snapshot();
+        assert!(old_burst < DEFAULT_CONTRACT_BURST_BYTES);
+        stale_mgr.set_total_limit(0);
+        stale_clock.advance_time(Duration::from_secs(1));
+        let c_stale = cid(8);
+        match stale_budget.try_acquire(&c_stale, 100, &ns, &nl) {
+            BudgetDecision::Ready(c) => drop(c),
+            BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                panic!("expected ready after cap raise")
+            }
+        }
+        assert!(matches!(
+            stale_budget.check_ready_at(&c_stale, 100, stale_now, old_rate, old_burst),
+            BudgetCheck::Ready
+        ));
+        assert_eq!(
+            stale_budget.tokens_for_test(&c_stale),
+            Some(DEFAULT_CONTRACT_BURST_BYTES)
+        );
     }
 
     #[test]
@@ -1116,10 +1816,377 @@ mod tests {
         assert!(indebted_budget.overflow_tokens_for_test() < 0.0);
         assert!(
             matches!(
-                indebted_budget.try_acquire(&attacker2, 1024, &ns, &nl),
+                indebted_budget.try_acquire(&attacker2, PROBE, &ns, &nl),
                 BudgetDecision::Deferred { .. }
             ),
             "saturated table must fail closed via shared overflow bucket, never fail open"
+        );
+    }
+
+    /// Budget on a relay capped at 100 KB/s: per-contract rate 4096 B/s (the
+    /// floor binds), burst 10 MB. Returns the budget, its clock and the rate.
+    fn capped_100kbps() -> (Arc<BroadcastBudget>, SharedMockTimeSource, f64) {
+        let clock = SharedMockTimeSource::new();
+        let budget = Arc::new(BroadcastBudget::new(Arc::new(clock.clone())));
+        budget.attach_global_bandwidth(Arc::new(GlobalBandwidthManager::new(100_000, None)));
+        assert_eq!(budget.effective_limits(), (4096.0, 10_000_000.0));
+        (budget, clock, 4096.0)
+    }
+
+    /// #6841 (a): a contract that keeps itself in debt and spams small legs
+    /// gains at most the fast-path allowance: `SMALL_LEG_BURST_BYTES +
+    /// SMALL_LEG_RATE_BYTES_PER_SEC x t` bytes over a window of `t` seconds
+    /// (one more leg of rounding). It is never frozen either: it gets at least
+    /// the refill. FALSIFY: drop the `small_tokens` check in `check_state` and
+    /// the spam is unbounded.
+    #[test]
+    fn small_leg_spam_in_debt_gets_at_most_the_fast_path_allowance() {
+        let (budget, clock, _rate) = capped_100kbps();
+        let c = cid(0x41);
+        // Burst plus one 5 MB leg: 5 MB in debt.
+        assert!(send_leg(&budget, &c, 10_000_000 + 5_000_000));
+        let window = Duration::from_secs(600);
+        let step = Duration::from_millis(100);
+        let mut sent = 0usize;
+        let mut elapsed = Duration::ZERO;
+        // Upper bound on legs per step, so a broken bound fails the assertion
+        // below instead of hanging the test.
+        let max_legs_per_step = 2 + (SMALL_LEG_BURST_BYTES as usize / SMALL_LEG_BYTES);
+        while elapsed < window {
+            // Keep the main bucket in debt the whole time, as a hostile
+            // contract would: one large leg would only deepen it, so re-check.
+            assert!(
+                budget.is_deferred(&c),
+                "contract must stay in debt for the test"
+            );
+            for _ in 0..max_legs_per_step {
+                if !send_leg(&budget, &c, SMALL_LEG_BYTES) {
+                    break;
+                }
+                sent += SMALL_LEG_BYTES;
+            }
+            clock.advance_time(step);
+            elapsed += step;
+        }
+        let allowance = SMALL_LEG_BURST_BYTES + SMALL_LEG_RATE_BYTES_PER_SEC * window.as_secs_f64();
+        assert!(
+            sent as f64 <= allowance + SMALL_LEG_BYTES as f64,
+            "fast path sent {sent} B in {window:?}, allowance {allowance} B"
+        );
+        assert!(
+            sent as f64 >= allowance - 2.0 * SMALL_LEG_BYTES as f64,
+            "fast path must keep admitting at its refill rate: sent {sent} B, allowance {allowance} B"
+        );
+    }
+
+    /// #6841 (b): fast-path legs never touch the main bucket, so a large leg
+    /// is paced exactly as before: deferred until debt / rate, admitted then,
+    /// whatever small legs went out in between. FALSIFY: debit the main
+    /// bucket in `finish_fast_path` and the large leg is still deferred at
+    /// `debt / rate`.
+    #[test]
+    fn large_leg_pacing_is_unchanged_by_fast_path_legs() {
+        let (budget, clock, rate) = capped_100kbps();
+        let c = cid(0x42);
+        let debt = 5_000_040usize;
+        assert!(send_leg(&budget, &c, 10_000_000 + debt));
+        let tokens_before = budget.tokens_for_test(&c).unwrap();
+        assert!((tokens_before + debt as f64).abs() < 1.0);
+
+        // Small legs go out at once and leave the main bucket untouched.
+        for _ in 0..4 {
+            assert!(
+                send_leg(&budget, &c, 8),
+                "tombstone-sized leg must not wait"
+            );
+        }
+        assert_eq!(budget.tokens_for_test(&c).unwrap(), tokens_before);
+
+        let clear_at = Duration::from_secs_f64(debt as f64 / rate);
+        clock.advance_time(clear_at - Duration::from_secs(1));
+        assert!(
+            send_leg(&budget, &c, 8),
+            "small legs keep flowing on the refill"
+        );
+        let (ns, nl) = notifies();
+        assert!(
+            matches!(
+                budget.try_acquire(&c, 5_000_000, &ns, &nl),
+                BudgetDecision::Deferred { .. }
+            ),
+            "large leg must still be deferred one second before debt / rate"
+        );
+        clock.advance_time(Duration::from_secs(2));
+        assert!(
+            send_leg(&budget, &c, 5_000_000),
+            "large leg must be admitted once debt / rate has passed"
+        );
+    }
+
+    /// #6841: a fast-path claim dropped unsent refunds its estimate, so a
+    /// failed send does not use up the allowance.
+    #[test]
+    fn dropped_fast_path_claim_refunds_the_small_allowance() {
+        let (budget, _clock, _rate) = capped_100kbps();
+        let c = cid(0x43);
+        assert!(send_leg(&budget, &c, 15_000_000));
+        let (ns, nl) = notifies();
+        for _ in 0..20 {
+            match budget.try_acquire(&c, SMALL_LEG_BYTES, &ns, &nl) {
+                BudgetDecision::Ready(claim) => drop(claim),
+                BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                    panic!("a refunded allowance must keep admitting")
+                }
+            }
+        }
+        // The full burst is still there: burst / 4 KiB maximum-size legs, then none.
+        for _ in 0..(SMALL_LEG_BURST_BYTES as usize / SMALL_LEG_BYTES) {
+            assert!(send_leg(&budget, &c, SMALL_LEG_BYTES));
+        }
+        assert!(!send_leg(&budget, &c, SMALL_LEG_BYTES));
+    }
+
+    /// #6841 review: a fast-path leg admitted on a small estimate but putting
+    /// far more on the wire (a large contract-defined summary, the fan-out
+    /// list, or a newer stored state substituted at send time) is charged in
+    /// full to the allowance and never forgiven: the next fast-path leg waits
+    /// until it is repaid at `SMALL_LEG_RATE_BYTES_PER_SEC`. FALSIFY: clamp
+    /// `small_tokens` at `-SMALL_LEG_BURST_BYTES` in `finish_fast_path` and
+    /// the next leg goes out after ~128 s.
+    #[test]
+    fn fast_path_wire_overshoot_is_charged_in_full() {
+        let (budget, clock, _rate) = capped_100kbps();
+        let c = cid(0x44);
+        // Maximum debt (50 MiB, ~3.6 h at 4096 B/s) so the main bucket stays
+        // in debt for the whole repayment window.
+        assert!(send_leg(&budget, &c, 10_000_000 + MAX_DEBT_BYTES as usize));
+        let main_before = budget.tokens_for_test(&c).unwrap();
+        let (ns, nl) = notifies();
+        let overshoot = 1024 * 1024;
+        match budget.try_acquire(&c, 8, &ns, &nl) {
+            BudgetDecision::Ready(claim) => claim.commit_wire_bytes(overshoot),
+            BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                panic!("8-byte leg must take the fast path")
+            }
+        }
+        // Main is already at the -50 MiB floor, so the excess charge is clamped.
+        assert_eq!(budget.tokens_for_test(&c).unwrap(), main_before);
+        // Allowance is now 64 KiB - 1 MiB; an 8-byte leg needs it back at +8.
+        let repay = Duration::from_secs_f64(
+            (overshoot as f64 - SMALL_LEG_BURST_BYTES + 8.0) / SMALL_LEG_RATE_BYTES_PER_SEC,
+        );
+        clock.advance_time(repay - Duration::from_secs(2));
+        assert!(
+            !send_leg(&budget, &c, 8),
+            "the overshoot must be repaid before the next fast-path leg"
+        );
+        clock.advance_time(Duration::from_secs(3));
+        assert!(send_leg(&budget, &c, 8), "fast path resumes once repaid");
+    }
+
+    /// #6841 review: fast-path legs of one contract go one at a time, so an
+    /// overshooting leg is charged before the next is admitted; the next is
+    /// woken (not left to a timer) when the first settles.
+    #[test]
+    fn fast_path_legs_are_serialized_per_contract_and_woken_on_settle() {
+        let (budget, _clock, _rate) = capped_100kbps();
+        let c = cid(0x45);
+        assert!(send_leg(&budget, &c, 15_000_000));
+        let (ns, nl) = notifies();
+        let first = match budget.try_acquire(&c, 8, &ns, &nl) {
+            BudgetDecision::Ready(claim) => claim,
+            BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                panic!("first small leg takes the fast path")
+            }
+        };
+        assert!(matches!(
+            budget.try_acquire(&c, 8, &ns, &nl),
+            BudgetDecision::InFlightSerialized
+        ));
+        let woken = ns.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
+        first.commit_wire_bytes(8);
+        assert!(
+            futures::FutureExt::now_or_never(woken).is_some(),
+            "settling the first leg must wake the serialized sibling"
+        );
+        assert!(send_leg(&budget, &c, 8));
+    }
+
+    /// #6841 review: the shared overflow bucket (table saturated with
+    /// indebted contracts) gets ONE small allowance for all overflowed
+    /// contracts: small legs pass while it lasts, large legs stay deferred.
+    #[test]
+    fn overflow_bucket_shares_one_small_allowance() {
+        let clock = SharedMockTimeSource::new();
+        let budget = Arc::new(BroadcastBudget::with_limits(
+            Arc::new(clock),
+            4096.0,
+            4096.0,
+        ));
+        let (ns, nl) = notifies();
+        for i in 0..MAX_TRACKED {
+            let c = cid_u32(i as u32);
+            if let BudgetDecision::Ready(claim) = budget.try_acquire(&c, 20_000, &ns, &nl) {
+                claim.commit_wire_bytes(20_000);
+            }
+        }
+        assert_eq!(budget.tracked(), MAX_TRACKED);
+        // Indebt the overflow bucket through one untracked contract.
+        assert!(send_leg(&budget, &cid_u32(600_000), 20_000));
+        assert!(budget.overflow_tokens_for_test() < 0.0);
+        let legs = SMALL_LEG_BURST_BYTES as usize / SMALL_LEG_BYTES;
+        for i in 0..legs {
+            assert!(
+                send_leg(&budget, &cid_u32(600_001 + i as u32), SMALL_LEG_BYTES),
+                "overflow small leg {i} must pass on the shared allowance"
+            );
+        }
+        assert!(
+            !send_leg(&budget, &cid_u32(700_000), SMALL_LEG_BYTES),
+            "the shared allowance is spent for every overflowed contract"
+        );
+        assert!(
+            !send_leg(&budget, &cid_u32(700_001), PROBE),
+            "large legs stay deferred on the indebted overflow bucket"
+        );
+    }
+
+    /// #6841 review: wire bytes of a fast-path leg beyond `SMALL_LEG_BYTES`
+    /// (for example a large state substituted at send time) are charged to
+    /// the main bucket as well, so a fast leg cannot move large bytes past
+    /// main-bucket pacing; a leg within `SMALL_LEG_BYTES` leaves it untouched.
+    /// FALSIFY: drop the excess charge in `finish_fast_path` and the main
+    /// tokens do not move.
+    #[test]
+    fn fast_path_excess_over_small_leg_is_charged_to_main_bucket() {
+        let (budget, _clock, _rate) = capped_100kbps();
+        let c = cid(0x46);
+        assert!(send_leg(&budget, &c, 15_000_000));
+        let main_before = budget.tokens_for_test(&c).unwrap();
+        let (ns, nl) = notifies();
+        match budget.try_acquire(&c, 8, &ns, &nl) {
+            BudgetDecision::Ready(claim) => claim.commit_wire_bytes(SMALL_LEG_BYTES),
+            BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                panic!("8-byte leg must take the fast path")
+            }
+        }
+        assert_eq!(budget.tokens_for_test(&c).unwrap(), main_before);
+        let big = 3_000_000;
+        match budget.try_acquire(&c, 8, &ns, &nl) {
+            BudgetDecision::Ready(claim) => claim.commit_wire_bytes(big),
+            BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                panic!("allowance still positive: fast path")
+            }
+        }
+        let main_after = budget.tokens_for_test(&c).unwrap();
+        assert!(
+            (main_before - main_after - (big - SMALL_LEG_BYTES) as f64).abs() < 1.0,
+            "excess must be charged to main: before {main_before}, after {main_after}"
+        );
+        // The oversize leg is also charged to the allowance in full, so the
+        // fast path is closed: oversize legs cannot follow one another.
+        assert!(
+            !send_leg(&budget, &c, 8),
+            "an oversize fast-path leg must close the fast path until repaid"
+        );
+    }
+
+    /// #6841 review: a bucket whose small allowance is still repaying an
+    /// overshoot survives `prune` even after its main bucket has refilled, so
+    /// table maintenance cannot forgive the debt with a fresh burst. Also
+    /// checks the allowance-short `wake_in` is the small refill, not the main.
+    #[test]
+    fn small_allowance_debt_survives_prune_and_sets_wake_in() {
+        let clock = SharedMockTimeSource::new();
+        let budget = Arc::new(BroadcastBudget::with_limits(
+            Arc::new(clock.clone()),
+            4096.0,
+            8192.0,
+        ));
+        let c = cid(0x47);
+        // 56 KiB of main debt (14 s to clear), then spend the whole 64 KiB
+        // small allowance on sixteen 4 KiB fast legs.
+        assert!(send_leg(&budget, &c, 64 * 1024));
+        let mut legs = 0;
+        while send_leg(&budget, &c, SMALL_LEG_BYTES) {
+            legs += 1;
+            assert!(legs <= 16, "allowance must run out");
+        }
+        assert_eq!(legs, 16);
+        // A 1 KiB leg is short 1024 B of allowance: wake at the small refill
+        // (2 s), not the main one (clamped to MAX_WAKE_POLL_INTERVAL).
+        let (now, rate, burst) = budget.snapshot();
+        match budget.check_ready_at(&c, 1024, now, rate, burst) {
+            BudgetCheck::Deferred { wake_in, .. } => assert!(
+                wake_in > Duration::from_millis(1900) && wake_in < Duration::from_millis(2100),
+                "allowance-short wake must be the small refill: {wake_in:?}"
+            ),
+            BudgetCheck::Ready | BudgetCheck::InFlightSerialized => {
+                panic!("allowance is spent: must defer")
+            }
+        }
+        // Main refills to its burst after 16 s; the small allowance (64 KiB
+        // at 512 B/s = 128 s) is still owed at 20 s.
+        clock.advance_time(Duration::from_secs(20));
+        let (now, rate, burst) = budget.snapshot();
+        budget.prune(now, rate, burst);
+        assert!(
+            budget.tokens_for_test(&c).is_some(),
+            "prune must keep a bucket whose small allowance is still owed"
+        );
+        // Fully repaid: now it may go.
+        clock.advance_time(Duration::from_secs(200));
+        let (now, rate, burst) = budget.snapshot();
+        budget.prune(now, rate, burst);
+        assert!(budget.tokens_for_test(&c).is_none());
+    }
+
+    /// #6841 review: an outstanding fast-path claim pins its bucket against
+    /// both `prune` and capacity eviction (a removed bucket would settle the
+    /// claim on a fresh one); once settled, capacity eviction may take the
+    /// bucket even though its allowance is still owed, so an owed allowance
+    /// never pins a `MAX_TRACKED` slot. FALSIFY: drop a `fast_in_flight` check
+    /// in `prune` or `evict_idle_positive_batch`, or add the owed-allowance
+    /// check back to eviction.
+    #[test]
+    fn fast_claim_pins_bucket_but_owed_allowance_does_not_block_eviction() {
+        let clock = SharedMockTimeSource::new();
+        let budget = Arc::new(BroadcastBudget::with_limits(
+            Arc::new(clock.clone()),
+            4096.0,
+            8192.0,
+        ));
+        let c = cid(0x48);
+        assert!(send_leg(&budget, &c, 16 * 1024));
+        let (ns, nl) = notifies();
+        let claim = match budget.try_acquire(&c, 8, &ns, &nl) {
+            BudgetDecision::Ready(claim) => claim,
+            BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                panic!("fast path")
+            }
+        };
+        // Main refilled past its burst; only the fast claim holds the bucket.
+        clock.advance_time(Duration::from_secs(60));
+        let (now, rate, burst) = budget.snapshot();
+        budget.prune(now, rate, burst);
+        budget.evict_idle_positive_batch(now, rate, burst, usize::MAX);
+        assert!(
+            budget.tokens_for_test(&c).is_some(),
+            "an outstanding fast-path claim must pin its bucket"
+        );
+        claim.commit_wire_bytes(SMALL_LEG_BYTES);
+        let (now, rate, burst) = budget.snapshot();
+        budget.prune(now, rate, burst);
+        assert!(
+            budget.tokens_for_test(&c).is_some(),
+            "prune keeps a bucket whose allowance is owed"
+        );
+        budget.evict_idle_positive_batch(now, rate, burst, usize::MAX);
+        assert!(
+            budget.tokens_for_test(&c).is_none(),
+            "capacity eviction must not be blocked by an owed allowance"
         );
     }
 }

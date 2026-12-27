@@ -35,6 +35,9 @@ pub use node::{
 };
 #[doc(hidden)]
 pub use transport::connection_handler::QUIC_RESTORE_MIN_UPTIME;
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub use transport::quic::breaker::quic_breaker_armed;
 #[doc(hidden)]
 pub use transport::quic::breaker::{
     ENDPOINT_DOWN_EXITS_TO_TRIP, GATEWAY_QUIC_BREAKER_COOLDOWN, PEER_SHORT_RUNS_TO_TRIP_WITH_UDP,
@@ -71,10 +74,6 @@ pub mod server;
 
 /// Local network topology management.
 mod topology;
-
-/// Outlier-detection primitive shared by per-contract governance and
-/// peer-side load-shedding. See `docs/design/contract-hardening.md`.
-mod governance;
 
 /// Tracing and loging infrastructure. Includes our custom event log register. Tracing collectors, etc.
 #[cfg_attr(test, allow(dead_code))]
@@ -117,10 +116,12 @@ pub fn mark_process_start() {
     node::network_status::mark_process_start();
 }
 
+pub use wasm_runtime::engine::compile_worker::run_compile_worker_if_requested;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
-pub use wasm_runtime::engine::compile_worker::production_worker_accepts_for_tests;
-pub use wasm_runtime::engine::compile_worker::run_compile_worker_if_requested;
+pub use wasm_runtime::engine::compile_worker::{
+    production_worker_accepts_delegate_for_tests, production_worker_accepts_for_tests,
+};
 
 /// Exports to build a running local node.
 pub mod local_node {
@@ -133,6 +134,16 @@ pub mod local_node {
 /// Exports for the dev tool.
 pub mod dev_tool {
     use super::*;
+
+    /// Static DNS for custom-domain browser tests: every name resolves to
+    /// 127.0.0.1 and `_freenet.<host>` names the given contract id. Used by
+    /// every node in the process started after this call with
+    /// `custom-domain-targets` set. Exists only in debug builds with the
+    /// `testing` feature.
+    #[cfg(all(debug_assertions, feature = "testing"))]
+    pub fn install_custom_domain_test_dns(mappings: Vec<(String, String)>) {
+        crate::server::custom_domains::test_dns::install(mappings);
+    }
     /// Simulation hook for contracts that need another contract's state to
     /// validate. Process-global, keyed by instance id: use ids no other
     /// simulation in the process uses.
@@ -140,6 +151,7 @@ pub mod dev_tool {
     pub mod sim_related_state {
         use crate::contract::executor::mock_wasm_runtime::sim_hooks;
         use freenet_stdlib::prelude::ContractInstanceId;
+        use std::sync::atomic::Ordering;
 
         /// Make `contract`'s `validate_state` request `related` and accept the
         /// state once it is supplied (non-empty).
@@ -151,11 +163,27 @@ pub mod dev_tool {
                 .insert(contract, related);
         }
 
-        /// Forget `contract`'s requirement, and only that one: another
-        /// simulation in the process keeps its own.
+        /// Make `contract`'s `update_state` merge by version, as a real
+        /// contract merges order-independently: each state is an 8-byte
+        /// little-endian version followed by its data, and the higher version
+        /// wins. Without it the mock adopts the last state to arrive, so a
+        /// stale copy delivered after a newer one reverts a node.
+        pub fn merge_by_version(contract: ContractInstanceId) {
+            let mut set = sim_hooks::VERSIONED_MERGES.lock().unwrap();
+            let set = set.get_or_insert_with(Default::default);
+            set.insert(contract);
+            sim_hooks::VERSIONED_MERGES_ARMED.store(set.len(), Ordering::Relaxed);
+        }
+
+        /// Forget `contract`'s requirement and versioned merge, and only
+        /// those: another simulation in the process keeps its own.
         pub fn forget(contract: ContractInstanceId) {
             if let Some(map) = sim_hooks::RELATED_REQUIREMENTS.lock().unwrap().as_mut() {
                 map.remove(&contract);
+            }
+            if let Some(set) = sim_hooks::VERSIONED_MERGES.lock().unwrap().as_mut() {
+                set.remove(&contract);
+                sim_hooks::VERSIONED_MERGES_ARMED.store(set.len(), Ordering::Relaxed);
             }
         }
 
@@ -298,8 +326,8 @@ pub mod dev_tool {
     // free of platform-specific concrete types.
     pub use crate::config::kek::{FileKek, KeyringKek, SystemdCredentialKek, build_backend_for};
     pub use client_events::{
-        AuthToken, ClientEventsProxy, ClientId, OpenRequest, test::MemoryEventsGen,
-        test::NetworkEventGenerator,
+        AuthToken, ClientEventsProxy, ClientId, HostNotification, OpenRequest, SharedNotification,
+        test::MemoryEventsGen, test::NetworkEventGenerator,
     };
     pub use contract::{
         Executor, OperationMode, clear_crdt_contracts, is_crdt_contract, register_crdt_contract,
@@ -308,16 +336,20 @@ pub mod dev_tool {
     pub use flatbuffers;
     pub use message::Transaction;
     pub use node::testing_impl::SimNat;
+    #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+    pub use node::testing_impl::{
+        ConnectionCountProbe, ControlledSimulationResult, TurmoilConfig, TurmoilResult,
+        run_turmoil_simulation,
+    };
     pub use node::{
         InitPeerNode, NetworkStats, NodeConfig, PeerId,
         testing_impl::{
-            ChurnConfig, ContractDistribution, ControlledEventChain, ControlledSimulationResult,
-            ConvergedContract, ConvergenceResult, DivergedContract, EventChain, EventSummary,
-            FinalStateHandle, NetworkPeer, NodeLabel, OperationStats, OperationSummary,
-            PeerMessage, PeerStatus, PutOperationStats, RunningNode, ScheduledOperation,
-            SimNetwork, SimOperation, TurmoilConfig, TurmoilResult, UpdateOperationStats,
-            check_convergence_from_logs, check_convergence_from_logs_and_state,
-            run_turmoil_simulation,
+            ChurnConfig, ContractDistribution, ControlledEventChain, ConvergedContract,
+            ConvergenceResult, DivergedContract, EventChain, EventSummary, FinalStateHandle,
+            NetworkPeer, NodeLabel, OperationStats, OperationSummary, PeerMessage, PeerStatus,
+            PutOperationStats, RunningNode, ScheduledOperation, SimNetwork, SimOperation,
+            UpdateOperationStats, check_convergence_from_logs,
+            check_convergence_from_logs_and_state,
         },
     };
     pub use ring::Location;
@@ -336,6 +368,17 @@ pub mod dev_tool {
     pub use ring::put_cost_pick_hook::PutCostPickGuard;
     #[cfg(any(test, feature = "testing"))]
     pub use ring::{set_nn_lattice_enabled, set_nn_lattice_force_active};
+
+    // Test hook: PUT relays whose stop rule fired but which were
+    // under-connected and forwarded instead, counted on the calling thread
+    // (the process-wide total is shared with every concurrent simulation).
+    #[cfg(any(test, feature = "testing"))]
+    pub use crate::operations::relay_admission::put_underconnected_forward_total_this_thread;
+
+    // Test hook: ring entries with no transport removed (#6666), counted on
+    // the calling thread.
+    #[cfg(any(test, feature = "testing"))]
+    pub use crate::node::{GhostRemovalTotals, ghost_ring_entries_removed_this_thread};
 
     // Test hook: connection identity decisions since process start, by kind
     // (labels as in the `conn_identity_*` telemetry). Never reset.
@@ -429,8 +472,10 @@ pub mod dev_tool {
         snapshot_dir_for_encoded, thin_snapshots,
     };
     pub use wasm_runtime::{
-        ContractStore, DelegateStore, ExportSecretEntry, MockStateStorage, Runtime, SecretScope,
-        SecretStoreError, SecretsStore, StateStore, UserSecretContext,
+        BlobCensus, ContractStore, DelegateStore, ExportSecretEntry, KekCheckInspection,
+        KekCheckState, KekResetError, KekResetReport, MockStateStorage, Runtime, SecretScope,
+        SecretStoreError, SecretsStore, StateStore, UserSecretContext, inspect_kek_check,
+        kek_reset,
     };
 
     /// Maximum size (in bytes) of a single contract-state blob a node will
@@ -440,6 +485,16 @@ pub mod dev_tool {
     /// hierarchy. `fdev website publish` uses this to reject oversized sites
     /// before sending a PUT (#4653).
     pub use wasm_runtime::MAX_STATE_SIZE as MAX_CONTRACT_STATE_SIZE;
+
+    /// A node's limits on unpacking a website's archive, re-exported so
+    /// `fdev website publish` refuses a site every node would refuse (#6551).
+    pub use crate::server::app_packaging::{
+        MAX_ARCHIVE_ENTRIES as MAX_WEBSITE_ENTRIES,
+        MAX_ARCHIVE_PATH_BYTES as MAX_WEBSITE_PATH_BYTES,
+        MAX_ARCHIVE_PATH_DEPTH as MAX_WEBSITE_PATH_DEPTH,
+        MAX_UNPACKED_FILE_BYTES as MAX_WEBSITE_FILE_BYTES,
+        MAX_UNPACKED_TOTAL_BYTES as MAX_WEBSITE_UNPACKED_BYTES,
+    };
 
     // Re-export simulation types for test infrastructure
     pub use crate::simulation::{
@@ -466,5 +521,40 @@ pub mod dev_tool {
 /// feature to catch Mutex/RwLock deadlocks at runtime.
 #[cfg(any(test, feature = "testing"))]
 pub mod deadlock_detection;
+
+/// Whether this build of the `freenet` crate was compiled with the `testing` feature.
+///
+/// Selected via `#[cfg]` (not `cfg!()`) alongside [`TESTING_FEATURE_MARKER`] so
+/// only the active state's marker string exists in the compiled binary (#6748).
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub const TESTING_FEATURE: bool = true;
+
+/// Whether this build of the `freenet` crate was compiled with the `testing` feature.
+#[cfg(not(feature = "testing"))]
+#[doc(hidden)]
+pub const TESTING_FEATURE: bool = false;
+
+/// Compile-time marker embedded in the `freenet` binary's read-only data and
+/// printed by `freenet build-info` (#6748).
+///
+/// Checked both dynamically (`freenet build-info`) on native release runners and
+/// statically (raw byte search) on cross-compile runners that cannot execute the
+/// target binary (such as `x86_64-apple-darwin` built on Apple Silicon).
+/// Because this is a `const &str`, `freenet build-info` must keep printing it
+/// so the linker retains the bytes across LTO, `--gc-sections`, and Mach-O
+/// `-dead_strip`.
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub const TESTING_FEATURE_MARKER: &str = "FREENET_BUILD_FEATURE_TESTING=enabled";
+
+/// Compile-time marker embedded in the `freenet` binary's read-only data and
+/// printed by `freenet build-info` (#6748).
+///
+/// Kept live across LTO, `--gc-sections`, and Mach-O `-dead_strip` via
+/// `Command::BuildInfo` in `crates/core/src/bin/freenet.rs`.
+#[cfg(not(feature = "testing"))]
+#[doc(hidden)]
+pub const TESTING_FEATURE_MARKER: &str = "FREENET_BUILD_FEATURE_TESTING=disabled";
 
 pub mod test_utils;

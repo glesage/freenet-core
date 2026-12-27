@@ -225,6 +225,11 @@ pub struct RuntimePool {
     /// `None` on a Local single-user node, so that node spawns nothing and the
     /// reclaim machinery is entirely inert.
     _inactive_user_sweep: Option<crate::util::AbortOnDrop>,
+    /// Periodic Local-scope secret snapshot maintenance sweep (per-secret
+    /// retention across dormant/superseded delegates + global 64 MiB cap).
+    /// Owned by the pool so node shutdown aborts it and drops its `Storage`
+    /// clone cleanly.
+    _secret_snapshot_sweep: Option<crate::util::AbortOnDrop>,
     /// The ONE executor every delegate `process()` runs on, lane or loop, and
     /// the factory that builds a replacement for any executor. See
     /// [`PooledDelegateRunner`].
@@ -260,13 +265,19 @@ struct ExecutorFactory {
     /// message reaches it via another. Pool-owned so a replacement executor
     /// inherits the live map. See `SharedInheritedOrigins`.
     shared_inherited_origins: crate::wasm_runtime::SharedInheritedOrigins,
-    /// Shared backend engine used by all executors.
+    /// Shared backend engine used by all contract pool executors.
     ///
-    /// All executors MUST share the same backend engine because compiled modules
-    /// store references to the compiling Engine's internal data structures. Using
-    /// a Module compiled by one Engine
-    /// in a Store backed by a different Engine causes SIGSEGV.
+    /// All contract executors MUST share the same backend engine and contract
+    /// module cache because compiled modules store references to the compiling
+    /// Engine's internal data structures.
     shared_backend_engine: BackendEngine,
+    /// Dedicated backend engine for the node's single serialized delegate
+    /// executor (`PooledDelegateRunner`, #6690). Uses a 4 GiB reservation +
+    /// 32 MiB guard on 64-bit hosts with sufficient `RLIMIT_AS` (paired with a
+    /// 1-instance Store refresh threshold) so Cranelift elides explicit bounds
+    /// checks on delegates without raising contract VA. Never shares a
+    /// `ModuleCache` with `shared_backend_engine`.
+    delegate_backend_engine: BackendEngine,
     /// Shared recovery guard for corrupted-state self-healing across all pool executors.
     shared_recovery_guard: super::CorruptedStateRecoveryGuard,
     /// Shared record of stored states already verified (see `StoredStateVerified`).
@@ -282,12 +293,25 @@ struct ExecutorFactory {
     shared_delta_cache: super::SharedDeltaCache,
     /// Sender for delegate notifications (cloned into each executor and replacements).
     delegate_notification_tx: super::DelegateNotificationSender,
+    /// Actual pool size this factory builds executors for, so replacement
+    /// executors divide the Store arena envelope by the same divisor as the
+    /// initial pool workers.
+    pool_size: NonZeroUsize,
+}
+
+/// Empty unshared module cache given to the inactive side of an executor
+/// (delegate cache on contract pool executors; contract cache on the delegate
+/// executor) so modules compiled by the contract `Engine` and the delegate
+/// `Engine` can never cross into each other's `Store` (#6690).
+fn unused_module_cache() -> SharedModuleCache<CodeHash> {
+    Arc::new(Mutex::new(ModuleCache::new(1)))
 }
 
 impl ExecutorFactory {
     /// The delegate executor: a pool-shaped executor with its own small,
     /// fixed Store arena budget (`DELEGATE_STORE_ARENA_BYTES`), so it does not
-    /// take a share of the contract executors' RAM-scaled arena envelope.
+    /// take a share of the contract executors' RAM-scaled arena envelope, and
+    /// its own delegate backend engine (`delegate_backend_engine`, #6690).
     ///
     /// Its store is the only one that deletes temporary `.reg` records: it is
     /// built at start-up before the lane exists, or as a replacement while
@@ -297,7 +321,14 @@ impl ExecutorFactory {
             clean_delegate_tmp_records: true,
             ..self.shared_stores.clone()
         };
-        let mut executor = self.create_with(stores).await?;
+        let mut executor = self
+            .create_with(
+                stores,
+                unused_module_cache(),
+                self.shared_delegate_modules.clone(),
+                self.delegate_backend_engine.clone(),
+            )
+            .await?;
         executor
             .runtime
             .set_store_arena_budget_bytes(crate::wasm_runtime::DELEGATE_STORE_ARENA_BYTES as u64);
@@ -305,21 +336,34 @@ impl ExecutorFactory {
     }
 
     async fn create(&self) -> anyhow::Result<Executor<Runtime>> {
-        self.create_with(self.shared_stores.clone()).await
+        self.create_with(
+            self.shared_stores.clone(),
+            self.shared_contract_modules.clone(),
+            unused_module_cache(),
+            self.shared_backend_engine.clone(),
+        )
+        .await
     }
 
-    async fn create_with(&self, stores: SharedStores) -> anyhow::Result<Executor<Runtime>> {
+    async fn create_with(
+        &self,
+        stores: SharedStores,
+        contract_modules: SharedModuleCache<CodeHash>,
+        delegate_modules: SharedModuleCache<CodeHash>,
+        backend_engine: BackendEngine,
+    ) -> anyhow::Result<Executor<Runtime>> {
         let mut executor = Executor::from_config_with_shared_modules(
             self.config.clone(),
             self.shared_state_store.clone(),
             Some(self.op_manager.clone()),
-            self.shared_contract_modules.clone(),
-            self.shared_delegate_modules.clone(),
+            contract_modules,
+            delegate_modules,
             self.shared_delegate_contexts.clone(),
             self.shared_delegate_counter.clone(),
             self.shared_inherited_origins.clone(),
-            Some(self.shared_backend_engine.clone()),
+            Some(backend_engine),
             stores,
+            self.pool_size,
         )
         .await?;
         executor.set_shared_notifications(
@@ -704,9 +748,9 @@ impl RuntimePool {
 
         // Create shared notification storage BEFORE creating executors
         // so we can pass references to each executor
-        let shared_notifications: SharedNotifications = Arc::new(DashMap::new());
-        let shared_summaries: SharedSummaries = Arc::new(DashMap::new());
-        let shared_client_counts: SharedClientCounts = Arc::new(DashMap::new());
+        let shared_notifications: SharedNotifications = Arc::new(crate::util::compact_dashmap());
+        let shared_summaries: SharedSummaries = Arc::new(crate::util::compact_dashmap());
+        let shared_client_counts: SharedClientCounts = Arc::new(crate::util::compact_dashmap());
 
         // Create delegate notification channel for subscription delivery
         let (delegate_notification_tx, delegate_notification_rx) =
@@ -799,22 +843,14 @@ impl RuntimePool {
                 }
             }
         }));
-        // Companion GAUGES-ONLY refresher used by the migration-admission gate:
-        // recomputes the interest split for a fresh hot-occupancy read per inbound
-        // SubscribeHint WITHOUT bumping the throttle-sampled would-reclassify
-        // counter or resetting the throttle (Codex review). Same Weak-handle
-        // cycle-break rationale as the snapshot refresher above.
-        let gauges_refresher_cache = Arc::downgrade(&shared_contract_modules);
-        module_cache_metrics.set_interest_gauges_refresher(Arc::new(move || {
-            if let Some(cache) = gauges_refresher_cache.upgrade() {
-                if let Ok(cache) = cache.lock() {
-                    cache.force_refresh_interest_gauges_only();
-                }
-            }
-        }));
         // Shared delegate-context cache so a prompt round-trip routed to a
         // different pool executor still finds its `ctx.write()` blob.
-        let shared_delegate_contexts = crate::wasm_runtime::new_delegate_context_cache();
+        let shared_delegate_contexts =
+            crate::wasm_runtime::new_delegate_context_cache_with_memory_limit(
+                config.effective_memory_limit_bytes(
+                    crate::wasm_runtime::DELEGATE_CONTEXT_FALLBACK_TOTAL_RAM_BYTES,
+                ),
+            );
         // One created-delegate count for this node, shared by every executor:
         // the limit it enforces is per node, so a delegate created via one
         // executor must draw down the same budget every other executor checks.
@@ -841,35 +877,44 @@ impl RuntimePool {
         // aggregate could hold it. Occupancy is published into the node's
         // contract-exec metrics (`router_snapshot`).
         let exec_metrics = op_manager.ring.contract_exec_metrics();
+        let effective_ram =
+            config.effective_memory_limit_bytes(super::SUMMARY_CACHE_FALLBACK_TOTAL_RAM_BYTES);
         let shared_summary_cache = super::new_summary_cache(
-            super::pool_summary_cache_budget_bytes(pool_size_usize),
-            super::per_executor_summary_cache_budget_bytes(pool_size_usize),
+            super::pool_summary_budget_for(effective_ram, pool_size_usize),
+            super::summary_budget_for(effective_ram, pool_size_usize),
             Some(exec_metrics.summary_cache_gauges().clone()),
         );
+        op_manager.set_summary_cache(shared_summary_cache.clone());
         let shared_delta_cache = super::new_delta_cache(
-            super::pool_delta_cache_budget_bytes(pool_size_usize),
-            super::per_executor_delta_cache_budget_bytes(pool_size_usize),
+            super::pool_delta_budget_for(effective_ram, pool_size_usize),
+            super::delta_budget_for(effective_ram, pool_size_usize),
             Some(exec_metrics.delta_cache_gauges().clone()),
         );
 
-        // Create the first executor to obtain a backend engine, then share it
-        // with all subsequent executors. All executors MUST share the same backend
-        // engine because compiled modules store references tied to the compiling
-        // Engine's internal data structures.
+        // Create the first contract executor to obtain the contract backend
+        // engine, then share it with all subsequent contract executors. Contract
+        // executors never execute delegates (pinned by
+        // `every_delegate_process_runs_on_the_one_delegate_executor`), so each
+        // gets an empty unshared delegate cache while `PooledDelegateRunner`
+        // owns `shared_delegate_modules` with its dedicated delegate engine
+        // (#6690).
         let mut first_executor = Executor::from_config_with_shared_modules(
             config.clone(),
             shared_state_store.clone(),
             Some(op_manager.clone()),
             shared_contract_modules.clone(),
-            shared_delegate_modules.clone(),
+            unused_module_cache(),
             shared_delegate_contexts.clone(),
             shared_delegate_counter.clone(),
             shared_inherited_origins.clone(),
             None, // No shared backend yet — this executor creates the engine
             shared_stores.clone(),
+            pool_size,
         )
         .await?;
         let shared_backend_engine = first_executor.runtime.clone_backend_engine();
+        let delegate_backend_engine =
+            shared_backend_engine.for_delegates(op_manager.interest_manager.time_source())?;
         first_executor.set_shared_notifications(
             shared_notifications.clone(),
             shared_summaries.clone(),
@@ -888,12 +933,13 @@ impl RuntimePool {
                 shared_state_store.clone(),
                 Some(op_manager.clone()),
                 shared_contract_modules.clone(),
-                shared_delegate_modules.clone(),
+                unused_module_cache(),
                 shared_delegate_contexts.clone(),
                 shared_delegate_counter.clone(),
                 shared_inherited_origins.clone(),
                 Some(shared_backend_engine.clone()),
                 shared_stores.clone(),
+                pool_size,
             )
             .await?;
 
@@ -948,6 +994,30 @@ impl RuntimePool {
             None
         };
 
+        // Background Local-scope secret snapshot maintenance sweep: enforces
+        // per-secret retention on dormant/superseded delegates and caps total
+        // snapshot bytes across the node. Skipped under `simulation_tests` so
+        // deterministic sims do not run blocking filesystem walks on temp dirs.
+        let secret_snapshot_sweep = if !cfg!(feature = "simulation_tests") {
+            crate::wasm_runtime::secret_snapshots::spawn_secret_snapshot_sweep(
+                config.secrets_dir(),
+                shared_state_store.storage(),
+                std::time::Duration::from_secs(
+                    crate::wasm_runtime::secret_snapshots::DEFAULT_SNAPSHOT_SWEEP_INITIAL_DELAY_SECS,
+                ),
+                std::time::Duration::from_secs(
+                    crate::wasm_runtime::secret_snapshots::DEFAULT_SNAPSHOT_SWEEP_INTERVAL_SECS,
+                ),
+            )
+            .map(|handle| {
+                let mut guard = crate::util::AbortOnDrop::new();
+                guard.push(handle.abort_handle());
+                guard
+            })
+        } else {
+            None
+        };
+
         #[cfg(feature = "redb")]
         let capability_storage: Arc<
             dyn crate::contract::delegate_capabilities::CapabilityStorage,
@@ -981,11 +1051,13 @@ impl RuntimePool {
             shared_delegate_counter: shared_delegate_counter.clone(),
             shared_inherited_origins: shared_inherited_origins.clone(),
             shared_backend_engine: shared_backend_engine.clone(),
+            delegate_backend_engine: delegate_backend_engine.clone(),
             shared_recovery_guard: shared_recovery_guard.clone(),
             shared_stored_state_verified: shared_stored_state_verified.clone(),
             shared_summary_cache: shared_summary_cache.clone(),
             shared_delta_cache: shared_delta_cache.clone(),
             delegate_notification_tx: delegate_notification_tx.clone(),
+            pool_size,
         };
         let delegate_runner = Arc::new(PooledDelegateRunner {
             executor: tokio::sync::Mutex::new(factory.create_delegate_executor().await?),
@@ -1014,6 +1086,7 @@ impl RuntimePool {
             in_flight_contracts: HashMap::new(),
             export_semaphore: Arc::new(Semaphore::new(effective_export_permits(pool_size_usize))),
             _inactive_user_sweep: inactive_user_sweep,
+            _secret_snapshot_sweep: secret_snapshot_sweep,
         })
     }
 
@@ -1251,6 +1324,10 @@ impl RuntimePool {
 }
 
 impl ContractExecutor for RuntimePool {
+    fn memory_profile(&self) -> crate::config::MemoryProfile {
+        self.config.memory_profile()
+    }
+
     /// Forward the pending-reclamation registration to the ring's retry
     /// queue. See `Ring::pending_reclamation_add` and the
     /// `pending_reclamation` field docs on `HostingManager`. Called by
@@ -1281,6 +1358,16 @@ impl ContractExecutor for RuntimePool {
         &self,
     ) -> Option<Arc<crate::contract::delegate_capabilities::DelegateCapabilities>> {
         self.delegate_capabilities.clone()
+    }
+
+    fn inherited_origins_of(&self, key: &DelegateKey) -> Vec<ContractInstanceId> {
+        // Shared by every executor in the pool.
+        self.delegate_runner
+            .factory
+            .shared_inherited_origins
+            .get(key)
+            .map(|entry| entry.origins.clone())
+            .unwrap_or_default()
     }
 
     fn delegate_code(&self, key: &DelegateKey) -> Option<Vec<u8>> {
@@ -1359,7 +1446,8 @@ impl ContractExecutor for RuntimePool {
         // 1. `is_hosting_contract` — the hosting cache itself re-added the
         //    contract (a GET refreshed it).
         // 2. `contract_in_use` — client / downstream / network subscription
-        //    re-registered interest in this contract.
+        //    re-registered interest in this contract. Likewise a delegate's PUT
+        //    of it that is still being published.
         // 3. `state_generation != expected_generation` — a state write
         //    occurred between eviction and now. This is the load-bearing
         //    check: `EvictContract{X}` and `PutQuery{X}` are serialized in
@@ -1395,8 +1483,13 @@ impl ContractExecutor for RuntimePool {
             );
             return Ok(());
         }
-        if self.op_manager.ring.contract_in_use(key) {
-            // A subscriber (client or downstream peer) appeared in the
+        if self.op_manager.ring.contract_in_use(key)
+            || self.op_manager.delegate_puts.is_pending(key.id())
+        {
+            // Either a delegate's PUT of the contract is still being published,
+            // which reads the state from the store (#6409).
+            //
+            // Or a subscriber (client or downstream peer) appeared in the
             // window between eviction and this handler running. The
             // hosting-cache entry is already gone, so when that
             // subscriber later expires/disconnects no cache entry will
@@ -1412,8 +1505,8 @@ impl ContractExecutor for RuntimePool {
             tracing::debug!(
                 contract = %key,
                 "Skipping eviction reclamation — contract is in use \
-                 (client subscription or downstream subscriber); queued \
-                 for retry by the periodic sweep"
+                 (client subscription, downstream subscriber or a delegate's \
+                 PUT being published); queued for retry by the periodic sweep"
             );
             return Ok(());
         }
@@ -1554,10 +1647,34 @@ impl ContractExecutor for RuntimePool {
         related_contracts: RelatedContracts<'static>,
         code: Option<ContractContainer>,
     ) -> Result<UpsertResult, ExecutorError> {
+        self.upsert_contract_state_with_policy(
+            key,
+            update,
+            related_contracts,
+            code,
+            super::UpsertBroadcastPolicy::Always,
+        )
+        .await
+    }
+
+    async fn upsert_contract_state_with_policy(
+        &mut self,
+        key: ContractKey,
+        update: Either<WrappedState, StateDelta<'static>>,
+        related_contracts: RelatedContracts<'static>,
+        code: Option<ContractContainer>,
+        broadcast_policy: super::UpsertBroadcastPolicy,
+    ) -> Result<UpsertResult, ExecutorError> {
         self.track_contract_checkout(&key);
         let mut executor = self.pop_executor().await;
         let result = executor
-            .upsert_contract_state(key, update, related_contracts, code)
+            .upsert_contract_state_with_policy(
+                key,
+                update,
+                related_contracts,
+                code,
+                broadcast_policy,
+            )
             .await;
         self.return_checked(executor, "upsert_contract_state").await;
         self.track_contract_return(&key);
@@ -1571,11 +1688,36 @@ impl ContractExecutor for RuntimePool {
         related_contracts: RelatedContracts<'static>,
         code: Option<ContractContainer>,
     ) -> Result<UpsertOutcome, ExecutorError> {
+        self.upsert_contract_state_deferrable_with_policy(
+            key,
+            update,
+            related_contracts,
+            code,
+            super::UpsertBroadcastPolicy::Always,
+        )
+        .await
+    }
+
+    async fn upsert_contract_state_deferrable_with_policy(
+        &mut self,
+        key: ContractKey,
+        update: Either<WrappedState, StateDelta<'static>>,
+        related_contracts: RelatedContracts<'static>,
+        code: Option<ContractContainer>,
+        broadcast_policy: super::UpsertBroadcastPolicy,
+    ) -> Result<UpsertOutcome, ExecutorError> {
         self.track_contract_checkout(&key);
         let mut executor = self.pop_executor().await;
         let result = bridged_upsert_outcome(
             executor
-                .bridged_upsert_contract_state_inner(key, update, related_contracts, code, true)
+                .bridged_upsert_contract_state_inner(
+                    key,
+                    update,
+                    related_contracts,
+                    code,
+                    true,
+                    broadcast_policy,
+                )
                 .await,
         );
         self.return_checked(executor, "upsert_contract_state_deferrable")
@@ -1588,8 +1730,9 @@ impl ContractExecutor for RuntimePool {
         &mut self,
         instance_id: ContractInstanceId,
         cli_id: ClientId,
-        notification_ch: tokio::sync::mpsc::Sender<HostResult>,
+        notification_ch: tokio::sync::mpsc::Sender<crate::client_events::HostNotification>,
         summary: Option<StateSummary<'_>>,
+        user: Option<crate::wasm_runtime::UserId>,
     ) -> Result<(), Box<RequestError>> {
         // Register in shared storage at pool level.
         // This ensures notifications work regardless of which executor is checked out
@@ -1615,10 +1758,15 @@ impl ContractExecutor for RuntimePool {
             self.shared_notifications
                 .get_mut(&instance_id)
                 .and_then(|mut channels| {
-                    let idx = channels.binary_search_by_key(&&cli_id, |(p, _)| p).ok()?;
-                    let same_channel = channels[idx].1.same_channel(&notification_ch);
+                    let idx = channels
+                        .binary_search_by_key(&cli_id, |entry| entry.client_id)
+                        .ok()?;
+                    let same_channel = channels[idx].sender.same_channel(&notification_ch);
                     if !same_channel {
-                        channels[idx] = (cli_id, notification_ch.clone());
+                        // Preserve original `user` ownership so channel refresh cannot
+                        // move an existing subscription to another user or evade the
+                        // per-user cap.
+                        channels[idx].sender = notification_ch.clone();
                     }
                     Some(same_channel)
                 });
@@ -1633,24 +1781,58 @@ impl ContractExecutor for RuntimePool {
             }
         } else {
             // New subscriber: enforce per-contract limit
-            let contract_sub_count = self
+            let contract_limit = if user.is_some() {
+                super::MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT
+            } else {
+                super::MAX_SUBSCRIBERS_PER_CONTRACT
+            };
+            let (contract_sub_count, user_sub_count) = self
                 .shared_notifications
                 .get(&instance_id)
-                .map_or(0, |ch| ch.len());
-            if contract_sub_count >= super::MAX_SUBSCRIBERS_PER_CONTRACT {
-                tracing::warn!(
-                    client = %cli_id,
-                    contract = %instance_id,
-                    limit = super::MAX_SUBSCRIBERS_PER_CONTRACT,
-                    "Subscriber limit reached for contract, rejecting registration"
-                );
+                .map_or((0, 0), |ch| {
+                    let user_count =
+                        user.map_or(0, |uid| ch.iter().filter(|e| e.user == Some(uid)).count());
+                    (ch.len(), user_count)
+                });
+            if contract_sub_count >= contract_limit {
+                if let Some(suppressed) = super::CONTRACT_CAP_LOG.permit() {
+                    tracing::warn!(
+                        client = %cli_id,
+                        contract = %instance_id,
+                        limit = contract_limit,
+                        suppressed,
+                        "Subscriber limit reached for contract, rejecting registration (logged at most once a minute)"
+                    );
+                }
+                let key = self
+                    .lookup_key(&instance_id)
+                    .unwrap_or_else(|| synthetic_key(instance_id));
+                return Err(subscriber_limit_error(
+                    key,
+                    &format!("subscriber limit ({contract_limit}) reached for contract"),
+                ));
+            }
+
+            // The hosted contract cap is shared across all visitors, so bound
+            // each hosted user to what an ordinary node allows so one user's
+            // tabs cannot exhaust the shared cap.
+            if user.is_some() && user_sub_count >= super::MAX_SUBSCRIBERS_PER_CONTRACT {
+                if let Some(suppressed) = super::USER_CONTRACT_CAP_LOG.permit() {
+                    tracing::warn!(
+                        client = %cli_id,
+                        contract = %instance_id,
+                        limit = super::MAX_SUBSCRIBERS_PER_CONTRACT,
+                        suppressed,
+                        "Per-user subscriber limit reached for contract, rejecting registration (logged at most once a minute)"
+                    );
+                }
                 let key = self
                     .lookup_key(&instance_id)
                     .unwrap_or_else(|| synthetic_key(instance_id));
                 return Err(subscriber_limit_error(
                     key,
                     &format!(
-                        "subscriber limit ({}) reached for contract",
+                        "per-user subscriber limit ({}) reached for contract",
                         super::MAX_SUBSCRIBERS_PER_CONTRACT
                     ),
                 ));
@@ -1659,13 +1841,16 @@ impl ContractExecutor for RuntimePool {
             // Enforce per-client subscription limit using O(1) counter
             let client_sub_count = self.shared_client_counts.get(&cli_id).map_or(0, |c| *c);
             if client_sub_count >= super::MAX_SUBSCRIPTIONS_PER_CLIENT {
-                tracing::warn!(
-                    client = %cli_id,
-                    contract = %instance_id,
-                    limit = super::MAX_SUBSCRIPTIONS_PER_CLIENT,
-                    current = client_sub_count,
-                    "Per-client subscription limit reached, rejecting registration"
-                );
+                if let Some(suppressed) = super::CLIENT_CAP_LOG.permit() {
+                    tracing::warn!(
+                        client = %cli_id,
+                        contract = %instance_id,
+                        limit = super::MAX_SUBSCRIPTIONS_PER_CLIENT,
+                        current = client_sub_count,
+                        suppressed,
+                        "Per-client subscription limit reached, rejecting registration (logged at most once a minute)"
+                    );
+                }
                 let key = self
                     .lookup_key(&instance_id)
                     .unwrap_or_else(|| synthetic_key(instance_id));
@@ -1680,8 +1865,11 @@ impl ContractExecutor for RuntimePool {
 
             // Insert in sorted order for efficient lookup
             let mut channels = self.shared_notifications.entry(instance_id).or_default();
-            let insert_pos = channels.partition_point(|(id, _)| id < &cli_id);
-            channels.insert(insert_pos, (cli_id, notification_ch));
+            let insert_pos = channels.partition_point(|entry| entry.client_id < cli_id);
+            channels.insert(
+                insert_pos,
+                super::SubscriberEntry::new(cli_id, notification_ch, user),
+            );
             let total = channels.len();
             drop(channels); // Release DashMap ref before accessing another entry
 
@@ -1900,9 +2088,9 @@ impl ContractExecutor for RuntimePool {
                 entry
                     .value()
                     .iter()
-                    .map(move |(client_id, _)| crate::message::SubscriptionInfo {
+                    .map(move |sub| crate::message::SubscriptionInfo {
                         instance_id,
-                        client_id: *client_id,
+                        client_id: sub.client_id,
                         last_update: None, // Pool doesn't track last update time
                     })
                     .collect::<Vec<_>>()
@@ -1915,40 +2103,32 @@ impl ContractExecutor for RuntimePool {
     /// Cleans up both notification channels and stored summaries across all contracts.
     /// Without this, disconnected clients leak entries in shared_summaries and
     /// shared_notifications indefinitely.
-    fn remove_client(&self, client_id: ClientId) {
-        let mut removed_notifications = 0usize;
-        let mut removed_summaries = 0usize;
+    fn remove_client(&mut self, client_id: ClientId) {
+        remove_shared_client(
+            &self.shared_notifications,
+            &self.shared_summaries,
+            &self.shared_client_counts,
+            client_id,
+        );
+    }
 
-        // Clean shared_notifications (DashMap::retain gives &mut V per entry)
-        self.shared_notifications.retain(|_contract, channels| {
-            if let Ok(i) = channels.binary_search_by_key(&&client_id, |(id, _)| id) {
-                channels.remove(i);
-                removed_notifications += 1;
-            }
-            !channels.is_empty()
-        });
-
-        // Update per-client subscription counter
-        if removed_notifications > 0 {
-            self.shared_client_counts.remove(&client_id);
-        }
-
-        // Clean shared_summaries
-        self.shared_summaries.retain(|_contract, client_summaries| {
-            if client_summaries.remove(&client_id).is_some() {
-                removed_summaries += 1;
-            }
-            !client_summaries.is_empty()
-        });
-
-        if removed_notifications > 0 || removed_summaries > 0 {
-            tracing::info!(
-                client = %client_id,
-                removed_notifications,
-                removed_summaries,
-                "Cleaned up subscriptions for disconnected client"
-            );
-        }
+    /// Remove one client's subscription to one contract.
+    ///
+    /// The single-pair form of [`Self::remove_client`]. Dropping the sender
+    /// closes the client's notification stream for this contract, and the
+    /// per-client counter is decremented so the slot can be reused.
+    fn remove_client_subscription(
+        &mut self,
+        instance_id: ContractInstanceId,
+        client_id: ClientId,
+    ) -> bool {
+        remove_shared_subscription(
+            &self.shared_notifications,
+            &self.shared_summaries,
+            &self.shared_client_counts,
+            instance_id,
+            client_id,
+        )
     }
 
     async fn summarize_contract_state(
@@ -1983,10 +2163,212 @@ impl ContractExecutor for RuntimePool {
     }
 }
 
+/// Takes one disconnected client out of every contract's subscriber entries.
+///
+/// The pool's shared maps and a standalone executor's own maps differ only in
+/// type (`DashMap`, `HashMap`), so both pass the two `retain_*` methods to
+/// their map's `retain` and then call [`Self::finish`].
+pub(super) struct ClientRemoval {
+    client_id: ClientId,
+    notifications: usize,
+    summaries: usize,
+}
+
+impl ClientRemoval {
+    pub(super) fn new(client_id: ClientId) -> Self {
+        Self {
+            client_id,
+            notifications: 0,
+            summaries: 0,
+        }
+    }
+
+    /// Remove the client's channel from one contract's sorted list, which
+    /// closes its notification stream. False if that leaves the list empty.
+    pub(super) fn retain_channels(&mut self, channels: &mut Vec<super::SubscriberEntry>) -> bool {
+        if let Ok(i) = channels.binary_search_by_key(&self.client_id, |entry| entry.client_id) {
+            channels.remove(i);
+            self.notifications += 1;
+        }
+        !channels.is_empty()
+    }
+
+    /// Remove the client's summary for one contract. False if that leaves the
+    /// contract with none.
+    pub(super) fn retain_summaries(
+        &mut self,
+        summaries: &mut HashMap<ClientId, Option<StateSummary<'static>>>,
+    ) -> bool {
+        if summaries.remove(&self.client_id).is_some() {
+            self.summaries += 1;
+        }
+        !summaries.is_empty()
+    }
+
+    /// Log the removal. Returns whether the client was subscribed to anything,
+    /// in which case the caller must drop its subscription count.
+    pub(super) fn finish(self) -> bool {
+        if self.notifications > 0 || self.summaries > 0 {
+            tracing::info!(
+                client = %self.client_id,
+                removed_notifications = self.notifications,
+                removed_summaries = self.summaries,
+                "Cleaned up subscriptions for disconnected client"
+            );
+        }
+        self.notifications > 0
+    }
+}
+
+/// The pool's removal of everything a disconnected client holds, over the
+/// three maps the pool shares between its executors. A free function so it can
+/// be tested without constructing a `RuntimePool`.
+pub(in crate::contract::executor) fn remove_shared_client(
+    notifications: &SharedNotifications,
+    summaries: &SharedSummaries,
+    client_counts: &SharedClientCounts,
+    client_id: ClientId,
+) {
+    let mut removal = ClientRemoval::new(client_id);
+    notifications.retain(|_contract, channels| removal.retain_channels(channels));
+    summaries.retain(|_contract, summaries| removal.retain_summaries(summaries));
+    if removal.finish() {
+        client_counts.remove(&client_id);
+    }
+}
+
+/// The pool's single-pair subscription removal, over the three maps the pool
+/// shares between its executors. A free function so it can be tested without
+/// constructing a `RuntimePool`.
+///
+/// Drops `client_id`'s notification sender for `instance_id` (closing the
+/// client's notification stream for that contract) and its stored summary, and
+/// decrements its per-client count. Returns whether a sender was registered.
+fn remove_shared_subscription(
+    notifications: &SharedNotifications,
+    summaries: &SharedSummaries,
+    client_counts: &SharedClientCounts,
+    instance_id: ContractInstanceId,
+    client_id: ClientId,
+) -> bool {
+    // `remove_if_mut` keeps the find-remove-and-drop-if-empty step under one
+    // shard lock, so a concurrent registration for the same contract cannot be
+    // deleted along with an entry that only looked empty.
+    let mut removed = false;
+    notifications.remove_if_mut(&instance_id, |_, channels| {
+        if let Ok(i) = channels.binary_search_by_key(&client_id, |entry| entry.client_id) {
+            channels.remove(i);
+            removed = true;
+        }
+        channels.is_empty()
+    });
+
+    summaries.remove_if_mut(&instance_id, |_, client_summaries| {
+        client_summaries.remove(&client_id);
+        client_summaries.is_empty()
+    });
+
+    if removed {
+        let now_zero = client_counts
+            .get_mut(&client_id)
+            .map(|mut count| {
+                *count = count.saturating_sub(1);
+                *count == 0
+            })
+            .unwrap_or(false);
+        if now_zero {
+            // Conditional: a registration between the decrement and here has
+            // already raised the count again, and must keep its entry.
+            client_counts.remove_if(&client_id, |_, count| *count == 0);
+        }
+        tracing::debug!(
+            contract = %instance_id,
+            client = %client_id,
+            "Removed client subscription"
+        );
+    }
+    removed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::{ConfigArgs, GlobalTestMetrics};
+
+    /// The pool's per-pair removal touches only the one (contract, client)
+    /// pair, closes that client's stream, and frees exactly one slot.
+    #[test]
+    fn remove_shared_subscription_removes_only_the_pair() {
+        let notifications: SharedNotifications = Arc::new(crate::util::compact_dashmap());
+        let summaries: SharedSummaries = Arc::new(crate::util::compact_dashmap());
+        let counts: SharedClientCounts = Arc::new(crate::util::compact_dashmap());
+
+        let a = ContractInstanceId::new([1; 32]);
+        let b = ContractInstanceId::new([2; 32]);
+        let me = ClientId::next();
+        let other = ClientId::next();
+
+        let (me_a_tx, mut me_a_rx) = tokio::sync::mpsc::channel(1);
+        let (me_b_tx, _me_b_rx) = tokio::sync::mpsc::channel(1);
+        let (other_a_tx, _other_a_rx) = tokio::sync::mpsc::channel(1);
+        let mut a_channels = vec![
+            super::SubscriberEntry::new(me, me_a_tx, None),
+            super::SubscriberEntry::new(other, other_a_tx, None),
+        ];
+        a_channels.sort_by_key(|entry| entry.client_id);
+        notifications.insert(a, a_channels);
+        notifications.insert(b, vec![super::SubscriberEntry::new(me, me_b_tx, None)]);
+        summaries.insert(a, [(me, None), (other, None)].into_iter().collect());
+        summaries.insert(b, [(me, None)].into_iter().collect());
+        counts.insert(me, 2);
+        counts.insert(other, 1);
+
+        assert!(remove_shared_subscription(
+            &notifications,
+            &summaries,
+            &counts,
+            a,
+            me
+        ));
+
+        // The client's sender for A is gone, so its stream ends.
+        assert!(
+            me_a_rx.try_recv().is_err() && me_a_rx.is_closed(),
+            "the unsubscribed client's notification channel must be closed"
+        );
+        let a_now = notifications.get(&a).expect("other client still on A");
+        assert_eq!(a_now.len(), 1);
+        assert_eq!(a_now[0].client_id, other);
+        drop(a_now);
+        assert!(!summaries.get(&a).unwrap().contains_key(&me));
+        assert!(summaries.get(&a).unwrap().contains_key(&other));
+        // B untouched, one slot freed.
+        assert_eq!(notifications.get(&b).unwrap().len(), 1);
+        assert_eq!(*counts.get(&me).unwrap(), 1);
+        assert_eq!(*counts.get(&other).unwrap(), 1);
+
+        // Not subscribed any more: a no-op that must not decrement again.
+        assert!(!remove_shared_subscription(
+            &notifications,
+            &summaries,
+            &counts,
+            a,
+            me
+        ));
+        assert_eq!(*counts.get(&me).unwrap(), 1);
+
+        // Last subscription: the counter entry and the empty contract entries go.
+        assert!(remove_shared_subscription(
+            &notifications,
+            &summaries,
+            &counts,
+            b,
+            me
+        ));
+        assert!(counts.get(&me).is_none());
+        assert!(notifications.get(&b).is_none());
+        assert!(summaries.get(&b).is_none());
+    }
     use freenet_stdlib::prelude::{
         ContractCode, ContractContainer, ContractKey, ContractWasmAPIVersion, Parameters,
         WrappedContract, WrappedState,
@@ -2633,6 +3015,13 @@ mod tests {
                 "the lane must run on the pool's own delegate runner"
             );
         }
+        let op_cache = op_manager
+            .summary_cache_handle()
+            .expect("RuntimePool::new must install shared_summary_cache on OpManager");
+        assert!(
+            Arc::ptr_eq(op_cache, &pool.delegate_runner.factory.shared_summary_cache),
+            "OpManager must share the pool's exact SharedSummaryCache Arc"
+        );
         for slot in &pool.runtimes {
             let executor = slot.as_ref().expect("executor present");
             assert!(Arc::ptr_eq(
@@ -2677,18 +3066,21 @@ mod tests {
         let delta_budget =
             super::super::lock_fast_path_cache(&pool.delegate_runner.factory.shared_delta_cache)
                 .byte_budget();
+        let effective_ram = pool
+            .config
+            .effective_memory_limit_bytes(super::super::SUMMARY_CACHE_FALLBACK_TOTAL_RAM_BYTES);
         assert_eq!(
             summary_budget,
-            super::super::pool_summary_cache_budget_bytes(POOL)
+            super::super::pool_summary_budget_for(effective_ram, POOL)
         );
         assert_eq!(
             delta_budget,
-            super::super::pool_delta_cache_budget_bytes(POOL)
+            super::super::pool_delta_budget_for(effective_ram, POOL)
         );
         // The aggregate is exactly POOL per-executor budgets, and a single entry
         // is capped at ONE of them.
-        let per_exec_summary = super::super::per_executor_summary_cache_budget_bytes(POOL);
-        let per_exec_delta = super::super::per_executor_delta_cache_budget_bytes(POOL);
+        let per_exec_summary = super::super::summary_budget_for(effective_ram, POOL);
+        let per_exec_delta = super::super::delta_budget_for(effective_ram, POOL);
         assert_eq!(summary_budget, POOL * per_exec_summary);
         assert_eq!(delta_budget, POOL * per_exec_delta);
         assert_eq!(
@@ -2839,6 +3231,22 @@ mod tests {
         );
         let expected_generation = op_manager.ring.state_generation(&key);
 
+        // A delegate's PUT that is still being published reads the state from the
+        // store, so an earlier eviction must not delete it (#6409).
+        let publishing = op_manager.delegate_puts.hold_for_test(
+            *key.id(),
+            &DelegateKey::new([1; 32], CodeHash::new([1; 32])),
+        );
+        pool.remove_contract(&key, expected_generation)
+            .await
+            .expect("skipped");
+        assert_eq!(
+            pool.shared_state_store.get(&key).await.expect("kept"),
+            state,
+            "state deleted while a delegate's PUT was being published",
+        );
+        drop(publishing);
+
         // --- Evict via the real RuntimePool::remove_contract path ---------
         let before = GlobalTestMetrics::neighbor_hosting_retractions();
         pool.remove_contract(&key, expected_generation)
@@ -2866,6 +3274,577 @@ mod tests {
         );
 
         // Explicitly hold the guards to end of scope.
+        drop(task_monitor);
+    }
+
+    /// Pin that `RuntimePool` isolates the contract and delegate engines and
+    /// their module caches (#6690):
+    /// - contract pool executors use `shared_backend_engine` (`Bounded`),
+    /// - `delegate_runner` uses `delegate_backend_engine` (`GuardElided` on
+    ///   64-bit hosts with sufficient `RLIMIT_AS`),
+    /// - contract pool executors do not share `shared_delegate_modules`, and
+    ///   `delegate_runner` does not share `shared_contract_modules`.
+    #[tokio::test]
+    async fn delegate_runner_uses_separate_delegate_backend_and_isolated_module_caches() {
+        let config_args = ConfigArgs {
+            id: Some("pool-delegate-backend-isolation".to_string()),
+            mode: Some(OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+        let config = node_config.config.clone();
+        let (_notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, _ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = tokio::sync::mpsc::channel(100);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = Arc::new(
+            OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        op_manager.ring.attach_op_manager(&op_manager);
+        let pool = RuntimePool::new(
+            config,
+            op_manager,
+            NonZeroUsize::new(2).expect("nonzero pool size"),
+        )
+        .await
+        .expect("build RuntimePool");
+
+        let contract_backend = &pool.delegate_runner.factory.shared_backend_engine;
+        let delegate_backend = &pool.delegate_runner.factory.delegate_backend_engine;
+
+        assert_eq!(
+            contract_backend.memory_reservation_for_tests(),
+            crate::wasm_runtime::engine::MemoryReservation::Bounded
+        );
+        assert_eq!(
+            delegate_backend.memory_reservation_for_tests(),
+            crate::wasm_runtime::engine::delegate_memory_reservation()
+        );
+        if delegate_backend.memory_reservation_for_tests()
+            == crate::wasm_runtime::engine::MemoryReservation::GuardElided
+        {
+            assert!(
+                !contract_backend.same_engine_for_tests(delegate_backend),
+                "guard-elided delegate backend must be a distinct wasmtime::Engine instance"
+            );
+            assert_ne!(
+                contract_backend.engine_compat_id_for_tests(),
+                delegate_backend.engine_compat_id_for_tests(),
+                "guard-elided delegate backend must have a distinct compat ID"
+            );
+        } else {
+            assert!(
+                contract_backend.same_engine_for_tests(delegate_backend),
+                "Bounded fallback must reuse the contract wasmtime::Engine instance"
+            );
+        }
+
+        for slot in &pool.runtimes {
+            let contract_exec = slot.as_ref().expect("contract worker present");
+            let exec_backend = contract_exec.runtime.clone_backend_engine();
+            assert_eq!(
+                exec_backend.memory_reservation_for_tests(),
+                contract_backend.memory_reservation_for_tests(),
+                "contract worker must run on the Bounded contract backend"
+            );
+            assert!(
+                exec_backend.same_engine_for_tests(contract_backend),
+                "contract worker must share the exact contract wasmtime::Engine"
+            );
+            assert!(
+                Arc::ptr_eq(
+                    contract_exec.runtime.contract_modules_for_tests(),
+                    &pool.delegate_runner.factory.shared_contract_modules
+                ),
+                "contract worker must share shared_contract_modules"
+            );
+            assert!(
+                !Arc::ptr_eq(
+                    contract_exec.runtime.delegate_modules_for_tests(),
+                    &pool.delegate_runner.factory.shared_delegate_modules
+                ),
+                "contract worker must not share shared_delegate_modules with delegate_runner"
+            );
+        }
+
+        let delegate_exec = pool.delegate_runner.executor.lock().await;
+        let del_exec_backend = delegate_exec.runtime.clone_backend_engine();
+        assert_eq!(
+            del_exec_backend.memory_reservation_for_tests(),
+            delegate_backend.memory_reservation_for_tests(),
+            "delegate_runner must run on the delegate backend"
+        );
+        assert!(
+            del_exec_backend.same_engine_for_tests(delegate_backend),
+            "delegate_runner must share the exact delegate wasmtime::Engine"
+        );
+        assert!(
+            Arc::ptr_eq(
+                delegate_exec.runtime.delegate_modules_for_tests(),
+                &pool.delegate_runner.factory.shared_delegate_modules
+            ),
+            "delegate_runner must share shared_delegate_modules"
+        );
+        assert!(
+            !Arc::ptr_eq(
+                delegate_exec.runtime.contract_modules_for_tests(),
+                &pool.delegate_runner.factory.shared_contract_modules
+            ),
+            "delegate_runner must not share shared_contract_modules with contract workers"
+        );
+        drop(delegate_exec);
+
+        // Replacement executors built by the factory after a panic/timeout must
+        // preserve the exact same backend-engine and module-cache isolation.
+        let replacement_contract = pool
+            .delegate_runner
+            .factory
+            .create()
+            .await
+            .expect("replacement contract executor");
+        let rep_c_backend = replacement_contract.runtime.clone_backend_engine();
+        assert_eq!(
+            rep_c_backend.memory_reservation_for_tests(),
+            contract_backend.memory_reservation_for_tests()
+        );
+        assert!(rep_c_backend.same_engine_for_tests(contract_backend));
+        assert!(Arc::ptr_eq(
+            replacement_contract.runtime.contract_modules_for_tests(),
+            &pool.delegate_runner.factory.shared_contract_modules
+        ));
+        assert!(!Arc::ptr_eq(
+            replacement_contract.runtime.delegate_modules_for_tests(),
+            &pool.delegate_runner.factory.shared_delegate_modules
+        ));
+
+        let replacement_delegate = pool
+            .delegate_runner
+            .factory
+            .create_delegate_executor()
+            .await
+            .expect("replacement delegate executor");
+        let rep_d_backend = replacement_delegate.runtime.clone_backend_engine();
+        assert_eq!(
+            rep_d_backend.memory_reservation_for_tests(),
+            delegate_backend.memory_reservation_for_tests()
+        );
+        assert!(rep_d_backend.same_engine_for_tests(delegate_backend));
+        assert!(Arc::ptr_eq(
+            replacement_delegate.runtime.delegate_modules_for_tests(),
+            &pool.delegate_runner.factory.shared_delegate_modules
+        ));
+        assert!(!Arc::ptr_eq(
+            replacement_delegate.runtime.contract_modules_for_tests(),
+            &pool.delegate_runner.factory.shared_contract_modules
+        ));
+        drop(replacement_contract);
+        drop(replacement_delegate);
+        drop(task_monitor);
+    }
+
+    /// Production runs `RuntimePool::register_contract_notifier`, not the
+    /// standalone `Executor::bridged_register_contract_notifier`. Verify the
+    /// pool enforces the 4096 hosted per-contract cap, the 256 hosted per-user
+    /// cap, the 256 non-hosted cap, returns the real `ContractKey` on every
+    /// refusal, and preserves `user` on channel refresh.
+    #[cfg(feature = "wasmtime-backend")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(subscriber_logs)]
+    async fn runtime_pool_enforces_hosted_and_per_user_subscriber_caps() {
+        use crate::contract::executor::{
+            ContractExecutor, MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT, MAX_SUBSCRIBERS_PER_CONTRACT,
+            SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE,
+        };
+        use crate::wasm_runtime::UserSecretContext;
+        use freenet_stdlib::client_api::{ContractError as StdContractError, RequestError};
+        use freenet_stdlib::prelude::CodeHash;
+
+        let assert_real_key = |err: &RequestError, expected: ContractKey, label: &str| {
+            #[allow(clippy::wildcard_enum_match_arm)]
+            match err {
+                RequestError::ContractError(StdContractError::Subscribe {
+                    key: err_key, ..
+                }) => {
+                    assert_eq!(*err_key, expected, "{label}: must carry real ContractKey");
+                    assert_ne!(
+                        err_key.code_hash(),
+                        &CodeHash::new([0u8; 32]),
+                        "{label}: must not carry synthetic zero code_hash"
+                    );
+                }
+                other => panic!("{label}: expected Subscribe error, got: {other:?}"),
+            }
+        };
+
+        let config_args = ConfigArgs {
+            id: Some("pool-hosted-sub-caps".to_string()),
+            mode: Some(OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+        let config = node_config.config.clone();
+        let (_notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, _ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = tokio::sync::mpsc::channel(100);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = Arc::new(
+            OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        let mut pool = RuntimePool::new(
+            config,
+            op_manager,
+            NonZeroUsize::new(1).expect("nonzero pool size"),
+        )
+        .await
+        .expect("build RuntimePool");
+
+        // Store a real contract in the pool's contract store so `lookup_key`
+        // resolves the real ContractKey (non-zero code hash) on cap errors.
+        let (container, key) = make_contract(0x5A, 0xA5);
+        pool.runtimes[0]
+            .as_mut()
+            .expect("pool executor present")
+            .runtime
+            .contract_store
+            .store_contract(container)
+            .expect("store contract code");
+        let instance_id = *key.id();
+
+        let users_needed = MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT / MAX_SUBSCRIBERS_PER_CONTRACT;
+        let user_id = |n: usize| {
+            *UserSecretContext::from_token(format!("pool-hosted-user-{n}").as_bytes()).user_id()
+        };
+
+        let mut receivers = Vec::with_capacity(MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT);
+        let mut first_user_client = None;
+
+        // Fill user 0 to 256.
+        let u0 = user_id(0);
+        for _ in 0..MAX_SUBSCRIBERS_PER_CONTRACT {
+            let cli = ClientId::next();
+            if first_user_client.is_none() {
+                first_user_client = Some(cli);
+            }
+            let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+            pool.register_contract_notifier(instance_id, cli, tx, None, Some(u0))
+                .expect("pool registration within user cap");
+            receivers.push(rx);
+        }
+
+        // 257th for user 0 fails at per-user cap with real ContractKey.
+        let (tx, _rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        let err = pool
+            .register_contract_notifier(instance_id, ClientId::next(), tx, None, Some(u0))
+            .expect_err("pool must reject 257th subscription for same hosted user");
+        assert!(
+            err.to_string().contains(&format!(
+                "per-user subscriber limit ({MAX_SUBSCRIBERS_PER_CONTRACT})"
+            )),
+            "expected per-user cap message, got: {err}"
+        );
+        assert_real_key(&err, key, "per-user cap");
+
+        // Non-vacuous ownership preservation check below the 4096 cap:
+        // refresh u0's client while passing a different user; if ownership were
+        // overwritten, u0 would drop to 255 and a new u0 registration would pass.
+        let (tx_mid_refresh, rx_mid_refresh) =
+            tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        pool.register_contract_notifier(
+            instance_id,
+            first_user_client.unwrap(),
+            tx_mid_refresh,
+            None,
+            Some(user_id(users_needed + 99)),
+        )
+        .expect("pool channel refresh must succeed at per-user cap");
+        receivers.push(rx_mid_refresh);
+        let (tx_probe, _rx_probe) =
+            tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        let err = pool
+            .register_contract_notifier(instance_id, ClientId::next(), tx_probe, None, Some(u0))
+            .expect_err("u0 must remain at per-user cap after channel refresh with other user");
+        assert!(
+            err.to_string().contains(&format!(
+                "per-user subscriber limit ({MAX_SUBSCRIBERS_PER_CONTRACT})"
+            )),
+            "expected per-user cap after refresh, got: {err}"
+        );
+
+        // Tokenless (`None`) registration fails at 256 with real ContractKey.
+        let (tx, _rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        let err = pool
+            .register_contract_notifier(instance_id, ClientId::next(), tx, None, None)
+            .expect_err("pool must reject tokenless registration at 256");
+        assert!(
+            err.to_string().contains(&format!(
+                "subscriber limit ({MAX_SUBSCRIBERS_PER_CONTRACT})"
+            )),
+            "expected non-hosted 256 cap message, got: {err}"
+        );
+        assert_real_key(&err, key, "non-hosted 256 cap");
+
+        // Fill remaining users 1..users_needed up to 4096 total.
+        let mut u1_client = None;
+        for u in 1..users_needed {
+            let uid = user_id(u);
+            for _ in 0..MAX_SUBSCRIBERS_PER_CONTRACT {
+                let cli = ClientId::next();
+                if u == 1 && u1_client.is_none() {
+                    u1_client = Some(cli);
+                }
+                let (tx, rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+                pool.register_contract_notifier(instance_id, cli, tx, None, Some(uid))
+                    .expect("pool registration within hosted 4096 cap");
+                receivers.push(rx);
+            }
+        }
+
+        // 4097th registration (new user) fails at 4096 with real ContractKey.
+        let (tx, _rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        let err = pool
+            .register_contract_notifier(
+                instance_id,
+                ClientId::next(),
+                tx,
+                None,
+                Some(user_id(users_needed)),
+            )
+            .expect_err("pool must reject 4097th hosted subscription");
+        assert!(
+            err.to_string().contains(&format!(
+                "subscriber limit ({MAX_HOSTED_SUBSCRIBERS_PER_CONTRACT})"
+            )),
+            "expected hosted 4096 cap message, got: {err}"
+        );
+        assert_real_key(&err, key, "hosted 4096 cap");
+
+        // Channel refresh for an existing client still succeeds at 4096 and
+        // preserves original user ownership (verified by freeing a slot from u1
+        // so total is 4095 < 4096, then confirming u0 is STILL capped at 256).
+        let (tx_refresh, rx_refresh) =
+            tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        pool.register_contract_notifier(
+            instance_id,
+            first_user_client.unwrap(),
+            tx_refresh,
+            None,
+            Some(user_id(users_needed + 1)),
+        )
+        .expect("pool channel refresh must succeed at 4096");
+        receivers.push(rx_refresh);
+
+        assert!(pool.remove_client_subscription(instance_id, u1_client.unwrap()));
+        let (tx_u0_still_capped, _rx) =
+            tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        let err = pool
+            .register_contract_notifier(
+                instance_id,
+                ClientId::next(),
+                tx_u0_still_capped,
+                None,
+                Some(u0),
+            )
+            .expect_err("u0 must still be at 256 after refresh at 4096 and removing u1's slot");
+        assert!(
+            err.to_string().contains(&format!(
+                "per-user subscriber limit ({MAX_SUBSCRIBERS_PER_CONTRACT})"
+            )),
+            "expected per-user cap for u0 after u1 removal, got: {err}"
+        );
+
+        // Removing u0's own refreshed client frees a slot for u0.
+        assert!(pool.remove_client_subscription(instance_id, first_user_client.unwrap()));
+        let (tx_readd, rx_readd) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+        pool.register_contract_notifier(instance_id, ClientId::next(), tx_readd, None, Some(u0))
+            .expect("u0 must be able to re-subscribe after removing its slot");
+        receivers.push(rx_readd);
+
+        drop(task_monitor);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runtime_pool_forwards_upsert_broadcast_policy() {
+        use crate::contract::executor::{ContractExecutor, UpsertBroadcastPolicy};
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+        use either::Either;
+
+        let config_args = ConfigArgs {
+            id: Some("pool-upsert-broadcast-policy".to_string()),
+            mode: Some(OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+        let config = node_config.config.clone();
+        let (mut notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, _ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = tokio::sync::mpsc::channel(100);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = Arc::new(
+            OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        let mut pool = RuntimePool::new(
+            config,
+            op_manager.clone(),
+            NonZeroUsize::new(2).expect("nonzero pool size"),
+        )
+        .await
+        .expect("build RuntimePool");
+
+        let load_with_param = |tag: u8| async move {
+            tokio::task::spawn_blocking(move || {
+                crate::test_utils::load_contract(
+                    "test-contract-update-validates-off",
+                    Parameters::from(vec![tag]),
+                )
+            })
+            .await
+            .expect("join contract load")
+            .expect("load fixture contract")
+        };
+
+        let c_direct_suppress = load_with_param(1).await;
+        let k_direct_suppress = c_direct_suppress.key();
+        let c_direct_always = load_with_param(2).await;
+        let k_direct_always = c_direct_always.key();
+        let c_defer_suppress = load_with_param(3).await;
+        let k_defer_suppress = c_defer_suppress.key();
+        let c_defer_always = load_with_param(4).await;
+        let k_defer_always = c_defer_always.key();
+
+        let count_broadcasts = |rx: &mut crate::node::EventLoopNotificationsReceiver,
+                                target: ContractKey| {
+            let mut n = 0usize;
+            while let Ok(ev) = rx.notifications_receiver.try_recv() {
+                if let Either::Right(crate::message::NodeEvent::BroadcastStateChange {
+                    key, ..
+                }) = ev
+                {
+                    if key == target {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+
+        // 1. Direct upsert_contract_state_with_policy(SuppressFreshInstall)
+        pool.upsert_contract_state_with_policy(
+            k_direct_suppress,
+            Either::Left(WrappedState::new(vec![1u8; 4])),
+            RelatedContracts::default(),
+            Some(c_direct_suppress),
+            UpsertBroadcastPolicy::SuppressFreshInstall,
+        )
+        .await
+        .expect("direct suppress upsert");
+        assert_eq!(count_broadcasts(&mut notification_rx, k_direct_suppress), 0);
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(k_direct_suppress.id())
+                .get(Ev::SuppressedFreshInstallBroadcast),
+            1
+        );
+
+        // 2. Direct upsert_contract_state_with_policy(Always)
+        pool.upsert_contract_state_with_policy(
+            k_direct_always,
+            Either::Left(WrappedState::new(vec![2u8; 4])),
+            RelatedContracts::default(),
+            Some(c_direct_always),
+            UpsertBroadcastPolicy::Always,
+        )
+        .await
+        .expect("direct always upsert");
+        assert_eq!(count_broadcasts(&mut notification_rx, k_direct_always), 1);
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(k_direct_always.id())
+                .get(Ev::SuppressedFreshInstallBroadcast),
+            0
+        );
+
+        // 3. Deferrable upsert_contract_state_deferrable_with_policy(SuppressFreshInstall)
+        pool.upsert_contract_state_deferrable_with_policy(
+            k_defer_suppress,
+            Either::Left(WrappedState::new(vec![3u8; 4])),
+            RelatedContracts::default(),
+            Some(c_defer_suppress),
+            UpsertBroadcastPolicy::SuppressFreshInstall,
+        )
+        .await
+        .expect("deferrable suppress upsert");
+        assert_eq!(count_broadcasts(&mut notification_rx, k_defer_suppress), 0);
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(k_defer_suppress.id())
+                .get(Ev::SuppressedFreshInstallBroadcast),
+            1
+        );
+
+        // 4. Deferrable upsert_contract_state_deferrable_with_policy(Always)
+        pool.upsert_contract_state_deferrable_with_policy(
+            k_defer_always,
+            Either::Left(WrappedState::new(vec![4u8; 4])),
+            RelatedContracts::default(),
+            Some(c_defer_always),
+            UpsertBroadcastPolicy::Always,
+        )
+        .await
+        .expect("deferrable always upsert");
+        assert_eq!(count_broadcasts(&mut notification_rx, k_defer_always), 1);
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(k_defer_always.id())
+                .get(Ev::SuppressedFreshInstallBroadcast),
+            0
+        );
+
         drop(task_monitor);
     }
 }

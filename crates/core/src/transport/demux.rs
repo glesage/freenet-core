@@ -123,7 +123,7 @@ pub(crate) const QUIC_INGRESS_QUEUE_BYTES: usize = (QUIC_INGRESS_QUEUE_DATAGRAMS
 
 /// A QUIC-class datagram passed to the QUIC ingress: its bytes and its source
 /// address (IPv4-mapped IPv6 addresses already normalized to IPv4).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct QuicDatagram {
     pub bytes: Vec<u8>,
     pub from: SocketAddr,
@@ -133,9 +133,23 @@ pub(crate) struct QuicDatagram {
     pub(crate) joiner_slot: bool,
 }
 
+impl std::fmt::Debug for QuicDatagram {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            bytes,
+            from,
+            joiner_slot,
+        } = self;
+        f.debug_struct("QuicDatagram")
+            .field("bytes", &crate::util::bounded_debug::BytesPreview(bytes))
+            .field("from", from)
+            .field("joiner_slot", joiner_slot)
+            .finish()
+    }
+}
+
 /// The state of a QUIC ingress shared by the socket (the sending side), the
 /// receiving side and the allow-set permits.
-#[derive(Default)]
 struct IngressShared {
     /// Allowed source addresses, each with the number of live
     /// [`QuicSourcePermit`]s for it. At most [`QUIC_ALLOWED_SOURCES_MAX`].
@@ -160,6 +174,20 @@ struct IngressShared {
     /// Datagrams queued and not yet received that hold a slot of the
     /// joiners' share ([`QUIC_INGRESS_JOINER_DATAGRAMS`]).
     joiner_queued: AtomicUsize,
+}
+
+impl Default for IngressShared {
+    fn default() -> Self {
+        Self {
+            allowed: crate::util::compact_dashmap_with_shards(crate::util::HOT_DASHMAP_SHARDS),
+            allowed_count: AtomicUsize::new(0),
+            queued: crate::util::compact_dashmap_with_shards(crate::util::HOT_DASHMAP_SHARDS),
+            disabled: AtomicBool::new(false),
+            unknown_lane: AtomicBool::new(false),
+            joiners: crate::util::compact_dashmap(),
+            joiner_queued: AtomicUsize::new(0),
+        }
+    }
 }
 
 /// The QUIC ingress of one [`DemuxSocket`]: the queue's sending half and the
@@ -548,7 +576,7 @@ impl<S> DemuxSocket<S> {
                 // is locked: concurrent callers cannot both take the last.
                 shared
                     .allowed_count
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                         (count < QUIC_ALLOWED_SOURCES_MAX).then_some(count + 1)
                     })
                     .ok()?;
@@ -774,7 +802,7 @@ impl QuicIngress {
     fn take_joiner_slot(&self) -> bool {
         self.shared
             .joiner_queued
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
                 (held < QUIC_INGRESS_JOINER_DATAGRAMS).then_some(held + 1)
             })
             .is_ok()

@@ -92,19 +92,7 @@ static ROUTER: OnceLock<Arc<parking_lot::RwLock<Router>>> = OnceLock::new();
 pub type SubscriptionProvider =
     Arc<dyn Fn() -> Vec<SubscribedContractSnapshot> + Send + Sync + 'static>;
 
-/// Provider for the per-contract governance snapshot. Same pattern as
-/// `SubscriptionProvider`: registered at node startup, replaceable for
-/// multi-node test harnesses, used by `get_snapshot` to build the
-/// dashboard payload from real back-end data.
-///
-/// In production this closure captures `Arc<Ring>` and reads from
-/// `ring.governance` — the GovernanceManager populated by the
-/// meter-driven cost reporters and the HostingManager-driven demand
-/// reporters.
-pub type GovernanceProvider = Arc<dyn Fn() -> GovernanceSnapshot + Send + Sync + 'static>;
-
 /// Provider for live ring-level stats (connection count, hosted contracts).
-/// Same provider pattern as `SubscriptionProvider`/`GovernanceProvider`.
 pub type RingStatsProvider = Arc<dyn Fn() -> RingStatsSnapshot + Send + Sync + 'static>;
 
 /// Provider for the contract ban-list snapshot (#4302). Same pattern as
@@ -142,8 +130,8 @@ pub struct RingStatsSnapshot {
     /// limiter since startup (see `ring::update_rate_limit`).
     pub updates_accepted: u64,
     /// Total relayed UPDATEs dropped because the per-(sender, contract)
-    /// rate exceeded the limit. A rising value means legitimate traffic
-    /// may be getting dropped — operators should watch this.
+    /// rate exceeded the limit. Some are normal on a busy node; a fast rise
+    /// means legitimate traffic may be getting dropped.
     pub updates_rate_limited: u64,
     /// Total relayed UPDATEs dropped because the limiter's tracking map
     /// was at capacity (`MAX_TRACKED_PAIRS`) and eviction could not free
@@ -326,13 +314,38 @@ pub fn set_hosting_reason_provider(provider: HostingReasonProvider) {
     *HOSTING_REASON_PROVIDER.write() = Some(provider);
 }
 
-static GOVERNANCE_PROVIDER: parking_lot::RwLock<Option<GovernanceProvider>> =
+/// Unified hosting decision scalars exported via OTel observable gauges (#4009, #6636).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OtelUnifiedHostingSnapshot {
+    pub shadow_prices: [f64; crate::ring::RESOURCE_AXIS_COUNT],
+    pub evictions_by_axis: [u64; crate::ring::RESOURCE_AXIS_COUNT],
+    pub evictions_by_tier: [u64; crate::ring::SUBSCRIPTION_TIER_COUNT],
+    pub offer_declined_total: u64,
+    /// Growth refusals by the hosting disk gate (#4868), read as one
+    /// consistent pair so `hosted <= total`.
+    pub refused_growth: crate::ring::RefusedGrowthCounts,
+    pub alt_retrievability_samples: u64,
+    pub alt_retrievability_skill: Option<f64>,
+}
+
+/// Source of unified hosting solver diagnostics for OTel observable gauges.
+pub type UnifiedHostingProvider =
+    Arc<dyn Fn() -> OtelUnifiedHostingSnapshot + Send + Sync + 'static>;
+
+static UNIFIED_HOSTING_PROVIDER: parking_lot::RwLock<Option<UnifiedHostingProvider>> =
     parking_lot::RwLock::new(None);
 
-/// Register the dashboard's governance data source. Replaces any
-/// previously-registered provider.
-pub fn set_governance_provider(provider: GovernanceProvider) {
-    *GOVERNANCE_PROVIDER.write() = Some(provider);
+/// Register the unified hosting OTel data source (#4009, #6636).
+pub fn set_unified_hosting_provider(provider: UnifiedHostingProvider) {
+    *UNIFIED_HOSTING_PROVIDER.write() = Some(provider);
+}
+
+/// Live unified hosting solver scalars for OTel observable callbacks.
+pub(crate) fn otel_unified_hosting() -> Option<OtelUnifiedHostingSnapshot> {
+    UNIFIED_HOSTING_PROVIDER
+        .read()
+        .as_ref()
+        .map(|provider| provider())
 }
 
 /// The auto-update summary the `freenet` binary reads from its state
@@ -354,19 +367,30 @@ pub(crate) fn auto_update_state() -> Option<serde_json::Value> {
     AUTO_UPDATE_STATE.read().clone()
 }
 
-/// Set when the node was asked to bound contract compiles with a worker process
-/// but cannot (the startup probe failed): it compiles unchecked, and the status
-/// page and telemetry say so.
+/// Set when compile isolation is on but cannot run (the startup probe failed):
+/// the node compiles contract code without a bounded worker process, and
+/// telemetry says so.
 static COMPILE_ISOLATION_DEGRADED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the operator chose the compile isolation mode, rather than the node
+/// running the default. The status page warns about a degraded mode only when
+/// it was chosen.
+static COMPILE_ISOLATION_EXPLICIT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(target_os = "linux")]
-pub(crate) fn set_compile_isolation_degraded(degraded: bool) {
+pub(crate) fn set_compile_isolation_degraded(degraded: bool, explicit: bool) {
+    COMPILE_ISOLATION_EXPLICIT.store(explicit, std::sync::atomic::Ordering::Relaxed);
     COMPILE_ISOLATION_DEGRADED.store(degraded, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub(crate) fn compile_isolation_degraded() -> bool {
     COMPILE_ISOLATION_DEGRADED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn compile_isolation_explicit() -> bool {
+    COMPILE_ISOLATION_EXPLICIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Set while compile isolation is running but compiles are being refused
@@ -395,14 +419,6 @@ pub fn set_ring_stats_provider(provider: RingStatsProvider) {
 #[cfg(test)]
 pub(crate) fn clear_ring_stats_provider() {
     *RING_STATS_PROVIDER.write() = None;
-}
-
-/// Clear the governance provider. Used by tests once they're added
-/// for the dashboard renderer (Phase 4.5).
-#[cfg(test)]
-#[allow(dead_code)] // consumed by Phase 4.5 dashboard tests
-pub(crate) fn clear_governance_provider() {
-    *GOVERNANCE_PROVIDER.write() = None;
 }
 
 static BAN_LIST_PROVIDER: parking_lot::RwLock<Option<BanListProvider>> =
@@ -436,6 +452,39 @@ static BANDWIDTH_CONTROL_PROVIDER: parking_lot::RwLock<Option<BandwidthControlPr
 /// Register the dashboard's live upload cap data source (#6375).
 pub fn set_bandwidth_control_provider(provider: BandwidthControlProvider) {
     *BANDWIDTH_CONTROL_PROVIDER.write() = Some(provider);
+}
+
+/// Snapshot of the node's telemetry opt-in state for the local dashboard (#6516).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TelemetryControlSnapshot {
+    /// Whether telemetry is active in this running process.
+    pub running_enabled: bool,
+    /// Saved `telemetry-enabled` value in `config.toml`.
+    pub saved_enabled: bool,
+    /// Whether the user has already answered or dismissed the one-time prompt.
+    pub prompted: bool,
+    /// True when `saved_enabled != running_enabled` (a restart is needed).
+    pub restart_required: bool,
+    /// True when a CLI flag or `FREENET_TELEMETRY_ENABLED` env var overrides
+    /// `config.toml` for this process.
+    pub overridden_by_cli_or_env: bool,
+    /// True when the node has a telemetry controller wired.
+    pub configurable: bool,
+}
+
+/// Closure returning the telemetry opt-in state for the dashboard.
+pub type TelemetryControlProvider =
+    std::sync::Arc<dyn Fn() -> TelemetryControlSnapshot + Send + Sync>;
+
+// Process-wide provider matching BANDWIDTH_CONTROL_PROVIDER and
+// TRANSFER_TOTALS_PROVIDER (in multi-node test processes the last registered
+// node wins; HTTP mutations still route per-node via ExportOpManagerHandle).
+static TELEMETRY_CONTROL_PROVIDER: parking_lot::RwLock<Option<TelemetryControlProvider>> =
+    parking_lot::RwLock::new(None);
+
+/// Register the dashboard's telemetry control data source (#6516).
+pub fn set_telemetry_control_provider(provider: TelemetryControlProvider) {
+    *TELEMETRY_CONTROL_PROVIDER.write() = Some(provider);
 }
 
 /// Closure returning the persisted daily/monthly transfer totals for the dashboard.
@@ -559,19 +608,12 @@ pub struct NetworkStatus {
     /// site's divergence must be separately gate-able — a single global tally
     /// would be dominated by the renewal set size and hide the other signals.
     ///
-    /// `collapse`, `renewal`, and `inbound_unsubscribe` are the FLIPPED (P6) sites:
-    /// they no longer record a shadow divergence — the controller DRIVES — and their
-    /// counters are REPURPOSED to measure the flip's effect (renewal: strict gate
-    /// SUPPRESSED a renewal; collapse / inbound_unsubscribe: driven strict-farther
-    /// gate DISAGREED with the legacy `should_unsubscribe_upstream` predicate it
-    /// replaced, per collapse site). `connection_drop` (re-root on an upstream loss)
-    /// and `host_formation` (announce on first host) remain single-aspect EDGE
-    /// shadow sites (focused comparison, record-only).
+    /// `collapse`, `renewal`, `inbound_unsubscribe`, and `connection_drop` are
+    /// the flipped reconcile-driven sites.
     pub reconcile_shadow_collapse: ReconcileShadowStats,
     pub reconcile_shadow_renewal: ReconcileShadowStats,
     pub reconcile_shadow_inbound_unsubscribe: ReconcileShadowStats,
     pub reconcile_shadow_connection_drop: ReconcileShadowStats,
-    pub reconcile_shadow_host_formation: ReconcileShadowStats,
     /// Bootstrap-acceptance-churn counters (#4787). See [`BootstrapChurnStats`].
     pub bootstrap_churn_stats: BootstrapChurnStats,
 }
@@ -776,9 +818,8 @@ pub struct UpstreamDivergenceStats {
 /// Which decision site a reconcile shadow comparison came from. The FLIP is
 /// site-by-site, so the counters are split per site (keystone step-2, #4642).
 ///
-/// `Collapse` / `Renewal` are the MAINTENANCE sites (full action-set
-/// comparison). The other three are single-aspect EDGE sites, each compared on
-/// ONE focused action class (see `action_set_divergence_focused`).
+/// `Collapse` / `Renewal` are the maintenance sites; `InboundUnsubscribe` and
+/// `ConnectionDrop` are single-aspect edge sites.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReconcileShadowSite {
     /// The interest-gated collapse. **FLIPPED (keystone P6, #4642):** the collapse
@@ -795,7 +836,8 @@ pub enum ReconcileShadowSite {
     /// by the recovery loop). **FLIPPED (keystone sub-task 3, #4642):** this site
     /// no longer records a shadow — it DRIVES (`OpManager::reconcile_wants_renewal`
     /// gates the renewal spawn). The counter is retained but its meaning shifted:
-    /// `comparisons` now counts renewal-gate decisions and `divergences`/`renew`
+    /// `comparisons` now counts renewal-gate decisions, one per due contract per
+    /// tick (before #5564, at most one batch per tick), and `divergences`/`renew`
     /// count the times the STRICT-farther interest gate SUPPRESSED a renewal the
     /// old ANY-downstream set would have done — the "renewal tracks active demand,
     /// not cache size" ship-gate falsifier (design §5a / #3763), not a divergence.
@@ -816,10 +858,6 @@ pub enum ReconcileShadowSite {
     /// `reroot_search`, so this reads as "of N candidates, K drove a prompt
     /// re-root", not a shadow divergence. Focused on `ReRootSearch`.
     ConnectionDrop,
-    /// A peer finished host formation and announced hosting
-    /// (`finalize_originator_subscribe`, GET `cache_contract_locally`): does the
-    /// controller agree it should announce? Focused on `Announce`.
-    HostFormation,
 }
 
 /// Per-node counters for the reconcile-controller SHADOW comparison AT ONE SITE
@@ -961,6 +999,10 @@ pub struct StreamAbortStats {
     /// Like `recv_inactivity`, recorded in transport `StreamHandle::assemble`
     /// and therefore AGGREGATED across GET + PUT + UPDATE inbound streams.
     pub recv_cancelled: u64,
+    /// Receiver aborts: the stream's bytes arrived below its minimum progress
+    /// rate. Like `recv_inactivity`, recorded in transport
+    /// `StreamHandle::assemble` and AGGREGATED across GET + PUT + UPDATE.
+    pub recv_below_min_rate: u64,
     /// Receiver aborts: no inbound stream was ever claimed (claim timed out).
     /// GET-fetch-only: recorded in the GET originator's
     /// `assemble_and_cache_stream`, so PUT/UPDATE streams are not included.
@@ -991,6 +1033,7 @@ pub struct StreamAbortStats {
 pub struct StreamAbortSnapshot {
     pub recv_inactivity: u64,
     pub recv_cancelled: u64,
+    pub recv_below_min_rate: u64,
     pub recv_claim_timeout: u64,
     pub recv_deserialize: u64,
     pub send_cwnd: u64,
@@ -1015,11 +1058,13 @@ pub struct RelayedOpStats {
 }
 
 /// Count of connect telemetry events this node EMITTED to the collector, added
-/// so the per-event `connect_connected` / `connect_rejected` firehose (~92k
-/// events / 18 min) can eventually be replaced by these aggregate snapshot
-/// counters. The per-event emission is NOT retired yet — a downstream dashboard
-/// likely still consumes the per-event stream — see the `TODO(follow-up)` at the
-/// increment site. Per-node monotonic totals.
+/// so the per-event `connect_connected` / `connect_rejected` stream can
+/// eventually be replaced by these aggregate snapshot counters. Since #6707,
+/// `accepts_emitted` counts newly established ring connections (`connect_connected`)
+/// rather than `ConnectMsg::Response` messages, so it drops across that release
+/// boundary. The per-event emission is NOT retired yet (a downstream dashboard
+/// still consumes it; see the `TODO(follow-up)` at the increment site). Per-node
+/// monotonic totals.
 #[derive(Default)]
 pub struct ConnectEmitStats {
     pub accepts_emitted: u64,
@@ -1046,8 +1091,9 @@ pub struct OperationStats {
     /// These are push-based and don't have success/failure semantics.
     pub updates_received: u32,
     /// Summary-first PUT (#4642 step 3-bis): count + bytes shipped for the
-    /// new-contract case (no holder found; full state ships hop-by-hop via
-    /// the existing `PutMsg::Request` path). See [`record_put_bytes`].
+    /// full-state case: no holder found, or a holder whose delta was about as
+    /// large as the state (#6675). Full state ships hop-by-hop via the
+    /// existing `PutMsg::Request` path. See [`record_put_bytes`].
     pub put_probe_new_contract: (u32, u64),
     /// Summary-first PUT: count + bytes shipped for the existing-mesh case
     /// (holder found; only a `StateDelta` ships via `ProbeReconcile`). See
@@ -1059,9 +1105,9 @@ pub struct OperationStats {
 /// [`record_put_bytes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PutProbeCase {
-    /// No holder found along the probe route — treated as a genuinely new
-    /// contract; full state ships hop-by-hop via the existing
-    /// `PutMsg::Request` path.
+    /// Full state ships hop-by-hop via the existing `PutMsg::Request` path:
+    /// no holder was found along the probe route, or the holder's delta was
+    /// about as large as the state (#6675).
     NewContract,
     /// A holder was found — only a `StateDelta` ships via `ProbeReconcile`.
     ExistingMeshDelta,
@@ -1151,6 +1197,9 @@ pub enum FailureReason {
 
 /// Initialize the global network status tracker.
 ///
+/// `listening_port` is the node's UDP port, or 0 for a node that has none
+/// because it never joins the network (`freenet local`).
+///
 /// In production `init()` runs exactly once, at node startup, on one of the
 /// two mutually-exclusive bring-up paths (`run_local_node` or `run_node`),
 /// so the first call installs the tracker. If it is called again — which in
@@ -1201,7 +1250,6 @@ pub fn init(listening_port: u16, gateway_addrs: HashSet<SocketAddr>, version: St
         reconcile_shadow_renewal: ReconcileShadowStats::default(),
         reconcile_shadow_inbound_unsubscribe: ReconcileShadowStats::default(),
         reconcile_shadow_connection_drop: ReconcileShadowStats::default(),
-        reconcile_shadow_host_formation: ReconcileShadowStats::default(),
         bootstrap_churn_stats: BootstrapChurnStats::default(),
     };
     #[cfg(test)]
@@ -1241,6 +1289,9 @@ pub fn is_known_gateway(addr: &SocketAddr) -> bool {
     })
 }
 
+/// How many of the most recent connection failures are kept, to bound memory.
+pub const MAX_RECORDED_FAILURES: usize = 20;
+
 /// Record a gateway connection failure with a classified reason.
 pub fn record_gateway_failure(address: SocketAddr, reason: FailureReason) {
     if let Some(status) = status_cell() {
@@ -1251,8 +1302,7 @@ pub fn record_gateway_failure(address: SocketAddr, reason: FailureReason) {
                 s.nat_stats.record(false);
             }
             s.gateway_failures.push(GatewayFailure { address, reason });
-            // Keep only the most recent failures to avoid unbounded growth
-            if s.gateway_failures.len() > 20 {
+            if s.gateway_failures.len() > MAX_RECORDED_FAILURES {
                 s.gateway_failures.remove(0);
             }
         }
@@ -1442,7 +1492,8 @@ pub fn record_update_received() {
 ///
 /// Single call site: `operations::put::op_ctx_task::record_put_probe_outcome`,
 /// which also feeds the matching `GlobalTestMetrics` counter from the same
-/// call so the two can never drift relative to each other (see
+/// call so the two cannot drift. The test counters split `NewContract` into
+/// no-holder and large-delta (#6675); the dashboard bucket is their sum (see
 /// `.claude/rules/bug-prevention-patterns.md`: manually-mirrored counters).
 pub fn record_put_bytes(case: PutProbeCase, bytes: u64) {
     if let Some(status) = status_cell() {
@@ -1638,6 +1689,22 @@ pub fn record_stream_recv_abort_cancelled(received: Option<u32>, total: Option<u
     }
 }
 
+/// Record a receiver stream-assembly abort: the stream's bytes arrived below
+/// its minimum progress rate. Called from the transport
+/// `StreamHandle::assemble` site, like the inactivity abort, so it counts
+/// once per consumer that assembled the stream (a stream read only through
+/// a pipe is not counted); the per-stream decision count is the transport's
+/// `EvictedBelowRate`.
+pub fn record_stream_recv_abort_below_min_rate(received: Option<u32>, total: Option<u32>) {
+    if let Some(status) = status_cell() {
+        if let Ok(mut s) = status.write() {
+            s.stream_abort_stats.recv_below_min_rate =
+                s.stream_abort_stats.recv_below_min_rate.saturating_add(1);
+            bump_stream_frac(&mut s.stream_abort_stats, received, total);
+        }
+    }
+}
+
 /// Record a receiver stream abort: no inbound stream was ever claimed (the
 /// claim timed out); zero fragments observed.
 pub fn record_stream_recv_abort_claim_timeout() {
@@ -1682,6 +1749,7 @@ pub fn stream_abort_counts() -> Option<StreamAbortSnapshot> {
     Some(StreamAbortSnapshot {
         recv_inactivity: a.recv_inactivity,
         recv_cancelled: a.recv_cancelled,
+        recv_below_min_rate: a.recv_below_min_rate,
         recv_claim_timeout: a.recv_claim_timeout,
         recv_deserialize: a.recv_deserialize,
         send_cwnd: a.send_cwnd,
@@ -1745,8 +1813,8 @@ pub fn relayed_op_counts() -> Option<(u64, u64, u64, u64)> {
     Some((r.gets, r.puts, r.subscribes, r.updates))
 }
 
-/// Record that a `connect_connected` telemetry event was emitted to the
-/// collector (aggregate precursor to retiring the per-event firehose).
+/// Record that a `connect_connected` telemetry event (a newly established ring
+/// connection since #6707) was emitted to the collector.
 pub fn record_connect_accept_emitted() {
     if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
@@ -2076,7 +2144,6 @@ pub fn record_reconcile_shadow_comparison(
                     &mut s.reconcile_shadow_inbound_unsubscribe
                 }
                 ReconcileShadowSite::ConnectionDrop => &mut s.reconcile_shadow_connection_drop,
-                ReconcileShadowSite::HostFormation => &mut s.reconcile_shadow_host_formation,
             };
             r.comparisons = r.comparisons.saturating_add(1);
             if divergence.any() {
@@ -2115,7 +2182,6 @@ pub struct ReconcileShadowSnapshot {
     pub renewal: ReconcileShadowStats,
     pub inbound_unsubscribe: ReconcileShadowStats,
     pub connection_drop: ReconcileShadowStats,
-    pub host_formation: ReconcileShadowStats,
 }
 
 /// Read the per-site reconcile-controller SHADOW counters (keystone step-2,
@@ -2131,7 +2197,6 @@ pub fn reconcile_shadow_counts() -> Option<ReconcileShadowSnapshot> {
         renewal: s.reconcile_shadow_renewal,
         inbound_unsubscribe: s.reconcile_shadow_inbound_unsubscribe,
         connection_drop: s.reconcile_shadow_connection_drop,
-        host_formation: s.reconcile_shadow_host_formation,
     })
 }
 
@@ -2146,6 +2211,9 @@ pub fn record_nat_attempt(success: bool) {
 
 /// Set this node's ring location.
 pub fn set_own_location(location: f64) {
+    if simulated_node() {
+        return;
+    }
     if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.own_location = Some(location);
@@ -2231,6 +2299,8 @@ pub struct NetworkStatusSnapshot {
     pub transfer_totals: crate::transport::transfer_totals::TransferTotalsSnapshot,
     /// Live upload bandwidth cap state for the local dashboard (#6375).
     pub bandwidth_control: BandwidthControlSnapshot,
+    /// Telemetry opt-in state for the local dashboard (#6516).
+    pub telemetry_control: TelemetryControlSnapshot,
     /// Upload and download rates over the last minute, oldest first, from
     /// the 1 Hz sampler of the two counters above. At most
     /// `bandwidth_history::MAX_SAMPLES` entries.
@@ -2246,17 +2316,10 @@ pub struct NetworkStatusSnapshot {
     pub fair_queue: crate::contract::FairQueueStats,
     /// Period transport metrics (current values, not reset on read).
     pub transport_snapshot: TransportSnapshot,
-    /// Per-contract governance state (Phase 4). The dashboard's
-    /// verdict block, contracts table, ring inner-ring, and
-    /// distribution histogram all read from this. Empty when the
-    /// governance manager has no contracts yet (cold start).
-    ///
-    /// `#[allow(dead_code)]` is on the inner types — see
-    /// `GovernanceSnapshot` — and that flows through; CI lint
-    /// strictness on `-D warnings` flags the outer field anyway, so
-    /// we silence it here too with the same justification.
-    #[allow(dead_code)] // consumed by the dashboard renderer (Phase 4.5)
-    pub governance: GovernanceSnapshot,
+    /// How long ago the period counters in `transport_snapshot` were last
+    /// reset. `None` (always, with telemetry off) means never: they cover the
+    /// time since the node started, like `bytes_uploaded`.
+    pub transport_period_age: Option<Duration>,
     /// Contract ban list (Phase 7, #4302). Drives the "N contracts on
     /// ban list" tile and the per-entry list in the dashboard's ban-list
     /// card. Read from the canonical `Ring::contract_ban_list` via the
@@ -2268,9 +2331,12 @@ pub struct NetworkStatusSnapshot {
     /// orders. Drives the "Demand-driven eviction" card. Read from the
     /// canonical hosting cache via the provider closure — no mirrored counter.
     pub hosting: HostingSnapshot,
-    /// Contract-compile isolation was requested but is not running (the startup
-    /// probe failed); contract code is compiled without the worker's limits.
+    /// Contract-compile isolation is on but not running (the startup probe
+    /// failed); contract code is compiled without the worker's limits.
     pub compile_isolation_degraded: bool,
+    /// Whether the operator chose the compile isolation mode. A degraded
+    /// default is not shown as a warning on the status page.
+    pub compile_isolation_explicit: bool,
     /// Compile isolation is running, but compiles are being refused transiently
     /// because too little memory is left under the service limit.
     pub compile_isolation_refusing_for_memory: bool,
@@ -2317,132 +2383,6 @@ pub enum BanReasonSnapshot {
     AutoMad,
     /// Operator-driven via the CLI / config flag (#4274).
     Operator,
-}
-
-/// Snapshot of the governance system's state, mirrored from
-/// `crate::contract::governance::GovernanceManager`. Public-facing
-/// mirror so the manager's `pub(crate)` types stay internal.
-///
-/// Fields are consumed by the dashboard renderer in `home_page.rs`
-/// (Phase 4.5, landing in a subsequent commit). The `#[allow]` lives
-/// here so the snapshot can be built and tested independently of the
-/// renderer landing.
-#[allow(dead_code)] // consumed by the dashboard renderer (Phase 4.5)
-#[derive(Default)]
-pub struct GovernanceSnapshot {
-    /// Off / DryRun / Enforce — visible on the dashboard as the
-    /// "mode" pill.
-    pub mode: GovernanceModeSnapshot,
-    /// One entry per contract the manager is currently tracking
-    /// AND flagged (Borderline / WouldEvict / Evicted / Banned).
-    /// Normal contracts are excluded to keep the snapshot cheap on
-    /// large nodes — see `Ring::iter_flagged_scores`.
-    pub contracts: Vec<ContractGovernanceEntry>,
-    /// Total count of contracts the manager is scoring (including
-    /// Normal). Surfaces on the dashboard as "Observed N / 30
-    /// contracts needed for scoring" — gives operators a progress
-    /// signal during the ramp-up window where the existing
-    /// `contracts` list is empty.
-    pub observed_count: usize,
-    /// `min_samples` from the outlier detector config — the
-    /// threshold at which the MAD distribution becomes reliable.
-    /// Surfaced so the dashboard can render "Observed N / `M`"
-    /// without hard-coding 30.
-    pub min_samples: usize,
-    /// Network-level statistics from the last reaper tick. Drives
-    /// the median / MAD / threshold / sample-size mini-tiles.
-    pub norms: NetworkNorms,
-    /// When the reaper tick last ran. Surfaces as "Last evaluated
-    /// Ns ago" on the dashboard so operators can tell if the
-    /// scoring engine is alive even when there are no decisions
-    /// to log. None when the reaper has not run yet.
-    pub last_tick_at: Option<tokio::time::Instant>,
-    /// Map from `ContractInstanceId.to_string()` → governance
-    /// state. Lets the Subscribed Contracts table cross-reference
-    /// each row to its current governance state without iterating
-    /// the `contracts` list per row.
-    pub state_by_id: std::collections::HashMap<String, GovernanceStateSnapshot>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum GovernanceModeSnapshot {
-    Off,
-    #[default]
-    DryRun,
-    Enforce,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GovernanceStateSnapshot {
-    Normal,
-    Borderline,
-    WouldEvict,
-    Evicted,
-    Banned,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GovernanceTransitionReasonSnapshot {
-    FirstSeen,
-    BorderlineEntered,
-    ThresholdCrossed,
-    Evicted,
-    BanTriggered,
-    Recovered,
-    BanLifted,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GovernanceSkipReasonSnapshot {
-    InsufficientSamples,
-    MadCollapsed,
-    NoExtractableRatios,
-}
-
-#[allow(dead_code)] // consumed by the dashboard renderer (Phase 4.5)
-#[derive(Debug, Clone)]
-pub struct ContractGovernanceEntry {
-    /// `key.id().to_string()` — same string the dashboard's
-    /// contracts-table renders.
-    pub instance_id: String,
-    /// Short-form key (first ~10 chars) for the dashboard's compact
-    /// labels on the ring.
-    pub instance_id_short: String,
-    pub state: GovernanceStateSnapshot,
-    pub cost_used: f64,
-    pub benefit_score: f64,
-    /// log10(cost/benefit). None when benefit_score is too small to
-    /// produce a stable ratio.
-    pub log_ratio: Option<f64>,
-    /// Age in seconds since first observation.
-    pub age_secs: u64,
-    /// Seconds since the last state transition.
-    pub last_transition_secs_ago: u64,
-    /// State history (bounded). Newest last.
-    pub history: Vec<GovernanceTransitionEntry>,
-}
-
-#[allow(dead_code)] // consumed by the dashboard renderer (Phase 4.5)
-#[derive(Debug, Clone)]
-pub struct GovernanceTransitionEntry {
-    /// Seconds ago this transition happened.
-    pub secs_ago: u64,
-    pub from: GovernanceStateSnapshot,
-    pub to: GovernanceStateSnapshot,
-    pub reason: GovernanceTransitionReasonSnapshot,
-}
-
-#[allow(dead_code)] // consumed by the dashboard renderer (Phase 4.5)
-#[derive(Default, Debug, Clone)]
-pub struct NetworkNorms {
-    pub median_log_ratio: Option<f64>,
-    pub mad: Option<f64>,
-    pub threshold: Option<f64>,
-    pub sample_size: usize,
-    /// True if the threshold was clamped at the capacity ceiling
-    /// instead of being driven by the MAD-derived value.
-    pub capacity_ceiling_binding: bool,
-    pub skip_reason: Option<GovernanceSkipReasonSnapshot>,
 }
 
 /// Overall health verdict for the node, synthesized from multiple signals.
@@ -2560,7 +2500,8 @@ pub struct HostingSnapshot {
     /// part of `disk_total_bytes` (#5853). Same seeded-gate semantics.
     pub disk_webapp_cache_bytes: Option<u64>,
     /// Sum of `disk_state_bytes` + `disk_wasm_bytes` + `disk_compile_cache_bytes`
-    /// — the aggregate the disk budget bounds. Same seeded-gate semantics.
+    /// plus stored contract parameters, which have no separate field — the
+    /// aggregate the disk budget bounds. Same seeded-gate semantics.
     pub disk_total_bytes: Option<u64>,
     /// The aggregate disk budget the admission gate checks projected writes
     /// against (`HostingManager::disk_budget_bytes`, #4702). `None` while it
@@ -2574,15 +2515,25 @@ pub struct HostingSnapshot {
     /// which cover contract STATE bytes on disk. See
     /// `.claude/rules/hosting-invariants.md` invariant 3.
     pub resident_overhead_budget_bytes: u64,
-    /// Bytes hosted contracts currently hold in RAM (#5647): neighbour
-    /// summaries plus a fixed per-entry charge, counted from what is stored.
-    /// Compare against `resident_overhead_budget_bytes` the same way
-    /// `used_bytes` is compared against `budget_bytes`.
+    /// Bytes hosted contracts currently hold in RAM (#5647).
     pub resident_overhead_bytes: u64,
-    /// Monotonic count of evictions where resident-overhead pressure was
-    /// active at decision time (#5325); may overlap with
-    /// `budget_evictions_total`.
-    pub resident_overhead_evictions_total: u64,
+    /// Installed Tier-0 (unsubscribed) hosted-contract count ceiling.
+    pub tier0_count_cap: u64,
+    /// Current count of unsubscribed (Tier 0) hosted contracts.
+    pub tier0_contract_count: u64,
+    /// Monotonic evictions partitioned by dominant binding resource axis (#6636).
+    pub evictions_by_axis: [u64; crate::ring::RESOURCE_AXIS_COUNT],
+    /// Monotonic evictions partitioned by victim subscription tier
+    /// `[Unsubscribed, DownstreamSubscribed, LocalSubscribed]`.
+    pub evictions_by_tier: [u64; crate::ring::SUBSCRIPTION_TIER_COUNT],
+    /// Latest Lagrangian dual shadow prices `[disk, mem, cpu, bw, msgs, tier0_count]` (#6636).
+    pub shadow_prices: [f64; crate::ring::RESOURCE_AXIS_COUNT],
+    /// Cumulative declined passive transit hosting offers (#4735, #6636).
+    pub offer_declined_total: u64,
+    /// Number of `!was_hosted` forwarded-GET samples seen by `P_alt(d)` (#6636).
+    pub alt_retrievability_samples: u64,
+    /// Prequential Brier skill score of `P_alt(d)` (`None` until warmed up).
+    pub alt_retrievability_skill: Option<f64>,
 }
 
 /// One hosted contract's demand-driven eviction row for the dashboard.
@@ -2713,7 +2664,7 @@ pub fn get_snapshot() -> Option<NetworkStatusSnapshot> {
 /// [`get_snapshot`] as of `now`. Split out so a test can ask what the
 /// dashboard shows some time from now without sleeping or constructing an
 /// `Instant` in the past (which can underflow on a freshly booted machine).
-fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
+pub(crate) fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
     let status = status_cell()?;
     // Call every registered provider BEFORE taking the NETWORK_STATUS read
     // guard. Providers lock ring/connection state (e.g. the ring-stats provider
@@ -2763,11 +2714,6 @@ fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
         .map(|provider| provider())
         .unwrap_or_default();
 
-    let governance = GOVERNANCE_PROVIDER
-        .read()
-        .as_ref()
-        .map(|provider| provider())
-        .unwrap_or_default();
     let ban_list = BAN_LIST_PROVIDER
         .read()
         .as_ref()
@@ -2781,6 +2727,10 @@ fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
 
     let s = status.read().ok()?;
 
+    let has_version_mismatch = s
+        .gateway_failures
+        .iter()
+        .any(|f| matches!(f.reason, FailureReason::VersionMismatch { .. }));
     let failures = s
         .gateway_failures
         .iter()
@@ -2806,6 +2756,10 @@ fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
                              port <code>{}</code> is open in your firewall.",
                             s.listening_port
                         )
+                    } else if has_version_mismatch {
+                        // The banner gives the cause and the fix; advice about
+                        // the port here would compete with it.
+                        "<strong>NAT traversal failed</strong>: Can't reach gateway.".to_string()
                     } else {
                         format!(
                             "<strong>NAT traversal failed</strong>: Can't reach gateway. \
@@ -2854,10 +2808,6 @@ fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
         gateway_only && gateway_only_is_persisting(s.gateway_only_since, now);
 
     let elapsed_secs = now.saturating_duration_since(s.started_at).as_secs();
-    let has_version_mismatch = s
-        .gateway_failures
-        .iter()
-        .any(|f| matches!(f.reason, FailureReason::VersionMismatch { .. }));
     let nat_stats = NatStatsSnapshot {
         attempts: s.nat_stats.attempts,
         successes: s.nat_stats.successes,
@@ -2883,6 +2833,8 @@ fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
     let bytes_uploaded = TRANSPORT_METRICS.cumulative_bytes_sent();
     let bytes_downloaded = TRANSPORT_METRICS.cumulative_bytes_received();
 
+    // Age first: see `period_age` for why the order matters.
+    let transport_period_age = TRANSPORT_METRICS.period_age();
     let transport_snapshot = TRANSPORT_METRICS.read_snapshot();
 
     Some(NetworkStatusSnapshot {
@@ -2917,6 +2869,11 @@ fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
             .as_ref()
             .map(|p| p())
             .unwrap_or_default(),
+        telemetry_control: TELEMETRY_CONTROL_PROVIDER
+            .read()
+            .as_ref()
+            .map(|p| p())
+            .unwrap_or_default(),
         // Aged against the sampler's own clock, not `now`: the history is
         // timestamped by that clock, so a test passing a future `now` still
         // sees ages as of the present.
@@ -2924,10 +2881,11 @@ fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
         health,
         ring_stats,
         transport_snapshot,
-        governance,
+        transport_period_age,
         ban_list,
         hosting,
         compile_isolation_degraded: compile_isolation_degraded(),
+        compile_isolation_explicit: compile_isolation_explicit(),
         compile_isolation_refusing_for_memory: compile_isolation_refusing_for_memory(),
         // Read straight from the queue's gauge — no provider registration and
         // no mirrored counter to keep in sync (#4917).
@@ -2950,7 +2908,9 @@ fn is_well_formed_version(s: &str) -> bool {
 fn version_mismatch_html(local: &str, gateway: &str) -> String {
     if !(is_well_formed_version(local) && is_well_formed_version(gateway)) {
         return "<strong>Version mismatch</strong>: the gateway reported a version \
-                this node could not read. Update Freenet to the latest release."
+                this node could not read. Freenet normally updates itself; to update now, \
+                run <code>freenet update</code>, or download the latest from \
+                <a href=\"https://freenet.org/\">freenet.org</a>."
             .to_string();
     }
     let local = html_escape(local);
@@ -2958,7 +2918,9 @@ fn version_mismatch_html(local: &str, gateway: &str) -> String {
     format!(
         "<strong>Version mismatch</strong>: Your version: <code>{local}</code> \
          — Gateway requires: <code>{gateway}</code><br>\
-         Run: <code>cargo install --force freenet --version {gateway}</code>"
+         Freenet normally updates itself. To update now, run <code>freenet update</code>, \
+         or download the latest from <a href=\"https://freenet.org/\">freenet.org</a>.<br>\
+         If you built Freenet from source: <code>cargo install --force freenet --version {gateway}</code>"
     )
 }
 
@@ -3110,6 +3072,44 @@ mod tests {
     }
 
     #[test]
+    fn test_version_mismatch_html_leads_with_self_update_not_cargo() {
+        let html = version_mismatch_html("0.1.133", "0.1.135");
+        let update = html.find("freenet update").expect("names `freenet update`");
+        let cargo = html
+            .find("cargo install")
+            .expect("keeps the source-build note");
+        assert!(update < cargo, "{html}");
+        assert!(html.contains("normally updates itself"), "{html}");
+        assert!(html.contains("https://freenet.org/"), "{html}");
+        assert!(html.contains("built Freenet from source"), "{html}");
+
+        let unreadable = version_mismatch_html("0.1.133", "not a version");
+        assert!(unreadable.contains("freenet update"), "{unreadable}");
+    }
+
+    #[test]
+    fn test_protocol_version_mismatch_text_points_to_self_update() {
+        let msg = crate::transport::TransportError::ProtocolVersionMismatch {
+            expected: "0.1.135".to_string(),
+            actual: "0.1.133".to_string(),
+        }
+        .to_string();
+        assert!(msg.contains("freenet update"), "{msg}");
+        assert!(msg.contains("https://freenet.org/"), "{msg}");
+        assert!(msg.contains("If you built Freenet from source"), "{msg}");
+        assert!(!msg.contains("cargo install --force"), "{msg}");
+        // The dashboard parses the leading lines of this text; keep them intact.
+        match classify_transport_error(&msg) {
+            FailureReason::VersionMismatch { local, gateway } => {
+                assert_eq!((local.as_str(), gateway.as_str()), ("0.1.133", "0.1.135"));
+            }
+            FailureReason::NatTraversalFailed
+            | FailureReason::Timeout
+            | FailureReason::Other(_) => panic!("expected VersionMismatch"),
+        }
+    }
+
+    #[test]
     fn test_version_mismatch_html_omits_command_for_unrecognised_text() {
         let html = version_mismatch_html("0.1.133", "1.0.0 --git https://example.invalid/x");
         assert!(!html.contains("cargo install"));
@@ -3254,6 +3254,20 @@ mod tests {
         set_external_address("127.0.0.1:31340".parse().unwrap());
         crate::ring::topology_registry::clear_current_network_name();
         assert_eq!(external_address(), Some(real));
+    }
+
+    /// A simulated node's ring location stays out of the process singleton too.
+    #[test]
+    fn simulated_node_own_location_is_not_recorded() {
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
+        init(31340, HashSet::new(), "test".to_string());
+        set_own_location(0.25);
+        crate::ring::topology_registry::set_current_network_name("status-isolation-loc");
+        set_own_location(0.75);
+        crate::ring::topology_registry::clear_current_network_name();
+        let snapshot = get_snapshot().expect("status initialized");
+        assert_eq!(snapshot.own_location, Some(0.25));
     }
 
     /// A simulated node's join attempts, first ring connection and reaching
@@ -3486,9 +3500,8 @@ mod tests {
                 z.renewal.comparisons,
                 z.inbound_unsubscribe.comparisons,
                 z.connection_drop.comparisons,
-                z.host_formation.comparisons,
             ),
-            (0, 0, 0, 0, 0),
+            (0, 0, 0, 0),
             "all sites start at zero after init"
         );
 
@@ -3545,7 +3558,6 @@ mod tests {
         assert_eq!(c.connection_drop.renew_diffs, 0);
         // Sites never touched stay zero.
         assert_eq!(c.inbound_unsubscribe.comparisons, 0);
-        assert_eq!(c.host_formation.comparisons, 0);
     }
 
     #[test]
@@ -4119,6 +4131,19 @@ mod tests {
         let snap = get_snapshot().unwrap();
         assert_eq!(snap.nat_stats.attempts, 3);
         assert_eq!(snap.nat_stats.successes, 1);
+    }
+
+    /// The dashboard picks the period it prints above the transport numbers
+    /// from this field, so the snapshot must carry the live value. Only marks
+    /// the reset: a real `take_snapshot` would zero counters other tests read.
+    #[test]
+    fn snapshot_carries_the_age_of_the_transport_counters() {
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
+        init(31342, HashSet::new(), "0.1.148".to_string());
+
+        TRANSPORT_METRICS.mark_period_reset();
+        assert!(get_snapshot().unwrap().transport_period_age.is_some());
     }
 
     #[test]

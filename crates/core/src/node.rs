@@ -54,6 +54,9 @@ pub(crate) use network_bridge::{
 // (The module-cache metrics were a sibling process-global until #4488 made them
 // a per-node `Arc`.)
 pub(crate) use network_bridge::broadcast_queue::BROADCAST_STREAM_METRICS;
+// The UPDATE receive drivers hand their terminal-outcome guard to a helper
+// that ends a receive as not-hosted (#5809).
+pub(crate) use network_bridge::broadcast_payload_mix::ReceiverTerminalGuard;
 pub(crate) use network_bridge::broadcast_queue_metrics::BROADCAST_QUEUE_EFFICIENCY_METRICS;
 // Re-export the summary-first PUT version gate (#4642 step 3-bis) so
 // `ring::connection_manager::ConnectionManager::supports_summary_first_put`
@@ -106,15 +109,21 @@ pub(crate) use network_bridge::p2p_protoc::tests::{collect_rs_files, strip_cfg_t
 pub use network_bridge::{EventLoopExitReason, NetworkStats, reset_channel_id_counter};
 
 use crate::topology::rate::Rate;
-use crate::transport::{TransportKeypair, TransportPublicKey};
+use crate::transport::{PublicKeyTextError, TransportKeypair, TransportPublicKey};
 pub(crate) use op_state_manager::OpManager;
 #[cfg(test)]
 pub(crate) use op_state_manager::test_support as op_state_manager_test_support;
 pub(crate) use op_state_manager::{
-    note_client_op_phase_end, note_client_op_progress, with_client_op_drain,
+    InflightPutGuard, note_client_op_phase_end, note_client_op_progress, with_client_op_drain,
 };
 
 mod network_bridge;
+// Ghost ring-entry removals (#6666), for the router snapshot and tests.
+#[cfg(any(test, feature = "testing"))]
+pub use network_bridge::p2p_protoc::GhostRemovalTotals;
+pub(crate) use network_bridge::p2p_protoc::ghost_removal_totals;
+#[cfg(any(test, feature = "testing"))]
+pub use network_bridge::p2p_protoc::ghost_ring_entries_removed_this_thread;
 
 /// Where an applied contract update came from (#5062). Re-exported because
 /// `operations::update` has to name it to declare its provenance, and
@@ -127,6 +136,7 @@ pub(crate) use network_bridge::outbound_message_mix::OutboundStreamKind;
 // tests compile the lib without cfg(test).
 pub use network_bridge::in_memory::{FaultInjectorState, get_fault_injector, set_fault_injector};
 pub(crate) mod background_task_monitor;
+pub(crate) mod join_failure;
 pub(crate) mod neighbor_hosting;
 pub(crate) mod network_status;
 pub use network_status::set_auto_update_state;
@@ -409,46 +419,17 @@ pub struct NodeConfig {
     /// Base interval of the connect-failure backoff. `None` reads
     /// `FREENET_BACKOFF_BASE_SECS`, then the default. Set only by a simulation.
     pub(crate) connect_backoff_base: Option<Duration>,
+    /// How often this peer probes a gateway for its version. `None` is the
+    /// default (`ring::GATEWAY_VERSION_PROBE_INTERVAL`). Set only by a
+    /// simulation. `#[serde(skip)]`; never serialized.
+    #[serde(skip)]
+    pub(crate) gateway_version_probe_interval: Option<Duration>,
     pub(crate) transient_ttl: Duration,
     /// Minimum ring connections before this peer advertises readiness
     /// to accept non-CONNECT operations. `None` or `Some(0)` disables the gate.
     /// Default: `Some(3)` in production.
     #[serde(default)]
     pub(crate) relay_ready_connections: Option<usize>,
-    /// Test-only override for the governance manager's configuration.
-    /// Lets simulation tests compress the production minute-to-hour
-    /// timescales and lower `min_samples` so the rate-limit → MAD →
-    /// evict → ban chain can be exercised within a paused-time sim.
-    /// `None` in production (and never serialized — `#[serde(skip)]`),
-    /// where `GovernanceConfig::default()` is used. See issue #4301.
-    ///
-    /// Not cfg-gated: `node::testing_impl` (which sets this) is compiled
-    /// unconditionally, so the field must exist in every build. The
-    /// `Option` is simply always `None` outside tests.
-    #[serde(skip)]
-    pub(crate) governance_config_override: Option<crate::contract::governance::GovernanceConfig>,
-    /// Test-only override for the placement-migration version floor
-    /// (`SUBSCRIBE_HINT_MIN_VERSION`). The floor is consulted as
-    /// `subscribe_hint_floor_override().unwrap_or(SUBSCRIBE_HINT_MIN_VERSION)`
-    /// on both the send gate (`p2p_protoc::peer_supports_subscribe_hint`) and the
-    /// receive gate (`node::handle_pure_network_message_v1`).
-    ///
-    /// In production this is `None` → the real `(0,2,80)` floor (untouched).
-    ///
-    /// In simulations the crate version is now AT/ABOVE the real floor, so a
-    /// `None` override would make the `SubscribeHint` gate fire in EVERY sim and
-    /// pile migration load onto unrelated simulations (the #4601 regression that
-    /// reddened the 500-node nightly). `SimNetwork` therefore defaults this to an
-    /// unreachable floor (`SimNetwork::SIM_MIGRATION_DISABLED_FLOOR`) — FAIL-CLOSED,
-    /// so migration is genuinely OPT-IN. A test exercising the cascade calls
-    /// `SimNetwork::enable_placement_migration`, which sets it to `Some((0,0,0))`
-    /// for its own nodes; every other sim stays off and cannot be perturbed.
-    ///
-    /// Not cfg-gated for the same reason as `governance_config_override`:
-    /// `node::testing_impl` sets it and is compiled unconditionally.
-    /// `#[serde(skip)]`; never serialized.
-    #[serde(skip)]
-    pub(crate) subscribe_hint_floor_override: Option<(u8, u8, u16)>,
     /// Test-only override for the summary-first PUT probe version floor
     /// (`SUMMARY_FIRST_PUT_MIN_VERSION`). Threaded exactly like
     /// `subscribe_hint_floor_override` above: consulted as
@@ -511,16 +492,15 @@ pub struct NodeConfig {
     ///
     /// In production this is `None` → the real `(0, 2, 120)` floor (untouched).
     ///
-    /// **Simulations default this OFF**, like the two cascade gates and unlike
-    /// `hash_first_summaries_floor_override`. The gate is encoding-only where it
-    /// fires, but the version it teaches is the INPUT to every other
-    /// `version_supports_*` gate, so enabling it network-wide makes
-    /// node->gateway links newly eligible for those features — a cascade in
-    /// effect. Measured rather than assumed: defaulting it ON changes the
-    /// outcome of the summary-first PUT sims.
+    /// **Simulations default this to `None` too**, unlike the two cascade
+    /// gates: production nodes learn their gateway's version from the ack, and
+    /// without it no pair connects natively. The version it teaches is the
+    /// INPUT to every other `version_supports_*` gate, so node->gateway links
+    /// are eligible for those features in default sims, as in production.
     ///
-    /// A sim that wants it calls `SimNetwork::enable_gateway_ack_version`; see
-    /// that method for the full argument and for what the OFF default costs.
+    /// A sim testing the pre-#5161 behaviour calls
+    /// `SimNetwork::disable_gateway_ack_version`; `enable_gateway_ack_version`
+    /// pins it on independent of the floor.
     ///
     /// Not cfg-gated for the same reason as `subscribe_hint_floor_override`:
     /// `node::testing_impl` sets it and is compiled unconditionally.
@@ -678,6 +658,13 @@ pub struct NodeConfig {
     #[serde(skip)]
     pub(crate) update_rate_limit_time_source_override:
         Option<crate::util::time_source::DynTimeSource>,
+
+    /// Optional Tier-0 (unsubscribed) hosted-contract count ceiling override
+    /// `(cap, hold_existing)` for simulation tests (`SimNetwork::with_tier0_count_cap`).
+    /// Applied after startup contract seeding so a simulation can start a node
+    /// over-bound and observe gradual paced shrink. `None` in production.
+    #[serde(skip)]
+    pub(crate) tier0_count_cap_override: Option<(u64, bool)>,
 }
 
 /// True when the network listener is bound to loopback but at least one
@@ -693,16 +680,42 @@ fn loopback_listener_with_remote_gateways(listener_ip: IpAddr, gateways: &[Socke
 }
 
 impl NodeConfig {
+    /// Effective resident memory profile for this node, honoring both
+    /// `NodeConfig.is_gateway` (set by simulations via [`Self::is_gateway()`])
+    /// and `Config.is_gateway` / `Config.ws_api.hosted_mode`.
+    pub(crate) fn memory_profile(&self) -> crate::config::MemoryProfile {
+        crate::config::MemoryProfile::from_roles(
+            self.is_gateway || self.config.is_gateway,
+            self.config.ws_api.hosted_mode,
+        )
+    }
+
+    /// Effective memory limit in bytes for resident caches and budgets,
+    /// honoring [`Self::memory_profile`].
+    pub(crate) fn effective_memory_limit_bytes(&self, fallback: usize) -> usize {
+        let host_ram = crate::wasm_runtime::read_total_ram_bytes().unwrap_or(fallback);
+        self.memory_profile().effective_memory_limit(host_ram)
+    }
+
+    /// Effective memory limit in bytes for QUIC endpoint buffer and
+    /// connection-cap sizing, honoring [`Self::memory_profile`].
+    pub(crate) fn effective_quic_memory_limit_bytes(&self) -> usize {
+        let host_ram = crate::wasm_runtime::read_total_ram_bytes()
+            .unwrap_or(crate::config::QUIC_FALLBACK_TOTAL_RAM);
+        self.memory_profile().effective_quic_memory_limit(host_ram)
+    }
+
     /// The QUIC endpoint settings the transport is opened with: those of
     /// `transport-quic` (`None` when it is off), with the simulation's idle
     /// timeout ([`Self::quic_idle_timeout_override`]) when one is set.
     pub(crate) fn quic_settings(&self) -> Option<crate::transport::quic::QuicSettings> {
-        self.config.network_api.quic_settings().map(|settings| {
-            crate::transport::quic::QuicSettings {
+        self.config
+            .network_api
+            .quic_settings_with_memory(self.effective_quic_memory_limit_bytes())
+            .map(|settings| crate::transport::quic::QuicSettings {
                 idle_timeout: self.quic_idle_timeout_override.or(settings.idle_timeout),
                 ..settings
-            }
-        })
+            })
     }
 
     /// This node's own peer id as a telemetry attribution handle
@@ -785,7 +798,7 @@ impl NodeConfig {
                 native,
             } = gw;
 
-            // Wait for the public key file to be in X25519 hex format.
+            // Wait for the public key file to hold an X25519 key (hex or base58).
             // The gateway may still be initializing and converting from RSA PEM.
             //
             // A key that is missing, unreadable, or malformed skips THIS
@@ -793,7 +806,7 @@ impl NodeConfig {
             // come from a remote index and a cache, so one bad entry (a key the
             // index lists before it serves it, a truncated download) must not
             // stop the node bootstrapping through the other gateways.
-            let mut key_bytes = None;
+            let mut parsed_key = None;
             for attempt in 0..10 {
                 let buf = match std::fs::read_to_string(public_key_path) {
                     Ok(buf) => buf,
@@ -834,20 +847,20 @@ impl NodeConfig {
                     }
                 }
 
-                match hex::decode(buf) {
-                    Ok(bytes) if bytes.len() == 32 => {
-                        key_bytes = Some(bytes);
+                // Hex (what every release writes) or base58.
+                match TransportPublicKey::from_text(buf) {
+                    Ok(key) => {
+                        parsed_key = Some(key);
                     }
-                    Ok(bytes) => {
+                    Err(PublicKeyTextError::Length(len)) => {
                         tracing::warn!(
                             public_key_path = ?public_key_path,
                             address = ?address,
                             "Skipping gateway with invalid public key length {} (expected 32)",
-                            bytes.len()
+                            len
                         );
                         skipped_reasons.push(format!(
-                            "{address:?}: invalid gateway pubkey length {} (expected 32) from {public_key_path:?}",
-                            bytes.len()
+                            "{address:?}: invalid gateway pubkey length {len} (expected 32) from {public_key_path:?}"
                         ));
                     }
                     Err(e) => {
@@ -855,23 +868,20 @@ impl NodeConfig {
                             public_key_path = ?public_key_path,
                             address = ?address,
                             error = %e,
-                            "Skipping gateway whose public key is not valid hex"
+                            "Skipping gateway whose public key cannot be decoded"
                         );
                         skipped_reasons.push(format!(
-                            "{address:?}: failed to decode gateway pubkey hex from {public_key_path:?}: {e}"
+                            "{address:?}: failed to decode gateway pubkey from {public_key_path:?}: {e}"
                         ));
                     }
                 }
                 break;
             }
 
-            let key_bytes = match key_bytes {
-                Some(bytes) => bytes,
+            let transport_pub_key = match parsed_key {
+                Some(key) => key,
                 None => continue, // Skip this gateway
             };
-            let mut key_arr = [0u8; 32];
-            key_arr.copy_from_slice(&key_bytes);
-            let transport_pub_key = TransportPublicKey::from_bytes(key_arr);
 
             // Skip if this gateway's public key matches our own
             if &transport_pub_key == own_pub_key {
@@ -971,8 +981,8 @@ impl NodeConfig {
         if let Some(own_addr) = &config.peer_id {
             tracing::info!("Node external address: {}", own_addr.socket_addr());
         }
-        let connection_limit = config.network_api.connection_limit();
-        connection_limit.log(config.is_gateway);
+        let connection_limit = config.connection_limit();
+        connection_limit.log(config.is_gateway, config.memory_profile());
         let location = config
             .location
             .map(Location::try_from)
@@ -1003,14 +1013,13 @@ impl NodeConfig {
             blocked_addresses: config.network_api.blocked_addresses.clone(),
             transient_budget: config.network_api.transient_budget,
             connect_backoff_base: None,
+            gateway_version_probe_interval: None,
             transient_ttl: Duration::from_secs(config.network_api.transient_ttl_secs),
             relay_ready_connections: if config.network_api.skip_load_from_network {
                 Some(0) // Local/test networks: disable relay gate
             } else {
                 Some(3) // Production: require 3 relay-ready upstream peers
             },
-            governance_config_override: None,
-            subscribe_hint_floor_override: None,
             summary_first_put_floor_override: None,
             hash_first_summaries_floor_override: None,
             ack_version_floor_override: None,
@@ -1031,6 +1040,7 @@ impl NodeConfig {
             advertise_seeded_hosts: false,
             hosting_time_source_override: None,
             update_rate_limit_time_source_override: None,
+            tier0_count_cap_override: None,
         })
     }
 
@@ -1107,7 +1117,28 @@ impl NodeConfig {
     }
 
     pub fn is_gateway(&mut self) -> &mut Self {
+        let was_server = self.config.memory_profile() == crate::config::MemoryProfile::Server;
+        let prev_limit = self.config.connection_limit().max;
         self.is_gateway = true;
+        // Keep the embedded Config in sync so downstream consumers (Ring,
+        // OpManager, RuntimePool, QUIC settings/policy) resolve
+        // MemoryProfile::Server for simulated gateways too.
+        let cfg = Arc::make_mut(&mut self.config);
+        cfg.is_gateway = true;
+        if !was_server
+            && cfg.module_cache_budget_bytes
+                == crate::wasm_runtime::default_module_cache_budget_bytes_for_profile(
+                    crate::config::MemoryProfile::Desktop,
+                )
+        {
+            cfg.module_cache_budget_bytes =
+                crate::wasm_runtime::default_module_cache_budget_bytes_for_profile(
+                    crate::config::MemoryProfile::Server,
+                );
+        }
+        if self.max_number_conn == Some(prev_limit) {
+            self.max_number_conn = Some(self.config.connection_limit().max);
+        }
         self
     }
 
@@ -1172,7 +1203,7 @@ impl NodeConfig {
 
     /// Builds a node and returns flush handle for event aggregation (for testing).
     pub async fn build_with_flush_handle<const CLIENTS: usize>(
-        self,
+        mut self,
         clients: [BoxedClient; CLIENTS],
     ) -> anyhow::Result<(Node, crate::tracing::EventFlushHandle)> {
         let (event_register, flush_handle) = {
@@ -1232,6 +1263,9 @@ impl NodeConfig {
 
             (DynamicRegister::new(registers), flush_handle)
         };
+        if self.is_gateway && !self.config.is_gateway {
+            self.is_gateway();
+        }
         let cfg = self.config.clone();
         let drain_timeout = std::time::Duration::from_secs(cfg.shutdown_drain_secs);
         let (node_inner, shutdown_tx) = NodeP2P::build::<NetworkContractHandler, CLIENTS, _>(
@@ -1656,28 +1690,62 @@ where
             // joiner-side legacy state machine.
             if let connect::ConnectMsg::Request { id, payload } = op {
                 if let Some(upstream_addr) = source_addr {
-                    if !op_manager.active_relay_connect_txs.contains(id) {
-                        if let Err(err) = connect::op_ctx_task::start_relay_connect(
-                            op_manager.clone(),
-                            *id,
-                            payload.clone(),
-                            upstream_addr,
-                        )
-                        .await
-                        {
-                            tracing::error!(
+                    match op_manager.active_relay_connect_txs.get(id).map(|v| *v) {
+                        None => {
+                            if let Err(err) = connect::op_ctx_task::start_relay_connect(
+                                op_manager.clone(),
+                                *id,
+                                payload.clone(),
+                                upstream_addr,
+                            )
+                            .await
+                            {
+                                tracing::error!(
+                                    tx = %id,
+                                    %upstream_addr,
+                                    error = %err,
+                                    "CONNECT relay dispatch: start_relay_connect failed"
+                                );
+                            }
+                        }
+                        Some(active_upstream) if active_upstream == upstream_addr => {
+                            tracing::debug!(
                                 tx = %id,
                                 %upstream_addr,
-                                error = %err,
-                                "CONNECT relay dispatch: start_relay_connect failed"
+                                "CONNECT: duplicate Request from same upstream, relay driver already running"
                             );
                         }
-                    } else {
-                        tracing::debug!(
-                            tx = %id,
-                            %upstream_addr,
-                            "CONNECT: duplicate Request, relay driver already running"
-                        );
+                        Some(_active_upstream) => {
+                            // Distinct upstream (DFS sibling branch or active cycle):
+                            // the running driver serves `active_upstream` and will
+                            // never reply to `upstream_addr`, so reject immediately
+                            // instead of stalling the sibling until OPERATION_TTL (#6512).
+                            tracing::debug!(
+                                tx = %id,
+                                %upstream_addr,
+                                "CONNECT: Request from distinct upstream while relay driver active, rejecting"
+                            );
+                            let mut ctx = op_manager.op_ctx(*id);
+                            if let Err(err) = ctx
+                                .send_fire_and_forget(
+                                    upstream_addr,
+                                    NetMessage::V1(NetMessageV1::Connect(
+                                        connect::ConnectMsg::Rejected {
+                                            id: *id,
+                                            desired_location: payload.desired_location,
+                                        },
+                                    )),
+                                )
+                                .await
+                            {
+                                tracing::debug!(
+                                    tx = %id,
+                                    %upstream_addr,
+                                    error = %err,
+                                    "CONNECT: failed to send Rejected to distinct upstream"
+                                );
+                            }
+                        }
                     }
                 } else {
                     tracing::debug!(
@@ -1955,7 +2023,7 @@ where
                     _ => {
                         tracing::debug!(
                             tx = %op.id(),
-                            ?op,
+                            %op,
                             "PUT: non-dispatch variant ignored \
                              (Response/ResponseStreaming/Error/NeedCode/ProbeResponse \
                              already handled by bypass; ForwardingAck is no-op)"
@@ -1965,7 +2033,7 @@ where
             } else {
                 tracing::debug!(
                     tx = %op.id(),
-                    ?op,
+                    %op,
                     "PUT: no own_addr available — pre-handshake \
                      message ignored"
                 );
@@ -2068,7 +2136,7 @@ where
                     _ => {
                         tracing::debug!(
                             tx = %op.id(),
-                            ?op,
+                            %op,
                             "GET: non-dispatch variant ignored \
                              (Response/ResponseStreaming/ResponseCodeHash/\
                              ResponseCodeHashStreaming/CodeResponse/\
@@ -2081,7 +2149,7 @@ where
             } else {
                 tracing::debug!(
                     tx = %op.id(),
-                    ?op,
+                    %op,
                     "GET: no own_addr available — pre-handshake \
                      message ignored"
                 );
@@ -2416,11 +2484,14 @@ where
                             // >= 2 distinct peers reach `INCOMPAT_TRIP_THRESHOLD`
                             // and force a perfectly delta-capable contract into
                             // full-state-only fan-out for `DELTA_INCOMPAT_TTL`
-                            // (10 min).
+                            // (10 min). Wire-ambiguous resync arms stay capped
+                            // at `DELTA_INCOMPAT_TTL` and never escalate along
+                            // `DELTA_INCOMPAT_TTL_LADDER` (which is restricted
+                            // to locally-verified delta-apply rejections).
                             //
                             // The pre-existing queue-full repair (#4857) has
                             // the identical attribution, so this is not a new
-                            // defect, and it self-heals on the TTL. Fixing it
+                            // defect, and it self-heals on the 10 min TTL. Fixing it
                             // needs a reason on the wire, which means a
                             // version-gated APPEND of a new variant (never a
                             // field added to an existing one — see the repo's
@@ -2731,7 +2802,7 @@ where
             } else {
                 tracing::debug!(
                     tx = %op.id(),
-                    ?op,
+                    %op,
                     "UPDATE: internal-source variant ignored"
                 );
             }
@@ -3115,255 +3186,13 @@ where
             return Ok(());
         }
         NetMessageV1::SubscribeHint(hint) => {
-            // Disabled 0.2.88: over-aggressive migration storm (#4630-adjacent).
-            // do NOT re-enable aggressive placement migration; see
-            // .claude/rules/hosting-invariants.md (anti-pattern: holding-driven
-            // placement push). A PRODUCTION node (no floor override) ignores
-            // inbound hints entirely so a fresh 0.2.88 node is never pulled into
-            // the storm by a not-yet-upgraded 0.2.87 neighbor that still emits
-            // hints. A SIMULATION node (override present) defers to the
-            // version-floor check below, preserving the migration-mechanism
-            // tests. Early-return BEFORE any telemetry so a disabled production
-            // node reports no placement-migration activity at all, matching the
-            // pre-0.2.80 "migration off" baseline; the debug log still surfaces
-            // residual inbound hint volume for operators.
-            if !crate::node::network_bridge::p2p_protoc::placement_migration_enabled(
-                op_manager
-                    .ring
-                    .connection_manager
-                    .subscribe_hint_floor_override(),
-            ) {
-                tracing::debug!(
-                    key = %hint.key,
-                    ?source_addr,
-                    "Ignoring inbound SubscribeHint: placement migration disabled \
-                     (0.2.88 kill switch)"
-                );
-                return Ok(());
-            }
-            // Placement-migration telemetry (#4404 follow-up): count every inbound
-            // hint, before any admission gate, so `received` is the true arrival
-            // rate and `received - acted` is the gated/dropped fraction.
-            op_manager
-                .ring
-                .placement_migration_metrics()
-                .record_received();
-            // Placement-migration version gate. The migration is re-enabled at
-            // floor `(0, 2, 80)` (#4499 made it load-safe). The SEND side
-            // (`p2p_protoc::peer_supports_subscribe_hint`) gates emission on the
-            // remote peer's version; the RECEIVE path must gate too, so a node on
-            // an older release does not ACT on a hint from an upgraded peer and
-            // keep migration load alive on a peer that predates the load-safe fix.
-            //
-            // The symmetric (sender-version) gate is not cleanly reachable here:
-            // the per-connection remote version lives in `P2pConnManager.connections`
-            // and is not exposed through the `NetworkBridge` trait, so use this
-            // node's OWN version against the SAME floor the send side uses. A node
-            // on `>= 0.2.80` acts on inbound hints; a pre-floor node ignores them.
-            // Lowering the floor (sim override) re-activates both sides together.
-            //
-            // Read the floor via `subscribe_hint_floor_override().unwrap_or(...)`,
-            // identical to the send side, so a simulation that opts into the
-            // cascade (`SimNetwork::enable_placement_migration`, which lowers the
-            // per-node floor to `(0,0,0)`) still has its receivers act on hints.
-            let floor = op_manager
-                .ring
-                .connection_manager
-                .subscribe_hint_floor_override()
-                .unwrap_or(crate::node::network_bridge::p2p_protoc::SUBSCRIBE_HINT_MIN_VERSION);
-            let own_version = crate::node::network_bridge::p2p_protoc::own_crate_version();
-            if !crate::node::network_bridge::p2p_protoc::version_supports_subscribe_hint(
-                Some(own_version),
-                floor,
-            ) {
-                tracing::debug!(
-                    key = %hint.key,
-                    ?own_version,
-                    ?floor,
-                    ?source_addr,
-                    "Ignoring inbound SubscribeHint: own version is below the \
-                     SubscribeHint re-enable floor (pre-floor peer, wire-compat)"
-                );
-                op_manager
-                    .ring
-                    .placement_migration_metrics()
-                    .record_refused_version_floor();
-                return Ok(());
-            }
-            // Directed-subscribe placement (#4404): a holder is nudging us to
-            // host `hint.key` because we are closer to it in the ring. If we
-            // already host it there is nothing to do. Otherwise start a
-            // fire-and-forget directed subscribe routed THROUGH the holder
-            // (`hint.holder`), which fetches and thereby hosts the contract.
-            if op_manager.ring.is_hosting_contract(&hint.key) {
-                tracing::debug!(
-                    key = %hint.key,
-                    ?source_addr,
-                    "Received SubscribeHint for an already-hosted contract — ignoring"
-                );
-                op_manager
-                    .ring
-                    .placement_migration_metrics()
-                    .record_refused_already_hosting();
-                return Ok(());
-            }
-            // `hint.holder` is network-sourced. A legitimate sender always sets
-            // `holder = its own location`, so the holder's address must equal the
-            // address this hint actually arrived from. Requiring that:
-            //   - drops an address-less holder (the directed-subscribe driver
-            //     routes through the holder's socket address and would otherwise
-            //     panic), and
-            //   - prevents a peer from redirecting us to directed-subscribe
-            //     through an arbitrary THIRD party (a cheap 1-packet → 1-spawned-
-            //     -op amplification / SSRF-style vector). A peer can still nudge
-            //     us toward ITSELF, which is exactly a legitimate hint.
-            // Fail-safe: a dropped legitimate hint is re-sent on the next
-            // migration trigger, so being strict here costs nothing.
-            if hint.holder.socket_addr() != source_addr {
-                tracing::debug!(
-                    key = %hint.key,
-                    holder = ?hint.holder.socket_addr(),
-                    ?source_addr,
-                    "Received SubscribeHint whose holder is not the sender — ignoring"
-                );
-                op_manager
-                    .ring
-                    .placement_migration_metrics()
-                    .record_refused_holder_mismatch();
-                return Ok(());
-            }
-            // Backpressure-aware migration admission (#4534): refuse to take on
-            // a NEW migrated contract when the contract module cache lacks the
-            // headroom to host it without recompile thrash (which fills the fair
-            // queue / OOMs memory-bound gateways). The signal the gate keys on
-            // depends on the ACTIVE eviction policy, because the gate is only
-            // sound if it predicts what eviction will actually do:
-            //
-            //  * Interest-tiered eviction ACTIVE (the DEFAULT since the canary
-            //    validation on 2026-06-28; FREENET_MODULE_CACHE_INTEREST_TIERED
-            //    unset or truthy): eviction reclaims COLD (no-interest) entries
-            //    first, so admitting while the cache is full of cold modules
-            //    merely evicts cold ones — no thrash. Here we gate on INTERESTED
-            //    (hot) occupancy. This is the fix: the cache is an LRU that fills
-            //    to ~100% with cold modules even on an idle node, so the old raw
-            //    gate refused migration ~permanently on the small-cache majority
-            //    for no real reason (live 0.2.86: 340/635 small nodes refused, all
-            //    at interested-occ ~0% vs raw ~98%).
-            //
-            //  * Plain byte-LRU (operator opt-out, FREENET_MODULE_CACHE_INTEREST_TIERED=0):
-            //    eviction reclaims the absolute LRU entry regardless of interest,
-            //    so admitting into a full cache can evict a HOT module and
-            //    recompile it — exactly the #4534 thrash. Cold-evictable headroom
-            //    is NOT guaranteed to be reclaimed, so the interested-occupancy
-            //    assumption does not hold (Codex review). Here we keep gating on
-            //    RAW occupancy: identical to #4534's shipped behavior, so thrash
-            //    protection is preserved unchanged.
-            //
-            // Preserving #4534 thrash protection is the load-bearing invariant, so
-            // the gate matches the active policy rather than always trusting the
-            // interested signal. With interest-tiered eviction now the default the
-            // over-refusal fix reaches the small-cache majority; an operator who
-            // forces plain byte-LRU keeps the raw gate. The recovered/recoverable
-            // counter below tallies admissions the interested gate recovers
-            // (default) or would recover (opt-out).
-            //
-            // This gates ONLY the directed-subscribe placement nudge; the node's
-            // own local client subscribes/GETs are never gated here. The hint is
-            // dropped silently and the holder re-proposes it on its next migration
-            // trigger once headroom returns.
-            // Read the per-node module-cache metrics off the same `Ring` the
-            // caches publish into (a process-global until #4488).
-            let module_cache_metrics = op_manager.ring.module_cache_metrics();
-            let interest_tiered = crate::wasm_runtime::interest_tiered_enabled();
-            // Force a fresh interested/cold recompute BEFORE reading the gauge —
-            // but ONLY when the gate actually reads the interested gauge (tiered
-            // eviction active). The interested-bytes split is otherwise throttled
-            // to ≤ once per INTEREST_SHADOW_REFRESH_INTERVAL (10 s) on cache
-            // touches, and on an idle node only refreshes at the 5-min
-            // router-snapshot cadence; a burst of SubscribeHints would otherwise
-            // be gated against a stale-low hot-occupancy reading and over-admit,
-            // re-opening the #4534 thrash window (Codex review). The refresh is an
-            // O(entries) scan under the cache mutex, so under plain LRU — where the
-            // gate decision uses RAW occupancy (already fresh, O(1) per
-            // insert/remove) and never reads the interested gauge — we skip it to
-            // avoid paying that per-hint cost for nothing (Codex review). The
-            // refresh makes the gauge reflect the cache's CURRENT resident hot set
-            // as of the last interest-set snapshot (no-op before the runtime pool
-            // is built). Since #5268 that is NOT strictly decision-time fresh: the
-            // cache is keyed by code hash, so its interest predicate answers "is
-            // any in-use contract running this code", and that set is itself
-            // memoized for 10 s (`InUseCodeHashes`). The scan this forces is fresh;
-            // the demand it reads can be up to that window stale. It also cannot
-            // see migrations still in-flight (admitted but not yet
-            // hosted/compiled), so a tight burst can still overshoot by ~one
-            // migration-completion latency before completed migrations push the hot
-            // set to the ceiling — a bounded, self-correcting residual, not the
-            // unbounded 10-s-stale window this refresh was added to close. Uses the
-            // GAUGES-ONLY refresher: it must
-            // NOT bump the throttle-sampled would-reclassify counter (a burst would
-            // inflate it by hint volume) nor reset that throttle (Codex review).
-            if interest_tiered {
-                module_cache_metrics.refresh_interest_gauges_now();
-            }
-            // Recovered/recoverable measurement (#4534): bump BEFORE and
-            // independent of the gate decision below. Counts inbound hints the raw
-            // gate refuses but the interested gate would admit — actually RECOVERED
-            // when interest-tiered eviction is active, or RECOVERABLE (the benefit
-            // a tiered-eviction flip would unlock) when it is not. Kept
-            // UNCONDITIONAL so plain-LRU nodes still record the recoverable benefit
-            // — exactly the data that justifies flipping the eviction policy. This
-            // read is cheap (O(1) atomics, no cache mutex / no scan), so unlike the
-            // refresh above it costs nothing per hint; under plain LRU it reads the
-            // throttled (≤10s-stale) interested gauge, which is fine for a coarse
-            // benefit metric.
-            if crate::wasm_runtime::migration_admission_recovered_now(
-                &module_cache_metrics,
-                MIGRATION_ADMISSION_MAX_CONTRACT_CACHE_INTERESTED_OCCUPANCY_PCT,
-            ) {
-                module_cache_metrics.record_migration_admission_recovered();
-            }
-            let admission = migration_admission_decision(&module_cache_metrics, interest_tiered);
-            if !admission.admit {
-                tracing::debug!(
-                    key = %hint.key,
-                    holder = %hint.holder,
-                    ?source_addr,
-                    gate_signal = if admission.interest_tiered {
-                        "interested"
-                    } else {
-                        "raw"
-                    },
-                    occupancy_pct = ?admission.occupancy_pct,
-                    interested_occupancy_pct = ?crate::wasm_runtime::contract_cache_interested_occupancy_pct(
-                        &module_cache_metrics
-                    ),
-                    raw_occupancy_pct = ?crate::wasm_runtime::contract_cache_occupancy_pct(
-                        &module_cache_metrics
-                    ),
-                    ceiling_pct = MIGRATION_ADMISSION_MAX_CONTRACT_CACHE_INTERESTED_OCCUPANCY_PCT,
-                    "Refusing inbound SubscribeHint: contract module cache at/above \
-                     the migration-admission occupancy ceiling — deferring placement \
-                     migration to bound the hosted working set and avoid recompile \
-                     thrash (#4534)"
-                );
-                op_manager
-                    .ring
-                    .placement_migration_metrics()
-                    .record_refused_cache_admission();
-                return Ok(());
-            }
+            // Wire variant retained for mixed-version bincode compatibility;
+            // SubscribeHint placement migration was permanently retired (#6636).
             tracing::debug!(
                 key = %hint.key,
-                holder = %hint.holder,
                 ?source_addr,
-                "Received SubscribeHint — starting directed subscribe to holder"
+                "Ignoring inbound SubscribeHint (placement migration retired)"
             );
-            // Placement-migration telemetry (#4404 follow-up): count only the
-            // hints we actually act on (all gates passed), i.e. the migrations
-            // that actually start a directed subscribe and thereby host the
-            // contract closer to its key.
-            op_manager.ring.placement_migration_metrics().record_acted();
-            subscribe::start_directed_subscribe(op_manager.clone(), hint.key, hint.holder);
             return Ok(());
         }
         NetMessageV1::Aborted(tx) => {
@@ -3548,229 +3377,6 @@ fn plan_staleness_probe(cached: Option<bool>, probes_used: usize) -> StalenessPr
         Some(has_change) => StalenessProbeAction::UseCached(has_change),
         None if probes_used < MAX_STALENESS_PROBES_PER_SUMMARIES => StalenessProbeAction::RunProbe,
         None => StalenessProbeAction::BudgetExhaustedFallBack,
-    }
-}
-
-/// Maximum contract-module-cache occupancy (percent of budget) at which this
-/// node still accepts an inbound placement-migration `SubscribeHint` (#4534).
-///
-/// The ceiling is applied to whichever occupancy signal
-/// [`migration_admission_decision`] selects for the active eviction policy
-/// (INTERESTED occupancy under interest-tiered eviction, RAW occupancy under
-/// plain byte-LRU). The ~10% headroom below 100% is reserved for the node's own
-/// locally-requested contracts, whose directed subscribes are NOT gated here.
-/// Refusal is silent and best-effort: the holder re-proposes the migration on
-/// its next trigger, so placement migration resumes automatically once occupancy
-/// falls back below the ceiling.
-///
-/// Under interest-tiered eviction the signal is the HOT (interested) working set,
-/// which is self-limiting: as admitted migrations complete and compile in, the
-/// hot set grows until it reaches the ceiling and the node sheds further load —
-/// the #4534 thrash boundary, applied to the set that actually causes thrash. The
-/// gate forces a fresh hot-occupancy read at decision time
-/// (`refresh_interest_gauges_now`), so the only slack is migrations admitted but
-/// not yet hosted/compiled: a tight burst can overshoot by ~one migration-
-/// completion latency before completed migrations pull the gauge to the ceiling.
-/// That residual is bounded and self-correcting (and the producer side of the
-/// migration storm is bounded separately, #4440/#4145); accounting for in-flight,
-/// not-yet-compiled migrations would need a reserved-bytes counter with its own
-/// leak/TTL risk and is deliberately left as a follow-up.
-const MIGRATION_ADMISSION_MAX_CONTRACT_CACHE_INTERESTED_OCCUPANCY_PCT: u64 = 90;
-
-/// Whether to accept an inbound placement-migration hint given the selected
-/// contract-module-cache occupancy signal. `None` (budget gauge not yet published
-/// — no runtime pool built) admits, since there is no pressure signal to act on.
-///
-/// Split out as a pure function so the threshold logic is unit-testable without
-/// constructing an `OpManager` or touching the global cache gauges (#4534).
-fn migration_admission_allowed(occupancy_pct: Option<u64>) -> bool {
-    match occupancy_pct {
-        Some(pct) => pct < MIGRATION_ADMISSION_MAX_CONTRACT_CACHE_INTERESTED_OCCUPANCY_PCT,
-        None => true,
-    }
-}
-
-/// Outcome of the placement-migration admission gate for the current contract-
-/// cache state. Carries the occupancy value the decision was based on and which
-/// signal was used, both for the refuse-path log.
-struct MigrationAdmission {
-    /// Whether to admit the migration hint.
-    admit: bool,
-    /// Occupancy percent the decision was based on (the selected signal), or
-    /// `None` when the budget gauge is unpublished.
-    occupancy_pct: Option<u64>,
-    /// `true` when interest-tiered eviction is active and the gate used INTERESTED
-    /// occupancy; `false` when it fell back to RAW occupancy under plain LRU.
-    interest_tiered: bool,
-}
-
-/// The placement-migration admission decision for the current contract-cache
-/// state, keyed on the signal that matches the ACTIVE eviction policy.
-///
-/// Soundness depends on predicting what eviction will actually do (see the gate
-/// comment in `handle_pure_network_message_v1`):
-/// - interest-tiered eviction active → cold entries are reclaimed first, so the
-///   INTERESTED (hot) occupancy is the right thrash signal (the #4534 fix);
-/// - plain byte-LRU (operator opt-out) → eviction is interest-blind, so
-///   cold-evictable headroom is not guaranteed to be reclaimed; gating on RAW
-///   occupancy keeps #4534's shipped thrash protection unchanged.
-///
-/// `interest_tiered` is the live eviction policy (the gate passes
-/// [`crate::wasm_runtime::interest_tiered_enabled`]); injected as a parameter so
-/// the unit tests can pin BOTH policies deterministically without touching the
-/// process environment (`gate_*` tests).
-fn migration_admission_decision(
-    metrics: &crate::wasm_runtime::ModuleCacheMetrics,
-    interest_tiered: bool,
-) -> MigrationAdmission {
-    let occupancy_pct = if interest_tiered {
-        crate::wasm_runtime::contract_cache_interested_occupancy_pct(metrics)
-    } else {
-        crate::wasm_runtime::contract_cache_occupancy_pct(metrics)
-    };
-    MigrationAdmission {
-        admit: migration_admission_allowed(occupancy_pct),
-        occupancy_pct,
-        interest_tiered,
-    }
-}
-
-#[cfg(test)]
-mod migration_admission_tests {
-    use super::{
-        MIGRATION_ADMISSION_MAX_CONTRACT_CACHE_INTERESTED_OCCUPANCY_PCT,
-        migration_admission_allowed, migration_admission_decision,
-    };
-    use crate::wasm_runtime::{
-        ModuleCacheMetrics, contract_cache_interested_occupancy_pct, contract_cache_occupancy_pct,
-    };
-
-    /// No runtime pool / budget gauge yet → no pressure signal → admit.
-    #[test]
-    fn admits_when_cache_budget_uninitialized() {
-        assert!(migration_admission_allowed(None));
-    }
-
-    /// Below the ceiling the node keeps accepting migration (the #4404 feature
-    /// is not crippled on healthy nodes).
-    #[test]
-    fn admits_below_occupancy_ceiling() {
-        assert!(migration_admission_allowed(Some(0)));
-        assert!(migration_admission_allowed(Some(
-            MIGRATION_ADMISSION_MAX_CONTRACT_CACHE_INTERESTED_OCCUPANCY_PCT - 1
-        )));
-    }
-
-    /// At or above the ceiling the node sheds inbound migration — this is the
-    /// #4534 fix. The over-budget transient (> 100%) is refused too.
-    #[test]
-    fn refuses_at_or_above_occupancy_ceiling() {
-        assert!(!migration_admission_allowed(Some(
-            MIGRATION_ADMISSION_MAX_CONTRACT_CACHE_INTERESTED_OCCUPANCY_PCT
-        )));
-        assert!(!migration_admission_allowed(Some(
-            MIGRATION_ADMISSION_MAX_CONTRACT_CACHE_INTERESTED_OCCUPANCY_PCT + 5
-        )));
-        assert!(!migration_admission_allowed(Some(150)));
-    }
-
-    /// THE FIX (#4534), and its eviction-policy dependency: a cache that is
-    /// LRU-full of COLD modules (raw occupancy 98%) but whose HOT/interested
-    /// working set is ~empty (0%).
-    ///
-    /// - Under interest-tiered eviction (`interest_tiered = true`) the gate keys
-    ///   on interested occupancy and ADMITS — the over-budget bytes are
-    ///   cold-evictable, so admitting only evicts a cold module (no thrash). This
-    ///   is the recovered admission.
-    /// - Under plain byte-LRU (`interest_tiered = false`, the operator opt-out)
-    ///   eviction is interest-blind, so cold-evictable headroom is NOT guaranteed
-    ///   to be reclaimed; the gate keys on raw occupancy and REFUSES, exactly as
-    ///   the shipped #4534 gate did — preserving thrash protection on opted-out
-    ///   nodes (Codex review).
-    ///
-    /// Drives the exact composition the live gate uses, so a regression that
-    /// keyed the tiered branch on raw occupancy (the bug this fixes) would flip
-    /// the admit assertion and fail.
-    #[test]
-    fn gate_admits_cold_filled_only_under_tiered_eviction() {
-        // raw 980/1000 = 98%, interested 0/1000 = 0%.
-        let cold_filled = ModuleCacheMetrics::with_contract_gauges_for_test(980, 1000, 0);
-
-        // Tiered eviction active → interested signal → ADMIT (the fix).
-        let tiered = migration_admission_decision(&cold_filled, true);
-        assert!(tiered.interest_tiered);
-        assert_eq!(tiered.occupancy_pct, Some(0), "hot set is empty");
-        assert!(
-            tiered.admit,
-            "under tiered eviction a cold-filled cache must ADMIT — admitting \
-             evicts only a cold module (no thrash)"
-        );
-
-        // Plain LRU (operator opt-out) → raw signal → REFUSE (preserve #4534 on
-        // opted-out nodes; cold-evictable headroom is not guaranteed to be
-        // reclaimed).
-        let plain = migration_admission_decision(&cold_filled, false);
-        assert!(!plain.interest_tiered);
-        assert_eq!(
-            plain.occupancy_pct,
-            Some(98),
-            "raw occupancy under plain LRU"
-        );
-        assert!(
-            !plain.admit,
-            "under plain byte-LRU the gate must keep refusing at raw 98% — \
-             admitting could evict a hot module and re-open the #4534 thrash"
-        );
-
-        // Witness the divergence directly via the occupancy helpers.
-        assert_eq!(
-            contract_cache_interested_occupancy_pct(&cold_filled),
-            Some(0)
-        );
-        assert_eq!(contract_cache_occupancy_pct(&cold_filled), Some(98));
-    }
-
-    /// Thrash protection preserved under tiered eviction (#4534): raw occupancy
-    /// 98% AND the HOT/interested set is also near budget (95%) → REFUSE.
-    /// Admitting here would force recompile thrash even with cold-first eviction.
-    #[test]
-    fn gate_refuses_when_hot_set_near_budget_under_tiered() {
-        // raw 980/1000 = 98%, interested 950/1000 = 95%.
-        let hot = ModuleCacheMetrics::with_contract_gauges_for_test(980, 1000, 950);
-        let d = migration_admission_decision(&hot, true);
-        assert_eq!(d.occupancy_pct, Some(95));
-        assert!(
-            !d.admit,
-            "a genuinely hot working set near budget must REFUSE (thrash risk)"
-        );
-    }
-
-    /// Boundary (tiered eviction): interested occupancy exactly at the ceiling
-    /// refuses; one below admits. `None` (unpublished budget) admits under both
-    /// policies.
-    #[test]
-    fn gate_boundary_and_unpublished_budget() {
-        // interested exactly at the ceiling → refuse.
-        let at_ceiling = ModuleCacheMetrics::with_contract_gauges_for_test(1000, 1000, 900);
-        assert_eq!(
-            contract_cache_interested_occupancy_pct(&at_ceiling),
-            Some(MIGRATION_ADMISSION_MAX_CONTRACT_CACHE_INTERESTED_OCCUPANCY_PCT)
-        );
-        assert!(!migration_admission_decision(&at_ceiling, true).admit);
-
-        // interested one below the ceiling → admit (even with raw at 100%).
-        let below = ModuleCacheMetrics::with_contract_gauges_for_test(1000, 1000, 890);
-        assert_eq!(contract_cache_interested_occupancy_pct(&below), Some(89));
-        assert!(migration_admission_decision(&below, true).admit);
-
-        // Unpublished budget gauge → no pressure signal → admit under either
-        // eviction policy.
-        let fresh = ModuleCacheMetrics::new();
-        for tiered in [true, false] {
-            let d = migration_admission_decision(&fresh, tiered);
-            assert_eq!(d.occupancy_pct, None);
-            assert!(d.admit);
-        }
     }
 }
 
@@ -4492,6 +4098,69 @@ pub(crate) fn summaries_reply_in_form(
     }
 }
 
+/// After `upstream` answered our SUBSCRIBE for `key`, tell it which state we
+/// hold, so that it sends us its own if ours is older (#6841).
+///
+/// A `Subscribed` reply carries no state. Without this check a subscriber that
+/// already had an old copy kept it until the next update or the ~5 min
+/// interest heartbeat. The check is one digest of our summary, and the peer
+/// handles it in its unchanged `SummaryDigests` arm: equal digests end it there,
+/// so a renewal between converged peers sends no state and no summary bytes. A
+/// different digest makes the peer ask for our summary and, if we are behind,
+/// send a targeted `SyncStateToPeer` (a delta where it can).
+///
+/// Only for a peer known to decode digests. The full-bytes fallback would ship
+/// a whole summary on every ~6 min lease renewal; such a peer keeps the heartbeat
+/// as its only repair. (A refusal still counts in `hash_first_declined_*`.)
+///
+/// Best effort and spawned: the summarize runs on the contract handler's
+/// background lane and must not delay the subscribe's own completion. A check
+/// that is shed or dropped is made up for by the heartbeat or the next renewal.
+pub(crate) fn spawn_subscribe_state_check(
+    op_manager: &Arc<OpManager>,
+    key: freenet_stdlib::prelude::ContractKey,
+    upstream: std::net::SocketAddr,
+) {
+    let form = summary_reply_form(op_manager, upstream);
+    if !matches!(form, SummaryReplyForm::Digests) {
+        return;
+    }
+    let op_manager = op_manager.clone();
+    crate::config::GlobalExecutor::spawn(async move {
+        let SummaryProbeOutcome::Available(summary) =
+            summary_if_hosted_or_in_use(&op_manager, &key).await
+        else {
+            return;
+        };
+        let entry = crate::message::SummaryEntry::from_summary(
+            crate::ring::interest::contract_hash(&key),
+            Some(&summary),
+        );
+        let message = summaries_reply_in_form(
+            form,
+            vec![entry],
+            crate::message::SummariesEmitter::SubscribeCheck,
+        );
+        let queued =
+            op_manager.try_notify_node_event(crate::message::NodeEvent::SendInterestMessage {
+                target: upstream,
+                message,
+            });
+        #[cfg(any(test, feature = "testing"))]
+        if queued.is_ok() {
+            stale_peer_heal_observations::record_subscribe_check(&key);
+        }
+        if let Err(error) = queued {
+            tracing::debug!(
+                contract = %key,
+                %upstream,
+                %error,
+                "Failed to queue the state check after a subscribe (best-effort)"
+            );
+        }
+    });
+}
+
 /// Build a full-bytes [`InterestMessage::Summaries`] and record the summary
 /// payload it puts on the wire (#4965).
 ///
@@ -4700,6 +4369,11 @@ pub mod stale_peer_heal_observations {
         pub peers_converged: u64,
         /// `SyncStateToPeer` heals queued by `emit_stale_peer_syncs`.
         pub heals_emitted: u64,
+        /// State checks queued to the peer that answered a subscribe.
+        pub subscribe_checks: u64,
+        /// Sends of the contract's state to one peer, full or delta, whether a
+        /// broadcast leg or a targeted heal.
+        pub state_sends: u64,
         /// Verify-soon `SummaryRequest`s queued, per target address.
         pub verify_requests_to: std::collections::BTreeMap<std::net::SocketAddr, u64>,
         /// Verify-soon replies that found the peer stale (including
@@ -4803,6 +4477,14 @@ pub mod stale_peer_heal_observations {
         } else {
             obs.peers_converged += 1;
         }
+    }
+
+    pub(crate) fn record_subscribe_check(key: &ContractKey) {
+        state().entry(*key).or_default().subscribe_checks += 1;
+    }
+
+    pub(crate) fn record_state_send(key: &ContractKey) {
+        state().entry(*key).or_default().state_sends += 1;
     }
 
     pub(crate) fn record_heal_emitted(key: &ContractKey) {
@@ -5448,11 +5130,13 @@ async fn handle_interest_sync_message(
                 // (measured mean exactly 1.000, `max_entries` 1, over 418,476
                 // messages on 1,284 peers; corroborated in two further
                 // windows), because `broadcast_change_interests` gossips one
-                // contract per message. It is ALSO version-gated to digests and
+                // ADDED contract per message (removals, which a disconnect
+                // batches, get no reply). It is ALSO version-gated to digests and
                 // the fleet is past the floor, so 95-99% of its sends arrive
                 // here. Meanwhile a notification ships full bytes
                 // unconditionally (`send_proactive_summary_notification`), so a
-                // single-entry observation on the digest leg is churn-leg BY
+                // single-entry observation on the digest leg is churn-leg or a
+                // check after a subscribe (`SubscribeCheck`, #6841) BY
                 // CONSTRUCTION and is not the R4b population at all — which is
                 // why `SummaryObservation::digest` keeps it in separate buckets
                 // rather than folding it into `*_single`. Do not read this flag
@@ -5717,7 +5401,8 @@ async fn handle_interest_sync_message(
                                     // from the full-bytes one: a notification
                                     // ships full bytes unconditionally today, so
                                     // a single-entry observation arriving here is
-                                    // churn-leg by construction and is NOT part
+                                    // churn-leg or a subscribe check (#6841) by
+                                    // construction and is NOT part
                                     // of the population R4b's `p` is about
                                     // (#5153 review F1).
                                     crate::node::network_bridge::outbound_message_mix::
@@ -6395,13 +6080,14 @@ async fn handle_interest_sync_message(
             // consume-on-first-match makes replay dead, and a stale (TTL-expired)
             // or absent entry drops the response without running WASM. Mixed-version
             // safe: an old peer only ever answers OUR request, so a legit response
-            // always has an entry unless it raced the 60s TTL (anti-entropy heals
-            // that corner).
-            if !op_manager
-                .ring
-                .outstanding_resync_requests
-                .consume(*key.id(), source)
-            {
+            // always has an entry unless it arrived past its deadline (60s plus
+            // its own transfer time at the transport's slowest stream rate,
+            // #6582; anti-entropy heals that corner).
+            if !op_manager.ring.outstanding_resync_requests.consume(
+                *key.id(),
+                source,
+                (state_bytes.len() + summary_bytes.len()) as u64,
+            ) {
                 crate::config::GlobalTestMetrics::record_resync_response_unsolicited();
                 tracing::debug!(
                     from = %source,
@@ -6409,6 +6095,21 @@ async fn handle_interest_sync_message(
                     event = "resync_response_unsolicited",
                     "ResyncResponse with no matching outstanding request — dropping \
                      without applying (unsolicited, replayed, or TTL-expired)"
+                );
+                return None;
+            }
+
+            // Guard against concurrent eviction between `ResyncRequest` emit (or
+            // `consume`) and `UpdateQuery`: applying state to an already-evicted
+            // contract would either bump its state_generation (blocking disk
+            // reclamation in `RuntimePool::remove_contract`) or fail with
+            // missing parameters and upsert a stale peer summary.
+            if !op_manager.ring.may_merge_relayed_update(&key) {
+                tracing::debug!(
+                    from = %source,
+                    contract = %key,
+                    event = "resync_dropped_unhosted",
+                    "ResyncResponse dropped: contract is no longer hosted or in use"
                 );
                 return None;
             }
@@ -6513,14 +6214,62 @@ async fn handle_interest_sync_message(
                         "ResyncResponse state unchanged (already had this state)"
                     );
                 }
+                Ok(ContractHandlerEvent::UpdateResponse {
+                    new_value: Err(err),
+                    ..
+                }) if err.is_missing_contract_parameters() => {
+                    tracing::warn!(
+                        from = %source,
+                        contract = %key,
+                        event = "resync_missing_params",
+                        error = %err,
+                        "ResyncResponse failed due to missing contract parameters; triggering auto-fetch if in use"
+                    );
+                    if op_manager.ring.contract_in_use(&key) {
+                        op_manager.try_auto_fetch_contract(
+                            &key,
+                            source,
+                            crate::operations::update::AutoFetchReason::InboundRelay,
+                        );
+                    }
+                    // Do not upsert the sender's summary when apply failed.
+                    return None;
+                }
+                Ok(ContractHandlerEvent::UpdateResponse {
+                    new_value: Err(err),
+                    ..
+                }) => {
+                    if err.is_contract_exec_rejection()
+                        && !err.is_contract_queue_full()
+                        && !err.is_scheduler_timeout()
+                    {
+                        let class = if err.is_wasm_timeout() {
+                            crate::ring::merge_backoff::MergeFailureClass::Timeout
+                        } else {
+                            crate::ring::merge_backoff::MergeFailureClass::Invalid
+                        };
+                        let payload_hash =
+                            crate::ring::merge_backoff::merge_payload_hash(false, &state_bytes);
+                        op_manager.ring.merge_backoff.record_failure(
+                            key.id(),
+                            source,
+                            class,
+                            payload_hash,
+                        );
+                    }
+                    tracing::debug!(
+                        from = %source,
+                        contract = %key,
+                        event = "resync_failed",
+                        error = %err,
+                        "ResyncResponse update failed"
+                    );
+                    // Do not upsert the sender's summary when apply failed.
+                    return None;
+                }
                 Ok(other) => {
-                    // Display, not Debug, for `other` — `?other` Debug-prints
-                    // the full UpdateResponse, expands the inner
-                    // anyhow::Error, and emits a ~15-line backtrace per call
-                    // under queue saturation (issue #4251).
-                    // ContractHandlerEvent's hand-written Display
-                    // (`contract/handler.rs:706`) gives a single-line variant
-                    // summary without expanding nested anyhow chains.
+                    // Display, not Debug, for `other` so nested anyhow chains
+                    // stay single-line under saturation (issue #4251).
                     tracing::debug!(
                         from = %source,
                         contract = %key,
@@ -6528,6 +6277,7 @@ async fn handle_interest_sync_message(
                         response = %other,
                         "Unexpected response to resync update"
                     );
+                    return None;
                 }
                 Err(e) => {
                     tracing::error!(
@@ -6537,6 +6287,7 @@ async fn handle_interest_sync_message(
                         error = %e,
                         "Failed to apply resync state"
                     );
+                    return None;
                 }
             }
 
@@ -6951,7 +6702,7 @@ async fn get_contract_state_by_id(
 /// post-#4473 residual summarize load never starves client work (#4534), while
 /// relay/resync callers keep the default `NetworkRelay` precedence.
 async fn get_contract_summary(
-    op_manager: &Arc<OpManager>,
+    op_manager: &OpManager,
     key: &freenet_stdlib::prelude::ContractKey,
     priority: crate::contract::Priority,
 ) -> Option<freenet_stdlib::prelude::StateSummary<'static>> {
@@ -7027,7 +6778,7 @@ async fn get_contract_summary(
 /// - The moment a contract's state is fetched/stored it summarizes again — no
 ///   loss of proactive repair for any contract we genuinely hold.
 async fn summary_if_hosted_or_in_use(
-    op_manager: &Arc<OpManager>,
+    op_manager: &OpManager,
     key: &freenet_stdlib::prelude::ContractKey,
 ) -> SummaryProbeOutcome {
     if op_manager.ring.should_summarize_or_broadcast(key) {
@@ -7220,9 +6971,10 @@ async fn run_local_node_impl(
 
     // Seed the dashboard so it renders immediately (not "Starting up…"
     // forever). Local mode never joins the ring, so there are no peers,
-    // no contracts, and no transport stats.
+    // no contracts, and no transport stats. Port 0: it has no UDP port either,
+    // and the API port must not appear in the dashboard's firewall advice.
     crate::node::network_status::init(
-        socket.port,
+        0,
         std::collections::HashSet::new(),
         crate::config::PCK_VERSION.to_string(),
     );
@@ -7250,6 +7002,19 @@ async fn run_local_node_impl(
             crate::contract::delegate_capabilities::DelegateCapabilities::new(storage),
         );
     }
+
+    serve_local_clients(&mut executor, &mut gw, &mut ws_proxy).await
+}
+
+/// Local mode's request loop: hands each client request to `executor` and the
+/// answer back to the proxy it came from, until a proxy fails. Separate from
+/// [`run_local_node_impl`] so a test can drive it without a client-API server.
+pub(crate) async fn serve_local_clients(
+    executor: &mut Executor,
+    gw: &mut (impl ClientEventsProxy + Send),
+    ws_proxy: &mut (impl ClientEventsProxy + Send),
+) -> anyhow::Result<()> {
+    use crate::contract::ContractExecutor as _;
 
     // TODO: use combinator instead
     // let mut all_clients =
@@ -7280,12 +7045,22 @@ async fn run_local_node_impl(
             user_context,
             ..
         } = req;
-        tracing::debug!(client_id = %id, ?token, "Received OpenRequest -> {request}");
+        tracing::debug!(
+            client_id = %id,
+            ?token,
+            request = %crate::util::bounded_debug::ClientRequestSummary(&request),
+            "Received OpenRequest"
+        );
 
         let res = match *request {
             ClientRequest::ContractOp(op) => {
                 executor
-                    .contract_requests(op, id, notification_channel)
+                    .contract_requests(
+                        op,
+                        id,
+                        notification_channel,
+                        user_context.as_ref().map(|u| *u.user_id()),
+                    )
                     .await
             }
             ClientRequest::DelegateOp(op) => {
@@ -7327,8 +7102,16 @@ async fn run_local_node_impl(
             }
             ClientRequest::Disconnect { cause } => {
                 if let Some(cause) = cause {
-                    tracing::info!("disconnecting cause: {cause}");
+                    tracing::info!(
+                        cause = %crate::util::bounded_debug::StrPreview(&cause),
+                        "disconnecting"
+                    );
                 }
+                // What the contract loop does for a network node's
+                // `ClientDisconnect`. The rest of that node's cleanup is for
+                // ring and operation state, which local mode does not have.
+                executor.remove_client(id);
+                crate::contract::delegate_app_registry::remove_client(id);
                 continue;
             }
             ClientRequest::Authenticate { .. }
@@ -8598,7 +8381,7 @@ mod tests {
         for reason in [
             "invalid gateway pubkey length 31",
             "invalid gateway pubkey length 33",
-            "failed to decode gateway pubkey hex",
+            "failed to decode gateway pubkey from",
             "failed loading gateway pubkey",
         ] {
             assert!(msg.contains(reason), "missing {reason:?} in: {msg}");
@@ -8608,6 +8391,65 @@ mod tests {
             .await
             .expect("a gateway with no usable bootstrap peer must still start");
         assert!(gateway.gateways.is_empty());
+    }
+
+    /// A gateway key file in base58 is used just like a hex one, and a hex
+    /// file as older releases wrote it (here uppercase with a trailing
+    /// newline) still loads, so a new node reads every existing key file.
+    #[tokio::test]
+    async fn gateway_key_file_in_base58_or_legacy_hex_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let b58_key = TransportKeypair::new().public().clone();
+        let hex_key = TransportKeypair::new().public().clone();
+        let b58_path = dir.path().join("b58.pub");
+        std::fs::write(&b58_path, bs58::encode(b58_key.as_bytes()).into_string()).unwrap();
+        let hex_path = dir.path().join("hex.pub");
+        std::fs::write(
+            &hex_path,
+            format!("{}\n", hex::encode_upper(hex_key.as_bytes())),
+        )
+        .unwrap();
+
+        let gw = |addr: &str, key: &std::path::PathBuf| GatewayConfig {
+            address: Address::HostAddress(addr.parse().unwrap()),
+            public_key_path: key.clone(),
+            location: None,
+            native: false,
+        };
+        let mut config = crate::config::ConfigArgs {
+            id: Some("base58-or-hex-gateway-key".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        }
+        .build()
+        .await
+        .expect("build Config");
+        config.gateways = vec![
+            gw("127.0.0.1:31337", &b58_path),
+            gw("127.0.0.2:31337", &hex_path),
+        ];
+        config.is_gateway = false;
+        let node_config = NodeConfig::new(config)
+            .await
+            .expect("both gateway keys are usable");
+
+        let loaded = node_config
+            .gateways
+            .iter()
+            .map(|gw| {
+                (
+                    gw.peer_key_location.socket_addr(),
+                    gw.peer_key_location.pub_key().clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            loaded,
+            vec![
+                (Some("127.0.0.1:31337".parse().unwrap()), b58_key),
+                (Some("127.0.0.2:31337".parse().unwrap()), hex_key),
+            ]
+        );
     }
 
     /// A gateway key that stays in the legacy RSA PEM format is skipped like
@@ -10311,6 +10153,12 @@ mod tests {
         );
         let source: SocketAddr = "127.0.0.1:15300".parse().unwrap();
         let state_bytes = vec![7u8, 7, 7];
+        let _ = op_manager.ring.host_contract(
+            key,
+            state_bytes.len() as u64,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::Other,
+        );
         let set = &op_manager.ring.applied_payloads;
         set.record_absorbed(&key, set.payload_hash(false, &state_bytes));
         assert!(set.contains(&key, set.payload_hash(false, &state_bytes)));
@@ -10427,6 +10275,12 @@ mod tests {
             freenet_stdlib::prelude::CodeHash::new([205u8; 32]),
         );
         let source: SocketAddr = "127.0.0.1:15300".parse().unwrap();
+        let _ = op_manager.ring.host_contract(
+            key,
+            3,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::Other,
+        );
 
         // Seed the outstanding entry: WE sent a ResyncRequest to `source` for
         // `key`, so the incoming response is solicited.
@@ -10510,6 +10364,490 @@ mod tests {
         );
     }
 
+    /// Regression test: a solicited `ResyncResponse` whose contract was
+    /// concurrently evicted (`!may_merge_relayed_update`) must be dropped before
+    /// `UpdateQuery` so it neither bumps `state_generation` (blocking disk
+    /// reclamation) nor upserts a stale peer summary.
+    #[tokio::test]
+    async fn resync_response_dropped_when_contract_unhosted() {
+        use crate::contract::ContractHandlerEvent;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let config_args = crate::config::ConfigArgs {
+            id: Some("resync-resp-unhosted-drop".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config = NodeConfig::new(config_args.build().await.expect("build Config"))
+            .await
+            .expect("build NodeConfig");
+        let (_notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, mut ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = tokio::sync::mpsc::channel(100);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = std::sync::Arc::new(
+            crate::node::OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        op_manager.ring.attach_op_manager(&op_manager);
+        op_manager
+            .ring
+            .connection_manager
+            .set_own_addr_local_for_test("127.0.0.1:14301".parse().unwrap());
+
+        let update_query_seen = std::sync::Arc::new(AtomicBool::new(false));
+        let handler_flag = update_query_seen.clone();
+        let _handler = tokio::spawn(async move {
+            while let Ok((id, ev, _priority)) = ch_channel.recv_from_sender().await {
+                if let ContractHandlerEvent::UpdateQuery { .. } = ev {
+                    handler_flag.store(true, Ordering::SeqCst);
+                    if ch_channel
+                        .send_to_sender(
+                            id,
+                            ContractHandlerEvent::UpdateResponse {
+                                new_value: Ok(freenet_stdlib::prelude::WrappedState::new(vec![1])),
+                                state_changed: true,
+                            },
+                        )
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let key = freenet_stdlib::prelude::ContractKey::from_id_and_code(
+            freenet_stdlib::prelude::ContractInstanceId::new([206u8; 32]),
+            freenet_stdlib::prelude::CodeHash::new([207u8; 32]),
+        );
+        let source: SocketAddr = "127.0.0.1:15301".parse().unwrap();
+
+        // Seed outstanding entry WITHOUT hosting the contract (simulates eviction race).
+        assert!(
+            op_manager
+                .ring
+                .outstanding_resync_requests
+                .record(*key.id(), source)
+        );
+        assert!(!op_manager.ring.may_merge_relayed_update(&key));
+
+        let resp = handle_interest_sync_message(
+            &op_manager,
+            source,
+            crate::message::InterestMessage::ResyncResponse {
+                key,
+                state_bytes: vec![1u8, 2, 3],
+                summary_bytes: vec![4u8, 5, 6],
+            },
+        )
+        .await;
+        assert!(resp.is_none());
+        assert!(
+            !update_query_seen.load(Ordering::SeqCst),
+            "ResyncResponse for an evicted/unhosted contract must not invoke UpdateQuery"
+        );
+        assert_eq!(
+            op_manager.ring.outstanding_resync_requests.len(),
+            0,
+            "consumed correlation entry must not remain"
+        );
+    }
+
+    /// Regression test: when a solicited `ResyncResponse` fails `UpdateQuery`
+    /// with `missing contract parameters`, it triggers `try_auto_fetch_contract`
+    /// when the contract is in use, and stays quiet when hosted without active
+    /// demand (#4473).
+    #[tokio::test]
+    async fn resync_response_missing_params_auto_fetches_when_in_use_and_stays_quiet_otherwise() {
+        use crate::contract::ContractHandlerEvent;
+
+        let config_args = crate::config::ConfigArgs {
+            id: Some("resync-resp-missing-params".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config = NodeConfig::new(config_args.build().await.expect("build Config"))
+            .await
+            .expect("build NodeConfig");
+        let (_notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, mut ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = tokio::sync::mpsc::channel(100);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = std::sync::Arc::new(
+            crate::node::OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        op_manager.ring.attach_op_manager(&op_manager);
+        op_manager
+            .ring
+            .connection_manager
+            .set_own_addr_local_for_test("127.0.0.1:14302".parse().unwrap());
+
+        let _handler = tokio::spawn(async move {
+            while let Ok((id, ev, _priority)) = ch_channel.recv_from_sender().await {
+                if let ContractHandlerEvent::UpdateQuery { key, .. } = ev {
+                    if ch_channel
+                        .send_to_sender(
+                            id,
+                            ContractHandlerEvent::UpdateResponse {
+                                new_value: Err(crate::contract::ExecutorError::request(
+                                    freenet_stdlib::client_api::RequestError::ContractError(
+                                        freenet_stdlib::client_api::ContractError::Put {
+                                            key,
+                                            cause: "missing contract parameters".into(),
+                                        },
+                                    ),
+                                )),
+                                state_changed: false,
+                            },
+                        )
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let source: SocketAddr = "127.0.0.1:15302".parse().unwrap();
+        let source_key = crate::transport::TransportKeypair::new();
+        assert!(op_manager.ring.connection_manager.add_connection(
+            crate::ring::Location::new(0.5),
+            source,
+            source_key.public().clone(),
+            false,
+        ));
+
+        // 1. Hosted + in use -> triggers try_auto_fetch_contract.
+        let key_in_use = freenet_stdlib::prelude::ContractKey::from_id_and_code(
+            freenet_stdlib::prelude::ContractInstanceId::new([208u8; 32]),
+            freenet_stdlib::prelude::CodeHash::new([209u8; 32]),
+        );
+        let _ = op_manager.ring.host_contract(
+            key_in_use,
+            8,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::Other,
+        );
+        op_manager
+            .ring
+            .add_client_subscription(key_in_use.id(), crate::client_events::ClientId::next());
+        assert!(
+            op_manager
+                .ring
+                .outstanding_resync_requests
+                .record(*key_in_use.id(), source)
+        );
+        let _ = handle_interest_sync_message(
+            &op_manager,
+            source,
+            crate::message::InterestMessage::ResyncResponse {
+                key: key_in_use,
+                state_bytes: vec![1u8, 2, 3],
+                summary_bytes: vec![4u8],
+            },
+        )
+        .await;
+        assert!(
+            op_manager
+                .pending_contract_fetches
+                .contains_key(key_in_use.id()),
+            "ResyncResponse missing-params on in-use contract must trigger auto-fetch"
+        );
+
+        // 2. Hosted but NOT in use -> stays quiet (#4473).
+        let key_idle = freenet_stdlib::prelude::ContractKey::from_id_and_code(
+            freenet_stdlib::prelude::ContractInstanceId::new([210u8; 32]),
+            freenet_stdlib::prelude::CodeHash::new([211u8; 32]),
+        );
+        let _ = op_manager.ring.host_contract(
+            key_idle,
+            8,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::Other,
+        );
+        assert!(
+            op_manager
+                .ring
+                .outstanding_resync_requests
+                .record(*key_idle.id(), source)
+        );
+        let _ = handle_interest_sync_message(
+            &op_manager,
+            source,
+            crate::message::InterestMessage::ResyncResponse {
+                key: key_idle,
+                state_bytes: vec![1u8, 2, 3],
+                summary_bytes: vec![4u8],
+            },
+        )
+        .await;
+        assert!(
+            !op_manager
+                .pending_contract_fetches
+                .contains_key(key_idle.id()),
+            "ResyncResponse missing-params on non-in-use contract must stay quiet"
+        );
+    }
+
+    /// Regression test: when a solicited `ResyncResponse` fails `UpdateQuery`,
+    /// it must NEVER upsert the sender's summary into `interest_manager`:
+    /// - `InvalidUpdate` exec rejection records `MergeFailureClass::Invalid` in `merge_backoff`
+    /// - `ContractQueueFull` and `SchedulerOverloaded` do NOT record `merge_backoff`
+    /// - WASM compute timeout records `MergeFailureClass::Timeout` (contract-wide `InBackoff` at 1)
+    /// - `missing_contract_parameters` does NOT upsert summary and does NOT record `merge_backoff`
+    #[tokio::test]
+    async fn resync_response_failed_apply_does_not_poison_summary_and_records_merge_backoff() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        use crate::contract::{ContractHandlerEvent, ContractQueueFull, ExecutorError};
+        use crate::ring::merge_backoff::{MergeDecision, merge_payload_hash};
+
+        let config_args = crate::config::ConfigArgs {
+            id: Some("resync-resp-failed-apply".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config = NodeConfig::new(config_args.build().await.expect("build Config"))
+            .await
+            .expect("build NodeConfig");
+        let (_notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, mut ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = tokio::sync::mpsc::channel(100);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = Arc::new(
+            crate::node::OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        op_manager.ring.attach_op_manager(&op_manager);
+        op_manager
+            .ring
+            .connection_manager
+            .set_own_addr_local_for_test("127.0.0.1:14312".parse().unwrap());
+
+        // Failure mode selector:
+        // 0 = InvalidUpdate, 1 = ContractQueueFull, 2 = SchedulerOverloaded,
+        // 3 = ComputeTimeout (WASM timeout), 4 = missing_contract_parameters
+        let failure_mode = Arc::new(AtomicU8::new(0));
+        let failure_mode_handler = Arc::clone(&failure_mode);
+        let _handler = tokio::spawn(async move {
+            while let Ok((id, ev, _priority)) = ch_channel.recv_from_sender().await {
+                if let ContractHandlerEvent::UpdateQuery { key, .. } = ev {
+                    let err: ExecutorError = match failure_mode_handler.load(Ordering::SeqCst) {
+                        0 => {
+                            let req: freenet_stdlib::client_api::RequestError =
+                                freenet_stdlib::client_api::ContractError::update_exec_error(
+                                    key,
+                                    "invalid contract update",
+                                )
+                                .into();
+                            req.into()
+                        }
+                        1 => ExecutorError::other(ContractQueueFull),
+                        2 => ExecutorError::test_host_scheduler_timeout(key),
+                        3 => ExecutorError::test_host_compute_timeout(key),
+                        4 => {
+                            ExecutorError::request(freenet_stdlib::client_api::ContractError::Put {
+                                key,
+                                cause: "missing contract parameters".into(),
+                            })
+                        }
+                        other => panic!("unexpected failure_mode {other}"),
+                    };
+                    if ch_channel
+                        .send_to_sender(
+                            id,
+                            ContractHandlerEvent::UpdateResponse {
+                                new_value: Err(err),
+                                state_changed: false,
+                            },
+                        )
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let source: SocketAddr = "127.0.0.1:15312".parse().unwrap();
+        let other_peer: SocketAddr = "127.0.0.1:15399".parse().unwrap();
+        let source_key = crate::transport::TransportKeypair::new();
+        let peer_key = crate::ring::PeerKey::from(source_key.public().clone());
+        assert!(op_manager.ring.connection_manager.add_connection(
+            crate::ring::Location::new(0.5),
+            source,
+            source_key.public().clone(),
+            false,
+        ));
+
+        let make_hosted_key = |seed: u8| {
+            let key = freenet_stdlib::prelude::ContractKey::from_id_and_code(
+                freenet_stdlib::prelude::ContractInstanceId::new([seed; 32]),
+                freenet_stdlib::prelude::CodeHash::new([seed.wrapping_add(1); 32]),
+            );
+            let _ = op_manager.ring.host_contract(
+                key,
+                8,
+                crate::ring::AccessType::Get,
+                crate::ring::HostingCause::Other,
+            );
+            key
+        };
+
+        let run_case = |mode: u8,
+                        key: freenet_stdlib::prelude::ContractKey,
+                        state_bytes: Vec<u8>| {
+            let op_manager = Arc::clone(&op_manager);
+            let failure_mode = Arc::clone(&failure_mode);
+            let peer_key = peer_key.clone();
+            async move {
+                failure_mode.store(mode, Ordering::SeqCst);
+                assert!(
+                    op_manager
+                        .ring
+                        .outstanding_resync_requests
+                        .record(*key.id(), source)
+                );
+                let reply = handle_interest_sync_message(
+                    &op_manager,
+                    source,
+                    crate::message::InterestMessage::ResyncResponse {
+                        key,
+                        state_bytes,
+                        summary_bytes: vec![0xAAu8, 0xBB],
+                    },
+                )
+                .await;
+                assert!(reply.is_none());
+                assert!(
+                    op_manager
+                        .interest_manager
+                        .get_peer_summary(&key, &peer_key)
+                        .is_none(),
+                    "mode {mode}: failed ResyncResponse apply must NOT upsert sender summary into interest_manager"
+                );
+            }
+        };
+
+        // Case 0: InvalidUpdate -> records MergeFailureClass::Invalid (exact payload memoized,
+        // fresh payload from another peer still Allowed).
+        let key_invalid = make_hosted_key(212);
+        let invalid_bytes = vec![9u8, 8, 7, 6];
+        run_case(0, key_invalid, invalid_bytes.clone()).await;
+        assert_eq!(
+            op_manager.ring.merge_backoff.check(
+                key_invalid.id(),
+                source,
+                merge_payload_hash(false, &invalid_bytes)
+            ),
+            MergeDecision::KnownFailedPayload,
+            "InvalidUpdate ResyncResponse must record failure in merge_backoff"
+        );
+        assert_eq!(
+            op_manager.ring.merge_backoff.check(
+                key_invalid.id(),
+                other_peer,
+                merge_payload_hash(false, &[1, 2, 3])
+            ),
+            MergeDecision::Allow,
+            "single InvalidUpdate ResyncResponse must not trigger contract-wide Timeout quarantine"
+        );
+
+        // Case 1: ContractQueueFull -> must NOT record merge_backoff or upsert summary.
+        let key_qfull = make_hosted_key(214);
+        let qfull_bytes = vec![11u8, 12, 13, 14];
+        run_case(1, key_qfull, qfull_bytes.clone()).await;
+        assert_eq!(
+            op_manager.ring.merge_backoff.check(
+                key_qfull.id(),
+                source,
+                merge_payload_hash(false, &qfull_bytes)
+            ),
+            MergeDecision::Allow,
+            "ContractQueueFull ResyncResponse must NOT record merge_backoff"
+        );
+
+        // Case 2: SchedulerOverloaded -> must NOT record merge_backoff or upsert summary.
+        let key_sched = make_hosted_key(216);
+        let sched_bytes = vec![21u8, 22, 23, 24];
+        run_case(2, key_sched, sched_bytes.clone()).await;
+        assert_eq!(
+            op_manager.ring.merge_backoff.check(
+                key_sched.id(),
+                source,
+                merge_payload_hash(false, &sched_bytes)
+            ),
+            MergeDecision::Allow,
+            "SchedulerOverloaded ResyncResponse must NOT record merge_backoff"
+        );
+
+        // Case 3: WASM compute timeout -> records MergeFailureClass::Timeout
+        // (contract-wide InBackoff at 1 failure, blocking even a fresh payload
+        // from a different peer).
+        let key_timeout = make_hosted_key(218);
+        let timeout_bytes = vec![31u8, 32, 33, 34];
+        run_case(3, key_timeout, timeout_bytes).await;
+        assert_eq!(
+            op_manager.ring.merge_backoff.check(
+                key_timeout.id(),
+                other_peer,
+                merge_payload_hash(false, &[99, 98, 97])
+            ),
+            MergeDecision::InBackoff,
+            "WASM compute timeout ResyncResponse must record MergeFailureClass::Timeout"
+        );
+
+        // Case 4: missing_contract_parameters -> must NOT upsert summary or record merge_backoff.
+        let key_missing = make_hosted_key(220);
+        let missing_bytes = vec![41u8, 42, 43, 44];
+        run_case(4, key_missing, missing_bytes.clone()).await;
+        assert_eq!(
+            op_manager.ring.merge_backoff.check(
+                key_missing.id(),
+                source,
+                merge_payload_hash(false, &missing_bytes)
+            ),
+            MergeDecision::Allow,
+            "missing_contract_parameters ResyncResponse must NOT record merge_backoff"
+        );
+    }
+
     /// #4864 round-8 (Codex P1) source-scrape pin: the `ResyncResponse` receive
     /// arm MUST require-and-consume an outstanding `ResyncRequest`
     /// (`outstanding_resync_requests.consume(..)`) BEFORE it applies the state via
@@ -10538,6 +10876,20 @@ mod tests {
         assert!(
             region[consume..(consume + 120).min(region.len())].contains(".consume("),
             "the correlation must be a require-and-consume (.consume), not a peek"
+        );
+        // #6582: the deadline is sized from the response, so the call must pass
+        // the received length (state plus summary). Bounded to the call's own
+        // argument list: from the receiver up to the `) {` that opens the
+        // rejection branch.
+        let call_end = region[consume..]
+            .find(") {")
+            .expect("the consume call must be the `if !..` condition")
+            + consume;
+        let call = &region[consume..call_end];
+        assert!(
+            call.contains("state_bytes.len() + summary_bytes.len()"),
+            "consume must receive the response's size (state plus summary) so a \
+             large response gets its size-based deadline (#6582), got: {call}"
         );
     }
 
@@ -10671,130 +11023,6 @@ mod tests {
 
         assert_eq!(init_peer.peer_key_location, peer_key_location);
         assert_eq!(init_peer.location, location);
-    }
-
-    // Tests for the INBOUND `SubscribeHint` receive gate.
-    //
-    // The placement migration is RE-ENABLED at floor `(0, 2, 80)` (#4499 made it
-    // load-safe). The receive handler shares this floor with the send side, so a
-    // node acts on an inbound hint only when both it and the producing peer are at
-    // or above the floor; it still ignores hints from pre-floor peers, which
-    // preserves wire-compat during the staggered rollout.
-    mod inbound_subscribe_hint_gate {
-        use crate::node::network_bridge::p2p_protoc::{
-            SUBSCRIBE_HINT_MIN_VERSION, own_crate_version, version_supports_subscribe_hint,
-        };
-
-        // Superseded: the placement migration was RE-ENABLED at `(0, 2, 80)` by
-        // PR #4511 (#4145 fixed in #4499). This test pinned the v0.2.74
-        // deactivation (own version below the parked floor, so all inbound hints
-        // ignored) and now documents that prior behavior; its `own < floor`
-        // assert no longer holds once the crate reaches the floor. Replaced by
-        // `receive_gate_active_at_reenable_floor` below.
-        #[ignore]
-        #[test]
-        fn receive_gate_ignores_hint_while_deactivated() {
-            let own = own_crate_version();
-            assert!(
-                own < SUBSCRIBE_HINT_MIN_VERSION,
-                "own version {own:?} must be below the parked floor \
-                 {SUBSCRIBE_HINT_MIN_VERSION:?} for the migration to stay off"
-            );
-            assert!(
-                !version_supports_subscribe_hint(Some(own), SUBSCRIBE_HINT_MIN_VERSION),
-                "while deactivated, the receive gate must IGNORE inbound hints \
-                 (own version below the floor)"
-            );
-            assert!(!version_supports_subscribe_hint(
-                Some((0, 2, 73)),
-                SUBSCRIBE_HINT_MIN_VERSION
-            ));
-        }
-
-        /// At the re-enable floor the receive gate ACTS on hints from peers at or
-        /// above the floor and IGNORES hints from pre-floor peers (wire-compat).
-        /// Uses explicit versions rather than `own_crate_version` so the assertion
-        /// is stable across the 0.2.79 -> 0.2.80 boundary (the crate is still
-        /// 0.2.79 until the re-enable release bumps it to the floor version).
-        #[test]
-        fn receive_gate_active_at_reenable_floor() {
-            // The `supported(0,2,80)` + `!supported(0,2,79)` pair pins the floor
-            // to exactly `(0, 2, 80)`; an accidental change trips these asserts.
-            // Peers at or above the floor are acted on.
-            assert!(version_supports_subscribe_hint(
-                Some((0, 2, 80)),
-                SUBSCRIBE_HINT_MIN_VERSION
-            ));
-            assert!(version_supports_subscribe_hint(
-                Some((0, 3, 0)),
-                SUBSCRIBE_HINT_MIN_VERSION
-            ));
-            // Pre-floor peers are still ignored: older 0.2.x peers, and the
-            // original 0.2.73 sender from the staggered rollout.
-            assert!(!version_supports_subscribe_hint(
-                Some((0, 2, 79)),
-                SUBSCRIBE_HINT_MIN_VERSION
-            ));
-            assert!(!version_supports_subscribe_hint(
-                Some((0, 2, 73)),
-                SUBSCRIBE_HINT_MIN_VERSION
-            ));
-            // Unknown remote version fails closed (the migration's send/receive
-            // gate must never act on a peer whose version we could not determine).
-            assert!(!version_supports_subscribe_hint(
-                None,
-                SUBSCRIBE_HINT_MIN_VERSION
-            ));
-        }
-
-        /// Lowering the floor (as `SimNetwork::enable_placement_migration` does
-        /// to `(0, 0, 0)`) re-activates the receive side: the gate now ACTS on
-        /// the hint. This is the symmetry the cascade simulation test relies on.
-        #[test]
-        fn receive_gate_acts_on_hint_when_floor_lowered() {
-            let own = own_crate_version();
-            assert!(
-                version_supports_subscribe_hint(Some(own), (0, 0, 0)),
-                "with the floor lowered to (0,0,0) the receive side must act on hints"
-            );
-        }
-
-        /// Source-pin: the `SubscribeHint` receive arm must compute the floor
-        /// the SAME way as the send side (`subscribe_hint_floor_override()`
-        /// `unwrap_or` the production constant) and bail via the gate predicate
-        /// BEFORE invoking `start_directed_subscribe`. Without this pin a future
-        /// refactor could delete the gate and the predicate unit tests above
-        /// would still pass.
-        #[test]
-        fn receive_gate_is_wired_before_directed_subscribe() {
-            const SOURCE: &str = include_str!("node.rs");
-            let arm_anchor: String = ["NetMessageV1::", "SubscribeHint(hint)", " => {"].concat();
-            let arm_start = SOURCE
-                .find(&arm_anchor)
-                .expect("SubscribeHint receive arm not found — update this guard");
-            // Bound at the start of the next match arm.
-            let next_anchor: String = ["NetMessageV1::", "Aborted(tx)", " => {"].concat();
-            let arm_end = SOURCE[arm_start..]
-                .find(&next_anchor)
-                .map(|i| arm_start + i)
-                .expect("end of SubscribeHint arm not found — update guard");
-            let arm = &SOURCE[arm_start..arm_end];
-
-            let gate_idx = arm
-                .find("version_supports_subscribe_hint(")
-                .expect("receive arm must call version_supports_subscribe_hint as a gate");
-            let directed_idx = arm
-                .find("start_directed_subscribe(")
-                .expect("receive arm must still call start_directed_subscribe");
-            assert!(
-                gate_idx < directed_idx,
-                "the version gate must run BEFORE start_directed_subscribe"
-            );
-            assert!(
-                arm.contains("subscribe_hint_floor_override()"),
-                "receive gate must read the same per-node floor override as the send side"
-            );
-        }
     }
 
     // Tests for `try_forward_driver_reply`.
@@ -11980,6 +12208,55 @@ mod tests {
             );
             drop(held);
         }
+
+        /// Wire-compatibility guard (#6636): an inbound `NetMessageV1::SubscribeHint`
+        /// from an older peer must deserialize and be silently ignored without
+        /// failing dispatch, emitting outbound traffic, or hosting the contract.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn inbound_subscribe_hint_is_a_receive_side_noop() {
+            use crate::message::{NetMessageV1, SubscribeHintMsg};
+            use crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store;
+            use crate::operations::test_utils::{MockNetworkBridge, make_test_contract};
+            use crate::tracing::NetEventRegister;
+
+            let (op_manager, mut rx, peers, _guards, _store) =
+                op_manager_with_peers_and_store("subscribe-hint-noop", 1).await;
+            let sender = peers[0].clone();
+            let sender_addr = sender.socket_addr().expect("peer addr");
+            let contract = make_test_contract(b"subscribe-hint-noop");
+            let key = contract.key();
+
+            let bridge = MockNetworkBridge::new();
+            let mut listener: Box<dyn NetEventRegister> =
+                Box::new(crate::tracing::DynamicRegister::new(vec![]));
+
+            super::super::handle_pure_network_message_v1(
+                NetMessageV1::SubscribeHint(SubscribeHintMsg {
+                    key,
+                    holder: sender,
+                }),
+                Some(sender_addr),
+                op_manager.clone(),
+                bridge.clone(),
+                listener.as_mut(),
+                None,
+            )
+            .await
+            .expect("inbound SubscribeHint must return Ok(()) as a no-op");
+
+            assert!(
+                bridge.sent_messages().is_empty(),
+                "inbound SubscribeHint must emit zero outbound messages"
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "inbound SubscribeHint must not dispatch any contract-executor request"
+            );
+            assert!(
+                !op_manager.ring.is_hosting_contract(&key),
+                "inbound SubscribeHint must not host the hinted contract"
+            );
+        }
     }
 
     /// Tests for `fill_connect_response_acceptor_addr`. The driver
@@ -12238,24 +12515,38 @@ mod tests {
             );
         }
 
-        /// Relay dispatch must also check `!active_relay_connect_txs.contains(id)`
-        /// to avoid re-spawning a driver while a previous one is still running
-        /// (e.g. duplicate Request retransmission while the driver is mid-
-        /// handle_request).
+        /// Relay dispatch must check `active_relay_connect_txs` before
+        /// spawning a driver: same-upstream retransmits drop silently while
+        /// distinct-upstream sibling branches receive an immediate `Rejected`
+        /// instead of stalling until `OPERATION_TTL` (#6512).
         #[test]
         fn connect_relay_dispatch_guarded_by_active_relay_set() {
             let window = connect_branch_window();
             let dispatch_pos = window
                 .find("start_relay_connect(")
                 .expect("start_relay_connect not found in Connect branch");
+            let strip_comments = |s: &str| -> String {
+                s.lines()
+                    .map(|line| line.split("//").next().unwrap_or(""))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
             let gate_start = dispatch_pos.saturating_sub(500);
-            let gate_window = &window[gate_start..dispatch_pos];
+            let gate_window = strip_comments(&window[gate_start..dispatch_pos]);
             assert!(
                 gate_window.contains("active_relay_connect_txs"),
                 "CONNECT relay dispatch is not guarded by \
-                 active_relay_connect_txs.contains(id). Without it, a \
+                 active_relay_connect_txs.get(id). Without it, a \
                  duplicate Request retransmission could spawn a second \
-                 driver before the first inserts into the dedup set."
+                 driver before the first inserts into the dedup map."
+            );
+            // Slice AFTER `start_relay_connect(` so the reply bypass above
+            // cannot vacuously satisfy this assertion (#6512).
+            let dispatch_tail = strip_comments(&window[dispatch_pos..]);
+            assert!(
+                dispatch_tail.contains("ConnectMsg::Rejected"),
+                "CONNECT relay dispatch must send ConnectMsg::Rejected to \
+                 distinct-upstream siblings when a driver is already active (#6512)"
             );
         }
     }
@@ -13728,7 +14019,26 @@ mod tests {
             /// Every `SyncStateToPeer` heal emitted so far, as
             /// (contract, target). This is the observable the "PRESERVE THE
             /// HEAL" property is asserted on.
+            /// Drain the heals emitted so far, and deliver each one: this
+            /// harness has no broadcast queue, so it stands in for the queue
+            /// handing the leg to the peer, which is what lets the next
+            /// comparison judge the repair (#6574). Use
+            /// [`Self::drain_heals_undelivered`] for a heal still queued.
             fn drain_heals(&mut self) -> Vec<(ContractKey, SocketAddr)> {
+                let out = self.drain_heals_undelivered();
+                for (key, target) in &out {
+                    if let Some(pk) = get_peer_key_from_addr(&self.op_manager, *target) {
+                        self.op_manager
+                            .interest_manager
+                            .record_state_delivered(key, &pk);
+                    }
+                }
+                out
+            }
+
+            /// Drain the heals emitted so far WITHOUT delivering them, as when
+            /// the broadcast queue is still holding the legs (budget pacing).
+            fn drain_heals_undelivered(&mut self) -> Vec<(ContractKey, SocketAddr)> {
                 let mut out = Vec::new();
                 while let Ok(ev) = self.notifications.notifications_receiver.try_recv() {
                     if let Either::Right(NodeEvent::SyncStateToPeer { key, target, .. }) = ev {
@@ -16804,6 +17114,64 @@ mod tests {
             );
         }
 
+        /// The check after a subscribe (#6841) sends one digest, and only to a
+        /// peer known to decode it: an unknown version costs neither a message
+        /// nor a summarize, and a shed summarize sends nothing rather than a
+        /// false "no state".
+        #[tokio::test]
+        async fn subscribe_state_check_is_one_digest_to_a_capable_peer() {
+            use std::sync::atomic::Ordering;
+
+            async fn settle() {
+                for _ in 0..50 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            let mut h = build_harness("hf-subscribe-check", 17240, vec![5u8; 128]).await;
+
+            spawn_subscribe_state_check(&h.op_manager, h.key, h.old_peer);
+            settle().await;
+            assert_eq!(h.summary_queries.load(Ordering::Relaxed), 0);
+
+            h.shed_summary_keys.lock().insert(h.key);
+            spawn_subscribe_state_check(&h.op_manager, h.key, h.new_peer);
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while h.summary_queries.load(Ordering::Relaxed) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("premise: the shed summarize ran");
+            settle().await;
+            assert!(h.notifications.notifications_receiver.try_recv().is_err());
+
+            h.shed_summary_keys.lock().clear();
+            spawn_subscribe_state_check(&h.op_manager, h.key, h.new_peer);
+            let event = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                h.notifications.notifications_receiver.recv(),
+            )
+            .await
+            .expect("a check must be sent");
+            let Some(Either::Right(NodeEvent::SendInterestMessage {
+                target,
+                message: InterestMessage::SummaryDigests { entries, emitter },
+            })) = event
+            else {
+                panic!("expected a digest message");
+            };
+            assert_eq!(target, h.new_peer);
+            assert_eq!(emitter, crate::message::SummariesEmitter::SubscribeCheck);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].hash, contract_hash(&h.key));
+            assert_eq!(
+                entries[0].summary_digest,
+                Some(crate::ring::interest::summary_digest(&h.our_summary))
+            );
+            settle().await;
+            assert!(h.notifications.notifications_receiver.try_recv().is_err());
+        }
+
         /// A peer that reports no state for a contract (`summary_digest: None`)
         /// must be handled exactly like a `SummaryEntry { summary_bytes: None }`
         /// — cached summary cleared, no bytes requested, no heal.
@@ -18250,6 +18618,52 @@ mod tests {
                 )
                 .await;
                 h.drain_heals()
+            }
+
+            /// #6574, through the real `Summaries` handler: a peer stays stale
+            /// because our heals never left the broadcast queue (the per-contract
+            /// byte budget was pacing a multi-MB contract). Every heartbeat must
+            /// keep emitting the heal, and none may count as futile. Before the
+            /// fix the edge was quarantined at `QUARANTINE_THRESHOLD` rounds,
+            /// as the issue's node logged 25 minutes in.
+            #[tokio::test]
+            async fn heals_still_queued_never_quarantine_the_edge() {
+                let ours = vec![5u8; 128];
+                let theirs = vec![6u8; 128];
+                let mut h = build_harness("futile-undelivered", 17140, ours).await;
+                let (peer, key) = (h.new_peer, h.key);
+                let hash = contract_hash(&key);
+
+                for round in 0..QUARANTINE_THRESHOLD * 3 {
+                    handle_interest_sync_message(
+                        &h.op_manager,
+                        peer,
+                        InterestMessage::Summaries {
+                            emitter: crate::message::SummariesEmitter::Other,
+                            entries: vec![SummaryEntry {
+                                hash,
+                                summary_bytes: Some(theirs.clone()),
+                            }],
+                        },
+                    )
+                    .await;
+                    let heals = h.drain_heals_undelivered();
+                    assert_eq!(
+                        heals,
+                        vec![(key, peer)],
+                        "round {round}: a stale edge whose heals were never \
+                         delivered must keep getting heals"
+                    );
+                }
+
+                let snap = h.op_manager.interest_manager.futile_repair_snapshot();
+                assert_eq!(snap.futile, 0, "no heal reached the peer: {snap:?}");
+                assert_eq!(snap.would_quarantine, 0, "{snap:?}");
+                assert_eq!(snap.quarantine_suppressed, 0, "{snap:?}");
+                assert!(
+                    snap.outcomes_undelivered > 0,
+                    "the deferred judgements must be counted: {snap:?}"
+                );
             }
 
             /// THE test for this feature. Two peers, the SAME number of

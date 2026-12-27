@@ -1,5 +1,6 @@
 ---
 paths:
+  - "crates/core/src/contract.rs"
   - "crates/core/src/contract/**"
   - "crates/core/src/wasm_runtime/**"
 ---
@@ -50,6 +51,15 @@ The scan's `wasmparser` is pinned to the version wasmtime compiles with
 threads (`compile_threads`), and at most `compile_concurrency()` compiles (a
 quarter of the cores, 1 to 4) run at once.
 
+Each compile runs on a throwaway `Engine` built from the backend engine's own
+`Config`, and the result is loaded into the backend engine with
+`Module::deserialize` (`compile_on_scratch_engine`). Do not compile on the
+backend engine directly: wasmtime keeps an engine's compiler contexts, and with
+them the register allocator's scratch at the high-water mark of the largest
+function compiled, for the engine's whole life, and the backend engines live
+as long as the node (150 to 169 MiB pinned after a staging peer's 132
+contracts; `compiling_a_module_leaves_no_compiler_scratch_on_the_engine`).
+
 The limits are a network-wide acceptance rule, not a tuning knob: each sits at
 least 2x above the largest value over deployed modules
 (`engine/reference_shapes.json`, checked by
@@ -62,7 +72,16 @@ rolling-upgrade event.
 A refusal is remembered per shared backend engine by `CompileVerdictCache` (keyed
 by the code hash, 24 h, time from the node's `TimeSource`, text cut to
 `MAX_DIAGNOSTIC_BYTES`), so repeated requests for the same bytes are answered
-without scanning. Only refusals are remembered: a compile failure that is not a
+without scanning. In `RuntimePool` (network and hosted modes), contracts and
+delegates use separate `wasmtime::Engine` instances on 64-bit hosts with
+sufficient address space (#6690): contracts stay on the 256 MiB / 64 KiB
+`Bounded` engine, while the single serialized `PooledDelegateRunner` uses a
+4 GiB / 32 MiB `GuardElided` engine with `DELEGATE_STORE_REFRESH_THRESHOLD = 1`.
+The two engines share one cloned `wasmtime::Cache` and one `compile_worker`
+`MemoryBudget`, have separate `CompileVerdictCache` instances and
+`<engine_id>.bin` accepted-modules files, and MUST NEVER share a `ModuleCache`
+(using a `Module` compiled by one `Engine` in another `Engine`'s `Store` is
+invalid). Only refusals are remembered: a compile failure that is not a
 property of the bytes is reported (`WasmError::Compile`), never cached, and never
 classified as a bad module. Compile sites call `classify_compile_result`, which
 maps a refusal to the permanent `ContractExecError::InvalidModule`. Nothing yet
@@ -76,10 +95,11 @@ contract-handling path (a cache miss in `prepare_contract_call` or
 `prepare_delegate_call`; the offload to a blocking thread does not free that
 path, which waits for the result) and is not covered by the guest wall-clock
 backstop. The limits above apply to contract code on every node and to delegate
-code on hosted nodes only (other delegates are not checked). They are a coarse pre-filter and not a cost bound. With
-`compile-isolation` on, a hard-capped worker process (CPU time, memory and wall
-time limits) judges each module before the node compiles it, and that is what
-bounds a module the pre-filter lets through (`compile_worker/caps.rs`).
+code on hosted nodes only (other delegates are not checked). They are a coarse
+pre-filter and not a cost bound. With `compile-isolation` at its default,
+`enforce` (Linux), a hard-capped worker process (CPU time, memory and wall time
+limits) judges each module before the node compiles it, and that is what bounds
+a module the pre-filter lets through (`compile_worker/caps.rs`).
 
 Adding a limit means adding its field to `ModuleShape`, a case to `limit_cases()`
 and a new entry in `engine/reference_shapes.json` for each reference module.
@@ -95,6 +115,15 @@ The ONE host-function exception is read-only:
     __frnt__delegate__get_contract_state(_len) — the state THIS NODE already
     holds. ERR_CONTRACT_NOT_FOUND means "not held here", NOT "does not exist".
     It never reaches the network.
+
+A PutContractRequest is stored on the loop, then published by the PUT driver in
+a task of its own (operations::put::delegate_put, #6409). The delegate is
+answered after the store: Ok means stored here and queued to be published, not
+that another node has it. The publish reads the stored state itself. If it fails
+it runs again, at once when the stored state has changed (an UPDATE overtook it)
+and otherwise a few times with backoff. Every path that answers a delegate PUT
+must go through contract::publish_delegate_put; an upsert alone leaves a new
+contract on this node only.
 
 There is no "V2" delegate API. freenet-stdlib's DelegateWasmAPIVersion has one
 variant (V1). Core used to call delegates that imported contract host
@@ -232,8 +261,12 @@ sends no DelegateNotification on a hosted node
 (send_delegate_contract_notifications), and handle_delegate_notification
 returns after the registry sweep if one arrives. Routing a run's output to
 its own user (route_to_apps_for + Recipients::User, nobody when it has no
-user) is a backstop on a hosted node, not a live path: no hosted run delivers
-to apps today. The executor refuses an ApplicationMessages run
+user, and only to registrations whose attested app the run serves, see
+served_apps) is a backstop on a hosted node, not a live path: no hosted run delivers
+to apps today. So a hosted client refused a registration (over
+MAX_HOSTED_APPS_PER_DELEGATE, or MAX_APPS_PER_DELEGATE for one user) misses
+nothing today; that changes if hosted nodes ever start delegate runs. The
+executor refuses an ApplicationMessages run
 with no user on a hosted node (is_hosted_run_without_user, logged at warn
 once per process, then debug: no client can send one, so it means a node path
 forgot the user). NEVER give
@@ -245,12 +278,19 @@ Old delegate versions: a re-keyed delegate's OLD key keeps its record, and so
 its wake-ups, while any app stays bound to it. Only an unregister by a bound
 app from a local connection removes a binding (the record goes with the last
 one); a CLI unregister does not. Only a local client may unregister a
-delegate at all. On a hosted node a user's unregister removes only that
+delegate at all. An attested app's unregister removes only that app's own
+push registrations and binding and answers Ok; only a tokenless local client
+removes the delegate itself, clearing every app's registrations. Output of a
+node-started run (notification, lifecycle, wake-up) reaches an attested
+registration only when the run serves its app (served_apps: the app whose
+run created the subscription, Background grant holders, the inherited
+origin); tokenless local clients receive all of it. On a hosted node a user's unregister removes only that
 user's push registrations, a client without a user token is refused, and no
 client can remove the delegate itself: an operator does that by running the
 node without hosted mode. Secrets are never removed by an unregister. An app
 that re-keys should unregister the old key from its own tab once its
-migration is done.
+migration is done; that drops its binding, and the record goes once no app
+is bound.
 ```
 
 ### WASM Call Modes
@@ -327,7 +367,7 @@ Host functions (callable from WASM):
   - Logic implementations: keep in native_api.rs as pub(super) helpers
 
 CRITICAL — Memory pointer refresh (#3248):
-  Every func_wrap / func_wrap_async registration in wasmtime_engine.rs
+  Every func_wrap registration in wasmtime_engine.rs
   MUST call refresh_mem_addr_from_caller(&mut caller) BEFORE
   delegating to native_api. WASM memory.grow can relocate linear memory,
   invalidating the cached base pointer in MEM_ADDR. Without the refresh,
@@ -353,7 +393,8 @@ Pattern (registration in wasmtime_engine.rs):
 
 Pattern (logic in native_api.rs):
   pub(super) fn host_function(id: i64, ptr: i64, len: i32) -> i64 {
-      // Use MEM_ADDR map to access instance memory
+      // Copy the bounds with mem_bounds(id); never hold a MEM_ADDR Ref
+      // across I/O or other slow work (#6881)
       // Validate args
       // Execute in controlled manner
       // Return result (not host memory pointer)
@@ -380,6 +421,13 @@ MUST:
   - Log state changes for debugging
 ```
 
+Contract parameters are bounded by `MAX_PARAMETERS_SIZE` (256 KiB,
+`wasm_runtime/state_store.rs`) for contracts NEW to the node only; parameters
+already stored are always accepted, so legacy contracts keep working. Raising
+or lowering it is a network-wide acceptance change: older nodes do not enforce
+it, so treat a change like the compile limits above (a rolling-upgrade event).
+Parameters are charged to the hosting disk tracker with the state.
+
 ### WHEN updating contract state
 
 ```
@@ -387,7 +435,10 @@ MUST:
 2. Execute contract with delta
 3. Validate new state (contract's validate_state function)
 4. Store new state
-5. Emit BroadcastStateChange if changed
+5. Emit BroadcastStateChange if changed (omitted for fresh `PutOrigin::GetCacheWrite`
+   installs whose committed bytes match the fetched GET payload and for which
+   `!ring.contract_in_use(&key)` at commit time; overwrites/merges of already-hosted
+   state, subscribed contracts, and `PutOrigin::UpdateAutoFetch` still broadcast)
 
 If validation fails:
   → Reject update
@@ -837,6 +888,34 @@ DON'T: Allow unbounded related contract chains
 WHY: DoS via deep dependency graphs
 LIMIT: Maximum depth and total contracts fetched
 ```
+
+## Contract-loop time accounting
+
+All contract validate/update/summarize work, and delegate runs, execute on the
+single `contract_handling` loop. Within a priority tier the fair queue
+(`contract/fair_queue.rs`) shares the loop's wall time between keys, so every
+path that runs contract or delegate WASM on the loop must charge the time it
+took to the right key:
+
+- a popped event: `charge_last_popped`, right after `handle_contract_event`;
+- a resumed deferral: through `run_charged_resume` (`charge_resumed`);
+- a delegate notification, park resume or delegate-lane unit: through
+  `run_charged_delegate_notification` / `run_charged_delegate_resume` /
+  `run_charged_lane_unit` (`charge_delegate`, in the tier the delegate's
+  requests are admitted at unless the caller knows the request's tier).
+  These paths run ahead of `pop`, capped by count per iteration, so the
+  charge does not slow them; it delays the delegate's later queued requests.
+  Notification debt grows with the delegate's notification rate and delays
+  only that delegate's later client requests. This is accepted because the
+  notification paths are capped by count per iteration.
+
+Lifecycle runs are bounded by their own per-iteration limit and are not
+charged; an export resume runs no contract or delegate code. A new on-loop path must be charged the same way; the pin
+`the_loop_charges_each_events_handling_time_to_the_fair_queue` finds every
+function that reaches an executor contract or delegate entry point (stopping
+at the charging helpers, so a wrapper around one is fine) and fails if the
+loop calls one without a charging helper. It does not see calls through a
+macro, a `use ... as` alias or a function pointer.
 
 ## Documentation
 

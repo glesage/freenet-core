@@ -23,8 +23,10 @@ pub(crate) use fair_queue::Priority;
 /// Fair-queue occupancy for the status snapshot (#4917). Re-exported rather
 /// than widening `fair_queue` itself, which is otherwise private to this
 /// module.
-pub(crate) use fair_queue::{FairQueueStats, global_stats as fair_queue_stats};
-pub(crate) mod governance;
+pub(crate) use fair_queue::{
+    BACKLOG_WARN_DEPTH as FAIR_QUEUE_BACKLOG_WARN_DEPTH, FairQueueStats,
+    global_stats as fair_queue_stats,
+};
 mod handler;
 pub(crate) mod related_fetch;
 mod state_size_metrics;
@@ -55,7 +57,9 @@ pub(crate) use handler::{
 
 pub use executor::{ContractQueueFull, Executor, ExecutorError, OperationMode};
 pub use handler::reset_event_id_counter;
-pub(crate) use handler::{Lane, RELAY_CHANNEL_CAPACITY, lane_refusals};
+#[cfg(test)]
+pub(crate) use handler::{CLIENT_RESPONSES_CAPACITY, CONTROL_CHANNEL_CAPACITY};
+pub(crate) use handler::{Lane, RELAY_CHANNEL_CAPACITY, fill_queue_router_snapshot, lane_refusals};
 pub(crate) use state_size_metrics::{
     StateSizeRejectionStage, record_state_size_rejection, state_size_rejection_snapshot,
 };
@@ -246,6 +250,9 @@ struct DeferredResume {
     /// `true` for PUT (build `PutResponse`), `false` for UPDATE
     /// (build `UpdateResponse`).
     is_put: bool,
+    /// Broadcast policy carried from the original event so a deferred
+    /// `PutOrigin::GetCacheWrite` preserves broadcast suppression across resume.
+    broadcast_policy: executor::UpsertBroadcastPolicy,
     /// The states fetched off-loop, or `Err` if the fetch failed/timed out
     /// (→ resume surfaces `MissingRelated`).
     fetched: Result<Vec<(ContractInstanceId, WrappedState)>, ExecutorError>,
@@ -288,6 +295,7 @@ struct ResumePayload {
     related_contracts: RelatedContracts<'static>,
     code: Option<ContractContainer>,
     is_put: bool,
+    broadcast_policy: executor::UpsertBroadcastPolicy,
 }
 
 impl ResumeGuard {
@@ -317,6 +325,7 @@ impl ResumeGuard {
             related_contracts,
             code,
             is_put,
+            broadcast_policy,
         } = p;
         if resume_tx
             .send(DeferredResume {
@@ -326,6 +335,7 @@ impl ResumeGuard {
                 related_contracts,
                 code,
                 is_put,
+                broadcast_policy,
                 fetched,
             })
             .is_err()
@@ -485,6 +495,10 @@ struct DeferralCtx {
     /// `ClientLocal` lane). Set by the loop before each event, and read to
     /// decide which related-fetch slots the event's deferral may take.
     event_is_client_local: bool,
+    /// The fair-queue tier of the event that parked each stashed deferral, so
+    /// its resume is charged in that tier (`FairEventQueue::charge_resumed`).
+    /// Holds only ids that are in `stashed`, so it is bounded the same way.
+    stashed_tiers: std::collections::HashMap<u64, fair_queue::Priority>,
 }
 
 impl DeferralCtx {
@@ -498,7 +512,34 @@ impl DeferralCtx {
             next_deferral_id: 0,
             export_resume_tx,
             event_is_client_local: false,
+            stashed_tiers: std::collections::HashMap::new(),
         }
+    }
+
+    /// Record `tier` for every deferral parked since `first_id`, i.e. by the
+    /// event just handled.
+    fn record_tiers_since(&mut self, first_id: u64, tier: Option<fair_queue::Priority>) {
+        let Some(tier) = tier else {
+            return;
+        };
+        let mut id = first_id;
+        while id != self.next_deferral_id {
+            if self.stashed.contains_key(&id) {
+                self.stashed_tiers.insert(id, tier);
+            }
+            id = id.wrapping_add(1);
+        }
+        // Every stashed deferral is answered by exactly one resume, which takes
+        // its entry; this only guards the bound if that ever stops holding.
+        if self.stashed_tiers.len() > self.stashed.len() {
+            let stashed = &self.stashed;
+            self.stashed_tiers.retain(|id, _| stashed.contains_key(id));
+        }
+    }
+
+    /// The tier recorded for a deferral, removed as its resume runs.
+    fn take_tier(&mut self, deferral_id: u64) -> Option<fair_queue::Priority> {
+        self.stashed_tiers.remove(&deferral_id)
     }
 
     /// Which related-fetch slots the event being handled may take: the
@@ -778,7 +819,7 @@ fn upsert_response_msg(
                 contract = %contract_id,
                 error = %err,
                 is_put,
-                "Failed to upsert contract for a delegate contract request"
+                "A delegate's contract request failed"
             );
             Err(format!("{err}"))
         }
@@ -798,6 +839,38 @@ fn upsert_response_msg(
     }
 }
 
+/// Publish a contract a delegate PUT, once the upsert that stored it succeeded
+/// (#6409). Every path that answers a delegate's PUT goes through here.
+///
+/// The upsert stores the state and broadcasts it to nodes that already hold the
+/// contract. For a new contract there are none, so without this it would stay on
+/// this node. The publish runs off the loop; see
+/// `operations::put::delegate_put`.
+///
+/// A failed upsert is returned as it is. A publish that could not be queued
+/// turns the success into an error, so that the delegate knows to PUT again. An
+/// executor with no `OpManager` has no network to publish to.
+fn publish_delegate_put<CH>(
+    contract_handler: &mut CH,
+    delegate_key: &DelegateKey,
+    key: ContractKey,
+    upserted: Result<UpsertResult, ExecutorError>,
+) -> Result<UpsertResult, ExecutorError>
+where
+    CH: ContractHandler + Send + 'static,
+{
+    let stored = upserted?;
+    if let Some(op_manager) = contract_handler.executor().op_manager_handle() {
+        crate::operations::put::delegate_put::start_delegate_put(&op_manager, delegate_key, key)
+            .map_err(|err| {
+                ExecutorError::other(anyhow::anyhow!(
+                    "contract stored on this node but not published: {err}"
+                ))
+            })?;
+    }
+    Ok(stored)
+}
+
 /// Run a deferred upsert INLINE, related fetch and all.
 ///
 /// The fallback when there is no parking context, or when the node-wide park
@@ -806,6 +879,7 @@ fn upsert_response_msg(
 /// beats dropping a delegate's write.
 async fn run_deferred_upsert_inline<CH>(
     contract_handler: &mut CH,
+    delegate_key: &DelegateKey,
     pending: delegate_park::PendingUpsert,
 ) -> InboundDelegateMsg<'static>
 where
@@ -821,6 +895,11 @@ where
             pending.code,
         )
         .await;
+    let result = if pending.is_put {
+        publish_delegate_put(contract_handler, delegate_key, pending.key, result)
+    } else {
+        result
+    };
     upsert_response_msg(pending.is_put, contract_id, pending.context, result)
 }
 
@@ -832,6 +911,7 @@ where
 /// `handle_deferred_resume` uses for the client-driven path (#4391).
 async fn apply_resolved_upsert<CH>(
     contract_handler: &mut CH,
+    delegate_key: &DelegateKey,
     resolved: delegate_park::ResolvedUpsert,
 ) -> InboundDelegateMsg<'static>
 where
@@ -900,6 +980,11 @@ where
         // The fetch failed or timed out: surface it to the delegate rather than
         // retrying, matching the all-or-nothing semantics of the inline path.
         Err(err) => Err(err),
+    };
+    let result = if pending.is_put {
+        publish_delegate_put(contract_handler, delegate_key, pending.key, result)
+    } else {
+        result
     };
     upsert_response_msg(pending.is_put, contract_id, pending.context, result)
 }
@@ -1028,20 +1113,49 @@ fn contract_op_response_msg(
 /// `.claude/rules/bug-prevention-patterns.md`.
 ///
 /// `Weak`, not `Arc`: the hold map is a process global, and a strong reference
-/// there would keep a shut-down node's `OpManager` alive for the life of the
-/// process. In the in-process multi-node harness that means every node ever
-/// built. A hold that cannot upgrade has nothing left to release, because the
-/// `InterestManager` it would decrement went with the `OpManager`.
+/// there would keep a shut-down node alive for the life of the process. In the
+/// in-process multi-node harness that means every node ever built. Downgrading
+/// `interest_manager` and `ring` directly (both `Arc`-shared across
+/// `OpManager::clone()`) ties the closure to the node itself rather than a
+/// single `Arc<OpManager>` wrapper. A hold that cannot upgrade has nothing left
+/// to release, because the node's `InterestManager` and `Ring` are gone.
 pub(crate) fn delegate_interest_release_closure(
     op_manager: &std::sync::Arc<crate::node::OpManager>,
 ) -> crate::wasm_runtime::delegate_interest::InterestRelease {
-    let weak = std::sync::Arc::downgrade(op_manager);
+    let interest_manager = std::sync::Arc::downgrade(&op_manager.interest_manager);
+    let ring = std::sync::Arc::downgrade(&op_manager.ring);
     std::sync::Arc::new(move |key: &ContractKey| {
-        if let Some(op_manager) = weak.upgrade() {
-            op_manager.interest_manager.remove_local_client(key);
-            // The hosting half of the same demand (#4669): see
-            // `record_delegate_demand`, which registered it with the hold.
-            op_manager.ring.remove_delegate_subscription(key);
+        if let Some(interest_manager) = interest_manager.upgrade() {
+            interest_manager.remove_local_client(key);
+        }
+        // The hosting half of the same demand (#4669): see
+        // `record_delegate_demand`, which registered it with the hold.
+        if let Some(ring) = ring.upgrade() {
+            ring.remove_delegate_subscription(key);
+        }
+    })
+}
+
+/// The batch form of [`delegate_interest_release_closure`], for
+/// `UnregisterDelegate`'s discharge of every hold a delegate has (#6745).
+///
+/// Gives back the same two halves for each key, but the hosting half goes
+/// through `Ring::remove_delegate_subscriptions`, which holds the Tier-0 count
+/// ceiling once for the whole batch when more than one hosted contract becomes
+/// unsubscribed.
+pub(crate) fn delegate_interest_batch_release_closure(
+    op_manager: &std::sync::Arc<crate::node::OpManager>,
+) -> crate::wasm_runtime::delegate_interest::InterestBatchRelease {
+    let interest_manager = std::sync::Arc::downgrade(&op_manager.interest_manager);
+    let ring = std::sync::Arc::downgrade(&op_manager.ring);
+    std::sync::Arc::new(move |keys: &[ContractKey]| {
+        if let Some(interest_manager) = interest_manager.upgrade() {
+            for key in keys {
+                interest_manager.remove_local_client(key);
+            }
+        }
+        if let Some(ring) = ring.upgrade() {
+            ring.remove_delegate_subscriptions(keys);
         }
     })
 }
@@ -1079,11 +1193,12 @@ pub(crate) fn record_delegate_demand(
     key: ContractKey,
 ) -> bool {
     op_manager.ring.add_delegate_subscription(&key);
-    if crate::wasm_runtime::delegate_interest::record(
+    if crate::wasm_runtime::delegate_interest::record_batched(
         contract_id,
         delegate_key.clone(),
         key,
         delegate_interest_release_closure(op_manager),
+        Some(delegate_interest_batch_release_closure(op_manager)),
         op_manager.node_identity,
     ) {
         true
@@ -1104,14 +1219,16 @@ pub(crate) fn record_delegate_demand(
 /// `operations.rs`: a banned contract can neither receive new state via this
 /// node nor transmit new state via it.
 ///
-/// The delegate paths call the INTERNAL drivers — `start_sub_op_get` and
-/// `run_executor_subscribe` — rather than those client entry points, so they
+/// A delegate's PUT is gated in its own entry point,
+/// `put::delegate_put::start_delegate_put`. The other delegate paths call the
+/// INTERNAL drivers — `start_delegate_sub_op_get`
+/// and `run_executor_subscribe` — rather than those client entry points, so they
 /// sat underneath the gate entirely. A delegate could originate GET, SUBSCRIBE
 /// and the UPDATE self-heal fetch for a contract this node has banned, which
 /// defeats the egress half of the invariant on a path the ban list cannot see.
 ///
-/// Applied at ADMISSION rather than inside the drivers: putting it in
-/// `start_sub_op_get` would reshape all of its callers, including the
+/// Applied at ADMISSION rather than inside the drivers: putting it in the
+/// sub-op GET driver would reshape repair callers, including the
 /// phantom-repair path that restores a hosting invariant, which this PR
 /// deliberately declines to do. Refusing at admission also means the delegate
 /// gets the ordinary refusal it already understands rather than a driver-level
@@ -1142,7 +1259,7 @@ where
 /// would otherwise cost one permanently unreleasable refcount.
 ///
 /// Releases only for `(Subscribe, Subscribed)`, the same evidence
-/// `delegate_interest::record` gates on, so it can never decrement interest a
+/// `delegate_interest::record_batched` gates on, so it can never decrement interest a
 /// different subscriber holds. Installs no subscription-registry hook: the
 /// delegate is not told it is subscribed, and nothing advertises a delivery
 /// path that will not be served.
@@ -1211,6 +1328,7 @@ fn apply_resolved_contract_op<CH>(
     contract_handler: &mut CH,
     resolved: delegate_park::ResolvedContractOp,
     delegate_key: &DelegateKey,
+    origin_contract: Option<&ContractInstanceId>,
 ) -> InboundDelegateMsg<'static>
 where
     CH: ContractHandler + Send + 'static,
@@ -1231,12 +1349,17 @@ where
         // itself (see `SubscribeOutcome::RegisteredEvicting`), because a caller
         // that ignores the outcome compiles fine and two of the three do.
         let durable_store = contract_handler.executor().delegate_subscription_store();
-        crate::wasm_runtime::delegate_subscriptions::subscribe(
+        let durability = crate::wasm_runtime::delegate_subscriptions::Durability::from_store(
+            durable_store.as_ref(),
+        );
+        // The app this run acted for is recorded as an origin of the
+        // subscription only if this call creates it, so the contract's
+        // notifications reach it (`served_apps`).
+        crate::wasm_runtime::delegate_subscriptions::subscribe_for_app(
             pending.contract_id,
             delegate_key,
-            crate::wasm_runtime::delegate_subscriptions::Durability::from_store(
-                durable_store.as_ref(),
-            ),
+            origin_contract.copied(),
+            durability,
         );
         // RECORD THE OBLIGATION THIS SUBSCRIBE JUST INCURRED (#5542).
         //
@@ -1327,10 +1450,10 @@ where
 /// Both entry points are the node-internal ones that already exist and already
 /// take a bare `ContractInstanceId`, which is all a delegate has:
 ///
-/// * GET -> `start_sub_op_get(.., return_contract_code: true)`. The code is
-///   requested so the contract arrives complete and the full `ContractKey` can
-///   be formed locally, which is what makes the delegate's next operation on
-///   that contract an ordinary local hit.
+/// * GET -> `start_delegate_sub_op_get(.., return_contract_code: true)` (#6636).
+///   The code is requested so the contract arrives complete and the full
+///   `ContractKey` can be formed locally, which is what makes the delegate's
+///   next operation on that contract an ordinary local hit.
 /// * SUBSCRIBE -> `run_executor_subscribe`, which bootstraps the body,
 ///   registers demand and establishes the network subscription. NOT the client
 ///   `Get { subscribe: true }` path: that one needs a subscription listener
@@ -1381,7 +1504,7 @@ async fn run_contract_op_off_loop(
     use delegate_park::{ContractOpKind, ContractOpOutcome};
     match pending.kind {
         ContractOpKind::Get => {
-            let (_tx, rx) = crate::operations::get::op_ctx_task::start_sub_op_get(
+            let (_tx, rx) = crate::operations::get::op_ctx_task::start_delegate_sub_op_get(
                 &op_manager,
                 pending.contract_id,
                 /* return_contract_code */ true,
@@ -1575,7 +1698,9 @@ enum DelegateRunOutcome {
 }
 
 /// What one delegate `process()` call answered, as the messages it emitted or
-/// the error the client gets, logged once at the level its cause deserves.
+/// the error the client gets. Executor-originated errors were already logged
+/// once at origin and are recorded here at DEBUG; only an unexpected `Ok`
+/// variant logs ERROR here.
 ///
 /// Shared by the contract loop's round-trip
 /// (`handle_delegate_with_contract_requests`) and the delegate lane
@@ -1625,9 +1750,9 @@ fn delegate_response_values(
             // to the client; `client_events` keeps it typed rather than
             // flattening it to an `OperationError` string.
             if err.is_missing_delegate() {
-                tracing::warn!(
+                tracing::debug!(
                     delegate_key = %delegate_key,
-                    "Delegate not found in store (expected for migration probes)"
+                    "Delegate not found in store (already warned by executor)"
                 );
                 return Err(err);
             }
@@ -1658,7 +1783,10 @@ fn delegate_response_values(
                 );
                 return Err(err);
             }
-            tracing::error!(
+            // Every `Err` producer (executor, delegate lane, runtime pool) has
+            // already logged this failure at its origin; keep this boundary at
+            // DEBUG to avoid duplicate ERROR lines per failed delegate call.
+            tracing::debug!(
                 delegate_key = %delegate_key,
                 error = %err,
                 phase = "execution_failed",
@@ -1823,10 +1951,10 @@ fn split_hop_output(
 ///
 /// When a delegate emits contract request messages, this function:
 /// 1. For GET: Fetches the contract state and sends GetContractResponse back
-/// 2. For PUT: Upserts the contract state via `upsert_contract_state` (which automatically
-///    propagates to the network via `BroadcastStateChange`), sends PutContractResponse back
-/// 3. For UPDATE: Applies a state update via `upsert_contract_state` (same propagation),
-///    sends UpdateContractResponse back
+/// 2. For PUT: Upserts the contract state via `upsert_contract_state`, queues the contract to
+///    be published (`publish_delegate_put`, #6409), sends PutContractResponse back
+/// 3. For UPDATE: Applies a state update via `upsert_contract_state` (which broadcasts it to
+///    the nodes that hold the contract), sends UpdateContractResponse back
 /// 4. For SUBSCRIBE: Registers in subscription registry, sends SubscribeContractResponse back
 /// 5. Repeats until no more contract request messages
 ///
@@ -1874,6 +2002,21 @@ where
     } else {
         None
     };
+    // A run the NODE started (notification, lifecycle event, wake-up) has no
+    // connection to attest an app. For a delegate another app's delegate
+    // created, the node supplies that app (its first inherited origin), so
+    // the child runs under its parent app here and nowhere else: a client
+    // request without a token gets no origin (`resolve_message_origin`).
+    let inherited_origin = if origin_contract.is_none() && is_unprompted_run(trigger) {
+        contract_handler
+            .executor()
+            .inherited_origins_of(delegate_key)
+            .into_iter()
+            .next()
+    } else {
+        None
+    };
+    let origin_contract = origin_contract.or(inherited_origin.as_ref());
 
     let initial_params = match &initial_req {
         DelegateRequest::ApplicationMessages { params, .. } => params.clone(),
@@ -2007,7 +2150,7 @@ where
                     // the caller's run. The failed call's context is not
                     // persisted (the runtime keeps the context from before
                     // the call), but secrets it wrote before failing stay
-                    // written. `delegate_response_values` logged the error.
+                    // written. The executor already logged the error at origin.
                     Err(_) if is_reply => {
                         note_dropped_replies(
                             parking.as_mut(),
@@ -2177,10 +2320,10 @@ where
         // pre-#5542 local-only answers rather than pretending to have tried.
         let can_reach_network = contract_handler.executor().op_manager_handle().is_some();
 
-        // Process PUT requests (fire-and-forget: upsert state, send result back).
-        // This calls upsert_contract_state which stores locally AND automatically
-        // propagates to the network via BroadcastStateChange — the same mechanism
-        // used by normal client PUT operations (ContractHandlerEvent::PutQuery).
+        // Process PUT requests: store the state here, queue it to be published,
+        // and send the result back. The store broadcasts the change to nodes that
+        // already hold the contract; `publish_delegate_put` runs the PUT that
+        // takes a new contract to the network (#6409).
         if !put_requests.is_empty() {
             tracing::debug!(
                 delegate_key = %delegate_key,
@@ -2191,6 +2334,26 @@ where
             for req in put_requests {
                 let contract_key = req.contract.key();
                 let context = req.context;
+
+                // Refused as for a client's PUT (#2257): the PUT driver would
+                // refuse to publish it, after the delegate was told `Ok`.
+                if contains_debug_sections(req.contract.data()) {
+                    let sections = debug_sections(req.contract.data()).join(", ");
+                    let err = ContractError::DebugWasmRejected { sections };
+                    tracing::warn!(
+                        contract = %contract_key,
+                        error = %err,
+                        "A delegate's PutContractRequest failed"
+                    );
+                    inbound_responses.push(InboundDelegateMsg::PutContractResponse(
+                        PutContractResponse {
+                            contract_id: *contract_key.id(),
+                            result: Err(err.to_string()),
+                            context,
+                        },
+                    ));
+                    continue;
+                }
 
                 // Deferrable: on a missing related contract this returns
                 // immediately with the ids instead of awaiting a network GET on
@@ -2263,13 +2426,18 @@ where
                     Err(err) => Err(err),
                 };
 
-                let put_result = match result {
+                let put_result = match publish_delegate_put(
+                    contract_handler,
+                    delegate_key,
+                    contract_key,
+                    result,
+                ) {
                     Ok(_) => Ok(()),
                     Err(err) => {
                         tracing::warn!(
                             contract = %contract_key,
                             error = %err,
-                            "Failed to upsert contract for delegate PutContractRequest"
+                            "A delegate's PutContractRequest failed"
                         );
                         Err(format!("{err}"))
                     }
@@ -2323,7 +2491,17 @@ where
                             .fetch_contract(full_key, false)
                             .await
                         {
-                            Ok((state, _)) => state,
+                            Ok((Some(state), _)) => {
+                                // Local delegate read hit: count as genuine local
+                                // client demand in HostingCache (#6636).
+                                if let Some(op_manager) =
+                                    contract_handler.executor().op_manager_handle()
+                                {
+                                    op_manager.ring.touch_hosting(&full_key);
+                                }
+                                Some(state)
+                            }
+                            Ok((None, _)) => None,
                             Err(err) => {
                                 tracing::warn!(
                                     contract = %contract_id,
@@ -2409,7 +2587,7 @@ where
         }
 
         // Process UPDATE requests (fire-and-forget: apply update, send result back).
-        // Like PUT, this calls upsert_contract_state which propagates to the network
+        // This calls upsert_contract_state which propagates to the network
         // automatically via BroadcastStateChange when the state actually changes.
         // Only UpdateData::State and UpdateData::Delta are supported; compound variants
         // (StateAndDelta, Related*) are rejected because the delegate API doesn't
@@ -2535,14 +2713,17 @@ where
                         // A delegate UPDATE for a contract this node does not
                         // hold keeps FAILING -- and now ALSO self-heals in the
                         // background, so the delegate's retry succeeds. That is
-                        // not a compromise between the two obvious options; it
-                        // is the contract a CLIENT UPDATE already has on this
-                        // node, and the reason to match it is that a delegate
-                        // should not be a second-class client.
+                        // the contract a CLIENT UPDATE had on this node until
+                        // #5809. The client driver now WAITS for the fetch and
+                        // re-applies (`drive_client_update`, the
+                        // `phase = "auto_fetch_originator"` site): it runs in
+                        // its own task, so waiting costs nothing. This arm runs
+                        // on the contract-handling loop, where waiting on a
+                        // network fetch would stall every other contract, so it
+                        // keeps fail-and-retry (see "NOT bootstrapped inline"
+                        // below).
                         //
-                        // The client path (`operations/update.rs`, the
-                        // `phase = "auto_fetch_originator"` site) fails the
-                        // UPDATE and calls `try_auto_fetch_contract` with
+                        // The client path fetches with
                         // `AutoFetchReason::Originator`, which is deliberately
                         // NOT gated on `contract_in_use` -- "suppressing it
                         // would strand the client's UPDATE behind a contract
@@ -2744,6 +2925,7 @@ where
                         // logical subscriber: demand that is never released,
                         // growing without bound, on the exact path #5467 exists to
                         // make trustworthy.
+                        // A repeat records no app (see `subscribe_for_app`).
                         Ok(())
                     } else if banned {
                         // Every subscribe path refuses a banned contract, local or
@@ -2815,12 +2997,18 @@ where
                         );
                         let durable_store =
                             contract_handler.executor().delegate_subscription_store();
-                        crate::wasm_runtime::delegate_subscriptions::subscribe(
-                            contract_id,
-                            delegate_key,
+                        let durability =
                             crate::wasm_runtime::delegate_subscriptions::Durability::from_store(
                                 durable_store.as_ref(),
-                            ),
+                            );
+                        // The app this run acted for is recorded as an origin
+                        // only if this call creates the subscription
+                        // (`served_apps`).
+                        crate::wasm_runtime::delegate_subscriptions::subscribe_for_app(
+                            contract_id,
+                            delegate_key,
+                            origin_contract.copied(),
+                            durability,
                         );
                         Ok(())
                     } else if parking.is_some()
@@ -3762,7 +3950,9 @@ where
             // Inline fallback: no parking context (direct unit-test calls), or
             // the park cap was hit.
             for pending in std::mem::take(&mut deferred_upserts) {
-                inbound_responses.push(run_deferred_upsert_inline(contract_handler, pending).await);
+                inbound_responses.push(
+                    run_deferred_upsert_inline(contract_handler, delegate_key, pending).await,
+                );
             }
             if !user_input_requests.is_empty() {
                 let sink = std::sync::Mutex::new(Vec::new());
@@ -3930,7 +4120,15 @@ where
     // the send is a non-blocking `unbounded_send`.
     let (delegate_resume_tx, mut delegate_resume_rx) =
         tokio::sync::mpsc::unbounded_channel::<delegate_park::DelegateResume>();
-    let mut park_ctx = delegate_park::DelegateParkCtx::new(delegate_resume_tx);
+    let park_memory_limit = contract_handler
+        .executor()
+        .memory_profile()
+        .effective_memory_limit(
+            crate::wasm_runtime::read_total_ram_bytes()
+                .unwrap_or(delegate_park::PARKED_FALLBACK_TOTAL_RAM_BYTES),
+        );
+    let mut park_ctx =
+        delegate_park::DelegateParkCtx::with_memory_limit(delegate_resume_tx, park_memory_limit);
     // Resumes taken off `delegate_resume_rx` but not yet run, because the
     // per-iteration budget ran out. Held here rather than left in the channel
     // so the TTL backstop below can SEE them: a park whose answer is already in
@@ -3983,12 +4181,14 @@ where
                 };
                 // The claim is this unit's alone: released before the client
                 // is answered.
-                run_lane_unit(
+                run_charged_lane_unit(
                     &mut contract_handler,
                     &mut park_ctx,
                     &prompter,
+                    &mut fair_queue,
                     unit,
                     Some(claim),
+                    tokio::time::Instant::now,
                 )
                 .await;
             }
@@ -4001,8 +4201,14 @@ where
         for _ in 0..MAX_RESUME_DRAIN_BATCH {
             match resume_rx.try_recv() {
                 Ok(resume) => {
-                    handle_deferred_resume(&mut contract_handler, &mut deferral_ctx, resume)
-                        .await?;
+                    run_charged_resume(
+                        &mut contract_handler,
+                        &mut deferral_ctx,
+                        &mut fair_queue,
+                        resume,
+                        tokio::time::Instant::now,
+                    )
+                    .await?;
                 }
                 Err(_) => break,
             }
@@ -4034,11 +4240,13 @@ where
                     // Spend the WHOLE cost, including the pending requests
                     // drained behind the park — each is a full delegate run
                     // (#5544 S5).
-                    let runs = handle_delegate_resume(
+                    let runs = run_charged_delegate_resume(
                         &mut contract_handler,
                         &mut park_ctx,
                         &prompter,
+                        &mut fair_queue,
                         resume,
+                        tokio::time::Instant::now,
                     )
                     .await;
                     // A resume whose park is already gone did no work, but it
@@ -4119,6 +4327,7 @@ where
             &mut contract_handler,
             &mut park_ctx,
             &prompter,
+            &mut fair_queue,
             &mut delegate_resume_rx,
             &mut delegate_resumes,
             tokio::time::Instant::now(),
@@ -4217,14 +4426,25 @@ where
         // has work. This prevents delegate starvation under sustained contract load.
         // We drain up to MAX_DELEGATE_DRAIN_BATCH to handle bursts (e.g., a contract
         // update triggering many delegate notifications simultaneously).
+        //
+        // Each notification's loop time is charged to its delegate's key
+        // (`run_charged_delegate_notification`), as is each park resume's
+        // (`run_charged_delegate_resume`) and each lane unit's
+        // (`run_charged_lane_unit`). These run ahead of the pop below, capped
+        // by count per iteration, so the charge does not slow them; it delays
+        // the delegate's later requests in the fair queue. The lifecycle runs
+        // above are bounded by their own per-iteration limit and are not
+        // charged to the fair queue.
         for _ in 0..MAX_DELEGATE_DRAIN_BATCH {
             match try_recv_delegate_notification(&mut delegate_rx) {
                 Some(notification) => {
-                    handle_delegate_notification(
+                    run_charged_delegate_notification(
                         &mut contract_handler,
+                        &mut fair_queue,
                         notification,
                         &prompter,
                         Some(&mut park_ctx),
+                        tokio::time::Instant::now,
                     )
                     .await;
                 }
@@ -4232,7 +4452,8 @@ where
             }
         }
 
-        // Process one event from the fair queue in normal round-robin order.
+        // Process one event from the fair queue, in the order it chooses (the
+        // key with the least loop time charged; see `fair_queue::PriorityTier`).
         // There is NO per-contract holding: an event for a contract whose
         // PUT/UPDATE is mid-deferral runs immediately and may observe the
         // pre-deferral state. The deferring op's own response is still delivered
@@ -4240,6 +4461,24 @@ where
         // its causality is preserved; concurrent same-key ops reconcile via the
         // contract's CRDT merge on resume. This reordering is intended (#4391).
         if let Some((id, event)) = fair_queue.pop() {
+            // Charge the time this event held the loop to its key, so the fair
+            // queue shares the loop's time between contracts, not turns.
+            //
+            // This is WALL time across every await in the handler (state store
+            // I/O, channel waits, a module recompile), not CPU time: it is how
+            // long this event kept every other event waiting. It is tokio's
+            // clock, like the rest of this loop. Under a paused simulation
+            // clock it reads 0 unless the handler awaits a timer, in which
+            // case the clock auto-advances and that jump is charged; either way
+            // it is deterministic.
+            //
+            // When this event defers a related-contract fetch, the resume that
+            // later re-runs the upsert on the loop is charged to the same
+            // contract, in this event's tier (`run_charged_resume`). Delegate
+            // notifications, park resumes and lane units are charged to their
+            // delegate's key (see their drains).
+            let handling_started = tokio::time::Instant::now();
+            let first_new_deferral = deferral_ctx.next_deferral_id;
             deferral_ctx.event_is_client_local =
                 fair_queue.last_popped_priority() == Some(fair_queue::Priority::ClientLocal);
             handle_contract_event(
@@ -4251,6 +4490,10 @@ where
                 Some(&mut park_ctx),
             )
             .await?;
+            fair_queue.charge_last_popped(
+                tokio::time::Instant::now().saturating_duration_since(handling_started),
+            );
+            deferral_ctx.record_tiers_since(first_new_deferral, fair_queue.last_popped_priority());
             continue;
         }
 
@@ -4356,7 +4599,14 @@ where
                 .await;
             }
             Some(resume) = resume_rx.recv() => {
-                handle_deferred_resume(&mut contract_handler, &mut deferral_ctx, resume).await?;
+                run_charged_resume(
+                    &mut contract_handler,
+                    &mut deferral_ctx,
+                    &mut fair_queue,
+                    resume,
+                    tokio::time::Instant::now,
+                )
+                .await?;
             }
             Some(export_resume) = export_resume_rx.recv() => {
                 handle_export_resume(&mut contract_handler, export_resume).await;
@@ -4379,20 +4629,24 @@ where
                 // already empty and cannot block anything ahead of it. If that
                 // ever stops being true, this needs a budget and the bound
                 // above needs re-deriving.
-                let _ = handle_delegate_resume(
+                let _ = run_charged_delegate_resume(
                     &mut contract_handler,
                     &mut park_ctx,
                     &prompter,
+                    &mut fair_queue,
                     delegate_resume,
+                    tokio::time::Instant::now,
                 )
                 .await;
             }
             notification = recv_delegate_notification(&mut delegate_rx) => {
-                handle_delegate_notification(
+                run_charged_delegate_notification(
                     &mut contract_handler,
+                    &mut fair_queue,
                     notification,
                     &prompter,
                     Some(&mut park_ctx),
+                    tokio::time::Instant::now,
                 )
                 .await;
             }
@@ -4647,6 +4901,8 @@ async fn send_export_response_inline<CH>(
 /// executor in the pool and answer the parked client. Runs ON the loop (the
 /// pool return needs `&mut contract_handler`), but the work is just a pool
 /// slot-return + a oneshot send — microseconds, never the export itself.
+/// It runs no contract or delegate code, so it is not part of the fair
+/// queue's accounting.
 async fn handle_export_resume<CH>(contract_handler: &mut CH, resume: ExportResume)
 where
     CH: ContractHandler + Send + 'static,
@@ -4692,6 +4948,127 @@ async fn send_import_response_inline<CH>(
     }
 }
 
+/// Run one deferred resume on the loop and charge the loop time it took to its
+/// contract ([`fair_queue::FairEventQueue::charge_resumed`]). The resume re-runs
+/// the PUT/UPDATE (validate, merge, store) on this loop, so its time counts
+/// toward the contract's share like a popped event's. Every place the loop
+/// receives a resume goes through here; the pin
+/// `the_loop_charges_each_events_handling_time_to_the_fair_queue` checks that.
+///
+/// `now` is the loop's clock (`tokio::time::Instant::now` in production), a
+/// parameter so a test can make the elapsed time deterministic.
+async fn run_charged_resume<CH>(
+    contract_handler: &mut CH,
+    deferral_ctx: &mut DeferralCtx,
+    fair_queue: &mut fair_queue::FairEventQueue,
+    resume: DeferredResume,
+    now: impl Fn() -> tokio::time::Instant,
+) -> Result<(), ContractError>
+where
+    CH: ContractHandler + Send + 'static,
+{
+    let resumed_contract = *resume.key.id();
+    let recorded_tier = deferral_ctx.take_tier(resume.deferral_id);
+    let resume_started = now();
+    handle_deferred_resume(contract_handler, deferral_ctx, resume).await?;
+    fair_queue.charge_resumed(
+        resumed_contract,
+        recorded_tier,
+        now().saturating_duration_since(resume_started),
+    );
+    Ok(())
+}
+
+/// Run one delegate notification on the loop and charge the loop time it took
+/// to the delegate ([`fair_queue::FairEventQueue::charge_delegate`]). A
+/// notification runs the delegate, and any contract requests it makes, on this
+/// loop, so its time counts toward the delegate's share like its own queued
+/// requests. Every place the loop takes a notification goes through here; the
+/// pin `the_loop_charges_each_events_handling_time_to_the_fair_queue` checks
+/// that. `now` is as for [`run_charged_resume`].
+async fn run_charged_delegate_notification<CH, P>(
+    contract_handler: &mut CH,
+    fair_queue: &mut fair_queue::FairEventQueue,
+    notification: executor::DelegateNotification,
+    prompter: &std::sync::Arc<P>,
+    park: Option<&mut delegate_park::DelegateParkCtx>,
+    now: impl Fn() -> tokio::time::Instant,
+) where
+    CH: ContractHandler + Send + 'static,
+    P: UserInputPrompter + 'static,
+{
+    let delegate = notification.delegate_key.clone();
+    let notification_started = now();
+    handle_delegate_notification(contract_handler, notification, prompter, park).await;
+    fair_queue.charge_delegate(
+        &delegate,
+        None,
+        now().saturating_duration_since(notification_started),
+    );
+}
+
+/// Run one parked delegate's resume on the loop and charge the loop time it
+/// took to the delegate ([`fair_queue::FairEventQueue::charge_delegate`]),
+/// returning [`handle_delegate_resume`]'s run count. A resume runs the
+/// delegate, the contract upserts it was waiting on, and the requests queued
+/// behind the park, on this loop. Every place that resumes a park goes through
+/// here, including the TTL sweep; the pin
+/// `the_loop_charges_each_events_handling_time_to_the_fair_queue` checks that.
+/// `now` is as for [`run_charged_resume`].
+async fn run_charged_delegate_resume<CH, P>(
+    contract_handler: &mut CH,
+    park: &mut delegate_park::DelegateParkCtx,
+    prompter: &std::sync::Arc<P>,
+    fair_queue: &mut fair_queue::FairEventQueue,
+    resume: delegate_park::DelegateResume,
+    now: impl Fn() -> tokio::time::Instant,
+) -> Option<usize>
+where
+    CH: ContractHandler + Send + 'static,
+    P: UserInputPrompter + 'static,
+{
+    let delegate = resume.delegate_key.clone();
+    let resume_started = now();
+    let runs = handle_delegate_resume(contract_handler, park, prompter, resume).await;
+    fair_queue.charge_delegate(
+        &delegate,
+        None,
+        now().saturating_duration_since(resume_started),
+    );
+    runs
+}
+
+/// Run one unit the delegate lane handed to the loop (the rest of a
+/// round-trip whose first `process()` call the lane made) and charge the loop
+/// time it took to the delegate, in the tier its request was admitted at
+/// ([`fair_queue::FairEventQueue::charge_delegate`]). The loop's lane-unit
+/// drain goes through here; units run nested inside other charged work
+/// (`claim_delegate`, the inter-delegate hop) are part of that work's charge.
+/// The pin `the_loop_charges_each_events_handling_time_to_the_fair_queue`
+/// checks that. `now` is as for [`run_charged_resume`].
+async fn run_charged_lane_unit<CH, P>(
+    contract_handler: &mut CH,
+    park: &mut delegate_park::DelegateParkCtx,
+    prompter: &std::sync::Arc<P>,
+    fair_queue: &mut fair_queue::FairEventQueue,
+    unit: delegate_lane::LaneUnit,
+    claim: Option<delegate_lane::LoopClaim>,
+    now: impl Fn() -> tokio::time::Instant,
+) where
+    CH: ContractHandler + Send + 'static,
+    P: UserInputPrompter + 'static,
+{
+    let delegate = unit.key.clone();
+    let tier = unit.priority;
+    let unit_started = now();
+    run_lane_unit(contract_handler, park, prompter, unit, claim).await;
+    fair_queue.charge_delegate(
+        &delegate,
+        Some(tier),
+        now().saturating_duration_since(unit_started),
+    );
+}
+
 /// Resume a PUT/UPDATE upsert whose related-contract fetch was deferred off-loop
 /// (#4391). Runs ON the contract loop. Reclaims the parked client responder,
 /// injects the off-loop-fetched related states so the re-run resolves them
@@ -4701,6 +5078,8 @@ async fn send_import_response_inline<CH>(
 /// upsert resume path, NOT a secrets-import path: the live import (#4592) is
 /// handled on the loop, runs under the delegate executor's lock, and never
 /// defers (see the `ImportSecrets` arm and [`send_import_response_inline`]).
+///
+/// Called only through [`run_charged_resume`], which charges its loop time.
 async fn handle_deferred_resume<CH>(
     contract_handler: &mut CH,
     deferral_ctx: &mut DeferralCtx,
@@ -4716,6 +5095,7 @@ where
         mut related_contracts,
         code,
         is_put,
+        broadcast_policy,
         fetched,
     } = resume;
 
@@ -4759,7 +5139,13 @@ where
             // wait never re-enters the loop.
             let result = match contract_handler
                 .executor()
-                .upsert_contract_state_deferrable(key, update, related_contracts, code)
+                .upsert_contract_state_deferrable_with_policy(
+                    key,
+                    update,
+                    related_contracts,
+                    code,
+                    broadcast_policy,
+                )
                 .instrument(tracing::info_span!("upsert_contract_state_resumed", %key))
                 .await
             {
@@ -4858,6 +5244,7 @@ async fn maybe_defer_upsert<CH>(
     // ([`PutOrigin::RelayedPutStore`]). Set from the event's own provenance,
     // never from its scheduling priority, which GET cache writes share.
     refuse_related_deferral: bool,
+    broadcast_policy: executor::UpsertBroadcastPolicy,
 ) -> DeferStep
 where
     CH: ContractHandler + Send + 'static,
@@ -4868,7 +5255,13 @@ where
         return DeferStep::Completed(
             contract_handler
                 .executor()
-                .upsert_contract_state(key, update, related_contracts, code)
+                .upsert_contract_state_with_policy(
+                    key,
+                    update,
+                    related_contracts,
+                    code,
+                    broadcast_policy,
+                )
                 .instrument(tracing::info_span!("upsert_contract_state", %key))
                 .await,
         );
@@ -4876,11 +5269,12 @@ where
 
     let outcome = contract_handler
         .executor()
-        .upsert_contract_state_deferrable(
+        .upsert_contract_state_deferrable_with_policy(
             key,
             update.clone(),
             related_contracts.clone(),
             code.clone(),
+            broadcast_policy,
         )
         .instrument(tracing::info_span!("upsert_contract_state_deferrable", %key))
         .await;
@@ -4956,7 +5350,13 @@ where
         return DeferStep::Completed(
             contract_handler
                 .executor()
-                .upsert_contract_state(key, update, related_contracts, code)
+                .upsert_contract_state_with_policy(
+                    key,
+                    update,
+                    related_contracts,
+                    code,
+                    broadcast_policy,
+                )
                 .instrument(tracing::info_span!("upsert_contract_state", %key))
                 .await,
         );
@@ -4996,6 +5396,7 @@ where
         related_contracts,
         code,
         is_put,
+        broadcast_policy,
     });
     GlobalExecutor::spawn(async move {
         // Held for the life of the deferral.
@@ -5357,6 +5758,8 @@ pub(crate) fn queue_full_response_for(
         | ContractHandlerEvent::UpdateNoChange { .. }
         | ContractHandlerEvent::RegisterSubscriberListener { .. }
         | ContractHandlerEvent::RegisterSubscriberListenerResponse { .. }
+        | ContractHandlerEvent::UnregisterSubscriberListener { .. }
+        | ContractHandlerEvent::UnregisterSubscriberListenerResponse { .. }
         | ContractHandlerEvent::QuerySubscriptions { .. }
         | ContractHandlerEvent::QuerySubscriptionsResponse
         | ContractHandlerEvent::GetSummaryResponse { .. }
@@ -5578,8 +5981,10 @@ async fn handle_delegate_notification<CH, P>(
         park.map(|park| ParkingCtx {
             park,
             // No client behind a notification-driven run; residual messages fan
-            // out to registered apps instead.
-            delivery: delegate_park::Delivery::Apps,
+            // out to the registered apps it serves instead.
+            delivery: delegate_park::Delivery::Apps(delegate_park::PushScope::Contract(
+                contract_id,
+            )),
             node_wide_duty: false,
             carried_responder: &mut no_responder,
         }),
@@ -5604,7 +6009,12 @@ async fn handle_delegate_notification<CH, P>(
         // logged inside `handle_delegate_with_contract_requests` (#5263).
         DelegateRunOutcome::Failed(_) => {}
         DelegateRunOutcome::Completed(outbound) => {
-            route_notification_outbound(&delegate_key, hosted, None, outbound);
+            let served = served_apps(
+                contract_handler.executor(),
+                &delegate_key,
+                delegate_park::PushScope::Contract(contract_id),
+            );
+            route_notification_outbound(&delegate_key, hosted, None, &served, outbound);
         }
     }
 }
@@ -5650,12 +6060,15 @@ fn report_hosted_notification_skipped(
 ///
 /// On a hosted node every delegate run belongs to a user, and its output
 /// reaches only that user's registrations. A hosted run with no user delivers
-/// nothing. On a node that is not hosted the output reaches every local
-/// registration, as it always has. See [`notification_recipients`].
+/// nothing. On a node that is not hosted the output reaches the local
+/// registrations. Either way a registration made by an attested app receives
+/// it only when that app is in `served` ([`served_apps`]); a tokenless local
+/// registration receives it regardless. See [`notification_recipients`].
 fn route_notification_outbound(
     delegate_key: &DelegateKey,
     hosted: bool,
     user: Option<&UserSecretContext>,
+    served: &[ContractInstanceId],
     outbound: Vec<OutboundDelegateMsg>,
 ) {
     // Route outbound ApplicationMessages to the apps registered with this
@@ -5692,7 +6105,7 @@ fn route_notification_outbound(
         return;
     }
 
-    let Some(recipients) = notification_recipients(hosted, user) else {
+    let Some(recipients) = notification_recipients(hosted, user, served) else {
         tracing::debug!(
             delegate = %delegate_key,
             "Delegate output not delivered: on a hosted node a run's output goes \
@@ -5735,16 +6148,72 @@ fn route_notification_outbound(
 
 /// Who a delegate run's output may reach: on a hosted node only the run's own
 /// user, and nobody when the run has no user; on a node that is not hosted
-/// every local registration.
-fn notification_recipients(
+/// the local registrations. In both, an app's registration only if the app is
+/// in `served`.
+fn notification_recipients<'a>(
     hosted: bool,
-    user: Option<&UserSecretContext>,
-) -> Option<delegate_app_registry::Recipients<'_>> {
+    user: Option<&'a UserSecretContext>,
+    served: &'a [ContractInstanceId],
+) -> Option<delegate_app_registry::Recipients<'a>> {
     match (hosted, user) {
-        (true, Some(user)) => Some(delegate_app_registry::Recipients::User(user.user_id())),
+        (true, Some(user)) => Some(delegate_app_registry::Recipients::User {
+            user: user.user_id(),
+            served,
+        }),
         (true, None) => None,
-        (false, _) => Some(delegate_app_registry::Recipients::EveryLocal),
+        (false, _) => Some(delegate_app_registry::Recipients::Local { served }),
     }
+}
+
+/// The apps a node-started run's output is for, from records an app cannot
+/// write for itself:
+///
+/// - for a contract notification, the apps whose runs CREATED the delegate's
+///   subscription to that contract (`delegate_subscriptions::subscription_origins`).
+///   A run that repeats an existing subscription records no app, the records
+///   are persisted with the subscription and survive a restart, and tokenless
+///   local clients are deliberately exempt (they receive everything);
+/// - for a background run (lifecycle event, wake-up), the apps bound to the
+///   delegate that hold the user's Background grant, the only apps such a run
+///   happens for;
+/// - in both cases, the app whose delegate created this one (its inherited
+///   origins, recorded by the node from the parent run's attested origin).
+///   That record is in memory, so a child delegate's pushes reach the parent
+///   app only while it is live (not after a restart or its expiry).
+///
+/// Limits: an origin is not transferred if the creating app's contract id
+/// changes; subscriptions persisted before origins were recorded have no
+/// owner, so only tokenless clients get their pushes; the sqlite build's
+/// `row_exists` stub returns false, so reloading a persisted owner after an
+/// in-memory removal is redb-only.
+///
+/// Deliberately NOT used: the delegate's first-registration origin record
+/// (first-writer-wins, so whoever registers first would decide) and the push
+/// registry itself (any app can register any delegate, which is the reason
+/// this filter exists).
+fn served_apps<E: ContractExecutor + ?Sized>(
+    executor: &E,
+    delegate_key: &DelegateKey,
+    scope: delegate_park::PushScope,
+) -> Vec<ContractInstanceId> {
+    let mut served = match scope {
+        delegate_park::PushScope::Contract(contract) => {
+            crate::wasm_runtime::delegate_subscriptions::subscription_origins(
+                &contract,
+                delegate_key,
+            )
+        }
+        delegate_park::PushScope::Background => executor
+            .delegate_capabilities()
+            .map(|caps| caps.background_apps(delegate_key))
+            .unwrap_or_default(),
+    };
+    for app in executor.inherited_origins_of(delegate_key) {
+        if !served.contains(&app) {
+            served.push(app);
+        }
+    }
+    served
 }
 
 /// Whether a delegate run was started by the node rather than by a client.
@@ -6259,7 +6728,7 @@ where
         prompter,
         Some(ParkingCtx {
             park,
-            delivery: delegate_park::Delivery::Apps,
+            delivery: delegate_park::Delivery::Apps(delegate_park::PushScope::Background),
             node_wide_duty: true,
             carried_responder: &mut no_responder,
         }),
@@ -6314,7 +6783,12 @@ where
             // (it has no capabilities), and if it ever did the output would
             // reach nobody rather than every local app.
             let hosted = contract_handler.executor().hosted_mode();
-            route_notification_outbound(&key, hosted, None, outbound);
+            let served = served_apps(
+                contract_handler.executor(),
+                &key,
+                delegate_park::PushScope::Background,
+            );
+            route_notification_outbound(&key, hosted, None, &served, outbound);
         }
     }
     LifecycleOutcome::Ran
@@ -6374,6 +6848,7 @@ async fn run_lane_unit<CH, P>(
         connection_scope,
         user_context,
         first_values,
+        priority: _,
     } = unit;
     // Into the loop's own waiting-response map, so every answer below takes
     // the path an event received from the channel takes, including being
@@ -6599,17 +7074,12 @@ async fn dispatch_delegate_request<CH, P>(
                 );
             }
             delegate_park::QueueOutcome::Rejected(pending) => {
-                // A REFUSAL, and it must not render as a successful empty run.
-                //
-                // `DelegateResponse(Vec::new())` is what a delegate that ran and
-                // said nothing returns, so answering with it would report
-                // success for work `process()` never performed, and log as
-                // executed. Drop the responder instead — the client's oneshot
-                // closes and it surfaces an error, the same shape the fair
-                // queue's own rejection path produces. (code-style.md: "a
-                // refusal that is not counted renders as a clean zero".)
+                // A refusal must not render as a successful empty run, nor as a
+                // generic dropped-responder `NoEvHandlerResponse`. Return a
+                // typed `DelegateResponse(Err(...))` so the client receives an
+                // actionable error without triggering `ContractError` ERROR logs.
                 let delegate_park::PendingRun::Client { id, .. } = *pending else {
-                    // A notification never reaches this arm — `queue_pending`
+                    // A notification never reaches this arm: `queue_pending`
                     // only returns `Rejected` for what it was handed, and the
                     // notification path handles its own rejection.
                     tracing::error!(
@@ -6621,10 +7091,17 @@ async fn dispatch_delegate_request<CH, P>(
                 tracing::warn!(
                     delegate_key = %delegate_key,
                     "Refused a delegate request: the delegate is parked and its \
-                     pending queue is full. Dropping the responder so the client \
-                     sees an error rather than a successful empty response (#5544)"
+                     pending queue is full; returning typed refusal error (#5544)"
                 );
-                contract_handler.channel().drop_waiting_response(id);
+                send_delegate_response(
+                    contract_handler,
+                    id,
+                    &delegate_key,
+                    Err(ExecutorError::other(anyhow::anyhow!(
+                        "delegate parked pending queue full"
+                    ))),
+                )
+                .await;
             }
         }
         return;
@@ -6748,10 +7225,12 @@ async fn send_delegate_response<CH>(
 /// `PARK_WORK_BUDGET` and `USER_INPUT_TIMEOUT` timers that auto-advance would
 /// fire first. See
 /// `the_ttl_sweep_is_bounded_and_leaves_the_rest_for_the_next_pass`.
+#[allow(clippy::too_many_arguments)]
 async fn sweep_expired_parks<CH, P>(
     contract_handler: &mut CH,
     park_ctx: &mut delegate_park::DelegateParkCtx,
     prompter: &std::sync::Arc<P>,
+    fair_queue: &mut fair_queue::FairEventQueue,
     delegate_resume_rx: &mut tokio::sync::mpsc::UnboundedReceiver<delegate_park::DelegateResume>,
     delegate_resumes: &mut std::collections::VecDeque<delegate_park::DelegateResume>,
     now: tokio::time::Instant,
@@ -6802,10 +7281,11 @@ where
         // is what lets that late resume be recognised as stale and dropped
         // rather than absorbed by whatever park exists by then (#5544 H1).
         let swept = delegate_key.clone();
-        let runs = handle_delegate_resume(
+        let runs = run_charged_delegate_resume(
             contract_handler,
             park_ctx,
             prompter,
+            fair_queue,
             delegate_park::DelegateResume {
                 delegate_key,
                 epoch,
@@ -6820,6 +7300,7 @@ where
                 contract_ops: Vec::new(),
                 unresolved_contract_ops: Vec::new(),
             },
+            tokio::time::Instant::now,
         )
         .await;
         // NOTHING WAS FORCE-RESUMED, so nothing is charged and nothing is
@@ -6944,7 +7425,7 @@ where
         //
         // Dropping the resume drops `contract_ops` with it, so
         // `apply_resolved_contract_op` never runs and
-        // `delegate_interest::record` never runs. But a `Subscribed` outcome
+        // `delegate_interest::record_batched` never runs. But a `Subscribed` outcome
         // means `run_executor_subscribe` ALREADY called `add_local_client` —
         // on the network path via `finalize_originator_subscribe`, or directly
         // on the local-hit path. With no hold recorded, `release_delegate` and
@@ -7032,11 +7513,14 @@ where
         // succeeded, and a stall for this one operation (#5831).
         match resolved.fetched {
             delegate_park::FetchDisposition::RetryInline => {
-                all_inbound
-                    .push(run_deferred_upsert_inline(contract_handler, resolved.pending).await);
+                all_inbound.push(
+                    run_deferred_upsert_inline(contract_handler, &delegate_key, resolved.pending)
+                        .await,
+                );
             }
             delegate_park::FetchDisposition::Resolved(_) => {
-                all_inbound.push(apply_resolved_upsert(contract_handler, resolved).await);
+                all_inbound
+                    .push(apply_resolved_upsert(contract_handler, &delegate_key, resolved).await);
             }
         }
     }
@@ -7070,6 +7554,7 @@ where
             contract_handler,
             resolved,
             &delegate_key,
+            origin_contract.as_ref(),
         ));
     }
     // Network operations the off-loop task never resolved (panic, cancellation,
@@ -7171,9 +7656,16 @@ where
             // A resumed run that fans out to apps delivers to the user it
             // belongs to, carried in its continuation: on a hosted node only
             // that user's registrations, and nobody when it has no user.
-            delegate_park::Delivery::Apps => {
+            delegate_park::Delivery::Apps(scope) => {
                 let hosted = contract_handler.executor().hosted_mode();
-                route_notification_outbound(&delegate_key, hosted, user_context.as_ref(), messages)
+                let served = served_apps(contract_handler.executor(), &delegate_key, scope);
+                route_notification_outbound(
+                    &delegate_key,
+                    hosted,
+                    user_context.as_ref(),
+                    &served,
+                    messages,
+                )
             }
         },
         // #5263 propagation from a RESUMED run: the client behind the park
@@ -7192,7 +7684,7 @@ where
                     );
                 }
             }
-            delegate_park::Delivery::Apps => {}
+            delegate_park::Delivery::Apps(_) => {}
         },
     }
 
@@ -7301,7 +7793,9 @@ async fn run_queued_notification<CH, P>(
         prompter,
         park.map(|park| ParkingCtx {
             park,
-            delivery: delegate_park::Delivery::Apps,
+            delivery: delegate_park::Delivery::Apps(delegate_park::PushScope::Contract(
+                contract_id,
+            )),
             node_wide_duty: false,
             carried_responder: &mut no_responder,
         }),
@@ -7324,7 +7818,12 @@ async fn run_queued_notification<CH, P>(
         DelegateRunOutcome::Completed(outbound) => {
             // Notifications are queued only on a node that is not hosted.
             let hosted = contract_handler.executor().hosted_mode();
-            route_notification_outbound(delegate_key, hosted, None, outbound);
+            let served = served_apps(
+                contract_handler.executor(),
+                delegate_key,
+                delegate_park::PushScope::Contract(contract_id),
+            );
+            route_notification_outbound(delegate_key, hosted, None, &served, outbound);
         }
     }
 }
@@ -7501,6 +8000,11 @@ where
                 contract,
                 true,
                 origin == PutOrigin::RelayedPutStore,
+                if origin == PutOrigin::GetCacheWrite {
+                    executor::UpsertBroadcastPolicy::SuppressFreshInstall
+                } else {
+                    executor::UpsertBroadcastPolicy::Always
+                },
             )
             .await
             {
@@ -7636,6 +8140,7 @@ where
                 None,
                 false,
                 false,
+                executor::UpsertBroadcastPolicy::Always,
             )
             .await
             {
@@ -7839,6 +8344,7 @@ where
             client_id,
             summary,
             subscriber_listener,
+            user,
         } => {
             // #4681: surface a registration failure to the client instead of
             // returning a success response that client_events.rs would convert
@@ -7849,15 +8355,21 @@ where
                 client_id,
                 subscriber_listener,
                 summary,
+                user,
             );
             if let Err(err) = &result {
-                tracing::warn!(
-                    contract = %key,
-                    client = %client_id,
-                    error = %err,
-                    phase = "registration_failed",
-                    "Error registering subscriber listener"
-                );
+                static REG_ERR_LOG: crate::util::log_limiter::LogLimiter =
+                    crate::util::log_limiter::LogLimiter::once_a_minute();
+                if let Some(suppressed) = REG_ERR_LOG.permit() {
+                    tracing::warn!(
+                        contract = %key,
+                        client = %client_id,
+                        error = %err,
+                        suppressed,
+                        phase = "registration_failed",
+                        "Error registering subscriber listener (logged at most once a minute)"
+                    );
+                }
             }
 
             // If the caller disconnected, just log and continue.
@@ -7873,6 +8385,25 @@ where
                     error = %error,
                     contract = %key,
                     "Failed to send RegisterSubscriberListener response (client may have disconnected)"
+                );
+            }
+        }
+        ContractHandlerEvent::UnregisterSubscriberListener { key, client_id } => {
+            let was_subscribed = contract_handler
+                .executor()
+                .remove_client_subscription(key, client_id);
+            if let Err(error) = contract_handler
+                .channel()
+                .send_to_sender(
+                    id,
+                    ContractHandlerEvent::UnregisterSubscriberListenerResponse { was_subscribed },
+                )
+                .await
+            {
+                tracing::debug!(
+                    error = %error,
+                    contract = %key,
+                    "Failed to send UnregisterSubscriberListener response (client may have disconnected)"
                 );
             }
         }
@@ -8042,6 +8573,7 @@ where
         | ContractHandlerEvent::UpdateResponse { .. }
         | ContractHandlerEvent::UpdateNoChange { .. }
         | ContractHandlerEvent::RegisterSubscriberListenerResponse { .. }
+        | ContractHandlerEvent::UnregisterSubscriberListenerResponse { .. }
         | ContractHandlerEvent::QuerySubscriptionsResponse
         | ContractHandlerEvent::GetSummaryResponse { .. }
         | ContractHandlerEvent::GetDeltaResponse { .. }
@@ -8147,6 +8679,8 @@ pub(crate) enum ContractError {
     IOError(#[from] std::io::Error),
     #[error("no response received from handler")]
     NoEvHandlerResponse,
+    #[error("timed out waiting for handler response after {0:?}")]
+    HandlerTimeout(std::time::Duration),
     #[error("fatal executor error for contract {key}: {error}")]
     FatalExecutorError {
         key: ContractKey,
@@ -8165,6 +8699,11 @@ pub(crate) enum ContractError {
          limits. Recompile the contract with `--release` before publishing."
     )]
     DebugWasmRejected { sections: String },
+    /// A contract this node does not hold arrived with parameters over
+    /// [`crate::wasm_runtime::MAX_PARAMETERS_SIZE`]. Rejected before it is
+    /// stored or forwarded.
+    #[error("{0}")]
+    ParametersTooLarge(crate::wasm_runtime::ParametersTooLarge),
 }
 
 #[cfg(test)]
@@ -8325,24 +8864,24 @@ mod tests {
     /// Remove `//` line comments and `/* */` block comments, preserving
     /// newlines so line-oriented reasoning still works.
     ///
-    /// Block comments as well as line comments: `/* */` around a call is the
-    /// same defeat one syntax over, and a guard that catches only the variant
-    /// you thought of is a search with a blind spot.
-    ///
-    /// Known limits. It is not a Rust lexer, so a `//` inside a string literal
-    /// starts a "comment" and the rest of that line is dropped; and Rust block
-    /// comments nest, which this does not model. Either only REMOVES text. For
-    /// a pin that requires text to be PRESENT that fails loud (red). For a pin
-    /// that requires text to be ABSENT, such as the spawned-body check in
-    /// `every_loop_delegate_run_goes_through_the_round_trip_chokepoint`, removed text can
-    /// hide a needle or a brace and fail quiet (green). Neither shape occurs in
-    /// the scanned code today.
-    pub(crate) fn strip_comments(src: &str) -> String {
+    /// Internal shared Rust comment/literal scanner. When `blank_literals` is
+    /// `true`, replaces the interiors of string, raw-string, and char literals
+    /// with spaces (preserving quotes and newlines) so brace/token scanners
+    /// cannot be confused by `{`, `}`, or identifier text inside literals.
+    fn strip_comments_impl(src: &str, blank_literals: bool) -> String {
         enum S {
             Code,
             Line,
-            Block,
+            Block(usize),
         }
+        let is_ident_continue = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+        let push_lit_char = |out: &mut String, ch: char| {
+            if blank_literals && ch != '\n' {
+                out.push(' ');
+            } else {
+                out.push(ch);
+            }
+        };
         let chars: Vec<char> = src.chars().collect();
         let mut out = String::with_capacity(src.len());
         let mut state = S::Code;
@@ -8352,13 +8891,114 @@ mod tests {
             let next = chars.get(i + 1).copied();
             match state {
                 S::Code => {
+                    // Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#.
+                    // Reject `r` inside a longer identifier such as `str` or `for`.
+                    let raw_start = if c == 'r' {
+                        let prev_ok = match i.checked_sub(1).map(|p| chars[p]) {
+                            None => true,
+                            Some('b' | 'c') => i < 2 || !is_ident_continue(chars[i - 2]),
+                            Some(prev) => !is_ident_continue(prev),
+                        };
+                        if prev_ok {
+                            let mut j = i + 1;
+                            while j < chars.len() && chars[j] == '#' {
+                                j += 1;
+                            }
+                            if j < chars.len() && chars[j] == '"' {
+                                Some((j - (i + 1), j))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((hashes, quote_idx)) = raw_start {
+                        for &ch in &chars[i..=quote_idx] {
+                            out.push(ch);
+                        }
+                        i = quote_idx + 1;
+                        while i < chars.len() {
+                            let ch = chars[i];
+                            i += 1;
+                            if ch == '"'
+                                && i + hashes <= chars.len()
+                                && chars[i..i + hashes].iter().all(|&h| h == '#')
+                            {
+                                out.push('"');
+                                for &h in &chars[i..i + hashes] {
+                                    out.push(h);
+                                }
+                                i += hashes;
+                                break;
+                            }
+                            push_lit_char(&mut out, ch);
+                        }
+                        continue;
+                    }
+                    // Normal string literal (with backslash escapes).
+                    if c == '"' {
+                        out.push(c);
+                        i += 1;
+                        while i < chars.len() {
+                            let ch = chars[i];
+                            i += 1;
+                            if ch == '\\' {
+                                push_lit_char(&mut out, ch);
+                                if i < chars.len() {
+                                    push_lit_char(&mut out, chars[i]);
+                                    i += 1;
+                                }
+                            } else if ch == '"' {
+                                out.push('"');
+                                break;
+                            } else {
+                                push_lit_char(&mut out, ch);
+                            }
+                        }
+                        continue;
+                    }
+                    // Char literal (`'a'`, `'/'`, `'"'`, `'\''`, `'\u{1234}'`)
+                    // without mistaking a lifetime (`'static`, `'a`) for a char.
+                    if c == '\'' {
+                        if next == Some('\\') {
+                            out.push('\'');
+                            push_lit_char(&mut out, '\\');
+                            i += 2;
+                            if i < chars.len() {
+                                push_lit_char(&mut out, chars[i]);
+                                i += 1;
+                            }
+                            while i < chars.len() && chars[i] != '\n' {
+                                let ch = chars[i];
+                                i += 1;
+                                if ch == '\'' {
+                                    out.push('\'');
+                                    break;
+                                }
+                                push_lit_char(&mut out, ch);
+                            }
+                            continue;
+                        }
+                        if next.is_some_and(|n| n != '\'' && n != '\n')
+                            && chars.get(i + 2) == Some(&'\'')
+                        {
+                            out.push('\'');
+                            push_lit_char(&mut out, chars[i + 1]);
+                            out.push('\'');
+                            i += 3;
+                            continue;
+                        }
+                    }
                     if c == '/' && next == Some('/') {
                         state = S::Line;
                         i += 2;
                         continue;
                     }
                     if c == '/' && next == Some('*') {
-                        state = S::Block;
+                        state = S::Block(1);
                         i += 2;
                         continue;
                     }
@@ -8370,9 +9010,21 @@ mod tests {
                         out.push('\n');
                     }
                 }
-                S::Block => {
+                S::Block(depth) => {
+                    if c == '/' && next == Some('*') {
+                        state = S::Block(depth + 1);
+                        i += 2;
+                        continue;
+                    }
                     if c == '*' && next == Some('/') {
-                        state = S::Code;
+                        if depth == 1 {
+                            state = S::Code;
+                            // Emit a separating space so `let mut/*c*/x` never
+                            // pastes adjacent tokens into `let mutx`.
+                            out.push(' ');
+                        } else {
+                            state = S::Block(depth - 1);
+                        }
                         i += 2;
                         continue;
                     }
@@ -8384,6 +9036,98 @@ mod tests {
             i += 1;
         }
         out
+    }
+
+    /// Block comments as well as line comments: `/* */` around a call is the
+    /// same defeat one syntax over, and a guard that catches only the variant
+    /// you thought of is a search with a blind spot.
+    ///
+    /// Models nested Rust block comments (`/* /* inner */ outer */`) and skips
+    /// string, raw-string (`r#*"..."#*`, `br#*"..."#*`, `cr#*"..."#*`), and
+    /// char literals (without misclassifying lifetimes like `'static`) so `//`
+    /// and `/*` inside literals never start a false comment and inner `*/`
+    /// never leaks commented-out code back into the output.
+    pub(crate) fn strip_comments(src: &str) -> String {
+        strip_comments_impl(src, false)
+    }
+
+    /// Like [`strip_comments`], and also blanks the contents of string,
+    /// raw-string, and char literals to spaces so brace counters and token
+    /// searches cannot be spoofed or desynchronized by literal contents.
+    pub(crate) fn strip_comments_and_literals(src: &str) -> String {
+        strip_comments_impl(src, true)
+    }
+
+    #[test]
+    fn strip_comments_handles_nested_blocks_and_string_literals() {
+        // Nested block comments must not leak commented-out code after the inner `*/`.
+        let nested = "/* /* inner */ hidden_call(); */ live_call();";
+        let stripped = strip_comments(nested);
+        assert!(
+            !stripped.contains("hidden_call"),
+            "nested block comment leaked code: {stripped:?}"
+        );
+        assert!(stripped.contains("live_call()"));
+
+        // Single-line block comments must separate tokens rather than pasting them.
+        let pasted = strip_comments("let mut/*c*/_epoch_guard = 1; /* \" */ let ok = 2;");
+        assert!(
+            pasted.contains("let mut _epoch_guard = 1;"),
+            "block comment pasted tokens: {pasted:?}"
+        );
+        assert!(pasted.contains("let ok = 2;"));
+
+        // `//` and `/*` inside normal, escaped, raw, and char literals must not start comments.
+        let with_strings = r###"
+            let a = "https://example.com /* not a comment";
+            let b = "escaped \" /* still string";
+            let b2 = "\\";
+            let b3 = "\\\"";
+            let c = r#"/* raw comment-like "#;
+            let c2 = r"";
+            let c3 = cr#"/* c-raw "#;
+            let d = br##"/* "# still raw"##;
+            let e = '/';
+            let f = '"';
+            let g = '\'';
+            let h = '\\';
+            let i = b'"';
+            let j = b'\\';
+            fn keep<'a>(s: &'a str) -> &'static str { "ok" }
+            // trailing line comment
+        "###;
+        let stripped = strip_comments(with_strings);
+        assert!(
+            stripped.contains("let b ="),
+            "string truncated code: {stripped}"
+        );
+        assert!(
+            stripped.contains("let b2 ="),
+            "escaped quote broke string: {stripped}"
+        );
+        assert!(
+            stripped.contains("let c ="),
+            "escaped backslash broke string: {stripped}"
+        );
+        assert!(
+            stripped.contains("let d ="),
+            "raw string broke parsing: {stripped}"
+        );
+        assert!(
+            stripped.contains("fn keep<'a>"),
+            "char/raw string ate code: {stripped}"
+        );
+        assert!(
+            !stripped.contains("trailing line comment"),
+            "line comment was not stripped"
+        );
+
+        // `strip_comments_and_literals` must blank literal interiors including braces.
+        let blanked = strip_comments_and_literals(
+            r##"let _ = "{"; let _ = r#"}"#; let _ = '}'; let ok = 1;"##,
+        );
+        assert!(!blanked.contains('{') && !blanked.contains('}'));
+        assert!(blanked.contains("let ok = 1;"));
     }
 
     /// Byte index just past the `}` matching the `{` at `open`.
@@ -9563,6 +10307,8 @@ mod tests {
             "dispatch_delegate_request",
             "run_lane_unit",
             "run_lane_unit_boxed",
+            // The loop's lane-unit drain, which passes the unit's claim in.
+            "run_charged_lane_unit",
             "run_queued_notification",
         ];
         // Take the claim themselves, and the call that takes it.
@@ -9849,6 +10595,56 @@ mod tests {
         assert!(
             serve.contains("respond(responder, id, Err(err))"),
             "the lane must answer a classified error with Err: {serve}"
+        );
+    }
+
+    #[test]
+    fn delegate_response_values_does_not_duplicate_executor_error_log() {
+        let key = DelegateKey::new(
+            [0x51; 32],
+            freenet_stdlib::prelude::CodeHash::new([0x52; 32]),
+        );
+        let (logs, guard) = crate::util::test_log_capture::install();
+        let err = ExecutorError::other(anyhow::anyhow!("delegate failed"));
+        let res = super::delegate_response_values(Err(err), &key);
+        drop(guard);
+        assert!(res.is_err());
+        {
+            let captured = logs.lock().unwrap();
+            assert!(
+                !captured.iter().any(|l| l.starts_with("ERROR")),
+                "delegate_response_values must not duplicate ERROR log on Err: {captured:?}"
+            );
+            assert!(
+                captured
+                    .iter()
+                    .any(|l| l.starts_with("DEBUG") && l.contains("execution_failed")),
+                "delegate_response_values must record Err at DEBUG with execution_failed: {captured:?}"
+            );
+        }
+
+        // Unexpected Ok variant is a real invariant violation and must still log ERROR.
+        let (logs, guard) = crate::util::test_log_capture::install();
+        let res_unexpected = super::delegate_response_values(
+            Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
+                freenet_stdlib::client_api::ContractResponse::UpdateResponse {
+                    key: ContractKey::from_id_and_code(
+                        ContractInstanceId::new([0x53; 32]),
+                        freenet_stdlib::prelude::CodeHash::new([0x54; 32]),
+                    ),
+                    summary: freenet_stdlib::prelude::StateSummary::from(vec![]),
+                },
+            )),
+            &key,
+        );
+        drop(guard);
+        assert!(res_unexpected.is_err());
+        let captured = logs.lock().unwrap();
+        assert!(
+            captured
+                .iter()
+                .any(|l| l.starts_with("ERROR") && l.contains("unexpected_response")),
+            "unexpected response variant must still log ERROR: {captured:?}"
         );
     }
 
@@ -10480,6 +11276,7 @@ mod tests {
                 client_id: crate::client_events::ClientId::next(),
                 summary: None,
                 subscriber_listener: tokio::sync::mpsc::channel(64).0,
+                user: None,
             },
         )
         .await;
@@ -10926,6 +11723,11 @@ pub(crate) mod source_pin_util {
     /// the copies are what drift.
     pub(crate) fn strip_comments(src: &str) -> String {
         super::tests::strip_comments(src)
+    }
+
+    /// See [`super::tests::strip_comments_and_literals`].
+    pub(crate) fn strip_comments_and_literals(src: &str) -> String {
+        super::tests::strip_comments_and_literals(src)
     }
 }
 
@@ -11635,6 +12437,724 @@ mod hol_4391_tests {
         handle.abort();
     }
 
+    async fn build_op_manager_for_gcw(
+        id: &str,
+    ) -> (
+        Arc<crate::node::OpManager>,
+        crate::node::EventLoopNotificationsReceiver,
+        Box<dyn std::any::Any + Send>,
+    ) {
+        let config_args = crate::config::ConfigArgs {
+            id: Some(id.to_string()),
+            mode: Some(crate::contract::executor::OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+
+        let (notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, ch_channel, wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, result_router_rx) = tokio::sync::mpsc::channel(100);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+
+        let op_manager = Arc::new(
+            crate::node::OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        op_manager.ring.attach_op_manager(&op_manager);
+
+        let guards: Box<dyn std::any::Any + Send> =
+            Box::new((ch_channel, wait_for_event, result_router_rx, task_monitor));
+        (op_manager, notification_rx, guards)
+    }
+
+    fn drain_broadcasts_for(
+        notifications: &mut crate::node::EventLoopNotificationsReceiver,
+        target_key: ContractKey,
+    ) -> Vec<WrappedState> {
+        let mut out = Vec::new();
+        let mut kept = Vec::new();
+        while let Ok(ev) = notifications.notifications_receiver.try_recv() {
+            match ev {
+                Either::Right(crate::message::NodeEvent::BroadcastStateChange {
+                    key,
+                    new_state,
+                    ..
+                }) if key == target_key => {
+                    out.push(new_state);
+                }
+                other => kept.push(other),
+            }
+        }
+        let _ = kept;
+        out
+    }
+
+    /// Fresh `PutOrigin::GetCacheWrite` installs store locally fetched GET state
+    /// without triggering a network `BroadcastStateChange` (the network already
+    /// holds that state), while still running local fan-out (subscribed
+    /// delegates and WebSocket clients). Overwrites and CRDT merges of an
+    /// already-hosted contract ALWAYS broadcast so downstream subscribers do not
+    /// stay stuck on stale state. `LocalClient`, `RelayedPutStore`, and
+    /// `UpdateAutoFetch` always broadcast.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn get_cache_write_suppresses_broadcast_while_preserving_local_fanout_and_merges() {
+        use crate::contract::executor::mock_wasm_runtime::UpdateOverride;
+
+        struct DelegateSubGuard {
+            id: ContractInstanceId,
+            delegate: DelegateKey,
+        }
+        impl Drop for DelegateSubGuard {
+            fn drop(&mut self) {
+                crate::wasm_runtime::delegate_subscriptions::unsubscribe(
+                    &self.id,
+                    &self.delegate,
+                    crate::wasm_runtime::delegate_subscriptions::Durability::InMemoryOnly,
+                );
+            }
+        }
+
+        let (op_manager, mut notifications, _guards) =
+            build_op_manager_for_gcw("gcw-suppress-broadcast").await;
+        let (send, rcv, _) = handler::contract_handler_channel();
+        let mut handler =
+            MockWasmContractHandler::new_test(rcv, Some(op_manager.clone()), "gcw_bcast").await;
+
+        let contract_a = make_contract(b"gcw_suppress_contract_a");
+        let key_a = contract_a.key();
+        let contract_merge = make_contract(b"gcw_suppress_contract_merge");
+        let key_merge = contract_merge.key();
+        let contract_local = make_contract(b"gcw_suppress_contract_local");
+        let key_local = contract_local.key();
+        let contract_relayed = make_contract(b"gcw_suppress_contract_relayed");
+        let key_relayed = contract_relayed.key();
+        let contract_autofetch = make_contract(b"gcw_suppress_contract_autofetch");
+        let key_autofetch = contract_autofetch.key();
+
+        // Register a local delegate and a local WebSocket notifier on contract_a.
+        let delegate = DelegateKey::new([0x41; 32], CodeHash::new([0x41; 32]));
+        crate::wasm_runtime::delegate_subscriptions::subscribe(
+            *key_a.id(),
+            &delegate,
+            crate::wasm_runtime::delegate_subscriptions::Durability::InMemoryOnly,
+        );
+        let _sub_guard = DelegateSubGuard {
+            id: *key_a.id(),
+            delegate: delegate.clone(),
+        };
+        let (delegate_tx, mut delegate_rx) = tokio::sync::mpsc::channel(8);
+        handler.executor().set_delegate_notification_tx(delegate_tx);
+
+        let (ws_tx, mut ws_rx) = tokio::sync::mpsc::channel(8);
+        handler
+            .executor()
+            .register_contract_notifier(
+                *key_a.id(),
+                crate::client_events::ClientId::FIRST,
+                ws_tx,
+                None,
+                None,
+            )
+            .expect("register WS notifier");
+
+        // CRDT merge contract: concatenates current + incoming when distinct,
+        // producing a synthesized state strictly different from incoming.
+        handler.runtime_mut().update_overrides.insert(
+            *key_merge.id(),
+            UpdateOverride::MergeWith(|cur, inc| {
+                if cur == inc {
+                    cur.to_vec()
+                } else {
+                    let mut out = cur.to_vec();
+                    out.extend_from_slice(inc);
+                    out
+                }
+            }),
+        );
+
+        let handle = GlobalExecutor::spawn(contract_handling(
+            handler,
+            crate::contract::user_input::AutoApprovePrompter,
+        ));
+
+        async fn send_put(
+            send: &handler::ContractHandlerChannel<handler::SenderHalve>,
+            contract: ContractContainer,
+            state: &[u8],
+            origin: PutOrigin,
+        ) -> WrappedState {
+            let key = contract.key();
+            let state = WrappedState::new(state.to_vec());
+            let resp = send
+                .send_to_handler(ContractHandlerEvent::PutQuery {
+                    key,
+                    state,
+                    related_contracts: RelatedContracts::default(),
+                    contract: Some(contract),
+                    origin,
+                })
+                .await
+                .expect("PUT must respond");
+            match resp {
+                ContractHandlerEvent::PutResponse { new_value, .. } => {
+                    new_value.expect("PUT must succeed")
+                }
+                other => panic!("expected PutResponse, got {other}"),
+            }
+        }
+
+        // 1. Fresh install via GetCacheWrite: no network broadcast, local legs still fire.
+        send_put(
+            &send,
+            contract_a.clone(),
+            b"gcw_v1",
+            PutOrigin::GetCacheWrite,
+        )
+        .await;
+        let bcasts_a1 = drain_broadcasts_for(&mut notifications, key_a);
+        assert!(
+            bcasts_a1.is_empty(),
+            "fresh GetCacheWrite must NOT emit NodeEvent::BroadcastStateChange; got {}",
+            bcasts_a1.len()
+        );
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(key_a.id())
+                .get(crate::operations::update::propagation_stats::PropagationEvent::SuppressedFreshInstallBroadcast),
+            1,
+            "fresh GetCacheWrite suppression must record SuppressedFreshInstallBroadcast"
+        );
+        let d_note = tokio::time::timeout(Duration::from_secs(2), delegate_rx.recv())
+            .await
+            .expect("delegate notification must arrive on GetCacheWrite install")
+            .expect("delegate channel open");
+        assert_eq!(d_note.new_state.as_ref().as_ref(), b"gcw_v1");
+        let ws_note = tokio::time::timeout(Duration::from_secs(2), ws_rx.recv())
+            .await
+            .expect("WS notification must arrive on GetCacheWrite install")
+            .expect("WS channel open");
+        assert!(
+            matches!(
+                ws_note.as_result(),
+                Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
+                    freenet_stdlib::client_api::ContractResponse::UpdateNotification { .. }
+                ))
+            ),
+            "expected WS UpdateNotification, got {ws_note:?}"
+        );
+
+        // 2. Stale overwrite via GetCacheWrite on an already-hosted contract:
+        //    MUST broadcast so downstream subscribers do not stay stuck on stale
+        //    state, AND local delegate still receives the update.
+        send_put(
+            &send,
+            contract_a.clone(),
+            b"gcw_v2",
+            PutOrigin::GetCacheWrite,
+        )
+        .await;
+        let bcasts_a2 = drain_broadcasts_for(&mut notifications, key_a);
+        assert_eq!(
+            bcasts_a2.len(),
+            1,
+            "GetCacheWrite overwrite of already-hosted contract MUST emit BroadcastStateChange"
+        );
+        assert_eq!(bcasts_a2[0].as_ref(), b"gcw_v2");
+        let d_note2 = tokio::time::timeout(Duration::from_secs(2), delegate_rx.recv())
+            .await
+            .expect("delegate notification must arrive on GetCacheWrite overwrite")
+            .expect("delegate channel open");
+        assert_eq!(d_note2.new_state.as_ref().as_ref(), b"gcw_v2");
+
+        // 3. CRDT merge synthesis via GetCacheWrite (updated_state != incoming): MUST broadcast.
+        send_put(
+            &send,
+            contract_merge.clone(),
+            b"local",
+            PutOrigin::GetCacheWrite,
+        )
+        .await;
+        assert!(
+            drain_broadcasts_for(&mut notifications, key_merge).is_empty(),
+            "initial GetCacheWrite on merge contract must not broadcast"
+        );
+        send_put(
+            &send,
+            contract_merge.clone(),
+            b"+remote",
+            PutOrigin::GetCacheWrite,
+        )
+        .await;
+        let bcasts_merge = drain_broadcasts_for(&mut notifications, key_merge);
+        assert_eq!(
+            bcasts_merge.len(),
+            1,
+            "GetCacheWrite CRDT merge synthesizing updated_state != incoming MUST broadcast"
+        );
+        assert_eq!(bcasts_merge[0].as_ref(), b"local+remote");
+
+        // 4. LocalClient PUT MUST broadcast.
+        send_put(&send, contract_local, b"local_put", PutOrigin::LocalClient).await;
+        let bcasts_local = drain_broadcasts_for(&mut notifications, key_local);
+        assert_eq!(
+            bcasts_local.len(),
+            1,
+            "LocalClient PUT must emit BroadcastStateChange"
+        );
+
+        // 5. RelayedPutStore PUT MUST broadcast.
+        send_put(
+            &send,
+            contract_relayed,
+            b"relayed_put",
+            PutOrigin::RelayedPutStore,
+        )
+        .await;
+        let bcasts_relayed = drain_broadcasts_for(&mut notifications, key_relayed);
+        assert_eq!(
+            bcasts_relayed.len(),
+            1,
+            "RelayedPutStore PUT must emit BroadcastStateChange"
+        );
+
+        // 6. UpdateAutoFetch PUT (fresh install from UPDATE auto-fetch) MUST broadcast.
+        send_put(
+            &send,
+            contract_autofetch,
+            b"autofetch_put",
+            PutOrigin::UpdateAutoFetch,
+        )
+        .await;
+        let bcasts_autofetch = drain_broadcasts_for(&mut notifications, key_autofetch);
+        assert_eq!(
+            bcasts_autofetch.len(),
+            1,
+            "UpdateAutoFetch PUT must emit BroadcastStateChange"
+        );
+        for k in [key_local, key_relayed, key_autofetch] {
+            assert_eq!(
+                op_manager
+                    .update_propagation_stats
+                    .events_for_test(k.id())
+                    .get(crate::operations::update::propagation_stats::PropagationEvent::SuppressedFreshInstallBroadcast),
+                0,
+                "Always-policy PUT must not record SuppressedFreshInstallBroadcast"
+            );
+        }
+
+        handle.abort();
+    }
+
+    /// A `PutOrigin::GetCacheWrite` that defers for a missing related contract
+    /// must preserve `UpsertBroadcastPolicy::SuppressFreshInstall` through
+    /// `ResumePayload` / `DeferredResume` / `handle_deferred_resume`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn deferred_get_cache_write_preserves_broadcast_suppression_across_resume() {
+        let _guard = TEST_GUARD.lock().await;
+        let (op_manager, mut notifications, _guards) =
+            build_op_manager_for_gcw("gcw-deferred-resume").await;
+        let contract_a = make_contract(b"gcw_defer_a");
+        let key_a = contract_a.key();
+        let contract_b = make_contract(b"gcw_defer_b");
+        let key_b = contract_b.key();
+        let id_b = *key_b.id();
+
+        let (send, rcv, _) = handler::contract_handler_channel();
+        let mut handler =
+            MockWasmContractHandler::new_test(rcv, Some(op_manager.clone()), "gcw_defer").await;
+        handler
+            .runtime_mut()
+            .validate_overrides
+            .insert(*key_a.id(), ValidateOverride::RequestRelated(vec![id_b]));
+
+        let b_stored = Arc::new(tokio::sync::Notify::new());
+        let b_stored_inner = b_stored.clone();
+        let fetch_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fetch_count_inner = fetch_count.clone();
+        let _override_guard = OverrideGuard::install(Arc::new(move |missing| {
+            let b_stored = b_stored_inner.clone();
+            let fetch_count = fetch_count_inner.clone();
+            Box::pin(async move {
+                fetch_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                b_stored.notified().await;
+                Ok(missing
+                    .into_iter()
+                    .map(|id| (id, WrappedState::new(b"fetched_b".to_vec())))
+                    .collect())
+            })
+        }));
+
+        let handle = GlobalExecutor::spawn(contract_handling(
+            handler,
+            crate::contract::user_input::AutoApprovePrompter,
+        ));
+
+        let cache_write = send.send_to_handler_prioritized(
+            ContractHandlerEvent::PutQuery {
+                key: key_a,
+                state: WrappedState::new(b"a_state".to_vec()),
+                related_contracts: RelatedContracts::default(),
+                contract: Some(contract_a),
+                origin: PutOrigin::GetCacheWrite,
+            },
+            fair_queue::Priority::NetworkRelay,
+        );
+        let store_b = async {
+            put_local(&send, contract_b, WrappedState::new(b"fetched_b".to_vec())).await;
+            b_stored.notify_one();
+        };
+
+        let (resp, _) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(cache_write, store_b)
+        })
+        .await
+        .expect("deferred GetCacheWrite must resume and respond");
+
+        match resp.expect("deferred GetCacheWrite must respond") {
+            ContractHandlerEvent::PutResponse { new_value, .. } => {
+                new_value.expect("deferred GetCacheWrite must succeed");
+            }
+            other => panic!("expected PutResponse, got {other}"),
+        }
+
+        let mut saw_a = 0usize;
+        let mut saw_b = 0usize;
+        while let Ok(ev) = notifications.notifications_receiver.try_recv() {
+            if let Either::Right(crate::message::NodeEvent::BroadcastStateChange { key, .. }) = ev {
+                if key == key_a {
+                    saw_a += 1;
+                } else if key == key_b {
+                    saw_b += 1;
+                }
+            }
+        }
+        assert_eq!(
+            saw_b, 1,
+            "LocalClient store of B must emit BroadcastStateChange"
+        );
+        assert_eq!(
+            fetch_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "off-loop related-contract fetch must have actually deferred and resumed"
+        );
+        assert_eq!(
+            saw_a, 0,
+            "deferred GetCacheWrite of A must NOT emit BroadcastStateChange after resume"
+        );
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(key_a.id())
+                .get(crate::operations::update::propagation_stats::PropagationEvent::SuppressedFreshInstallBroadcast),
+            1,
+            "deferred GetCacheWrite suppression must record SuppressedFreshInstallBroadcast"
+        );
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(key_b.id())
+                .get(crate::operations::update::propagation_stats::PropagationEvent::SuppressedFreshInstallBroadcast),
+            0
+        );
+
+        handle.abort();
+    }
+
+    /// Deferred PUTs with `UpsertBroadcastPolicy::Always` (`LocalClient` and
+    /// `UpdateAutoFetch`) MUST still emit `BroadcastStateChange` after resuming
+    /// from an off-loop related-contract fetch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn deferred_always_policy_put_still_broadcasts_after_resume() {
+        let _guard = TEST_GUARD.lock().await;
+        for (idx, origin) in [PutOrigin::LocalClient, PutOrigin::UpdateAutoFetch]
+            .into_iter()
+            .enumerate()
+        {
+            let label = format!("gcw-deferred-always-{idx}");
+            let (op_manager, mut notifications, _guards) = build_op_manager_for_gcw(&label).await;
+            let contract_a = make_contract(format!("always_defer_a_{idx}").as_bytes());
+            let key_a = contract_a.key();
+            let contract_b = make_contract(format!("always_defer_b_{idx}").as_bytes());
+            let key_b = contract_b.key();
+            let id_b = *key_b.id();
+
+            let (send, rcv, _) = handler::contract_handler_channel();
+            let mut handler = MockWasmContractHandler::new_test(
+                rcv,
+                Some(op_manager.clone()),
+                &format!("always_defer_{idx}"),
+            )
+            .await;
+            handler
+                .runtime_mut()
+                .validate_overrides
+                .insert(*key_a.id(), ValidateOverride::RequestRelated(vec![id_b]));
+
+            let b_stored = Arc::new(tokio::sync::Notify::new());
+            let b_stored_inner = b_stored.clone();
+            let fetch_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let fetch_count_inner = fetch_count.clone();
+            let _override_guard = OverrideGuard::install(Arc::new(move |missing| {
+                let b_stored = b_stored_inner.clone();
+                let fetch_count = fetch_count_inner.clone();
+                Box::pin(async move {
+                    fetch_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    b_stored.notified().await;
+                    Ok(missing
+                        .into_iter()
+                        .map(|id| (id, WrappedState::new(b"fetched_b".to_vec())))
+                        .collect())
+                })
+            }));
+
+            let handle = GlobalExecutor::spawn(contract_handling(
+                handler,
+                crate::contract::user_input::AutoApprovePrompter,
+            ));
+
+            let deferred_put = send.send_to_handler_prioritized(
+                ContractHandlerEvent::PutQuery {
+                    key: key_a,
+                    state: WrappedState::new(b"a_state".to_vec()),
+                    related_contracts: RelatedContracts::default(),
+                    contract: Some(contract_a),
+                    origin,
+                },
+                fair_queue::Priority::NetworkRelay,
+            );
+            let store_b = async {
+                put_local(&send, contract_b, WrappedState::new(b"fetched_b".to_vec())).await;
+                b_stored.notify_one();
+            };
+
+            let (resp, _) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(deferred_put, store_b)
+            })
+            .await
+            .expect("deferred Always-policy PUT must resume and respond");
+            match resp.expect("deferred PUT response") {
+                ContractHandlerEvent::PutResponse { new_value, .. } => {
+                    new_value.expect("deferred Always-policy PUT must succeed");
+                }
+                other => panic!("expected PutResponse, got {other}"),
+            }
+
+            let mut saw_a = 0usize;
+            while let Ok(ev) = notifications.notifications_receiver.try_recv() {
+                if let Either::Right(crate::message::NodeEvent::BroadcastStateChange {
+                    key, ..
+                }) = ev
+                {
+                    if key == key_a {
+                        saw_a += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                fetch_count.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "{origin:?}: must have deferred and resumed"
+            );
+            assert_eq!(
+                saw_a, 1,
+                "{origin:?}: deferred Always-policy PUT MUST emit BroadcastStateChange after resume"
+            );
+            assert_eq!(
+                op_manager
+                    .update_propagation_stats
+                    .events_for_test(key_a.id())
+                    .get(crate::operations::update::propagation_stats::PropagationEvent::SuppressedFreshInstallBroadcast),
+                0
+            );
+            handle.abort();
+        }
+    }
+
+    /// A fresh `PutOrigin::GetCacheWrite` MUST still emit `BroadcastStateChange`
+    /// whenever `ring.contract_in_use(&key)` is true at commit time (pre-existing
+    /// downstream subscriber, pre-existing local client subscription, or a
+    /// downstream subscriber arriving while a deferred `GetCacheWrite` is suspended).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn get_cache_write_broadcasts_when_contract_in_use_including_deferred_race() {
+        let _guard = TEST_GUARD.lock().await;
+        let (op_manager, mut notifications, _guards) =
+            build_op_manager_for_gcw("gcw-in-use-race").await;
+
+        let contract_sub = make_contract(b"gcw_in_use_downstream");
+        let key_sub = contract_sub.key();
+        let contract_cli = make_contract(b"gcw_in_use_client");
+        let key_cli = contract_cli.key();
+        let contract_race = make_contract(b"gcw_in_use_race_a");
+        let key_race = contract_race.key();
+        let contract_b = make_contract(b"gcw_in_use_race_b");
+        let id_b = *contract_b.key().id();
+
+        let (send, rcv, _) = handler::contract_handler_channel();
+        let mut handler =
+            MockWasmContractHandler::new_test(rcv, Some(op_manager.clone()), "gcw_in_use").await;
+        handler
+            .runtime_mut()
+            .validate_overrides
+            .insert(*key_race.id(), ValidateOverride::RequestRelated(vec![id_b]));
+
+        // Register a pre-existing downstream subscriber for contract_sub and a
+        // pre-existing local client subscription for contract_cli.
+        let peer_sub = crate::ring::PeerKey::from(
+            crate::transport::TransportPublicKey::from_bytes([0x51; 32]),
+        );
+        let _ = op_manager
+            .ring
+            .add_downstream_subscriber(&key_sub, peer_sub);
+        let _ = op_manager
+            .ring
+            .add_client_subscription(key_cli.id(), crate::client_events::ClientId::FIRST);
+
+        let fetch_entered = Arc::new(tokio::sync::Notify::new());
+        let fetch_entered_inner = fetch_entered.clone();
+        let allow_resume = Arc::new(tokio::sync::Notify::new());
+        let allow_resume_inner = allow_resume.clone();
+        let _override_guard = OverrideGuard::install(Arc::new(move |missing| {
+            let fetch_entered = fetch_entered_inner.clone();
+            let allow_resume = allow_resume_inner.clone();
+            Box::pin(async move {
+                fetch_entered.notify_one();
+                allow_resume.notified().await;
+                Ok(missing
+                    .into_iter()
+                    .map(|id| (id, WrappedState::new(b"fetched_b".to_vec())))
+                    .collect())
+            })
+        }));
+
+        let handle = GlobalExecutor::spawn(contract_handling(
+            handler,
+            crate::contract::user_input::AutoApprovePrompter,
+        ));
+
+        let send_gcw = |c: ContractContainer, bytes: &[u8]| {
+            let send = &send;
+            let key = c.key();
+            let state = WrappedState::new(bytes.to_vec());
+            async move {
+                let resp = send
+                    .send_to_handler_prioritized(
+                        ContractHandlerEvent::PutQuery {
+                            key,
+                            state,
+                            related_contracts: RelatedContracts::default(),
+                            contract: Some(c),
+                            origin: PutOrigin::GetCacheWrite,
+                        },
+                        fair_queue::Priority::NetworkRelay,
+                    )
+                    .await
+                    .expect("GCW PutQuery response");
+                match resp {
+                    ContractHandlerEvent::PutResponse { new_value, .. } => {
+                        new_value.expect("GCW PutResponse ok");
+                    }
+                    other => panic!("expected PutResponse, got {other}"),
+                }
+            }
+        };
+
+        let count_broadcasts = |rx: &mut crate::node::EventLoopNotificationsReceiver,
+                                target: ContractKey| {
+            let mut n = 0usize;
+            while let Ok(ev) = rx.notifications_receiver.try_recv() {
+                if let Either::Right(crate::message::NodeEvent::BroadcastStateChange {
+                    key, ..
+                }) = ev
+                {
+                    if key == target {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+
+        // 1. Pre-existing downstream subscriber => MUST broadcast.
+        send_gcw(contract_sub, b"sub_state").await;
+        assert_eq!(
+            count_broadcasts(&mut notifications, key_sub),
+            1,
+            "fresh GetCacheWrite with downstream subscriber MUST emit BroadcastStateChange"
+        );
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(key_sub.id())
+                .get(crate::operations::update::propagation_stats::PropagationEvent::SuppressedFreshInstallBroadcast),
+            0
+        );
+
+        // 2. Pre-existing local client subscription => MUST broadcast.
+        send_gcw(contract_cli, b"cli_state").await;
+        assert_eq!(
+            count_broadcasts(&mut notifications, key_cli),
+            1,
+            "fresh GetCacheWrite with local client subscription MUST emit BroadcastStateChange"
+        );
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(key_cli.id())
+                .get(crate::operations::update::propagation_stats::PropagationEvent::SuppressedFreshInstallBroadcast),
+            0
+        );
+
+        // 3. Deferred race: contract_race starts NOT in_use, defers for related B;
+        //    while suspended, a downstream subscriber attaches; on resume it MUST broadcast.
+        assert!(!op_manager.ring.contract_in_use(&key_race));
+        let race_put = send_gcw(contract_race, b"race_state");
+        let race_driver = async {
+            fetch_entered.notified().await;
+            let peer_race = crate::ring::PeerKey::from(
+                crate::transport::TransportPublicKey::from_bytes([0x52; 32]),
+            );
+            let _ = op_manager
+                .ring
+                .add_downstream_subscriber(&key_race, peer_race);
+            put_local(&send, contract_b, WrappedState::new(b"fetched_b".to_vec())).await;
+            allow_resume.notify_one();
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(race_put, race_driver)
+        })
+        .await
+        .expect("raced deferred GetCacheWrite must complete");
+
+        assert_eq!(
+            count_broadcasts(&mut notifications, key_race),
+            1,
+            "downstream subscriber arriving before deferred GetCacheWrite commits MUST trigger BroadcastStateChange"
+        );
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(key_race.id())
+                .get(crate::operations::update::propagation_stats::PropagationEvent::SuppressedFreshInstallBroadcast),
+            0
+        );
+
+        handle.abort();
+    }
+
     /// Happy path: a deferred PUT whose off-loop fetch SUCCEEDS resumes and
     /// stores the contract, answering the original client.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -12314,6 +13834,7 @@ mod hol_4391_tests {
                 related_contracts: RelatedContracts::default(),
                 code: Some(contract),
                 is_put: true,
+                broadcast_policy: executor::UpsertBroadcastPolicy::Always,
             });
             drop(guard);
         }
@@ -12348,6 +13869,121 @@ mod hol_4391_tests {
         }
     }
 
+    /// `run_charged_resume` charges a resume the time it took, to its
+    /// contract, in the tier recorded when the deferring event was popped, and
+    /// consumes that record. This drives the helper directly; that both
+    /// places the loop receives a resume (the drain and the idle `select!`
+    /// arm) go through it is pinned by
+    /// `the_loop_charges_each_events_handling_time_to_the_fair_queue`.
+    #[tokio::test]
+    async fn run_charged_resume_charges_its_contract_in_the_recorded_tier() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DeferredResume>();
+        let (export_tx, _export_rx) = tokio::sync::mpsc::unbounded_channel::<ExportResume>();
+        let mut ctx = DeferralCtx::new(tx.clone(), export_tx);
+        let mut handler =
+            MockWasmContractHandler::new_test(handler::contract_handler_channel().1, None, "idle")
+                .await;
+        let mut queue = fair_queue::FairEventQueue::new();
+
+        let contract = make_contract(b"idle_resume_k");
+        let key = contract.key();
+        let (resp_tx, _resp_rx) = tokio::sync::oneshot::channel();
+        ctx.stashed
+            .insert(4, StashedResponder::for_test(4, resp_tx));
+        ctx.next_deferral_id = 5;
+        ctx.record_tiers_since(4, Some(fair_queue::Priority::Background));
+
+        drop(ResumeGuard::new(ResumePayload {
+            resume_tx: tx,
+            deferral_id: 4,
+            key,
+            update: Either::Left(WrappedState::new(vec![1])),
+            related_contracts: RelatedContracts::default(),
+            code: Some(contract),
+            is_put: true,
+            broadcast_policy: executor::UpsertBroadcastPolicy::Always,
+        }));
+        let resume = rx.try_recv().expect("the guard delivers one resume");
+
+        // The clock reads `base` when the resume starts and 250 ms later when
+        // it ends.
+        let base = tokio::time::Instant::now();
+        let reads = std::cell::Cell::new(0u32);
+        let now = || {
+            reads.set(reads.get() + 1);
+            if reads.get() == 1 {
+                base
+            } else {
+                base + Duration::from_millis(250)
+            }
+        };
+        run_charged_resume(&mut handler, &mut ctx, &mut queue, resume, now)
+            .await
+            .expect("resume handled");
+
+        assert_eq!(reads.get(), 2, "the resume is timed once, start and end");
+        assert_eq!(
+            queue.charged_us(*key.id(), fair_queue::Priority::Background),
+            Some(250_000),
+            "the resume's time is charged to its contract in the recorded tier"
+        );
+        assert_eq!(
+            queue.charged_us(*key.id(), fair_queue::Priority::NetworkRelay),
+            None,
+            "and not in the fallback tier"
+        );
+        assert!(ctx.take_tier(4).is_none(), "the tier record is consumed");
+        assert!(!ctx.stashed.contains_key(&4), "the responder is consumed");
+    }
+
+    /// `record_tiers_since` records a tier only for the deferrals the event
+    /// parked (ids from `first_id` up to `next_deferral_id` still stashed),
+    /// `take_tier` removes the record, and a record whose deferral is no
+    /// longer stashed is swept so the map stays bounded by `stashed`.
+    #[test]
+    fn deferral_tiers_are_recorded_taken_and_swept() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DeferredResume>();
+        let (export_tx, _export_rx) = tokio::sync::mpsc::unbounded_channel::<ExportResume>();
+        let mut ctx = DeferralCtx::new(tx, export_tx);
+        let stash = |ctx: &mut DeferralCtx, id: u64| {
+            let (resp_tx, _resp_rx) = tokio::sync::oneshot::channel();
+            ctx.stashed
+                .insert(id, StashedResponder::for_test(id, resp_tx));
+        };
+        // An older deferral, parked before this event.
+        stash(&mut ctx, 2);
+        // The event parked 5 and 7; 6 was allocated but answered at once.
+        stash(&mut ctx, 5);
+        stash(&mut ctx, 7);
+        ctx.next_deferral_id = 8;
+
+        ctx.record_tiers_since(5, None);
+        assert!(ctx.stashed_tiers.is_empty(), "no tier, nothing recorded");
+
+        ctx.record_tiers_since(5, Some(fair_queue::Priority::ClientLocal));
+        let mut recorded: Vec<u64> = ctx.stashed_tiers.keys().copied().collect();
+        recorded.sort_unstable();
+        assert_eq!(recorded, vec![5, 7], "only this event's stashed deferrals");
+
+        assert_eq!(ctx.take_tier(5), Some(fair_queue::Priority::ClientLocal));
+        assert_eq!(ctx.take_tier(5), None, "taken once");
+        assert_eq!(ctx.take_tier(2), None, "never recorded");
+
+        // 2, 5 and 7 are answered, 7 without its record being taken. Once
+        // the records outnumber the stashed deferrals, a later event's
+        // recording sweeps the stale one.
+        ctx.stashed.remove(&2);
+        ctx.stashed.remove(&5);
+        ctx.stashed.remove(&7);
+        stash(&mut ctx, 8);
+        ctx.next_deferral_id = 9;
+        ctx.record_tiers_since(8, Some(fair_queue::Priority::Background));
+        let mut recorded: Vec<u64> = ctx.stashed_tiers.keys().copied().collect();
+        recorded.sort_unstable();
+        assert_eq!(recorded, vec![8], "the stale record for 7 is swept");
+        assert!(ctx.stashed_tiers.len() <= ctx.stashed.len());
+    }
+
     /// Round-4 (unit): the success path delivers EXACTLY ONE resume — the
     /// explicit `send` consumes the payload, so the guard's `Drop` is a no-op
     /// (never a double-send).
@@ -12364,6 +14000,7 @@ mod hol_4391_tests {
             related_contracts: RelatedContracts::default(),
             code: None,
             is_put: false,
+            broadcast_policy: executor::UpsertBroadcastPolicy::Always,
         });
         // Success send, then the guard is dropped at end of scope.
         guard.send(Ok(vec![]));
@@ -12565,6 +14202,7 @@ mod hol_4391_tests {
     /// success response, which `client_events.rs` converted into a fake
     /// successful subscribe.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(subscriber_logs)]
     async fn register_subscriber_listener_surfaces_registration_failure() {
         use crate::contract::executor::{ContractExecutor, MAX_SUBSCRIBERS_PER_CONTRACT};
 
@@ -12584,6 +14222,7 @@ mod hol_4391_tests {
                     crate::client_events::ClientId::next(),
                     tx,
                     None,
+                    None,
                 )
                 .expect("registration within limit should succeed");
         }
@@ -12596,6 +14235,7 @@ mod hol_4391_tests {
             client_id: crate::client_events::ClientId::next(),
             summary: None,
             subscriber_listener: tx,
+            user: None,
         };
         let send_fut = send_halve.send_to_handler(event);
         let recv_fut = async {
@@ -12626,6 +14266,115 @@ mod hol_4391_tests {
             }
             other => panic!("expected RegisterSubscriberListenerResponse, got {other}"),
         }
+    }
+
+    /// Verify that `handle_contract_event` forwards `RegisterSubscriberListener.user`
+    /// verbatim into `executor().register_contract_notifier`: after saturating
+    /// one hosted user's 256 slots, a different hosted user succeeds through the
+    /// handler hop, while the same hosted user hits the per-user cap and a
+    /// tokenless (`user: None`) caller hits the non-hosted 256 cap.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(subscriber_logs)]
+    async fn register_subscriber_listener_forwards_hosted_user_to_executor() {
+        use crate::contract::executor::{ContractExecutor, MAX_SUBSCRIBERS_PER_CONTRACT};
+        use crate::wasm_runtime::UserSecretContext;
+
+        let (mut send_halve, rcv_halve, _) = handler::contract_handler_channel();
+        let mut handler =
+            MockWasmContractHandler::new_test(rcv_halve, None, "reg_hosted_hop").await;
+        let instance_id = *make_contract(b"reg_hosted_hop").key().id();
+
+        let user_a = *UserSecretContext::from_token(b"handler-hop-user-a").user_id();
+        let user_b = *UserSecretContext::from_token(b"handler-hop-user-b").user_id();
+
+        let mut receivers = Vec::with_capacity(MAX_SUBSCRIBERS_PER_CONTRACT + 1);
+        for _ in 0..MAX_SUBSCRIBERS_PER_CONTRACT {
+            let (tx, rx) = tokio::sync::mpsc::channel(64);
+            handler
+                .executor()
+                .register_contract_notifier(
+                    instance_id,
+                    crate::client_events::ClientId::next(),
+                    tx,
+                    None,
+                    Some(user_a),
+                )
+                .expect("registration within user_a cap should succeed");
+            receivers.push(rx);
+        }
+
+        async fn dispatch_reg(
+            send_halve: &mut handler::ContractHandlerChannel<handler::SenderHalve>,
+            handler: &mut MockWasmContractHandler,
+            instance_id: freenet_stdlib::prelude::ContractInstanceId,
+            user: Option<crate::wasm_runtime::UserId>,
+        ) -> (
+            Result<(), Box<freenet_stdlib::client_api::RequestError>>,
+            tokio::sync::mpsc::Receiver<crate::client_events::HostNotification>,
+        ) {
+            let (tx, rx) = tokio::sync::mpsc::channel(64);
+            let event = ContractHandlerEvent::RegisterSubscriberListener {
+                key: instance_id,
+                client_id: crate::client_events::ClientId::next(),
+                summary: None,
+                subscriber_listener: tx,
+                user,
+            };
+            let send_fut = send_halve.send_to_handler(event);
+            let recv_fut = async {
+                let (id, received, _priority) = handler
+                    .channel()
+                    .recv_from_sender()
+                    .await
+                    .expect("handler channel should be open");
+                handle_contract_event(
+                    handler,
+                    id,
+                    received,
+                    &std::sync::Arc::new(user_input::AutoApprovePrompter),
+                    None,
+                    None,
+                )
+                .await
+                .expect("dispatch must not error");
+            };
+            let (send_res, ()) = tokio::join!(send_fut, recv_fut);
+            match send_res.expect("must receive a response") {
+                ContractHandlerEvent::RegisterSubscriberListenerResponse { result } => (result, rx),
+                other => panic!("expected RegisterSubscriberListenerResponse, got {other}"),
+            }
+        }
+
+        // 1. Different hosted user succeeds past 256 via the handler hop.
+        let (res_b, rx_b) =
+            dispatch_reg(&mut send_halve, &mut handler, instance_id, Some(user_b)).await;
+        assert!(
+            res_b.is_ok(),
+            "different hosted user must succeed past 256 through handle_contract_event, got: {res_b:?}"
+        );
+        receivers.push(rx_b);
+
+        // 2. Same hosted user (user_a) is rejected with the per-user cap error.
+        let (res_a, _rx_a) =
+            dispatch_reg(&mut send_halve, &mut handler, instance_id, Some(user_a)).await;
+        let err_a = res_a.expect_err("257th registration for user_a must fail");
+        assert!(
+            err_a.to_string().contains(&format!(
+                "per-user subscriber limit ({MAX_SUBSCRIBERS_PER_CONTRACT})"
+            )),
+            "expected per-user cap message through handler hop, got: {err_a}"
+        );
+
+        // 3. Tokenless (`user: None`) caller is rejected with the non-hosted 256 cap error.
+        let (res_none, _rx_none) =
+            dispatch_reg(&mut send_halve, &mut handler, instance_id, None).await;
+        let err_none = res_none.expect_err("tokenless registration past 256 must fail");
+        assert!(
+            err_none.to_string().contains(&format!(
+                "subscriber limit ({MAX_SUBSCRIBERS_PER_CONTRACT})"
+            )),
+            "expected non-hosted 256 cap message through handler hop, got: {err_none}"
+        );
     }
 
     /// Regression for #5263: when a delegate's execution fails, the client
@@ -14261,6 +16010,7 @@ mod hol_4391_tests {
                 connection_scope: crate::client_events::ConnectionScope::Local,
                 user_context: None,
                 first_values,
+                priority: fair_queue::Priority::ClientLocal,
             },
             rx,
         )
@@ -14905,6 +16655,7 @@ mod hol_4391_tests {
                 outcome: ContractOpOutcome::Subscribed,
             },
             &dkey,
+            None,
         );
         let _ = apply_resolved_contract_op(
             &mut handler,
@@ -14918,6 +16669,7 @@ mod hol_4391_tests {
                 outcome: ContractOpOutcome::Failed("network exhausted".to_string()),
             },
             &dkey,
+            None,
         );
 
         assert!(
@@ -15152,6 +16904,162 @@ mod hol_4391_tests {
         );
     }
 
+    /// A subscription with no recorded origin (restored from before origins
+    /// were persisted, or created by a tokenless run), repeated by an attested
+    /// app's run, records nothing: the app does not become a recipient.
+    ///
+    /// FALSIFY by making `subscribe_for_app` record the app for an
+    /// `AlreadySubscribed` outcome: the app is recorded.
+    #[tokio::test]
+    async fn a_repeat_subscribe_does_not_adopt_an_origin_less_subscription() {
+        use crate::wasm_runtime::delegate_subscriptions as subs;
+        let dkey = DelegateKey::new(
+            [0x7E; 32],
+            freenet_stdlib::prelude::CodeHash::new([0x7E; 32]),
+        );
+        let contract = ContractInstanceId::new([0x7F; 32]);
+        let app = ContractInstanceId::new([0x80; 32]);
+        subs::subscribe(contract, &dkey, subs::Durability::InMemoryOnly);
+        assert!(subs::subscription_origins(&contract, &dkey).is_empty());
+
+        subs::subscribe_for_app(contract, &dkey, Some(app), subs::Durability::InMemoryOnly);
+        assert!(
+            subs::subscription_origins(&contract, &dkey).is_empty(),
+            "a repeat must not record the app"
+        );
+        // Control: the run that creates a subscription does record its app.
+        subs::remove_delegate(&dkey, subs::Durability::InMemoryOnly);
+        subs::subscribe_for_app(contract, &dkey, Some(app), subs::Durability::InMemoryOnly);
+        assert_eq!(subs::subscription_origins(&contract, &dkey), vec![app]);
+        subs::remove_delegate(&dkey, subs::Durability::InMemoryOnly);
+    }
+
+    /// A delegate run an app started that subscribes the delegate to a
+    /// contract records that app as the subscription's origin, so the
+    /// contract's notifications reach the app (`served_apps`). Drives the real
+    /// SUBSCRIBE arm for a contract this node holds.
+    ///
+    /// FALSIFY by passing `None` instead of the run's app in the local-held
+    /// subscribe arm: no origin is recorded. FALSIFY by making
+    /// `subscribe_for_app` record for a repeat too: the second app is recorded.
+    #[tokio::test]
+    async fn a_delegate_subscription_records_the_app_the_run_acted_for() {
+        use freenet_stdlib::prelude::{ContractCode, Parameters, WrappedContract};
+
+        let _guard = TEST_GUARD.lock().await;
+        let (op_manager, _guards) = build_op_manager("sub-origin").await;
+        let (send, rcv_halve, _wait) = handler::contract_handler_channel();
+        let mut handler =
+            MockWasmContractHandler::new_test(rcv_halve, Some(op_manager.clone()), "sub_origin")
+                .await;
+
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            Arc::new(ContractCode::from(vec![0x5Bu8; 32])),
+            Parameters::from(vec![]),
+        )));
+        let key = contract.key();
+        let script = handler.runtime_mut().delegate_script.clone();
+        script.lock().unwrap().push_back(
+            vec![OutboundDelegateMsg::SubscribeContractRequest(
+                freenet_stdlib::prelude::SubscribeContractRequest::new(*key.id()),
+            )]
+            .into(),
+        );
+        crate::wasm_runtime::delegate_subscriptions::remove_contract(
+            key.id(),
+            crate::wasm_runtime::delegate_subscriptions::Durability::InMemoryOnly,
+        );
+
+        let handle = GlobalExecutor::spawn(contract_handling(
+            handler,
+            GatedPrompter {
+                gate: Arc::new(tokio::sync::Semaphore::new(0)),
+            },
+        ));
+        let resp = tokio::time::timeout(
+            Duration::from_secs(10),
+            put_local(&send, contract, WrappedState::new(vec![7u8; 8])),
+        )
+        .await
+        .expect("PUT must not hang");
+        assert!(
+            matches!(resp, ContractHandlerEvent::PutResponse { .. }),
+            "expected a PutResponse, got {resp}"
+        );
+
+        let dkey = test_delegate_key();
+        let app = ContractInstanceId::new([0x5C; 32]);
+        let event = match delegate_event(&dkey) {
+            ContractHandlerEvent::DelegateRequest {
+                req,
+                connection_scope,
+                user_context,
+                lane_ticket,
+                ..
+            } => ContractHandlerEvent::DelegateRequest {
+                req,
+                origin_contract: Some(app),
+                connection_scope,
+                user_context,
+                lane_ticket,
+            },
+            other => panic!("delegate_event built {other}"),
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(10), send.send_to_handler(event))
+            .await
+            .expect("the round trip must terminate");
+
+        assert!(
+            crate::wasm_runtime::delegate_subscriptions::is_subscribed(key.id(), &dkey),
+            "the subscribe must have reached the registry, or this measures nothing"
+        );
+        assert_eq!(
+            crate::wasm_runtime::delegate_subscriptions::subscription_origins(key.id(), &dkey),
+            vec![app],
+            "the app the run acted for is the subscription's origin"
+        );
+
+        // A second app asking the delegate to subscribe again (the
+        // subscription is already established) is not recorded.
+        let app2 = ContractInstanceId::new([0x5D; 32]);
+        script.lock().unwrap().push_back(
+            vec![OutboundDelegateMsg::SubscribeContractRequest(
+                freenet_stdlib::prelude::SubscribeContractRequest::new(*key.id()),
+            )]
+            .into(),
+        );
+        let event2 = match delegate_event(&dkey) {
+            ContractHandlerEvent::DelegateRequest {
+                req,
+                connection_scope,
+                user_context,
+                lane_ticket,
+                ..
+            } => ContractHandlerEvent::DelegateRequest {
+                req,
+                origin_contract: Some(app2),
+                connection_scope,
+                user_context,
+                lane_ticket,
+            },
+            other => panic!("delegate_event built {other}"),
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(10), send.send_to_handler(event2))
+            .await
+            .expect("the round trip must terminate");
+        assert_eq!(
+            crate::wasm_runtime::delegate_subscriptions::subscription_origins(key.id(), &dkey),
+            vec![app],
+            "a repeat subscribe from another app does not make it a recipient"
+        );
+
+        handle.abort();
+        crate::wasm_runtime::delegate_subscriptions::remove_contract(
+            key.id(),
+            crate::wasm_runtime::delegate_subscriptions::Durability::InMemoryOnly,
+        );
+    }
+
     /// #4669. A delegate's subscription is LOCAL DEMAND, exactly like a
     /// WebSocket client's: once a delegate subscribes to a contract this node
     /// holds, the contract is `contract_in_use` (so it ranks in the local tier
@@ -15320,6 +17228,91 @@ mod hol_4391_tests {
         released("a single release after a refused repeat");
     }
 
+    /// #6745: `UnregisterDelegate` discharges every hold a delegate has in a
+    /// row, which is a batch for hosting purposes. When it drops several
+    /// hosted contracts into Tier 0 at once on a node at its Tier-0 bound, the
+    /// manager must hold the count ceiling once (as client disconnect and lease
+    /// expiry do, #6737) so the next sweep paces the shedding. Releasing the
+    /// holds one at a time never raised the ceiling, and the sweep shed the
+    /// whole excess in one step.
+    #[tokio::test]
+    async fn unregistering_a_delegate_holds_the_tier0_ceiling_for_the_batch() {
+        use crate::wasm_runtime::delegate_interest;
+        use freenet_stdlib::prelude::CodeHash;
+
+        let _guard = TEST_GUARD.lock().await;
+        let (op_manager, _guards) = build_op_manager("d6745-batch").await;
+        let hosting = op_manager.ring.hosting_manager_for_test();
+        let dkey = DelegateKey::new([0x67; 32], CodeHash::new([0x67; 32]));
+        let key_of = |i: u8| {
+            ContractKey::from_id_and_code(
+                freenet_stdlib::prelude::ContractInstanceId::new([i; 32]),
+                CodeHash::new([0x68; 32]),
+            )
+        };
+        let target_cap = 4u64;
+        let delegate_contracts = 10u8;
+
+        // Take the delegate's demand BEFORE hosting, as a live subscribe does,
+        // so each contract is hosted as subscribed (not Tier 0). Record through
+        // a transient `Arc::new((*op_manager).clone())` wrapper and drop it
+        // immediately so this also guards that the release closures downgrade
+        // `interest_manager` and `ring` directly rather than `Weak<OpManager>`.
+        op_manager
+            .ring
+            .configure_tier0_count_cap_for_test(u64::MAX, false);
+        {
+            let transient_op = Arc::new((*op_manager).clone());
+            for i in 0..delegate_contracts {
+                let key = key_of(0x80 + i);
+                op_manager.interest_manager.add_local_client(&key);
+                assert!(record_delegate_demand(&transient_op, *key.id(), &dkey, key));
+                hosting.record_contract_access(
+                    key,
+                    1,
+                    crate::ring::AccessType::Put,
+                    crate::ring::HostingCause::ClientPut,
+                );
+            }
+        }
+        op_manager
+            .ring
+            .configure_tier0_count_cap_for_test(target_cap, false);
+        assert_eq!(hosting.tier0_contract_count(), 0);
+        assert_eq!(hosting.hosting_cache_stats().tier0_count_cap, target_cap);
+
+        delegate_interest::release_delegate(&dkey);
+
+        assert_eq!(
+            hosting.tier0_contract_count(),
+            u64::from(delegate_contracts),
+            "every contract the delegate held must now be unsubscribed, or \
+             this test proves nothing about the hold"
+        );
+        assert_eq!(
+            hosting.hosting_cache_stats().tier0_count_cap,
+            u64::from(delegate_contracts),
+            "UnregisterDelegate must hold the Tier-0 ceiling at the current \
+             count, so the sweep paces the excess down instead of shedding it \
+             all at once (#6745)"
+        );
+        for i in 0..delegate_contracts {
+            let key = key_of(0x80 + i);
+            assert!(
+                !op_manager.interest_manager.has_local_interest(&key),
+                "the batch release must still give back every interest refcount"
+            );
+            assert!(!op_manager.ring.contract_in_use(&key));
+        }
+        // A sweep paces the excess down by one step rather than shedding to `target_cap`.
+        hosting.sweep_expired_hosting();
+        let after_sweep = hosting.tier0_contract_count();
+        assert!(
+            after_sweep > target_cap && after_sweep < u64::from(delegate_contracts),
+            "sweep must pace excess down gradually (got {after_sweep}, target {target_cap})"
+        );
+    }
+
     /// #4669 + hosting invariant 3: when subscriber-primary eviction sheds a
     /// contract a delegate holds, the eviction consumer's
     /// `operations::sync_interest_for_evicted_in_use` must release THIS node's
@@ -15362,7 +17355,7 @@ mod hol_4391_tests {
         let teardown = crate::ring::EvictedInUseTeardown {
             key,
             downstream_peers: Vec::new(),
-            local_client_count: 0,
+            client_interest_count: 0,
             delegate_subscription_count: 1,
         };
         crate::operations::sync_interest_for_evicted_in_use(&op_manager, &teardown);
@@ -15630,7 +17623,7 @@ mod hol_4391_tests {
     /// — the `PARK_TTL` backstop ended it without consuming the off-loop task's
     /// guard, so that guard's resume still arrives —
     /// `handle_delegate_resume` returns early and `apply_resolved_contract_op`
-    /// never runs, so `delegate_interest::record` never runs either. Nothing
+    /// never runs, so `delegate_interest::record_batched` never runs either. Nothing
     /// could then discharge it: both release functions work from the hold map,
     /// which has no entry for that pair.
     ///
@@ -15928,6 +17921,7 @@ mod hol_4391_tests {
                 outcome: ContractOpOutcome::Subscribed,
             },
             &dkey,
+            None,
         );
 
         // An ORDINARY removal path: unregistering the delegate.
@@ -16112,18 +18106,20 @@ mod hol_4391_tests {
         handle.abort();
     }
 
-    /// B5: the request refused because the pending queue is full must surface an
-    /// ERROR, not a successful empty response.
+    /// B5: the request refused because the pending queue is full must surface a
+    /// typed `DelegateResponse(Err(...))`, not a successful empty response or
+    /// `NoEvHandlerResponse`.
     ///
-    /// `DelegateResponse(Vec::new())` is exactly what a delegate that ran and
-    /// said nothing returns, so answering a refusal with it reports success for
-    /// work `process()` never performed — the repo's "a refusal that is not
-    /// counted renders as a clean zero" pattern. Dropping the responder makes
-    /// the client's channel close, which surfaces as an error.
+    /// `DelegateResponse(Ok(Vec::new()))` is what a delegate that ran and said
+    /// nothing returns, so answering a refusal with it reports success for work
+    /// `process()` never performed. Answering with `DelegateResponse(Err(...))`
+    /// surfaces an error to the client without dropping the responder into
+    /// `ContractError::NoEvHandlerResponse`.
     ///
-    /// FALSIFY by restoring `send_delegate_response(.., Vec::new())` in
-    /// `dispatch_delegate_request`'s `Rejected` arm: the ninth request then
-    /// returns Ok and this fails.
+    /// FALSIFY by restoring `send_delegate_response(.., Ok(Vec::new()))` or
+    /// `drop_waiting_response(id)` in `dispatch_delegate_request`'s `Rejected`
+    /// arm: the over-cap request returns `Ok(DelegateResponse(Ok(_)))` or
+    /// `Err(NoEvHandlerResponse)` and this fails.
     #[tokio::test]
     async fn a_request_refused_behind_a_full_pending_queue_errors_not_succeeds() {
         let _guard = TEST_GUARD.lock().await;
@@ -16163,19 +18159,25 @@ mod hol_4391_tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
-        // One more than the cap: must be REFUSED with an error.
+        // One more than the cap: must be REFUSED with a typed DelegateResponse(Err).
         let over = tokio::time::timeout(
             Duration::from_secs(2),
             send.send_to_handler(delegate_event(&key_d)),
         )
         .await
         .expect("a refused request must be answered promptly, not left hanging");
-        assert!(
-            over.is_err(),
-            "over-cap request must surface an error, not a successful empty \
-             DelegateResponse that is indistinguishable from a delegate that \
-             ran and said nothing (#5544 B5); got {over:?}"
-        );
+        match over {
+            Ok(ContractHandlerEvent::DelegateResponse(Err(err))) => {
+                assert!(
+                    err.to_string().contains("parked pending queue full"),
+                    "expected parked-queue refusal message, got: {err}"
+                );
+            }
+            other => panic!(
+                "over-cap request must surface a typed DelegateResponse(Err), not \
+                 Ok(Vec::new()) or NoEvHandlerResponse (#5544 B5); got {other:?}"
+            ),
+        }
 
         gate.add_permits(1);
         let _ = tokio::time::timeout(Duration::from_secs(5), parked).await;
@@ -16233,6 +18235,411 @@ mod hol_4391_tests {
     fn contract_handling_body() -> String {
         let code = super::tests::production_code();
         super::tests::fn_region(&code, "pub(crate) async fn contract_handling").to_string()
+    }
+
+    /// Asserts that, inside the block opened at `block_open` (a `{`), the
+    /// block runs `start_stmt` (a `let NAME = ...;`), then `handler`, then
+    /// `follow`, all as statements at the block's own top level, with nothing
+    /// between the end of the handler's statement and `follow` that could skip
+    /// it (no conditional, loop, or early exit). Also checks that the `follow`
+    /// call uses NAME.
+    fn assert_follows(
+        body: &str,
+        block_open: usize,
+        start_stmt: &str,
+        handler: &str,
+        follow: &str,
+    ) {
+        let name = start_stmt
+            .strip_prefix("let ")
+            .and_then(|rest| rest.split(" = ").next())
+            .expect("start_stmt is `let NAME = ...;`");
+        let block = &body[block_open..super::tests::end_of_block(body, block_open)];
+        let depth_at = |pos: usize| -> i64 {
+            block[..pos]
+                .chars()
+                .map(|c| match c {
+                    '{' => 1,
+                    '}' => -1,
+                    _ => 0,
+                })
+                .sum()
+        };
+        let top_level = |call: &str| -> usize {
+            block
+                .match_indices(call)
+                .find(|(i, _)| {
+                    // At the start of a statement, or bound by `let NAME = `.
+                    let line_start = block[..*i].rfind('\n').map_or(0, |n| n + 1);
+                    let prefix = block[line_start..*i].trim();
+                    let bound = prefix
+                        .strip_prefix("let ")
+                        .and_then(|rest| rest.strip_suffix(" ="))
+                        .is_some_and(|name| name.chars().all(|c| c.is_alphanumeric() || c == '_'));
+                    (prefix.is_empty() || bound) && depth_at(*i) == 1
+                })
+                .map(|(i, _)| i)
+                .unwrap_or_else(|| {
+                    panic!("`{call}` is not a statement at the top level of its block")
+                })
+        };
+        let started = top_level(start_stmt);
+        let handled = top_level(handler);
+        let followed = top_level(follow);
+        assert!(
+            started < handled && handled < followed,
+            "`{start_stmt}` must come before `{handler}` and `{follow}` after it"
+        );
+        let handler_end = handled
+            + block[handled..]
+                .char_indices()
+                .find(|(i, c)| *c == ';' && depth_at(handled + i) == 1)
+                .map(|(i, _)| i + 1)
+                .expect("the handler call ends in a statement");
+        let between = &block[handler_end..followed];
+        let words: Vec<&str> = between
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .collect();
+        for word in [
+            "if", "else", "match", "return", "continue", "break", "loop", "while", "for",
+        ] {
+            assert!(
+                !words.contains(&word),
+                "`{word}` between `{handler}` and `{follow}` could skip it"
+            );
+        }
+        assert!(!between.contains('?'), "an early exit before `{follow}`");
+        let follow_call = &block[followed..];
+        let follow_call = &follow_call[..follow_call.find(';').expect("a statement")];
+        assert!(
+            follow_call.contains(name),
+            "`{follow}` must use `{name}`: {follow_call}"
+        );
+    }
+
+    /// The loop charges the wall time of each fair-queue event, and of each
+    /// resumed deferral, back to the fair queue. Without the charges every
+    /// event costs zero and the queue falls back to per-event round-robin, and
+    /// without the resume charge a resume's time counts toward no share.
+    /// The scheduling itself is tested in `fair_queue::tests`; this pins that
+    /// the loop feeds it.
+    ///
+    /// Each charge must be a statement at the top level of the block that ran
+    /// the work, after the handler, with nothing between that could skip it.
+    /// Every place the loop receives a deferred resume must run it through
+    /// `run_charged_resume`, which is the only caller of
+    /// `handle_deferred_resume`. After a popped event, the loop must record
+    /// the tier for the deferrals that event created, so their resumes are
+    /// charged in the tier the event came from. The region is
+    /// comment-stripped, so a commented-out call fails too.
+    ///
+    /// Delegate notifications and park resumes run through
+    /// `run_charged_delegate_notification` / `run_charged_delegate_resume`,
+    /// the only callers of `handle_delegate_notification` /
+    /// `handle_delegate_resume`, which charge the delegate's key.
+    ///
+    /// FALSIFY: delete or comment out any charge or the `record_tiers_since`
+    /// call, move one above its handler, wrap it in `if false { ... }`, or
+    /// call `handle_deferred_resume`, `handle_delegate_notification` or
+    /// `handle_delegate_resume` directly from the loop or the TTL sweep.
+    #[test]
+    fn the_loop_charges_each_events_handling_time_to_the_fair_queue() {
+        let code = super::tests::production_code();
+        let body = contract_handling_body();
+
+        let pop = "if let Some((id, event)) = fair_queue.pop() {";
+        assert_eq!(
+            body.matches(pop).count(),
+            1,
+            "contract_handling must pop the fair queue in exactly one place"
+        );
+        let pop_open = body.find(pop).expect("counted above") + pop.len() - 1;
+        assert_follows(
+            &body,
+            pop_open,
+            "let handling_started = tokio::time::Instant::now();",
+            "handle_contract_event(",
+            "fair_queue.charge_last_popped(",
+        );
+        assert_follows(
+            &body,
+            pop_open,
+            "let first_new_deferral = deferral_ctx.next_deferral_id;",
+            "handle_contract_event(",
+            "deferral_ctx.record_tiers_since(",
+        );
+
+        // The one resume runner: takes the recorded tier, times the resume,
+        // and charges it.
+        assert_eq!(
+            code.matches("handle_deferred_resume(").count(),
+            1,
+            "only run_charged_resume may run a deferred resume"
+        );
+        let runner = super::tests::fn_region(&code, "async fn run_charged_resume");
+        assert!(runner.contains("handle_deferred_resume("));
+        let runner_open = runner.find('{').expect("a body");
+        assert_follows(
+            runner,
+            runner_open,
+            "let resume_started = now();",
+            "handle_deferred_resume(",
+            "fair_queue.charge_resumed(",
+        );
+        assert_follows(
+            runner,
+            runner_open,
+            "let recorded_tier = deferral_ctx.take_tier(resume.deferral_id);",
+            "handle_deferred_resume(",
+            "fair_queue.charge_resumed(",
+        );
+
+        // Every receive from the resume channel goes to the runner, with the
+        // loop's clock and the loop's fair queue.
+        let receives = body
+            .match_indices("resume_rx.")
+            .filter(|(i, _)| {
+                !body[..*i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            })
+            .count();
+        let runs: Vec<&str> = body
+            .match_indices("run_charged_resume(")
+            .map(|(i, _)| {
+                let call = &body[i..];
+                &call[..call.find(".await").expect("the run is awaited")]
+            })
+            .collect();
+        assert!(
+            receives >= 2,
+            "the resume drain and the idle select both receive resumes"
+        );
+        assert_eq!(
+            runs.len(),
+            receives,
+            "every resume receive site must run the resume through run_charged_resume"
+        );
+        for call in runs {
+            assert!(
+                call.contains("&mut fair_queue") && call.contains("tokio::time::Instant::now"),
+                "a resume must be charged to the loop's queue on the loop's clock: {call}"
+            );
+        }
+
+        // Delegate notifications, park resumes and lane units: one runner
+        // each, which charges the delegate's key, and every call to it on the
+        // loop's clock. Notifications and park resumes have no other caller;
+        // lane units also run nested inside other charged delegate work.
+        for (runner_sig, handler, start, min_calls, sole_caller) in [
+            (
+                "async fn run_charged_delegate_notification",
+                "handle_delegate_notification(",
+                "let notification_started = now();",
+                2,
+                true,
+            ),
+            (
+                "async fn run_charged_delegate_resume",
+                "handle_delegate_resume(",
+                "let resume_started = now();",
+                3,
+                true,
+            ),
+            (
+                "async fn run_charged_lane_unit",
+                "run_lane_unit(",
+                "let unit_started = now();",
+                1,
+                false,
+            ),
+        ] {
+            if sole_caller {
+                assert_eq!(
+                    code.matches(handler).count(),
+                    1,
+                    "only `{runner_sig}` may call `{handler}`"
+                );
+            }
+            let runner = super::tests::fn_region(&code, runner_sig);
+            assert!(runner.contains(handler), "`{runner_sig}` runs `{handler}`");
+            let open = runner.find('{').expect("a body");
+            assert_follows(runner, open, start, handler, "fair_queue.charge_delegate(");
+            let name = runner_sig.trim_start_matches("async fn ");
+            let calls: Vec<&str> = code
+                .match_indices(&format!("{name}("))
+                .map(|(i, _)| {
+                    let call = &code[i..];
+                    &call[..call.find(".await").expect("the run is awaited")]
+                })
+                .collect();
+            assert!(
+                calls.len() >= min_calls,
+                "expected every on-loop site to call `{name}`, found {}",
+                calls.len()
+            );
+            for call in calls {
+                assert!(
+                    call.contains("fair_queue") && call.contains("tokio::time::Instant::now"),
+                    "delegate work must be charged to the loop's queue on the loop's clock: {call}"
+                );
+            }
+        }
+
+        // Every function that runs contract or delegate code on the loop,
+        // found transitively from the executor calls that run it: the loop
+        // body and the TTL sweep may call one only through a charging helper,
+        // or as a path charged elsewhere (`handle_contract_event`, the popped
+        // event, exactly once and inside the pop block) or exempt
+        // (`run_lifecycle`, bounded by its own per-iteration limit).
+        //
+        // A call to a helper is `name(` or a turbofish `name::<`, preceded by
+        // a word boundary that is not a `.` (so a helper named `get` would
+        // not match every `.get(`), or by `self.`. A call to an executor
+        // entry is `.name(` or `ContractExecutor::name(`. The scan stops at
+        // the charging helpers: a function that calls one is charged by it,
+        // so a wrapper around a `run_charged_*` call is not flagged. Not
+        // seen: a call through a macro (`macro_rules!` bodies are attributed
+        // to the preceding function), a `use ... as` alias or a function
+        // pointer, a helper method called on a receiver other than `self`
+        // (`ctx.helper(`), executor entries called as `Self::name(`,
+        // `T::name(` or `<_ as ContractExecutor>::name(`, and executor calls
+        // from files other than this one.
+        let calls_in = |region: &str, name: &str| -> Vec<usize> {
+            [format!("{name}("), format!("{name}::<")]
+                .iter()
+                .flat_map(|needle| {
+                    region
+                        .match_indices(needle.as_str())
+                        .map(|(idx, _)| idx)
+                        .collect::<Vec<_>>()
+                })
+                .filter(|&idx| {
+                    let before = &region[..idx];
+                    let at_boundary = !before
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.');
+                    let self_call = before.ends_with("self.")
+                        && !before[..before.len() - "self.".len()]
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.');
+                    (at_boundary || self_call) && !before.ends_with("fn ")
+                })
+                .collect()
+        };
+        let executor_calls_in = |region: &str, name: &str| -> Vec<usize> {
+            [format!(".{name}("), format!("ContractExecutor::{name}(")]
+                .iter()
+                .flat_map(|needle| {
+                    region
+                        .match_indices(needle.as_str())
+                        .map(|(idx, _)| idx)
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let executor_entries = [
+            "upsert_contract_state",
+            "upsert_contract_state_with_policy",
+            "upsert_contract_state_deferrable",
+            "upsert_contract_state_deferrable_with_policy",
+            "summarize_contract_state",
+            "get_contract_state_delta",
+            "execute_delegate_request",
+            "execute_delegate_hop",
+        ];
+        let charging_helpers = [
+            "run_charged_resume",
+            "run_charged_delegate_notification",
+            "run_charged_delegate_resume",
+            "run_charged_lane_unit",
+        ];
+        let mut runs_wasm: std::collections::BTreeSet<&str> = executor_entries
+            .into_iter()
+            .flat_map(|entry| {
+                executor_calls_in(&code, entry)
+                    .into_iter()
+                    .map(|idx| super::tests::enclosing_fn(&code, idx))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|owner| !owner.is_empty())
+            .collect();
+        loop {
+            let before = runs_wasm.len();
+            for name in runs_wasm.clone() {
+                if charging_helpers.contains(&name) {
+                    continue;
+                }
+                for idx in calls_in(&code, name) {
+                    let owner = super::tests::enclosing_fn(&code, idx);
+                    if !owner.is_empty() && owner != name {
+                        runs_wasm.insert(owner);
+                    }
+                }
+            }
+            if runs_wasm.len() == before {
+                break;
+            }
+        }
+        for expected in [
+            "handle_delegate_with_contract_requests",
+            "handle_delegate_notification",
+            "handle_delegate_resume",
+            "handle_deferred_resume",
+            "run_lane_unit",
+            "handle_contract_event",
+            "contract_handling",
+        ]
+        .into_iter()
+        .chain(charging_helpers)
+        {
+            assert!(
+                runs_wasm.contains(expected),
+                "the scan must find that `{expected}` runs contract or delegate code: \
+                 {runs_wasm:?}"
+            );
+        }
+        assert_eq!(
+            calls_in(&body, "handle_contract_event").len(),
+            1,
+            "contract_handling must run handle_contract_event once, for the popped event"
+        );
+        let pop_block = &body[pop_open..super::tests::end_of_block(&body, pop_open)];
+        assert_eq!(
+            calls_in(pop_block, "handle_contract_event").len(),
+            1,
+            "handle_contract_event must run inside the pop block, where it is charged"
+        );
+        let allowed: Vec<&str> = charging_helpers
+            .into_iter()
+            .chain(["handle_contract_event", "run_lifecycle"])
+            .collect();
+        for (region_sig, region) in [
+            ("pub(crate) async fn contract_handling", body.as_str()),
+            (
+                "async fn sweep_expired_parks",
+                super::tests::fn_region(&code, "async fn sweep_expired_parks"),
+            ),
+        ] {
+            for entry in executor_entries {
+                assert!(
+                    executor_calls_in(region, entry).is_empty(),
+                    "`{region_sig}` calls `{entry}` directly, without a charging helper"
+                );
+            }
+            for name in &runs_wasm {
+                for _ in calls_in(region, name) {
+                    assert!(
+                        allowed.contains(name),
+                        "`{region_sig}` calls `{name}`, which runs contract or delegate \
+                         code, without a charging helper"
+                    );
+                }
+            }
+        }
     }
 
     /// #5554: the loop must not block in the `select!` while it is still
@@ -16375,6 +18782,7 @@ mod hol_4391_tests {
             &mut handler,
             &mut park_ctx,
             &prompter,
+            &mut fair_queue::FairEventQueue::new(),
             &mut rx,
             &mut buffered,
             past_due,
@@ -16490,6 +18898,7 @@ mod hol_4391_tests {
             &mut handler,
             &mut park_ctx,
             &prompter,
+            &mut fair_queue::FairEventQueue::new(),
             &mut rx,
             &mut buffered,
             past_due,
@@ -16595,6 +19004,7 @@ mod hol_4391_tests {
             &mut handler,
             &mut park_ctx,
             &prompter,
+            &mut fair_queue::FairEventQueue::new(),
             &mut rx,
             &mut buffered,
             past_due,
@@ -16621,6 +19031,7 @@ mod hol_4391_tests {
             &mut handler,
             &mut park_ctx,
             &prompter,
+            &mut fair_queue::FairEventQueue::new(),
             &mut rx,
             &mut buffered,
             past_due,
@@ -16720,9 +19131,9 @@ mod hol_4391_tests {
                  responder behind a notification and the reply is dropped",
             )
             .expect("app channel open");
-        match delivered {
+        match delivered.as_result() {
             Ok(freenet_stdlib::client_api::HostResponse::DelegateResponse { key: k, values }) => {
-                assert_eq!(k, key);
+                assert_eq!(*k, key);
                 assert!(
                     values.iter().any(|v| matches!(
                         v,
@@ -16940,7 +19351,7 @@ mod hol_4391_tests {
                  there is no responder and the reply is dropped",
             )
             .expect("app channel open");
-        match delivered {
+        match delivered.as_result() {
             Ok(freenet_stdlib::client_api::HostResponse::DelegateResponse { values, .. }) => {
                 assert!(
                     values.iter().any(|v| matches!(
@@ -17623,6 +20034,146 @@ mod hol_4391_tests {
         }
     }
 
+    /// #6409. A delegate PUT that waited for related contracts is published like
+    /// any other, on both ways it can finish, and until this node hosts the
+    /// contract its own clients read the stored copy. An UPDATE is not a PUT.
+    #[tokio::test]
+    async fn a_deferred_delegate_put_is_published_and_an_update_is_not() {
+        let (op_manager, _guards) = build_op_manager("d6409-deferred").await;
+        let (_send, rcv_halve, _wait) = handler::contract_handler_channel();
+        let mut handler = MockWasmContractHandler::new_test(
+            rcv_halve,
+            Some(op_manager.clone()),
+            "d6409_deferred",
+        )
+        .await;
+        let delegate = test_delegate_key();
+        let related = ContractInstanceId::new([71u8; 32]);
+
+        let resumed = make_contract(b"d6409_resumed");
+        let key = resumed.key();
+        assert!(!op_manager.has_local_interest_or_pending_put(&key));
+        let msg = apply_resolved_upsert(
+            &mut handler,
+            &delegate,
+            resolved_put(resumed, related, Ok(vec![])),
+        )
+        .await;
+        assert!(
+            matches!(&msg, InboundDelegateMsg::PutContractResponse(r) if r.result.is_ok()),
+            "{msg:?}"
+        );
+        assert!(!op_manager.interest_manager.has_local_interest(&key));
+        assert!(op_manager.has_local_interest_or_pending_put(&key));
+
+        let inline = make_contract(b"d6409_inline");
+        let key = inline.key();
+        let pending = resolved_put(inline.clone(), related, Ok(vec![])).pending;
+        run_deferred_upsert_inline(&mut handler, &delegate, pending).await;
+        assert!(op_manager.delegate_puts.is_pending(key.id()));
+
+        let updated = make_contract(b"d6409_updated");
+        let key = updated.key();
+        let mut update = resolved_put(updated, related, Ok(vec![]));
+        update.pending.is_put = false;
+        apply_resolved_upsert(&mut handler, &delegate, update).await;
+        assert!(!op_manager.delegate_puts.is_pending(key.id()));
+    }
+
+    /// #6409. The ordinary delegate PUT, through the contract loop: it is stored
+    /// and queued to be published. A debug build is refused before it is stored,
+    /// as a client's is, because the PUT driver would never publish it.
+    ///
+    /// FALSIFY: answer the PUT without `publish_delegate_put`, or drop the
+    /// `contains_debug_sections` check.
+    #[tokio::test]
+    async fn a_delegate_put_is_stored_and_queued_and_a_debug_build_is_refused() {
+        let _guard = TEST_GUARD.lock().await;
+        let (op_manager, _guards) = build_op_manager("d6409-loop").await;
+        let (send, rcv_halve, _wait) = handler::contract_handler_channel();
+        let mut handler =
+            MockWasmContractHandler::new_test(rcv_halve, Some(op_manager.clone()), "d6409_loop")
+                .await;
+        let release = make_contract(b"d6409_release");
+        // A module holding one empty custom section named `.debug_info`.
+        let debug = make_contract(b"\0asm\x01\0\0\0\0\x0c\x0b.debug_info");
+        assert!(contains_debug_sections(debug.data()), "fixture");
+        let puts: Vec<_> = [&release, &debug]
+            .map(|contract| {
+                OutboundDelegateMsg::PutContractRequest(PutContractRequest::new(
+                    contract.clone(),
+                    WrappedState::new(b"state".to_vec()),
+                    RelatedContracts::default(),
+                ))
+            })
+            .into();
+        let script = handler.runtime_mut().delegate_script.clone();
+        script.lock().unwrap().push_back(puts.into());
+        let handle = GlobalExecutor::spawn(contract_handling(
+            handler,
+            crate::contract::user_input::AutoApprovePrompter,
+        ));
+
+        send.send_to_handler(delegate_event(&test_delegate_key()))
+            .await
+            .expect("the delegate run answers");
+        for (contract, accepted) in [(&release, true), (&debug, false)] {
+            let id = *contract.key().id();
+            assert_eq!(op_manager.delegate_puts.is_pending(&id), accepted);
+            let stored = send
+                .send_to_handler(ContractHandlerEvent::GetQuery {
+                    instance_id: id,
+                    return_contract_code: false,
+                })
+                .await
+                .expect("GET answers");
+            let ContractHandlerEvent::GetResponse {
+                response: Ok(stored),
+                ..
+            } = stored
+            else {
+                panic!("unexpected answer {stored}");
+            };
+            assert_eq!(stored.state.is_some(), accepted);
+        }
+        handle.abort();
+    }
+
+    /// #6409. A delegate is told when its PUT will not be published: the
+    /// contract is banned here, the upsert itself failed, or too many of the
+    /// delegate's contracts are waiting already.
+    #[tokio::test]
+    async fn a_delegate_put_that_will_not_be_published_is_reported_as_failed() {
+        let (op_manager, _guards) = build_op_manager("d6409-refused").await;
+        let (_send, rcv_halve, _wait) = handler::contract_handler_channel();
+        let mut handler =
+            MockWasmContractHandler::new_test(rcv_halve, Some(op_manager.clone()), "d6409_refused")
+                .await;
+        let delegate = test_delegate_key();
+
+        let banned = make_contract(b"d6409_banned").key();
+        op_manager.ring.contract_ban_list.ban(
+            *banned.id(),
+            tokio::time::Instant::now() + Duration::from_secs(3600),
+            crate::ring::contract_ban_list::BanReason::AutoMad,
+        );
+        let err = publish_delegate_put(&mut handler, &delegate, banned, Ok(UpsertResult::NoChange))
+            .expect_err("a banned contract must not be published");
+        assert!(err.to_string().contains("not published"), "{err}");
+        assert!(!op_manager.delegate_puts.is_pending(banned.id()));
+
+        let failed = make_contract(b"d6409_failed").key();
+        let upsert = Err(ExecutorError::missing_related(*failed.id()));
+        assert!(publish_delegate_put(&mut handler, &delegate, failed, upsert).is_err());
+        assert!(!op_manager.delegate_puts.is_pending(failed.id()));
+
+        let _queued = op_manager.delegate_puts.fill_for_test(&delegate);
+        let extra = make_contract(b"d6409_extra").key();
+        let err = publish_delegate_put(&mut handler, &delegate, extra, Ok(UpsertResult::NoChange))
+            .expect_err("the delegate's queue is full");
+        assert!(err.to_string().contains("too many contracts"), "{err}");
+    }
+
     /// The SUCCESS arm of `apply_resolved_upsert` — the happy path of one of
     /// the two stalls #5544 removes, and it had no coverage at all.
     ///
@@ -17688,7 +20239,7 @@ mod hol_4391_tests {
             id_b,
             Ok(vec![(id_b, WrappedState::new(b"b_state".to_vec()))]),
         );
-        let msg = apply_resolved_upsert(&mut handler, resolved).await;
+        let msg = apply_resolved_upsert(&mut handler, &test_delegate_key(), resolved).await;
 
         let InboundDelegateMsg::PutContractResponse(response) = msg else {
             panic!("a resolved PUT must answer with PutContractResponse, got {msg:?}");
@@ -17754,7 +20305,7 @@ mod hol_4391_tests {
             id_b,
             Ok(vec![(id_b, WrappedState::new(b"b_state".to_vec()))]),
         );
-        let msg = apply_resolved_upsert(&mut handler, resolved).await;
+        let msg = apply_resolved_upsert(&mut handler, &test_delegate_key(), resolved).await;
 
         let InboundDelegateMsg::PutContractResponse(response) = msg else {
             panic!("a resolved PUT must answer with PutContractResponse, got {msg:?}");
@@ -18417,11 +20968,11 @@ mod hol_4391_tests {
 
     /// Everything an app channel has received so far, as payloads.
     fn drain_payloads(
-        rx: &mut tokio::sync::mpsc::Receiver<crate::client_events::HostResult>,
+        rx: &mut tokio::sync::mpsc::Receiver<crate::client_events::HostNotification>,
     ) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         while let Ok(msg) = rx.try_recv() {
-            out.push(app_payload(msg));
+            out.push(app_payload(msg.into_result()));
         }
         out
     }
@@ -18452,7 +21003,7 @@ mod hol_4391_tests {
         user: Option<&UserSecretContext>,
     ) -> (
         crate::client_events::ClientId,
-        tokio::sync::mpsc::Receiver<crate::client_events::HostResult>,
+        tokio::sync::mpsc::Receiver<crate::client_events::HostNotification>,
     ) {
         let client = crate::client_events::ClientId::next();
         let (tx, rx) = tokio::sync::mpsc::channel(8);
@@ -18462,11 +21013,152 @@ mod hol_4391_tests {
                 client,
                 identity,
                 user.map(|u| *u.user_id()),
+                None,
                 tx,
             ),
             "the registration must be accepted, or this measures nothing"
         );
         (client, rx)
+    }
+
+    /// One local registration made by a connection attested as `app`.
+    fn register_as_app(
+        key: &DelegateKey,
+        app: ContractInstanceId,
+    ) -> (
+        crate::client_events::ClientId,
+        tokio::sync::mpsc::Receiver<crate::client_events::HostNotification>,
+    ) {
+        let client = crate::client_events::ClientId::next();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        assert!(
+            delegate_app_registry::register_app_for_user(
+                key,
+                client,
+                delegate_app_registry::AppIdentity::Local,
+                None,
+                Some(app),
+                tx,
+            ),
+            "the registration must be accepted, or this measures nothing"
+        );
+        (client, rx)
+    }
+
+    /// A contract notification's output reaches the app the delegate
+    /// subscribed for, and a tokenless local client, and NOT another app that
+    /// merely registered the same delegate. Before the served-app filter every
+    /// local registration received it, so any local app could read another
+    /// app's delegate output by registering its (public) delegate key.
+    ///
+    /// FALSIFY by making `Recipients::includes` ignore `served` (or by
+    /// recording no subscription origin in `apply_resolved_contract_op` /
+    /// the local-held subscribe arm): the other app receives the output, or
+    /// the owner does not.
+    #[tokio::test]
+    async fn a_notification_reaches_only_the_app_the_delegate_subscribed_for() {
+        use crate::wasm_runtime::delegate_subscriptions as subs;
+        let _guard = TEST_GUARD.lock().await;
+        let (mut handler, _send) = build_handler(vec![]).await;
+        let script = handler.runtime_mut().delegate_script.clone();
+        script.lock().unwrap().push_back(emits(b"owner-output"));
+
+        let key = DelegateKey::new(
+            [0x6B; 32],
+            freenet_stdlib::prelude::CodeHash::new([0x6B; 32]),
+        );
+        let contract = ContractInstanceId::new([0x6B; 32]);
+        let owner = ContractInstanceId::new([0xA1; 32]);
+        let other = ContractInstanceId::new([0xB2; 32]);
+        subs::subscribe_for_app(contract, &key, Some(owner), subs::Durability::InMemoryOnly);
+
+        let (c_owner, mut owner_rx) = register_as_app(&key, owner);
+        let (c_other, mut other_rx) = register_as_app(&key, other);
+        let (c_admin, mut admin_rx) =
+            register(&key, delegate_app_registry::AppIdentity::Local, None);
+
+        let prompter = Arc::new(crate::contract::user_input::AutoApprovePrompter);
+        handle_delegate_notification(
+            &mut handler,
+            hosted_notification(&key, 0x6B),
+            &prompter,
+            None,
+        )
+        .await;
+
+        assert_eq!(
+            drain_payloads(&mut owner_rx),
+            vec![b"owner-output".to_vec()]
+        );
+        assert_eq!(
+            drain_payloads(&mut admin_rx),
+            vec![b"owner-output".to_vec()]
+        );
+        assert!(
+            drain_payloads(&mut other_rx).is_empty(),
+            "an app the delegate did not subscribe for must not receive its output"
+        );
+        for c in [c_owner, c_other, c_admin] {
+            delegate_app_registry::remove_client(c);
+        }
+        subs::remove_delegate(&key, subs::Durability::InMemoryOnly);
+    }
+
+    /// A child delegate (created by a delegate of app `parent`) serves
+    /// `parent` for every node-started run, and runs with `parent`'s origin,
+    /// even with no subscription origin recorded.
+    ///
+    /// FALSIFY by dropping `inherited_origins_of` from `served_apps`: the
+    /// parent app receives nothing.
+    #[tokio::test]
+    async fn a_notification_of_a_child_delegate_reaches_its_parent_app_only() {
+        let _guard = TEST_GUARD.lock().await;
+        let (mut handler, _send) = build_handler(vec![]).await;
+        let script = handler.runtime_mut().delegate_script.clone();
+        let observations = handler.runtime_mut().delegate_observations.clone();
+        script.lock().unwrap().push_back(emits(b"child-output"));
+
+        let key = DelegateKey::new(
+            [0x6C; 32],
+            freenet_stdlib::prelude::CodeHash::new([0x6C; 32]),
+        );
+        let parent = ContractInstanceId::new([0xC1; 32]);
+        let other = ContractInstanceId::new([0xC2; 32]);
+        handler
+            .runtime_mut()
+            .inherited_origins
+            .insert(key.clone(), vec![parent]);
+
+        let (c_parent, mut parent_rx) = register_as_app(&key, parent);
+        let (c_other, mut other_rx) = register_as_app(&key, other);
+
+        let prompter = Arc::new(crate::contract::user_input::AutoApprovePrompter);
+        handle_delegate_notification(
+            &mut handler,
+            hosted_notification(&key, 0x6C),
+            &prompter,
+            None,
+        )
+        .await;
+
+        assert_eq!(
+            drain_payloads(&mut parent_rx),
+            vec![b"child-output".to_vec()]
+        );
+        assert!(drain_payloads(&mut other_rx).is_empty());
+        let origins: Vec<_> = observations
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|o| o.origin.clone())
+            .collect();
+        assert_eq!(
+            origins,
+            vec![Some(freenet_stdlib::prelude::MessageOrigin::WebApp(parent))],
+            "a node-started run of a child delegate runs under its parent app"
+        );
+        delegate_app_registry::remove_client(c_parent);
+        delegate_app_registry::remove_client(c_other);
     }
 
     /// On a node that is not hosted a notification runs once, with no user,
@@ -18550,7 +21242,7 @@ mod hol_4391_tests {
             )]
         };
 
-        route_notification_outbound(&key, true, None, outbound());
+        route_notification_outbound(&key, true, None, &[], outbound());
         assert!(
             drain_payloads(&mut a_rx).is_empty(),
             "a hosted user must not receive it"
@@ -18561,7 +21253,7 @@ mod hol_4391_tests {
         );
 
         // Control: the same output with the user's context reaches that user.
-        route_notification_outbound(&key, true, Some(&a), outbound());
+        route_notification_outbound(&key, true, Some(&a), &[], outbound());
         assert_eq!(drain_payloads(&mut a_rx), vec![b"no-user".to_vec()]);
         assert!(drain_payloads(&mut none_rx).is_empty());
 
@@ -18900,8 +21592,8 @@ mod hol_4391_tests {
         handle.abort();
     }
 
-    /// `EvictContract` travels on the control lane, which is never refused, so
-    /// an eviction sent while the relay lane is full still runs. Sent after a
+    /// `EvictContract` travels on the control lane, so an eviction sent while
+    /// the relay lane is full still runs. Sent after a
     /// relay PUT of the same contract, it reaches the fair queue first (the
     /// control lane is drained first), so it runs before that PUT, and the
     /// PUT's state survives it.
@@ -18956,7 +21648,7 @@ mod hol_4391_tests {
             },
             fair_queue::Priority::NetworkRelay,
         )
-        .expect("an eviction is never refused");
+        .expect("a full relay lane does not refuse an eviction");
 
         gate.release();
         let target_put = tokio::time::timeout(Duration::from_secs(30), waiting.remove(0))

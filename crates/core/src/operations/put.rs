@@ -9,6 +9,7 @@
 //! helpers, and `put_contract` survive here because the drivers
 //! consume them.
 
+pub(crate) mod delegate_put;
 pub(crate) mod op_ctx_task;
 mod path_log;
 pub(crate) mod stream_admission;
@@ -68,6 +69,82 @@ pub(crate) fn reconstruct_and_verify_container(
     Ok(ContractContainer::Wasm(ContractWasmAPIVersion::V1(
         WrappedContract::new(code, params),
     )))
+}
+
+/// The parameter size bound applied where a contract body enters this node
+/// from outside (client API, PUT ingress from a peer, `put_contract`).
+///
+/// Returns the rejection when `params` exceed
+/// [`crate::wasm_runtime::MAX_PARAMETERS_SIZE`] AND this node does not already
+/// hold `key` (hosted, or its parameters still stored). A held contract is exempt so contracts whose parameters were
+/// stored before the bound existed keep accepting PUTs here; a peer that does
+/// not hold them refuses them, so they do not spread. The executor applies the
+/// same check against what is actually on disk, which also covers GET-reply
+/// caching.
+pub(crate) fn reject_new_contract_params(
+    op_manager: &OpManager,
+    key: &ContractKey,
+    params: &Parameters<'_>,
+) -> Option<crate::wasm_runtime::ParametersTooLarge> {
+    let too_large = crate::wasm_runtime::check_new_contract_parameters(params).err()?;
+    // The exemption applies only when `key` is derived from these parameters:
+    // a key read off the wire is a claim, not evidence that the contract is
+    // the held one. Held means hosted OR still stored: hosting-cache
+    // membership alone is not enough, because a contract evicted from the cache
+    // keeps its state and parameters on disk until reclaimed (and while in
+    // use), and the executor, which tests for stored state, still accepts it.
+    if (op_manager.ring.is_hosting_contract(key) || op_manager.ring.has_persisted_params(key))
+        && verify_key_matches_params(key, params)
+    {
+        return None;
+    }
+    tracing::warn!(
+        contract = %key,
+        size_bytes = too_large.size,
+        limit_bytes = too_large.limit,
+        "Rejecting contract with oversized parameters"
+    );
+    Some(too_large)
+}
+
+/// [`reject_new_contract_params`] for a whole container, without cloning its
+/// parameters (`ContractContainer::params` returns an owned copy).
+///
+/// A container version this node does not know carries no parameters it can
+/// read; it is refused later by `ContractStore::store_contract`.
+pub(crate) fn reject_new_contract_container(
+    op_manager: &OpManager,
+    contract: &ContractContainer,
+) -> Option<crate::wasm_runtime::ParametersTooLarge> {
+    #[allow(clippy::wildcard_enum_match_arm)]
+    match contract {
+        ContractContainer::Wasm(ContractWasmAPIVersion::V1(wrapped)) => {
+            // The key carried by a container is read off the wire, so derive
+            // it from the container's own code and parameters. Only done when
+            // the parameters are over the bound (the rare case), since it
+            // hashes the whole code.
+            crate::wasm_runtime::check_new_contract_parameters(wrapped.params()).err()?;
+            let derived = ContractKey::from_params_and_code(wrapped.params(), &**wrapped.code());
+            reject_new_contract_params(op_manager, &derived, wrapped.params())
+        }
+        // Only to satisfy `#[non_exhaustive]`; see the rustdoc.
+        _ => None,
+    }
+}
+
+/// A container's parameter size, without cloning them (0 for a container
+/// version this node does not know). Added to the state size when a transit
+/// offer is priced, so an offer is charged what it would store on disk
+/// (invariant 3's hard `DiskBytes` axis).
+pub(crate) fn container_params_size(contract: &ContractContainer) -> u64 {
+    #[allow(clippy::wildcard_enum_match_arm)]
+    match contract {
+        ContractContainer::Wasm(ContractWasmAPIVersion::V1(wrapped)) => {
+            wrapped.params().size() as u64
+        }
+        // Only to satisfy `#[non_exhaustive]`.
+        _ => 0,
+    }
 }
 
 /// Upper bound on the `cause` carried by [`PutMsg::Error`] and
@@ -251,6 +328,19 @@ pub(super) async fn put_contract(
         ));
     }
 
+    // Parameter size bound (shared with every other ingress).
+    if let Some(too_large) = reject_new_contract_container(op_manager, contract) {
+        return Err(OpError::ContractError(
+            crate::contract::ContractError::ParametersTooLarge(too_large),
+        ));
+    }
+
+    // Track this contract as having an in-flight PUT for the duration of
+    // storage so concurrent relay SUBSCRIBE hops wait for `notify_contract_stored`
+    // rather than forwarding immediately (#6513). Nested guards (from a PUT
+    // driver) are refcounted and harmless.
+    let _inflight_put_guard = op_manager.track_inflight_put(*key.id());
+
     let event = ContractHandlerEvent::PutQuery {
         key,
         state,
@@ -317,12 +407,32 @@ mod messages {
     /// Payload for streaming PUT requests.
     /// This struct is serialized and sent via the stream, while the metadata
     /// is sent via the RequestStreaming message.
-    #[derive(Debug, Serialize, Deserialize)]
+    #[derive(Serialize, Deserialize)]
     pub(crate) struct PutStreamingPayload {
         pub contract: ContractContainer,
         #[serde(deserialize_with = "RelatedContracts::deser_related_contracts")]
         pub related_contracts: RelatedContracts<'static>,
         pub value: WrappedState,
+    }
+
+    impl std::fmt::Debug for PutStreamingPayload {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            use crate::util::bounded_debug::{ContractContainerSummary, RelatedContractsSummary};
+            let Self {
+                contract,
+                related_contracts,
+                value,
+            } = self;
+            f.debug_struct("PutStreamingPayload")
+                .field("contract", &ContractContainerSummary(contract))
+                .field(
+                    "related_contracts",
+                    &RelatedContractsSummary(related_contracts),
+                )
+                .field("value", value)
+                .field("value_bytes", &value.size())
+                .finish()
+        }
     }
 
     /// Deserializes a [`StateDelta`] into its owned (`'static`) form.
@@ -380,7 +490,7 @@ mod messages {
     /// If a PUT reaches a node that is already subscribed to the contract and the
     /// merged state differs from the input, an Update operation is triggered to
     /// propagate the change to other subscribers.
-    #[derive(Debug, Serialize, Deserialize, Clone)]
+    #[derive(Serialize, Deserialize, Clone)]
     #[non_exhaustive]
     pub(crate) enum PutMsg {
         /// Request to store a contract. Forwarded hop-by-hop toward contract location.
@@ -640,7 +750,10 @@ mod messages {
         /// mechanism `Update` operations use. Fire-and-forget: there is no
         /// reply variant, matching the originator's `try_summary_first_put`,
         /// which completes the PUT once the reconcile is dispatched rather
-        /// than waiting for a merge confirmation.
+        /// than waiting for a merge confirmation. When the delta is above
+        /// `streaming_threshold` and at least half the state, the originator
+        /// ships the full state through the full-state driver instead, which
+        /// hears when the transport drops the stream (#6675).
         ProbeReconcile {
             id: Transaction,
             /// Key of the contract being reconciled.
@@ -686,6 +799,160 @@ mod messages {
             id: Transaction,
             code_hash: CodeHash,
         },
+    }
+
+    impl std::fmt::Debug for PutMsg {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            use crate::util::bounded_debug::{
+                BytesPreview, ContractContainerSummary, OptBytesPreview, RelatedContractsSummary,
+                SliceCount, StrPreview,
+            };
+            match self {
+                Self::Request {
+                    id,
+                    contract,
+                    related_contracts,
+                    value,
+                    htl,
+                    skip_list,
+                } => f
+                    .debug_struct("Request")
+                    .field("id", id)
+                    .field("contract", &ContractContainerSummary(contract))
+                    .field(
+                        "related_contracts",
+                        &RelatedContractsSummary(related_contracts),
+                    )
+                    .field("value", value)
+                    .field("value_bytes", &value.size())
+                    .field("htl", htl)
+                    .field("skip_list", &SliceCount(skip_list.len()))
+                    .finish(),
+                Self::Response { id, key, hop_count } => f
+                    .debug_struct("Response")
+                    .field("id", id)
+                    .field("key", key)
+                    .field("hop_count", hop_count)
+                    .finish(),
+                Self::RequestStreaming {
+                    id,
+                    stream_id,
+                    contract_key,
+                    total_size,
+                    htl,
+                    skip_list,
+                    subscribe,
+                } => f
+                    .debug_struct("RequestStreaming")
+                    .field("id", id)
+                    .field("stream_id", stream_id)
+                    .field("contract_key", contract_key)
+                    .field("total_size", total_size)
+                    .field("htl", htl)
+                    .field("skip_list", &SliceCount(skip_list.len()))
+                    .field("subscribe", subscribe)
+                    .finish(),
+                Self::ResponseStreaming {
+                    id,
+                    key,
+                    continue_forwarding,
+                    hop_count,
+                } => f
+                    .debug_struct("ResponseStreaming")
+                    .field("id", id)
+                    .field("key", key)
+                    .field("continue_forwarding", continue_forwarding)
+                    .field("hop_count", hop_count)
+                    .finish(),
+                Self::ForwardingAck { id, contract_key } => f
+                    .debug_struct("ForwardingAck")
+                    .field("id", id)
+                    .field("contract_key", contract_key)
+                    .finish(),
+                Self::Error { id, cause } => f
+                    .debug_struct("Error")
+                    .field("id", id)
+                    .field("cause", &StrPreview(cause))
+                    .finish(),
+                Self::ProbeRequest {
+                    id,
+                    contract_key,
+                    summary,
+                    htl,
+                    skip_list,
+                } => f
+                    .debug_struct("ProbeRequest")
+                    .field("id", id)
+                    .field("contract_key", contract_key)
+                    .field("summary", &BytesPreview(summary.as_ref()))
+                    .field("htl", htl)
+                    .field("skip_list", &SliceCount(skip_list.len()))
+                    .finish(),
+                Self::ProbeResponse {
+                    id,
+                    key,
+                    holder_found,
+                    hop_count,
+                    holder_summary,
+                    reverse_delta,
+                } => f
+                    .debug_struct("ProbeResponse")
+                    .field("id", id)
+                    .field("key", key)
+                    .field("holder_found", holder_found)
+                    .field("hop_count", hop_count)
+                    .field(
+                        "holder_summary",
+                        &OptBytesPreview(holder_summary.as_ref().map(|s| s.as_ref())),
+                    )
+                    .field(
+                        "reverse_delta",
+                        &OptBytesPreview(reverse_delta.as_ref().map(|d| d.as_ref())),
+                    )
+                    .finish(),
+                Self::ProbeReconcile {
+                    id,
+                    key,
+                    delta,
+                    htl,
+                    skip_list,
+                } => f
+                    .debug_struct("ProbeReconcile")
+                    .field("id", id)
+                    .field("key", key)
+                    .field("delta", &BytesPreview(delta.as_ref()))
+                    .field("htl", htl)
+                    .field("skip_list", &SliceCount(skip_list.len()))
+                    .finish(),
+                Self::RequestCodeHash {
+                    id,
+                    key,
+                    params,
+                    related_contracts,
+                    value,
+                    htl,
+                    skip_list,
+                } => f
+                    .debug_struct("RequestCodeHash")
+                    .field("id", id)
+                    .field("key", key)
+                    .field("params", &BytesPreview(params.as_ref()))
+                    .field(
+                        "related_contracts",
+                        &RelatedContractsSummary(related_contracts),
+                    )
+                    .field("value", value)
+                    .field("value_bytes", &value.size())
+                    .field("htl", htl)
+                    .field("skip_list", &SliceCount(skip_list.len()))
+                    .finish(),
+                Self::NeedCode { id, code_hash } => f
+                    .debug_struct("NeedCode")
+                    .field("id", id)
+                    .field("code_hash", code_hash)
+                    .finish(),
+            }
+        }
     }
 
     impl InnerMessage for PutMsg {
@@ -773,7 +1040,12 @@ mod messages {
                     write!(f, "PutForwardingAck(id: {}, key: {})", id, contract_key)
                 }
                 Self::Error { id, cause } => {
-                    write!(f, "PutError(id: {}, cause: {})", id, cause)
+                    write!(
+                        f,
+                        "PutError(id: {}, cause: {})",
+                        id,
+                        crate::util::bounded_debug::StrPreview(cause)
+                    )
                 }
                 Self::ProbeRequest {
                     id,
@@ -1619,6 +1891,89 @@ mod tests {
             guard_pos < store_pos,
             "the debug-WASM guard MUST run BEFORE notify_contract_handler so a \
              relayed debug contract is rejected before this node stores it"
+        );
+    }
+
+    /// The body of the top-level (column 0) `fn` whose signature starts with
+    /// `sig`, with line comments stripped. Panics when the signature is not
+    /// found at column 0, so a moved anchor fails loudly instead of matching
+    /// this test's own (indented) literal.
+    fn executable_fn_body(source: &str, sig: &str) -> String {
+        let fn_start = source
+            .find(&format!("\n{sig}"))
+            .map(|p| p + 1)
+            .unwrap_or_else(|| panic!("`{sig}` not found at column 0"));
+        let body_end = source[fn_start..]
+            .find("\n}\n")
+            .map(|p| fn_start + p)
+            .expect("function closing brace not found");
+        source[fn_start..body_end]
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Require that the parameter bound's result is acted on: the call sits
+    /// in an `if let Some(..) =` condition at statement position and the
+    /// block it guards returns. Text-order alone would pass with the result
+    /// discarded (`let _ = reject_new_contract_container(..)`).
+    fn assert_bound_result_returns(body: &str, store: &str, what: &str) {
+        let call = body
+            .find("reject_new_contract_container(")
+            .unwrap_or_else(|| panic!("{what} must apply the parameter bound"));
+        let store_at = body
+            .find(store)
+            .unwrap_or_else(|| panic!("{what} must call {store}"));
+        assert!(call < store_at, "the bound must run before the store");
+        // Everything before the call on its statement, whitespace-normalised.
+        let before: String = body[..call]
+            .rsplit([';', '{', '}'])
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let before = before.trim_end_matches("crate::operations::put::").trim();
+        assert!(
+            before.ends_with("if let Some(too_large) ="),
+            "{what}: the bound's result must be matched by `if let Some(..) =` at statement \
+             position, got `{before}`"
+        );
+        let after = &body[call..];
+        let open = after.find('{').expect("the guarded block must open");
+        let block: String = after[open..].chars().take(400).collect();
+        let block_end = block.find("\n    }").unwrap_or(block.len());
+        assert!(
+            block[..block_end].contains("return Err("),
+            "{what}: the guarded block must return the refusal"
+        );
+    }
+
+    /// Pin: `put_contract` applies the parameter size bound before it asks
+    /// the contract handler to store anything. It is a second check behind
+    /// the relay drivers' ingress checks (which a behavioural test cannot get
+    /// past), so a behavioural test cannot see it go missing.
+    #[test]
+    fn put_contract_bounds_parameters_before_storing() {
+        let body = executable_fn_body(include_str!("put.rs"), "pub(super) async fn put_contract(");
+        assert_bound_result_returns(&body, "notify_contract_handler", "put_contract");
+    }
+
+    /// Pin: the streaming relay applies the parameter size bound to the
+    /// assembled contract before it stores it. Streaming PUTs are assembled
+    /// from a transport stream, which the unit-test harness cannot drive, so
+    /// this pins the call instead.
+    #[test]
+    fn streaming_relay_bounds_parameters_before_storing() {
+        let body = executable_fn_body(
+            include_str!("put/op_ctx_task.rs"),
+            "async fn drive_relay_put_streaming<",
+        );
+        assert_bound_result_returns(
+            &body,
+            "relay_put_store_or_skip(",
+            "drive_relay_put_streaming",
         );
     }
 

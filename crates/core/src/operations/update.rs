@@ -31,8 +31,11 @@ use crate::ring::PeerKeyLocation;
 use crate::transport::TransportPublicKey;
 use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use dashmap::DashMap;
+use lru::LruCache;
+use parking_lot::Mutex;
 use tokio::time::Instant;
 
 /// Cache for deduplicating broadcast payloads.
@@ -48,8 +51,13 @@ use tokio::time::Instant;
 /// the merge; the applied-payload record learns a payload only after its merge
 /// commits. The receive drivers check this cache first.
 pub(crate) struct BroadcastDedupCache {
-    /// Per-contract dedup entries, newest at back.
-    entries: DashMap<ContractKey, VecDeque<DedupEntry>>,
+    /// Per-contract dedup entries, newest at back, bounded by an O(1) LRU cap.
+    /// A single `parking_lot::Mutex<LruCache>` is safe on the receive hot path
+    /// because payload hashing, eviction drops, and cap logging all run outside
+    /// the lock, keeping critical sections to an O(1) lookup plus <=64 u64 comparisons.
+    entries: Mutex<LruCache<ContractKey, VecDeque<DedupEntry>>>,
+    /// Total contracts evicted due to hitting `DEDUP_MAX_CONTRACTS` (release visibility).
+    evictions_at_cap: AtomicU64,
 }
 
 struct DedupEntry {
@@ -60,13 +68,19 @@ struct DedupEntry {
 /// Maximum entries per contract in the dedup cache.
 const DEDUP_MAX_ENTRIES_PER_CONTRACT: usize = 64;
 
+/// Maximum distinct contracts tracked simultaneously in the dedup cache.
+const DEDUP_MAX_CONTRACTS: usize = 8192;
+
 /// TTL for dedup entries — entries older than this are evicted.
 const DEDUP_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl BroadcastDedupCache {
     pub fn new() -> Self {
         Self {
-            entries: DashMap::new(),
+            entries: Mutex::new(LruCache::sparse(
+                NonZeroUsize::new(DEDUP_MAX_CONTRACTS).expect("DEDUP_MAX_CONTRACTS must be > 0"),
+            )),
+            evictions_at_cap: AtomicU64::new(0),
         }
     }
 
@@ -88,6 +102,137 @@ impl BroadcastDedupCache {
         is_delta: bool,
         now: Instant,
     ) -> bool {
+        let delta_hash = Self::payload_hash(payload_bytes, is_delta);
+
+        let mut entries = self.entries.lock();
+        if let Some(queue) = entries.get_mut(key) {
+            // Evict expired entries from the front
+            while let Some(front) = queue.front() {
+                if now.saturating_duration_since(front.inserted_at) > DEDUP_TTL {
+                    queue.pop_front();
+                } else {
+                    break;
+                }
+            }
+
+            // Check if hash already exists
+            if queue.iter().any(|e| e.delta_hash == delta_hash) {
+                return true; // Duplicate
+            }
+
+            // Evict oldest if at capacity
+            while queue.len() >= DEDUP_MAX_ENTRIES_PER_CONTRACT {
+                queue.pop_front();
+            }
+
+            queue.push_back(DedupEntry {
+                delta_hash,
+                inserted_at: now,
+            });
+            return false;
+        }
+
+        let mut queue = VecDeque::new();
+        queue.push_back(DedupEntry {
+            delta_hash,
+            inserted_at: now,
+        });
+        let evicted = entries.push(*key, queue);
+        drop(entries);
+
+        if let Some((evicted_key, _)) = evicted {
+            if evicted_key != *key {
+                let total = self.evictions_at_cap.fetch_add(1, Ordering::Relaxed) + 1;
+                if total == 1 || total.is_power_of_two() {
+                    tracing::info!(
+                        evictions_at_cap = total,
+                        cap = DEDUP_MAX_CONTRACTS,
+                        "BroadcastDedupCache hit contract cap; evicted LRU contract"
+                    );
+                }
+            }
+        }
+
+        false // Not a duplicate
+    }
+
+    /// Remove the entry `check_and_insert` recorded for this payload, so the
+    /// next copy of it is merged instead of dropped as a duplicate.
+    ///
+    /// `check_and_insert` records a payload BEFORE its merge runs. When the
+    /// merge then fails because the contract was not there (#5809: evicted
+    /// between the hosting gate and the apply), the payload was never applied,
+    /// and leaving the entry in place drops every other copy of it for
+    /// `DEDUP_TTL`, including copies that arrive after the contract is hosted
+    /// again. Those drops also count as duplicates against honest senders
+    /// (`maybe_send_prune_on_duplicate`).
+    pub fn forget(&self, key: &ContractKey, payload_bytes: &[u8], is_delta: bool) {
+        let delta_hash = Self::payload_hash(payload_bytes, is_delta);
+        let mut entries = self.entries.lock();
+        let should_remove = if let Some(queue) = entries.peek_mut(key) {
+            queue.retain(|e| e.delta_hash != delta_hash);
+            queue.is_empty()
+        } else {
+            false
+        };
+        if should_remove {
+            entries.pop(key);
+        }
+    }
+
+    /// Remove all dedup entries for a contract (e.g. when evicted from hosting
+    /// or re-stored from a fetched state).
+    pub fn remove_contract(&self, key: &ContractKey) {
+        let removed = self.entries.lock().pop(key);
+        drop(removed);
+    }
+
+    /// Drop expired dedup entries across all contracts and remove contracts
+    /// whose queues become empty. Returns the number of contract entries removed.
+    ///
+    /// `now` must come from the same `TimeSource` passed to `check_and_insert`
+    /// (`interest_manager.now()`), so injected simulation clocks stay aligned.
+    pub fn sweep_expired(&self, now: Instant) -> usize {
+        let mut emptied = Vec::new();
+        let mut dropped_queues = Vec::new();
+        {
+            let mut entries = self.entries.lock();
+            for (key, queue) in entries.iter_mut() {
+                while let Some(front) = queue.front() {
+                    if now.saturating_duration_since(front.inserted_at) > DEDUP_TTL {
+                        queue.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                if queue.is_empty() {
+                    emptied.push(*key);
+                }
+            }
+            dropped_queues.reserve(emptied.len());
+            for key in &emptied {
+                if let Some(queue) = entries.pop(key) {
+                    dropped_queues.push(queue);
+                }
+            }
+        }
+        let removed = emptied.len();
+        drop(dropped_queues);
+        drop(emptied);
+        removed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.lock().len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn evictions_at_cap(&self) -> u64 {
+        self.evictions_at_cap.load(Ordering::Relaxed)
+    }
+
+    fn payload_hash(payload_bytes: &[u8], is_delta: bool) -> u64 {
         use ahash::AHasher;
         use std::hash::Hasher;
 
@@ -95,36 +240,7 @@ impl BroadcastDedupCache {
         // Include payload type discriminant to avoid delta/full-state collisions
         hasher.write_u8(if is_delta { 1 } else { 0 });
         hasher.write(payload_bytes);
-        let delta_hash = hasher.finish();
-
-        let mut entry = self.entries.entry(*key).or_default();
-        let queue = entry.value_mut();
-
-        // Evict expired entries from the front
-        while let Some(front) = queue.front() {
-            if now.duration_since(front.inserted_at) > DEDUP_TTL {
-                queue.pop_front();
-            } else {
-                break;
-            }
-        }
-
-        // Check if hash already exists
-        if queue.iter().any(|e| e.delta_hash == delta_hash) {
-            return true; // Duplicate
-        }
-
-        // Evict oldest if at capacity
-        while queue.len() >= DEDUP_MAX_ENTRIES_PER_CONTRACT {
-            queue.pop_front();
-        }
-
-        queue.push_back(DedupEntry {
-            delta_hash,
-            inserted_at: now,
-        });
-
-        false // Not a duplicate
+        hasher.finish()
     }
 }
 
@@ -185,6 +301,23 @@ pub(crate) struct UpdateExecution {
 /// transient routing failure.
 pub(crate) const CONTRACT_FETCH_COOLDOWN_MS: u64 = 300_000;
 
+/// The shortest gap between two originator fetches of one contract once a
+/// fetch has delivered it and the client's update applied (#5809, see
+/// [`OpManager::shorten_auto_fetch_cooldown`]). Fitted to one sample: on gw1
+/// (Dec 15-19), 87 of the 88 client UPDATEs the full cooldown would have
+/// refused came more than 30 s after the previous fetch. The cooldown is
+/// shared, so a shortened slot also lets an inbound-relay or delegate fetch
+/// of the contract start after the floor.
+pub(crate) const ORIGINATOR_REFETCH_FLOOR_MS: u64 = 30_000;
+
+/// An originator auto-fetch that was started (#5809): its outcome, and the
+/// time its cooldown slot was taken, so a fetch that delivers the contract
+/// can release the slot it holds.
+pub(crate) struct OriginatorFetchClaim {
+    pub(crate) outcome: tokio::sync::oneshot::Receiver<super::get::op_ctx_task::SubOpGetOutcome>,
+    pub(crate) claimed_at_ms: u64,
+}
+
 /// Why a `try_auto_fetch_contract` call was made — decides whether the
 /// phantom-interest gate applies.
 ///
@@ -192,10 +325,11 @@ pub(crate) const CONTRACT_FETCH_COOLDOWN_MS: u64 = 300_000;
 /// them is the #4473 churn:
 ///
 /// * [`AutoFetchReason::Originator`] — a *local client* submitted an UPDATE for
-///   a contract whose code/params we lack, and the driver is self-healing so
-///   the client's retry can succeed (the `phase = "auto_fetch_originator"`
-///   site). This is demand-driven: a real client is waiting on it, exactly
-///   like a subscribe-driven fetch, so it must NOT be gated even when no
+///   a contract whose code/params we lack, and the driver fetches it, waits
+///   for the fetch and applies the update (the `phase = "auto_fetch_originator"`
+///   site; it waits since #5809, before which the client had to retry).
+///   This is demand-driven: a real client is waiting on it, exactly like a
+///   subscribe-driven fetch, so it must NOT be gated even when no
 ///   subscription exists yet (a one-shot updater need not be subscribed).
 ///   Suppressing it would strand the client's UPDATE behind a contract that
 ///   never gets fetched (Codex review on PR #4489).
@@ -231,6 +365,105 @@ impl OpManager {
         sender_addr: SocketAddr,
         reason: AutoFetchReason,
     ) {
+        if let Some((sender_pkl, _claimed_at_ms)) = self.claim_auto_fetch(key, sender_addr, reason)
+        {
+            // Spawn a targeted driver GET. The driver targets `sender_pkl`
+            // for its first hop and falls back to `k_closest_potentially_hosting`
+            // for any retries. Fire-and-forget — the side effect (contract cached
+            // locally via `cache_contract_locally`) is what callers depend on.
+            // Outcome is logged inside the driver.
+            let _tx = super::get::op_ctx_task::start_targeted_sub_op_get(
+                self,
+                *key.id(),
+                sender_pkl,
+                crate::contract::PutOrigin::UpdateAutoFetch,
+            );
+        }
+    }
+
+    /// The originator's awaitable form of
+    /// [`try_auto_fetch_contract`](Self::try_auto_fetch_contract) (#5809).
+    ///
+    /// Same gate, cooldown and first-hop resolution (`claim_auto_fetch` with
+    /// [`AutoFetchReason::Originator`]); the only difference is that the caller
+    /// gets the fetch's outcome, so a local client's UPDATE can wait for the
+    /// fetch and be applied instead of failing with "retry later". `None` means
+    /// no fetch was started (cooldown held by an earlier fetch, or the target is
+    /// no longer connected), and the caller keeps the old fail-and-retry answer.
+    ///
+    /// A `Found` outcome is sent only after the fetched state is in the local
+    /// store (`drive_sub_op_get` re-queries it), so the caller can re-apply.
+    pub(crate) fn try_auto_fetch_contract_for_originator(
+        &self,
+        key: &ContractKey,
+        target_addr: SocketAddr,
+    ) -> Option<OriginatorFetchClaim> {
+        let (target_pkl, claimed_at_ms) =
+            self.claim_auto_fetch(key, target_addr, AutoFetchReason::Originator)?;
+        let (_tx, outcome) = super::get::op_ctx_task::start_targeted_sub_op_get_with_outcome(
+            self,
+            *key.id(),
+            target_pkl,
+        );
+        Some(OriginatorFetchClaim {
+            outcome,
+            claimed_at_ms,
+        })
+    }
+
+    /// Settle the cooldown of an originator fetch once the client's update has
+    /// been re-applied (#5809). Only an applied update shortens it to the
+    /// floor; a failed re-apply (the copy was evicted again first) keeps the
+    /// full cooldown, so a retrying client cannot drive a fetch/evict loop.
+    /// `claimed_at_ms` is `None` when no fetch was started.
+    pub(crate) fn finish_originator_fetch(
+        &self,
+        key: &ContractKey,
+        claimed_at_ms: Option<u64>,
+        applied: bool,
+    ) {
+        if let (true, Some(claimed_at_ms)) = (applied, claimed_at_ms) {
+            self.shorten_auto_fetch_cooldown(key, claimed_at_ms);
+        }
+    }
+
+    /// Shorten the auto-fetch cooldown for `key` so it ends
+    /// [`ORIGINATOR_REFETCH_FLOOR_MS`] from now, if the slot is still the one
+    /// taken at `claimed_at_ms` (#5809). Called after an originator fetch
+    /// delivered the contract AND the client's update applied: the 5-minute
+    /// cooldown throttles a contract this node cannot get, and this one it
+    /// got. The floor keeps a minimum gap between fetches of one contract, so
+    /// a gateway that keeps evicting it costs at most one fetch (and one
+    /// hosting admission) per floor, not one per client UPDATE. A slot
+    /// re-taken since (a later claim after expiry) is left alone.
+    ///
+    /// Stamps are milliseconds, so two claims in the same millisecond would
+    /// match; a claim can only re-take the slot after the cooldown has run,
+    /// which a stamp from the same millisecond cannot have.
+    pub(crate) fn shorten_auto_fetch_cooldown(&self, key: &ContractKey, claimed_at_ms: u64) {
+        let now_ms = crate::config::GlobalSimulationTime::read_time_ms();
+        // A stamp at this value makes the slot expire ORIGINATOR_REFETCH_FLOOR_MS from now.
+        let shortened =
+            now_ms.saturating_sub(CONTRACT_FETCH_COOLDOWN_MS - ORIGINATOR_REFETCH_FLOOR_MS);
+        if let Some(mut taken_at) = self.pending_contract_fetches.get_mut(key.id()) {
+            if *taken_at == claimed_at_ms {
+                // Never lengthen: a slot already closer to expiry keeps its stamp.
+                *taken_at = shortened.min(claimed_at_ms);
+            }
+        }
+    }
+
+    /// Gate, rate-limit and resolve the first hop for an auto-fetch. Returns
+    /// the peer to fetch from when a fetch should start, having taken the
+    /// contract's cooldown slot, with the time the slot was taken (for
+    /// [`shorten_auto_fetch_cooldown`](Self::shorten_auto_fetch_cooldown));
+    /// `None` when it should not.
+    fn claim_auto_fetch(
+        &self,
+        key: &ContractKey,
+        sender_addr: SocketAddr,
+        reason: AutoFetchReason,
+    ) -> Option<(PeerKeyLocation, u64)> {
         use crate::config::GlobalSimulationTime;
 
         let instance_id = *key.id();
@@ -263,7 +496,7 @@ impl OpManager {
                 "Skipping inbound-relay auto-fetch: no local client or downstream \
                  subscriber depends on this contract (phantom interest)"
             );
-            return;
+            return None;
         }
 
         let now_ms = GlobalSimulationTime::read_time_ms();
@@ -276,7 +509,7 @@ impl OpManager {
                 Entry::Occupied(mut existing) => {
                     let elapsed_ms = now_ms.saturating_sub(*existing.get());
                     if elapsed_ms < CONTRACT_FETCH_COOLDOWN_MS {
-                        return; // Still in cooldown
+                        return None; // Still in cooldown
                     }
                     // Cooldown expired — update timestamp while still holding the lock
                     *existing.get_mut() = now_ms;
@@ -297,7 +530,7 @@ impl OpManager {
                     "Cannot auto-fetch: UPDATE sender not found in connection manager"
                 );
                 self.pending_contract_fetches.remove(&instance_id);
-                return;
+                return None;
             }
         };
 
@@ -306,13 +539,7 @@ impl OpManager {
             sender = %sender_addr,
             "Auto-fetching contract from UPDATE sender (missing parameters)"
         );
-
-        // Spawn a targeted driver GET. The driver targets `sender_pkl`
-        // for its first hop and falls back to `k_closest_potentially_hosting`
-        // for any retries. Fire-and-forget — the side effect (contract cached
-        // locally via `cache_contract_locally`) is what callers depend on.
-        // Outcome is logged inside the driver.
-        let _tx = super::get::op_ctx_task::start_targeted_sub_op_get(self, instance_id, sender_pkl);
+        Some((sender_pkl, now_ms))
     }
 
     /// Self-heal a contract a LOCAL ORIGINATOR asked to update but this node
@@ -344,8 +571,8 @@ impl OpManager {
     ///
     /// Fire-and-forget: the caller does NOT await it. The point is the side
     /// effect — the contract cached locally — so the delegate's next attempt
-    /// succeeds, matching the client contract of "fail now, self-heal in the
-    /// background, the retry succeeds".
+    /// succeeds. (A client UPDATE waits for its fetch instead since #5809; the
+    /// delegate path runs on the contract-handling loop and cannot wait.)
     pub(crate) fn try_self_heal_fetch_for_local_originator(
         &self,
         instance_id: freenet_stdlib::prelude::ContractInstanceId,
@@ -666,6 +893,33 @@ impl OpManager {
     }
 }
 
+/// #5809: did a relayed merge fail only because the contract was evicted while
+/// the update waited for it?
+///
+/// The relay drivers check `may_merge_relayed_update` before the merge and the
+/// eviction runs on the contract handler's control lane, which overtakes the
+/// relay lane, so an eviction can land between the check and the merge. The
+/// merge then fails with "missing contract parameters". `still_held` reads
+/// `may_merge_relayed_update` AFTER the failure, and is called only for a
+/// relayed apply that failed with missing parameters: when the contract is
+/// still hosted or in use, missing parameters is a real fault and keeps its
+/// ERROR log and auto-fetch. Only an apply tagged `NetworkRelay` is
+/// classified: a client's own update is not gated on hosting, so for it
+/// missing parameters is always reported as a failure. (The PUT originator's
+/// reverse-delta apply is tagged `NetworkRelay` without a hosting gate; see
+/// [`OpError::RelayedApplyLostContract`].)
+///
+/// `update_contract` evaluates this once and returns
+/// [`OpError::RelayedApplyLostContract`]; callers match on that variant and
+/// never re-read hosting state to decide again.
+pub(crate) fn relayed_apply_lost_its_contract(
+    origin: crate::node::ApplyOrigin,
+    missing_parameters: bool,
+    still_held: impl FnOnce() -> bool,
+) -> bool {
+    origin == crate::node::ApplyOrigin::NetworkRelay && missing_parameters && !still_held()
+}
+
 /// Logs the outcome of an `update_contract` failure with severity dependent on
 /// whether the rejection is a benign stale-state rejection (INFO) or a real
 /// failure (ERROR). See PR #3914.
@@ -673,8 +927,22 @@ impl OpManager {
 /// The narrow predicate `is_invalid_update_rejection` matches the contract
 /// WASM's typed "InvalidUpdate{,WithInfo}" rejection EXCLUSIVELY — OOG /
 /// traps / timeouts stay at ERROR.
-fn log_update_contract_failure(key: &ContractKey, err: &ExecutorError) {
-    if err.is_invalid_update_rejection() {
+///
+/// `evicted_during_apply` is the #5809 case: a relayed update whose contract
+/// was evicted between the relay driver's hosting gate and the merge, so the
+/// merge found no parameters. That is the expected outcome of the race, not a
+/// fault, and it logs at DEBUG. A broadcast receive counts it as
+/// `RxNotHosted`; a routed `RequestUpdate` forwards the request instead.
+/// Decide it with [`relayed_apply_lost_its_contract`].
+fn log_update_contract_failure(key: &ContractKey, err: &ExecutorError, evicted_during_apply: bool) {
+    if evicted_during_apply {
+        tracing::debug!(
+            contract = %key,
+            error = %err,
+            event = "evicted_during_relay",
+            "Relayed update not applied: contract evicted before the merge ran"
+        );
+    } else if err.is_invalid_update_rejection() {
         tracing::info!(
             contract = %key,
             error = %err,
@@ -683,13 +951,22 @@ fn log_update_contract_failure(key: &ContractKey, err: &ExecutorError) {
         );
     } else if err.is_contract_queue_full() {
         // Issue #4251: transient backpressure, not operator-actionable. A
-        // hot contract fires this hundreds of times/sec — DEBUG keeps real
+        // hot contract fires this hundreds of times/sec; DEBUG keeps real
         // failures visible at ERROR.
         tracing::debug!(
             contract = %key,
             error = %err,
             event = "queue_full",
             "Update skipped: per-contract queue saturated"
+        );
+    } else if err.is_scheduler_timeout() {
+        // Execution pool saturated before guest ran (transient load);
+        // matches `log_broadcast_to_streaming_failure`.
+        tracing::debug!(
+            contract = %key,
+            error = %err,
+            event = "scheduler_overloaded",
+            "Update skipped: execution pool saturated, guest never ran (transient)"
         );
     } else {
         tracing::error!(
@@ -707,17 +984,18 @@ fn log_update_contract_failure(key: &ContractKey, err: &ExecutorError) {
 /// The two decisions (log severity, auto-fetch) use DIFFERENT predicates
 /// because they answer different questions:
 ///
-/// - Log severity uses `is_invalid_update_rejection` (narrow): only the
-///   contract WASM's typed "invalid contract update" rejection counts as
-///   benign. Out-of-gas, traps, timeouts stay at WARN even though the
-///   contract code is present. Issue #4251 adds a third level: queue-full
-///   logs at DEBUG (transient backpressure, not an operator-actionable
-///   fault).
+/// - Log severity separates benign rejections, transient overload, and real
+///   failures: `is_invalid_update_rejection` logs at INFO (stale rebroadcast),
+///   `is_contract_queue_full` and `is_scheduler_timeout` log at DEBUG
+///   (transient backpressure/pool saturation, not operator-actionable faults),
+///   other `is_contract_exec_rejection` failures (out-of-gas, traps, WASM
+///   timeouts) log at WARN as execution failures (without claiming the contract
+///   is missing), and non-exec failures log at WARN as not ready locally.
 ///
 /// - Auto-fetch uses `is_contract_exec_rejection` (broad) AND
 ///   `!is_contract_queue_full` (issue #4251): any time the contract code
 ///   DID execute (whether successfully rejecting a stale state or running
-///   out of gas), OR the contract's queue is just saturated, the code is
+///   out of gas), OR the contract's queue/scheduler is saturated, the code is
 ///   present locally and a self-heal GET would be wasted. Auto-fetch only
 ///   fires for failures where the contract is actually missing (e.g.,
 ///   missing parameters after restart, storage error).
@@ -768,6 +1046,17 @@ pub(crate) fn log_broadcast_to_streaming_failure(
             error = %err,
             event = "scheduler_overloaded",
             "BroadcastToStreaming update skipped: execution pool saturated, guest never ran (transient)"
+        );
+    } else if err.is_contract_exec_rejection() {
+        // The contract IS ready locally and WASM ran, but execution failed
+        // (e.g. OOG, trap, timeout). Keep WARN without falsely claiming
+        // the contract is not ready locally.
+        tracing::warn!(
+            tx = %tx,
+            %key,
+            error = %err,
+            event = "contract_exec_failed",
+            "BroadcastToStreaming update failed during contract execution"
         );
     } else {
         tracing::warn!(
@@ -855,11 +1144,19 @@ async fn contract_summary_or_empty(
             );
             StateSummary::from(Vec::new())
         }
-        other => {
+        Ok(other) => {
             tracing::debug!(
                 contract = %key,
-                response = ?other,
+                response = %other,
                 "client update: unexpected GetSummaryQuery response; returning empty summary"
+            );
+            StateSummary::from(Vec::new())
+        }
+        Err(err) => {
+            tracing::debug!(
+                contract = %key,
+                error = %err,
+                "client update: GetSummaryQuery channel failed; returning empty summary"
             );
             StateSummary::from(Vec::new())
         }
@@ -930,7 +1227,7 @@ pub(crate) async fn update_contract(
             ..
         }) => state,
         Ok(other) => {
-            tracing::trace!(?other, %key, "Unexpected get response while preparing update summary");
+            tracing::trace!(%other, %key, "Unexpected get response while preparing update summary");
             None
         }
         Err(err) => {
@@ -1002,8 +1299,19 @@ pub(crate) async fn update_contract(
             new_value: Err(err),
             ..
         }) => {
-            log_update_contract_failure(&key, &err);
-            Err(err.into())
+            // Hosting state is read once, here: callers act on the returned
+            // variant rather than reading it a second time.
+            let evicted_during_apply = relayed_apply_lost_its_contract(
+                origin,
+                err.is_missing_contract_parameters(),
+                || op_manager.ring.may_merge_relayed_update(&key),
+            );
+            log_update_contract_failure(&key, &err, evicted_during_apply);
+            if evicted_during_apply {
+                Err(OpError::RelayedApplyLostContract { key })
+            } else {
+                Err(err.into())
+            }
         }
         Ok(ContractHandlerEvent::UpdateNoChange { .. }) => {
             // #5062: recorded at the TOP of the arm, before the state-recovery
@@ -1070,6 +1378,8 @@ pub(crate) async fn update_contract(
                         | ContractHandlerEvent::UpdateNoChange { .. }
                         | ContractHandlerEvent::RegisterSubscriberListener { .. }
                         | ContractHandlerEvent::RegisterSubscriberListenerResponse { .. }
+                        | ContractHandlerEvent::UnregisterSubscriberListener { .. }
+                        | ContractHandlerEvent::UnregisterSubscriberListenerResponse { .. }
                         | ContractHandlerEvent::QuerySubscriptions { .. }
                         | ContractHandlerEvent::QuerySubscriptionsResponse
                         | ContractHandlerEvent::GetSummaryQuery { .. }
@@ -1114,7 +1424,7 @@ pub(crate) async fn update_contract(
         }
         Err(err) => Err(err.into()),
         Ok(other) => {
-            tracing::error!(event = ?other, contract = %key, phase = "error", "Unexpected event from contract handler during update");
+            tracing::error!(event = %other, contract = %key, phase = "error", "Unexpected event from contract handler during update");
             Err(OpError::UnexpectedOpState)
         }
     }
@@ -1646,6 +1956,82 @@ pub(crate) async fn send_summary_back_on_rejection(
     }
 }
 
+/// Variant of [`send_summary_back_on_rejection`] that performs a single
+/// throttled summary lookup, sends `InterestMessage::Summaries` when our local
+/// summary matches `sender_summary_bytes`, and returns whether the summaries
+/// matched.
+///
+/// Returns `false` when `sender_summary_bytes` is empty, when
+/// `should_send_summary_notification` throttles the lookup (preventing
+/// unthrottled rejection-triggered `summarize_state` floods), when no local
+/// summary is available, or when summaries differ. Callers that get `false`
+/// fall through conservatively to normal failure handling so needed resyncs
+/// are never dropped.
+pub(crate) async fn send_summary_back_on_rejection_and_check_match(
+    op_manager: &OpManager,
+    key: &ContractKey,
+    target_addr: SocketAddr,
+    sender_summary_bytes: &[u8],
+) -> bool {
+    use crate::message::{SummariesEmitter, SummaryEntry};
+    use crate::ring::interest::contract_hash;
+
+    if sender_summary_bytes.is_empty() {
+        return false;
+    }
+
+    if !op_manager
+        .interest_manager
+        .should_send_summary_notification(key)
+    {
+        return false;
+    }
+
+    let Some(our_summary) = op_manager
+        .interest_manager
+        .get_contract_summary(op_manager, key)
+        .await
+    else {
+        tracing::debug!(
+            contract = %key,
+            peer = %target_addr,
+            "Skipping summary-back on rejection: no local summary available"
+        );
+        return false;
+    };
+
+    if our_summary.as_ref() != sender_summary_bytes {
+        tracing::debug!(
+            contract = %key,
+            peer = %target_addr,
+            "Skipping summary-back on rejection: sender summary differs from ours (peer is out of sync; resync or heartbeat will converge)"
+        );
+        return false;
+    }
+
+    let hash = contract_hash(key);
+    let full_entry = SummaryEntry::from_summary(hash, Some(&our_summary));
+    let message =
+        crate::node::full_summaries_message(vec![full_entry], SummariesEmitter::Rejection);
+
+    if let Err(e) = op_manager
+        .notify_node_event(NodeEvent::SendInterestMessage {
+            target: target_addr,
+            message,
+        })
+        .await
+    {
+        tracing::info!(
+            contract = %key,
+            peer = %target_addr,
+            error = %e,
+            "Failed to send summary-back after broadcast rejection"
+        );
+    }
+
+    true
+}
+
 mod messages {
     use std::fmt::Display;
 
@@ -1662,23 +2048,55 @@ mod messages {
     ///
     /// Contains the same data as RequestUpdate but serialized for streaming.
     /// The metadata (key, stream_id, total_size) is sent via RequestUpdateStreaming message.
-    #[derive(Debug, Serialize, Deserialize)]
+    #[derive(Serialize, Deserialize)]
     pub(crate) struct UpdateStreamingPayload {
         #[serde(deserialize_with = "RelatedContracts::deser_related_contracts")]
         pub related_contracts: RelatedContracts<'static>,
         pub value: WrappedState,
     }
 
+    impl std::fmt::Debug for UpdateStreamingPayload {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            use crate::util::bounded_debug::RelatedContractsSummary;
+            let Self {
+                related_contracts,
+                value,
+            } = self;
+            f.debug_struct("UpdateStreamingPayload")
+                .field(
+                    "related_contracts",
+                    &RelatedContractsSummary(related_contracts),
+                )
+                .field("value", value)
+                .field("value_bytes", &value.size())
+                .finish()
+        }
+    }
+
     /// Payload for streaming broadcast updates.
     ///
     /// Contains full state for broadcasting to subscribers via streaming.
     /// Used when the full state is large (>streaming_threshold).
-    #[derive(Debug, Serialize, Deserialize)]
+    #[derive(Serialize, Deserialize)]
     pub(crate) struct BroadcastStreamingPayload {
         /// Full contract state bytes
         pub state_bytes: Vec<u8>,
         /// Sender's current state summary bytes
         pub sender_summary_bytes: Vec<u8>,
+    }
+
+    impl std::fmt::Debug for BroadcastStreamingPayload {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            use crate::util::bounded_debug::BytesPreview;
+            let Self {
+                state_bytes,
+                sender_summary_bytes,
+            } = self;
+            f.debug_struct("BroadcastStreamingPayload")
+                .field("state_bytes", &BytesPreview(state_bytes))
+                .field("sender_summary_bytes", &BytesPreview(sender_summary_bytes))
+                .finish()
+        }
     }
 
     /// The sender's borrowed form of [`BroadcastStreamingPayload`].
@@ -1693,7 +2111,7 @@ mod messages {
         pub sender_summary_bytes: &'a [u8],
     }
 
-    #[derive(Debug, Serialize, Deserialize, Clone)]
+    #[derive(Serialize, Deserialize, Clone)]
     /// Update operation messages.
     ///
     /// Uses hop-by-hop routing for request forwarding. Broadcasting to subscribers
@@ -1856,6 +2274,136 @@ mod messages {
             total_size: u64,
             covered: crate::ring::broadcast_coverage::CoveredPeers,
         },
+    }
+
+    impl std::fmt::Debug for UpdateMsg {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            use crate::util::bounded_debug::{BytesPreview, RelatedContractsSummary};
+            match self {
+                Self::RequestUpdate {
+                    id,
+                    key,
+                    related_contracts,
+                    value,
+                } => f
+                    .debug_struct("RequestUpdate")
+                    .field("id", id)
+                    .field("key", key)
+                    .field(
+                        "related_contracts",
+                        &RelatedContractsSummary(related_contracts),
+                    )
+                    .field("value", value)
+                    .field("value_bytes", &value.size())
+                    .finish(),
+                Self::BroadcastTo {
+                    id,
+                    key,
+                    payload,
+                    sender_summary_bytes,
+                } => f
+                    .debug_struct("BroadcastTo")
+                    .field("id", id)
+                    .field("key", key)
+                    .field("payload", payload)
+                    .field("sender_summary_bytes", &BytesPreview(sender_summary_bytes))
+                    .finish(),
+                Self::RequestUpdateStreaming {
+                    id,
+                    stream_id,
+                    key,
+                    total_size,
+                } => f
+                    .debug_struct("RequestUpdateStreaming")
+                    .field("id", id)
+                    .field("stream_id", stream_id)
+                    .field("key", key)
+                    .field("total_size", total_size)
+                    .finish(),
+                Self::BroadcastToStreaming {
+                    id,
+                    stream_id,
+                    key,
+                    total_size,
+                } => f
+                    .debug_struct("BroadcastToStreaming")
+                    .field("id", id)
+                    .field("stream_id", stream_id)
+                    .field("key", key)
+                    .field("total_size", total_size)
+                    .finish(),
+                Self::BroadcastToV2 {
+                    id,
+                    key,
+                    payload,
+                    sender_summary_bytes,
+                    covered,
+                } => f
+                    .debug_struct("BroadcastToV2")
+                    .field("id", id)
+                    .field("key", key)
+                    .field("payload", payload)
+                    .field("sender_summary_bytes", &BytesPreview(sender_summary_bytes))
+                    .field("covered", covered)
+                    .finish(),
+                Self::BroadcastToStreamingV2 {
+                    id,
+                    stream_id,
+                    key,
+                    total_size,
+                    covered,
+                } => f
+                    .debug_struct("BroadcastToStreamingV2")
+                    .field("id", id)
+                    .field("stream_id", stream_id)
+                    .field("key", key)
+                    .field("total_size", total_size)
+                    .field("covered", covered)
+                    .finish(),
+                Self::OfferState {
+                    id,
+                    key,
+                    state_hash,
+                    total_size,
+                } => f
+                    .debug_struct("OfferState")
+                    .field("id", id)
+                    .field("key", key)
+                    .field("state_hash", &BytesPreview(state_hash))
+                    .field("total_size", total_size)
+                    .finish(),
+                Self::OfferResponse { id, key, decision } => f
+                    .debug_struct("OfferResponse")
+                    .field("id", id)
+                    .field("key", key)
+                    .field("decision", decision)
+                    .finish(),
+                Self::BroadcastPrune { id, key } => f
+                    .debug_struct("BroadcastPrune")
+                    .field("id", id)
+                    .field("key", key)
+                    .finish(),
+                Self::BroadcastGraft { id, key } => f
+                    .debug_struct("BroadcastGraft")
+                    .field("id", id)
+                    .field("key", key)
+                    .finish(),
+                Self::BroadcastToDeltaStreaming {
+                    id,
+                    stream_id,
+                    key,
+                    total_size,
+                    covered,
+                } => f
+                    .debug_struct("BroadcastToDeltaStreaming")
+                    .field("id", id)
+                    .field("stream_id", stream_id)
+                    .field("key", key)
+                    .field("total_size", total_size)
+                    .field("covered", covered)
+                    .finish(),
+            }
+        }
     }
 
     impl InnerMessage for UpdateMsg {
@@ -2427,7 +2975,7 @@ mod tests {
         fn update_contract_failure_logs_info_for_invalid_update_rejection() {
             let logger = TestLogger::new().capture_logs().with_level("info").init();
 
-            log_update_contract_failure(&make_contract_key(1), &invalid_update_rejection());
+            log_update_contract_failure(&make_contract_key(1), &invalid_update_rejection(), false);
 
             assert!(
                 logger.contains("merge_rejected_invalid_update"),
@@ -2446,21 +2994,94 @@ mod tests {
             );
         }
 
+        /// #5809: a relayed update whose contract was evicted before the
+        /// merge is the expected outcome of a race, not a fault: DEBUG, never
+        /// ERROR. The same error for a contract still held stays ERROR (the
+        /// test below).
         #[test]
-        fn update_contract_failure_logs_error_for_real_failure() {
-            let logger = TestLogger::new().capture_logs().with_level("info").init();
+        fn update_contract_failure_logs_debug_when_evicted_during_apply() {
+            // Order-independent capture (#4927): `TestLogger` loses a callsite
+            // another test thread reached first.
+            let (logs, guard) = crate::util::test_log_capture::install();
 
-            log_update_contract_failure(&make_contract_key(2), &missing_parameters_failure());
+            log_update_contract_failure(&make_contract_key(2), &missing_parameters_failure(), true);
+            drop(guard);
 
+            let captured = logs.lock().unwrap();
             assert!(
-                logger.contains("ERROR"),
-                "real failures must remain ERROR-level, got: {:?}",
-                logger.logs()
+                captured.iter().any(|l| l.contains("evicted_during_relay")),
+                "expected the eviction-race event, got: {captured:?}"
             );
             assert!(
-                logger.contains("Failed to update contract value"),
-                "expected ERROR message text, got: {:?}",
-                logger.logs()
+                !captured
+                    .iter()
+                    .any(|l| l.starts_with("ERROR") || l.starts_with("WARN")),
+                "an eviction race must not log at WARN or ERROR, got: {captured:?}"
+            );
+        }
+
+        /// #5809: the race is recognised by the executor's error text, so pin
+        /// that the executor still produces it where a contract's parameters
+        /// are missing, and that the test fixture uses the same text.
+        #[test]
+        fn the_executor_still_reports_missing_parameters_in_the_text_the_race_matches() {
+            let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+            // Comment lines dropped, so a commented-out copy cannot satisfy it.
+            let executor = compact(
+                &include_str!("../contract/executor/runtime/executor_impl.rs")
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with("//"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+            assert!(
+                executor.contains("cause:\"missingcontractparameters\".into()"),
+                "executor_impl.rs no longer reports \"missing contract parameters\"; \
+                 update `is_missing_contract_parameters` and this pin together"
+            );
+            assert!(missing_parameters_failure().is_missing_contract_parameters());
+        }
+
+        #[test]
+        fn relayed_apply_lost_its_contract_only_when_missing_and_no_longer_held() {
+            use crate::node::ApplyOrigin;
+            let relay = ApplyOrigin::NetworkRelay;
+            assert!(relayed_apply_lost_its_contract(relay, true, || false));
+            assert!(!relayed_apply_lost_its_contract(relay, true, || true));
+            assert!(!relayed_apply_lost_its_contract(relay, false, || false));
+            assert!(!relayed_apply_lost_its_contract(relay, false, || true));
+        }
+
+        /// A client's own update for a contract this node does not hold is a
+        /// failure the client must see, not an eviction race: only relayed
+        /// applies passed a hosting gate that an eviction can overtake.
+        #[test]
+        fn a_non_relay_apply_never_counts_as_losing_its_contract() {
+            use crate::node::ApplyOrigin;
+            assert!(
+                !relayed_apply_lost_its_contract(ApplyOrigin::ClientLocal, true, || false),
+                "a client apply must keep its missing-parameters error"
+            );
+        }
+
+        #[test]
+        fn update_contract_failure_logs_error_for_real_failure() {
+            // Order-independent capture (#4927), like its #5809 twin above.
+            let (logs, guard) = crate::util::test_log_capture::install();
+
+            log_update_contract_failure(
+                &make_contract_key(2),
+                &missing_parameters_failure(),
+                false,
+            );
+            drop(guard);
+
+            let captured = logs.lock().unwrap();
+            assert!(
+                captured.iter().any(
+                    |l| l.starts_with("ERROR") && l.contains("Failed to update contract value")
+                ),
+                "real failures must remain ERROR-level, got: {captured:?}"
             );
         }
 
@@ -2474,7 +3095,7 @@ mod tests {
         fn update_contract_failure_logs_error_for_out_of_gas() {
             let logger = TestLogger::new().capture_logs().with_level("info").init();
 
-            log_update_contract_failure(&make_contract_key(1), &out_of_gas_failure());
+            log_update_contract_failure(&make_contract_key(1), &out_of_gas_failure(), false);
 
             assert!(
                 logger.contains("ERROR"),
@@ -2559,7 +3180,7 @@ mod tests {
         fn update_contract_failure_logs_debug_for_queue_full() {
             let logger = TestLogger::new().capture_logs().with_level("debug").init();
 
-            log_update_contract_failure(&make_contract_key(1), &queue_full_failure());
+            log_update_contract_failure(&make_contract_key(1), &queue_full_failure(), false);
 
             assert!(
                 logger.contains("queue_full"),
@@ -2705,6 +3326,45 @@ mod tests {
                 !needs_auto_fetch,
                 "out-of-gas must NOT trigger self-heal auto-fetch (contract code is present locally; the broader is_contract_exec_rejection predicate catches this case independently of log severity)"
             );
+            assert!(
+                logger.contains("contract_exec_failed"),
+                "out-of-gas must emit event=contract_exec_failed, got: {:?}",
+                logger.logs()
+            );
+            assert!(
+                !logger
+                    .logs()
+                    .iter()
+                    .any(|l| l.contains("contract not ready locally")),
+                "out-of-gas must not falsely claim contract not ready locally, got: {:?}",
+                logger.logs()
+            );
+        }
+
+        #[cfg(feature = "trace")]
+        #[test]
+        fn update_contract_failure_logs_debug_for_scheduler_timeout() {
+            let (messages, guard) = crate::util::test_log_capture::install();
+
+            log_update_contract_failure(&make_contract_key(1), &scheduler_timeout_failure(), false);
+            drop(guard);
+
+            let logs = messages.lock().unwrap().clone();
+            assert!(
+                logs.iter()
+                    .any(|l| l.starts_with("DEBUG") && l.contains("scheduler_overloaded")),
+                "scheduler timeout must emit DEBUG with event=scheduler_overloaded, got: {logs:#?}"
+            );
+            assert!(
+                !logs.iter().any(|l| l.starts_with("ERROR")),
+                "scheduler timeout must NOT log at ERROR, got: {logs:#?}"
+            );
+            assert!(
+                !logs
+                    .iter()
+                    .any(|l| l.contains("Failed to update contract value")),
+                "scheduler timeout must NOT emit the generic ERROR message, got: {logs:#?}"
+            );
         }
     }
 
@@ -2794,40 +3454,90 @@ mod tests {
     #[test]
     fn try_auto_fetch_contract_gates_on_contract_in_use_before_spawn() {
         let src = include_str!("update.rs");
-        let fn_start = src
-            .find("pub(crate) fn try_auto_fetch_contract(")
-            .expect("try_auto_fetch_contract not found");
-        let fn_src = &src[fn_start..];
+        // Bound each region to its own function (signature to the next
+        // `\n    }\n` at method indentation), so a moved anchor fails instead
+        // of widening to the rest of the file.
+        let method = |sig: &str| -> &str {
+            let start = src
+                .find(sig)
+                .unwrap_or_else(|| panic!("`{sig}` not found in update.rs"));
+            let tests_at = src
+                .find("\n#[cfg(test)]")
+                .expect("update.rs has a test module");
+            assert!(start < tests_at, "`{sig}` matched inside the test module");
+            let len = src[start..]
+                .find("\n    }\n")
+                .unwrap_or_else(|| panic!("no closing brace for `{sig}`"));
+            &src[start..start + len]
+        };
 
-        let gate_pos = fn_src.find("self.ring.contract_in_use(key)").expect(
-            "try_auto_fetch_contract MUST gate on self.ring.contract_in_use(key) \
+        // The gate and the cooldown live in `claim_auto_fetch` (#5809 split
+        // the claim from the spawn so the originator can await its fetch).
+        let claim = method("fn claim_auto_fetch(");
+        let gate_pos = claim.find("self.ring.contract_in_use(key)").expect(
+            "claim_auto_fetch MUST gate on self.ring.contract_in_use(key) \
              so phantom-interest contracts are not auto-fetched (#4473)",
         );
         // The gate condition must be scoped to the inbound-relay reason so the
         // originator self-heal path is never suppressed (#4489).
-        let reason_pos = fn_src.find("AutoFetchReason::InboundRelay").expect(
+        let reason_pos = claim.find("AutoFetchReason::InboundRelay").expect(
             "the contract_in_use gate MUST be conditioned on \
              AutoFetchReason::InboundRelay so Originator self-heal bypasses it (#4489)",
         );
-        let return_pos = fn_src[gate_pos..]
-            .find("return;")
-            .map(|p| gate_pos + p)
-            .expect("the contract_in_use gate must early-return when not in use");
-        let spawn_pos = fn_src
-            .find("start_targeted_sub_op_get")
-            .expect("try_auto_fetch_contract must still spawn the sub-op GET on the in-use path");
-
         assert!(
             reason_pos < gate_pos,
             "the AutoFetchReason::InboundRelay guard MUST precede the \
              contract_in_use check, or the gate becomes unconditional and \
              re-suppresses the Originator self-heal path (#4489)"
         );
+        let return_pos = claim[gate_pos..]
+            .find("return None;")
+            .map(|p| gate_pos + p)
+            .expect("the contract_in_use gate must early-return None when not in use");
+        let cooldown_pos = claim
+            .find("pending_contract_fetches.entry(")
+            .expect("claim_auto_fetch must take the per-contract cooldown slot");
         assert!(
-            gate_pos < return_pos && return_pos < spawn_pos,
-            "the contract_in_use gate + early return MUST precede the \
-             start_targeted_sub_op_get spawn, or phantom-interest contracts \
-             regress the #4473 fetch_contract churn"
+            gate_pos < return_pos && return_pos < cooldown_pos,
+            "the contract_in_use gate + early return MUST precede the cooldown \
+             claim, so a gated fetch never takes the slot"
+        );
+        assert!(
+            !claim.contains("start_targeted_sub_op_get"),
+            "claim_auto_fetch only decides; the spawn belongs to its callers"
+        );
+
+        // Both spawning forms must spawn only with a claimed first hop: the
+        // spawn sits inside `if let Some(..) = self.claim_auto_fetch(` (or
+        // after its `?`).
+        for (sig, spawn) in [
+            (
+                "pub(crate) fn try_auto_fetch_contract(",
+                "start_targeted_sub_op_get(",
+            ),
+            (
+                "pub(crate) fn try_auto_fetch_contract_for_originator(",
+                "start_targeted_sub_op_get_with_outcome(",
+            ),
+        ] {
+            let body = method(sig);
+            let claim_pos = body
+                .find("self.claim_auto_fetch(")
+                .unwrap_or_else(|| panic!("`{sig}` must claim via claim_auto_fetch"));
+            let spawn_pos = body
+                .find(spawn)
+                .unwrap_or_else(|| panic!("`{sig}` must spawn via `{spawn}`"));
+            assert!(
+                claim_pos < spawn_pos,
+                "`{sig}` must claim the fetch before spawning it, or the #4473 \
+                 gate and the cooldown are bypassed"
+            );
+        }
+        assert!(
+            method("pub(crate) fn try_auto_fetch_contract_for_originator(")
+                .contains("AutoFetchReason::Originator"),
+            "the originator's awaitable fetch MUST claim with \
+             AutoFetchReason::Originator so it is never phantom-gated (#4489)"
         );
     }
 
@@ -2841,32 +3551,31 @@ mod tests {
     #[test]
     fn auto_fetch_call_sites_use_correct_reason() {
         let driver_src = include_str!("update/op_ctx_task.rs");
+        let prod_end = driver_src
+            .find("\n#[cfg(test)]")
+            .expect("op_ctx_task.rs has a test module");
+        let prod = &driver_src[..prod_end];
 
         // The originator site is the one paired with the `auto_fetch_originator`
-        // tracing phase; it must use the Originator (ungated) reason.
-        let originator_anchor = driver_src
+        // tracing phase. Since #5809 it awaits its fetch through
+        // `try_auto_fetch_contract_for_originator`, which claims with
+        // `AutoFetchReason::Originator` (pinned in
+        // `try_auto_fetch_contract_gates_on_contract_in_use_before_spawn`).
+        let originator_anchor = prod
             .find("phase = \"auto_fetch_originator\"")
             .expect("originator auto-fetch site (auto_fetch_originator phase) not found");
-        let originator_call = driver_src[originator_anchor..]
-            .find("try_auto_fetch_contract(")
-            .map(|p| originator_anchor + p)
-            .expect("originator site must still call try_auto_fetch_contract");
-        let originator_reason = driver_src[originator_call..]
-            .find("AutoFetchReason::")
-            .map(|p| originator_call + p)
-            .expect("originator try_auto_fetch_contract call must pass an AutoFetchReason");
         assert!(
-            driver_src[originator_reason..].starts_with("AutoFetchReason::Originator"),
-            "the auto_fetch_originator site MUST pass AutoFetchReason::Originator \
-             so a local client's UPDATE self-heal is never gated (#4489)"
+            prod[originator_anchor..].contains("try_auto_fetch_contract_for_originator(&key"),
+            "the originator site must fetch via try_auto_fetch_contract_for_originator"
         );
 
-        // No inbound relay/broadcast site may use Originator: those are the
-        // #4473 churn paths and must stay gated.
+        // No production site in the driver may pass Originator to the
+        // fire-and-forget form: those sites are inbound relays/broadcasts, the
+        // #4473 churn paths, and must stay gated.
         assert!(
-            !driver_src.contains("sender_addr, AutoFetchReason::Originator"),
-            "inbound relay/broadcast auto-fetch sites (keyed on sender_addr) MUST \
-             use AutoFetchReason::InboundRelay, not Originator, or #4473 regresses"
+            !prod.contains("AutoFetchReason::Originator"),
+            "inbound relay/broadcast auto-fetch sites MUST use \
+             AutoFetchReason::InboundRelay, not Originator, or #4473 regresses"
         );
     }
 
@@ -3903,6 +4612,118 @@ mod tests {
         );
     }
 
+    /// #5809: an originator fetch takes the shared cooldown like every other
+    /// auto-fetch. Once it has delivered and the update applied, the cooldown
+    /// is shortened to end `ORIGINATOR_REFETCH_FLOOR_MS` later, not removed:
+    /// the next client UPDATE after another eviction gets a fetch, but not
+    /// before the floor. A slot re-taken since (another stamp) is left alone.
+    #[tokio::test]
+    async fn an_originator_fetch_that_delivered_shortens_its_cooldown_to_the_floor() {
+        use crate::config::GlobalSimulationTime;
+
+        const T0: u64 = 1_700_000_000_000;
+        let _clock = SimClockGuard::set(T0);
+        let (op_manager, _rx, _guard) = build_notification_test_node("originator_5809").await;
+        let (_peer, addr) = connect_peer(&op_manager, 45_509, 0.4);
+        let key = ContractKey::from_id_and_code(
+            freenet_stdlib::prelude::ContractInstanceId::new([58u8; 32]),
+            freenet_stdlib::prelude::CodeHash::new([9u8; 32]),
+        );
+        let fetch_starts = |at_ms: u64| {
+            GlobalSimulationTime::set_time_ms(at_ms);
+            op_manager
+                .try_auto_fetch_contract_for_originator(&key, addr)
+                .is_some()
+        };
+
+        GlobalSimulationTime::set_time_ms(T0);
+        let claim = op_manager
+            .try_auto_fetch_contract_for_originator(&key, addr)
+            .expect("the first originator fetch must start");
+        assert_eq!(claim.claimed_at_ms, T0);
+
+        // The fetch delivered 100 ms later. A stale stamp changes nothing.
+        GlobalSimulationTime::set_time_ms(T0 + 100);
+        op_manager.shorten_auto_fetch_cooldown(&key, claim.claimed_at_ms + 1);
+        assert!(
+            !fetch_starts(T0 + 100 + ORIGINATOR_REFETCH_FLOOR_MS),
+            "a shorten with another stamp must leave the full cooldown"
+        );
+
+        GlobalSimulationTime::set_time_ms(T0 + 100);
+        op_manager.shorten_auto_fetch_cooldown(&key, claim.claimed_at_ms);
+        assert!(
+            !fetch_starts(T0 + 100 + ORIGINATOR_REFETCH_FLOOR_MS - 1),
+            "no second fetch before the floor"
+        );
+        assert!(
+            fetch_starts(T0 + 100 + ORIGINATOR_REFETCH_FLOOR_MS),
+            "the next client UPDATE after the floor gets a fetch"
+        );
+    }
+
+    /// Clears the thread-local simulation clock on drop, so a failing test
+    /// does not leave it set for the next test on the thread.
+    struct SimClockGuard;
+
+    impl SimClockGuard {
+        fn set(time_ms: u64) -> Self {
+            crate::config::GlobalSimulationTime::set_time_ms(time_ms);
+            Self
+        }
+    }
+
+    impl Drop for SimClockGuard {
+        fn drop(&mut self) {
+            crate::config::GlobalSimulationTime::clear_time();
+        }
+    }
+
+    /// #5809: only an applied update shortens the cooldown. A failed re-apply
+    /// (the copy was evicted again first) keeps the full 5 minutes, and no
+    /// claim means nothing to settle.
+    #[tokio::test]
+    async fn finish_originator_fetch_shortens_only_after_an_applied_update() {
+        use crate::config::GlobalSimulationTime;
+
+        const T0: u64 = 1_700_000_000_000;
+        let _clock = SimClockGuard::set(T0);
+        let (op_manager, _rx, _guard) = build_notification_test_node("finish_5809").await;
+        let (_peer, addr) = connect_peer(&op_manager, 45_510, 0.6);
+        let key = ContractKey::from_id_and_code(
+            freenet_stdlib::prelude::ContractInstanceId::new([59u8; 32]),
+            freenet_stdlib::prelude::CodeHash::new([9u8; 32]),
+        );
+        let stamp = || {
+            op_manager
+                .pending_contract_fetches
+                .get(key.id())
+                .map(|s| *s)
+        };
+
+        let claim = op_manager
+            .try_auto_fetch_contract_for_originator(&key, addr)
+            .expect("the first originator fetch must start");
+        GlobalSimulationTime::set_time_ms(T0 + 100);
+
+        op_manager.finish_originator_fetch(&key, Some(claim.claimed_at_ms), false);
+        assert_eq!(
+            stamp(),
+            Some(T0),
+            "a failed re-apply keeps the full cooldown"
+        );
+
+        op_manager.finish_originator_fetch(&key, None, true);
+        assert_eq!(stamp(), Some(T0), "no claim, nothing to settle");
+
+        op_manager.finish_originator_fetch(&key, Some(claim.claimed_at_ms), true);
+        assert_eq!(
+            stamp(),
+            Some(T0 + 100 + ORIGINATOR_REFETCH_FLOOR_MS - CONTRACT_FETCH_COOLDOWN_MS),
+            "an applied update shortens the cooldown to end at the floor"
+        );
+    }
+
     /// Connect a peer and return `(pub_key, addr)`.
     fn connect_peer(
         op_manager: &OpManager,
@@ -4172,6 +4993,217 @@ mod tests {
             uc_body.contains("notify_contract_handler_for_priority(")
                 && !uc_body.contains("notify_contract_handler_prioritized("),
             "update_contract must route all contract-handler calls through notify_contract_handler_for_priority"
+        );
+    }
+}
+
+#[cfg(test)]
+mod broadcast_dedup_forget_tests {
+    use super::BroadcastDedupCache;
+    use freenet_stdlib::prelude::{CodeHash, ContractInstanceId, ContractKey};
+    use tokio::time::Instant;
+
+    fn key(seed: u8) -> ContractKey {
+        ContractKey::from_id_and_code(
+            ContractInstanceId::new([seed; 32]),
+            CodeHash::new([seed; 32]),
+        )
+    }
+
+    /// #5809: `forget` removes exactly the forgotten payload, for its own
+    /// contract and payload kind, and leaves every other entry a duplicate.
+    #[test]
+    fn forget_removes_only_that_payload() {
+        let cache = BroadcastDedupCache::new();
+        let now = Instant::now();
+        let (a, b) = (key(1), key(2));
+        assert!(!cache.check_and_insert(&a, b"x", true, now));
+        assert!(!cache.check_and_insert(&a, b"y", true, now));
+        assert!(!cache.check_and_insert(&a, b"x", false, now));
+        assert!(!cache.check_and_insert(&b, b"x", true, now));
+
+        cache.forget(&a, b"x", true);
+
+        assert!(!cache.check_and_insert(&a, b"x", true, now), "forgotten");
+        // The copy let through re-records the payload, so a further copy is a
+        // duplicate again: forgetting admits ONE more merge, never several.
+        assert!(cache.check_and_insert(&a, b"x", true, now), "re-recorded");
+        assert!(
+            cache.check_and_insert(&a, b"y", true, now),
+            "other payload kept"
+        );
+        assert!(
+            cache.check_and_insert(&a, b"x", false, now),
+            "full-state twin kept"
+        );
+        assert!(
+            cache.check_and_insert(&b, b"x", true, now),
+            "other contract kept"
+        );
+    }
+
+    /// Forgetting the last entry drops the contract's queue, and forgetting
+    /// something never recorded is a no-op.
+    #[test]
+    fn forget_drops_an_emptied_contract_and_ignores_unknown_payloads() {
+        let cache = BroadcastDedupCache::new();
+        let now = Instant::now();
+        let a = key(3);
+        cache.forget(&a, b"never", true);
+        assert!(!cache.entries.lock().contains(&a));
+        assert!(!cache.check_and_insert(&a, b"x", true, now));
+        cache.forget(&a, b"x", true);
+        assert!(!cache.entries.lock().contains(&a));
+    }
+
+    #[test]
+    fn sweep_expired_removes_idle_contracts_and_keeps_fresh_ones() {
+        let cache = BroadcastDedupCache::new();
+        let t0 = Instant::now();
+        // Sweeping an empty cache is a no-op returning 0.
+        assert_eq!(cache.sweep_expired(t0), 0);
+
+        let a = key(10);
+        let b = key(11);
+        let mixed = key(12);
+        assert!(!cache.check_and_insert(&a, b"old", true, t0));
+        assert!(!cache.check_and_insert(&mixed, b"mixed_old", true, t0));
+
+        // Exact TTL boundary must keep entries (strict `> DEDUP_TTL`).
+        let t_boundary = t0 + super::DEDUP_TTL;
+        assert_eq!(cache.sweep_expired(t_boundary), 0);
+        assert_eq!(cache.len(), 2);
+
+        // Insert fresh payloads for `b` and `mixed` at `t_boundary`.
+        assert!(!cache.check_and_insert(&b, b"fresh", true, t_boundary));
+        assert!(!cache.check_and_insert(&mixed, b"mixed_fresh", true, t_boundary));
+        assert_eq!(cache.len(), 3);
+
+        // Just past TTL for `t0`: `a` is dropped completely, `mixed` drops its
+        // expired front entry while keeping its fresh back entry, and `b` stays.
+        let t_sweep = t0 + super::DEDUP_TTL + std::time::Duration::from_secs(1);
+        assert_eq!(cache.sweep_expired(t_sweep), 1);
+        assert!(!cache.entries.lock().contains(&a));
+        assert!(cache.entries.lock().contains(&b));
+        assert!(cache.entries.lock().contains(&mixed));
+        assert!(
+            !cache.check_and_insert(&mixed, b"mixed_old", true, t_sweep),
+            "expired front entry must have been pruned from mixed queue"
+        );
+        assert!(
+            cache.check_and_insert(&mixed, b"mixed_fresh", true, t_sweep),
+            "fresh back entry must remain a duplicate"
+        );
+
+        // After all entries expire, the map shrinks back to 0.
+        let t_after = t_sweep + super::DEDUP_TTL + std::time::Duration::from_secs(1);
+        assert_eq!(cache.sweep_expired(t_after), 2);
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn remove_contract_drops_only_target_contract() {
+        let cache = BroadcastDedupCache::new();
+        let now = Instant::now();
+        let a = key(13);
+        let b = key(14);
+        assert!(!cache.check_and_insert(&a, b"payload_a", true, now));
+        assert!(!cache.check_and_insert(&b, b"payload_b", true, now));
+        assert_eq!(cache.len(), 2);
+
+        cache.remove_contract(&a);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.entries.lock().contains(&b));
+        assert!(
+            cache.check_and_insert(&b, b"payload_b", true, now),
+            "untouched contract must remain a duplicate"
+        );
+        assert!(
+            !cache.check_and_insert(&a, b"payload_a", true, now),
+            "removed contract must accept payload again"
+        );
+    }
+
+    #[test]
+    fn check_and_insert_caps_distinct_contracts_via_lru_and_sweeps_to_zero() {
+        let cache = BroadcastDedupCache::new();
+        let t0 = Instant::now();
+        let make_key = |i: usize| {
+            let mut id_bytes = [0u8; 32];
+            id_bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            ContractKey::from_id_and_code(
+                ContractInstanceId::new(id_bytes),
+                CodeHash::new([0x55; 32]),
+            )
+        };
+
+        // Fill exactly to capacity.
+        for i in 0..super::DEDUP_MAX_CONTRACTS {
+            assert!(!cache.check_and_insert(&make_key(i), b"p", true, t0));
+        }
+        assert_eq!(cache.len(), super::DEDUP_MAX_CONTRACTS);
+        assert_eq!(cache.evictions_at_cap(), 0);
+
+        // Re-touch key 0 so LRU promotes it ahead of key 1 (distinguishes LRU from FIFO).
+        let promoted = make_key(0);
+        let lru_victim = make_key(1);
+        assert!(cache.check_and_insert(&promoted, b"p", true, t0));
+
+        // Insert one more distinct contract: key 1 must be evicted while key 0 survives.
+        let overflow_key = make_key(super::DEDUP_MAX_CONTRACTS);
+        assert!(!cache.check_and_insert(&overflow_key, b"p", true, t0));
+        assert_eq!(cache.len(), super::DEDUP_MAX_CONTRACTS);
+        assert_eq!(cache.evictions_at_cap(), 1);
+        assert!(
+            cache.entries.lock().contains(&promoted),
+            "re-touched key must survive LRU eviction"
+        );
+        assert!(
+            !cache.entries.lock().contains(&lru_victim),
+            "least-recently-used key must be evicted at capacity"
+        );
+        assert!(cache.check_and_insert(&overflow_key, b"p", true, t0));
+        assert_eq!(cache.evictions_at_cap(), 1);
+
+        // Per-contract queue cap (DEDUP_MAX_ENTRIES_PER_CONTRACT = 64):
+        // inserting 65 distinct payloads into one contract evicts the oldest payload.
+        for j in 0..=super::DEDUP_MAX_ENTRIES_PER_CONTRACT {
+            let payload = format!("payload-{j}");
+            assert!(!cache.check_and_insert(&promoted, payload.as_bytes(), true, t0));
+        }
+        assert!(
+            !cache.check_and_insert(&promoted, b"payload-0", true, t0),
+            "oldest payload must be evicted once per-contract queue exceeds cap"
+        );
+
+        // Once expired, sweep_expired shrinks the cache back to 0.
+        let t_later = t0 + super::DEDUP_TTL + std::time::Duration::from_secs(1);
+        assert_eq!(cache.sweep_expired(t_later), super::DEDUP_MAX_CONTRACTS);
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn try_auto_fetch_contract_passes_update_auto_fetch_put_origin_pin() {
+        let src = include_str!("update.rs");
+        let start = src
+            .find("pub(crate) fn try_auto_fetch_contract(")
+            .expect("try_auto_fetch_contract");
+        let end = src[start..]
+            .find("pub(crate) fn try_auto_fetch_contract_for_originator(")
+            .map(|off| start + off)
+            .expect("try_auto_fetch_contract_for_originator after try_auto_fetch_contract");
+        let body = &src[start..end];
+        assert!(
+            body.contains("start_targeted_sub_op_get("),
+            "try_auto_fetch_contract must spawn start_targeted_sub_op_get"
+        );
+        assert!(
+            body.contains("PutOrigin::UpdateAutoFetch"),
+            "try_auto_fetch_contract must pass PutOrigin::UpdateAutoFetch so recovered subscriptions still broadcast to downstream subscribers"
+        );
+        assert!(
+            !body.contains("PutOrigin::GetCacheWrite"),
+            "try_auto_fetch_contract must not pass PutOrigin::GetCacheWrite"
         );
     }
 }

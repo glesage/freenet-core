@@ -599,6 +599,81 @@ fn is_periodic_event_type(event_type: &str) -> bool {
     PERIODIC_EVENT_TYPES.contains(&event_type)
 }
 
+/// A large QUIC transfer's detail as top-level fields of its
+/// `transfer_completed_large` or `transfer_failed` event
+/// ([`super::QuicTransferDetail`]), so a query reads them as plainly as the
+/// event's other fields. Every key is present on both directions; the other
+/// direction's keys are `null`, so the schema does not depend on direction.
+fn quic_transfer_detail_json(
+    detail: &super::QuicTransferDetail,
+) -> serde_json::Map<String, serde_json::Value> {
+    use super::QuicTransferSide;
+    let (send, receive) = match &detail.side {
+        QuicTransferSide::Send(send) => (Some(send), None),
+        QuicTransferSide::Receive(receive) => (None, Some(receive)),
+    };
+    let gate_verdicts = send.map(|send| {
+        send.gate_verdicts
+            .iter()
+            .map(|(label, count)| (label.clone(), serde_json::Value::from(*count)))
+            .collect::<serde_json::Map<String, serde_json::Value>>()
+    });
+    let json = serde_json::json!({
+        "tx_id": detail.tx_id.as_ref().map(|t| t.to_string()),
+        "peer_key": detail.peer_key,
+        "srtt_start_ms": detail.srtt_start_ms,
+        "srtt_end_ms": detail.srtt_end_ms,
+        "min_rtt_start_ms": detail.min_rtt_start_ms,
+        "min_rtt_end_ms": detail.min_rtt_end_ms,
+        "concurrent_peak": detail.concurrent_peak,
+        "controller": send.map(|s| s.controller.clone()),
+        "cwnd_start": send.map(|s| s.cwnd_start),
+        "cwnd_min": send.and_then(|s| s.cwnd_min),
+        "cwnd_mean": send.and_then(|s| s.cwnd_mean),
+        "cwnd_end": send.map(|s| s.cwnd_end),
+        "congestion_events": send.map(|s| s.congestion_events),
+        "ack_batches": send.map(|s| s.ack_batches),
+        "congestion_limited_batches": send.map(|s| s.congestion_limited_batches),
+        "acked_packets": send.map(|s| s.acked_packets),
+        "cap_limited_acks": send.map(|s| s.cap_limited_acks),
+        "cap_holds": send.map(|s| s.cap_holds),
+        "cap_held_ms": send.map(|s| s.cap_held_ms),
+        "data_blocked_sent": send.map(|s| s.data_blocked_sent),
+        "stream_data_blocked_sent": send.map(|s| s.stream_data_blocked_sent),
+        "source_wait_ms": send.and_then(|s| s.source_wait_ms),
+        "gate_verdicts": gate_verdicts,
+        "floor_p0_ppm": send.and_then(|s| s.floor_p0_ppm),
+        "data_blocked_received": receive.map(|r| r.data_blocked_received),
+        "stream_data_blocked_received": receive.map(|r| r.stream_data_blocked_received),
+        "longest_gap_ms": receive.and_then(|r| r.longest_gap_ms),
+        "announce_wait_ms": receive.map(|r| r.announce_wait_ms),
+        "throttled": receive.map(|r| r.throttled),
+    });
+    if let serde_json::Value::Object(object) = json {
+        object
+    } else {
+        // Unreachable: `json!` of an object literal is always an object.
+        serde_json::Map::new()
+    }
+}
+
+/// The event type of a completed transfer: `transfer_completed_large` for a
+/// QUIC transfer that carries its detail (at or above
+/// [`super::QuicTransferDetail::MIN_BYTES`]), else `transfer_completed`.
+/// The collector samples `transfer_completed` at 5% of peers
+/// (`/etc/otelcol-contrib/config.yaml` on nova, `filter/keep_only_transfer_completed`);
+/// the large ones are rare and are what a slow-transfer investigation reads,
+/// so they go under their own name, which the collector keeps whole.
+/// `transfer_failed` is not sampled there, so a failure keeps its name and
+/// carries the detail as it is.
+fn completed_event_type(has_detail: bool) -> &'static str {
+    if has_detail {
+        "transfer_completed_large"
+    } else {
+        "transfer_completed"
+    }
+}
+
 /// The admission priority every ordinary producer uses. `NetworkEfficiency`
 /// is assigned separately, by [`TelemetryReporter::send_event`].
 fn priority_for_event_type(event_type: &str) -> EventPriority {
@@ -616,7 +691,7 @@ fn priority_for_event_type(event_type: &str) -> EventPriority {
 /// final `other` row, so the exported cardinality never depends on what a
 /// producer names its event. A non-zero `other` means an event type is
 /// missing from this list.
-pub(crate) const KNOWN_EVENT_TYPES: [&str; 78] = [
+pub(crate) const KNOWN_EVENT_TYPES: [&str; 79] = [
     // `event_kind_to_string`, in its order.
     "connect_start",
     "connect_connected",
@@ -696,6 +771,7 @@ pub(crate) const KNOWN_EVENT_TYPES: [&str; 78] = [
     "auto_update_state",
     "quic_breaker_start",
     "native_setup_outcome",
+    "transfer_completed_large",
     // Must stay last.
     "other",
 ];
@@ -855,6 +931,63 @@ const INITIAL_BACKOFF_MS: u64 = 1000;
 /// Minimum transport snapshot interval (to prevent spamming telemetry)
 const MIN_TRANSPORT_SNAPSHOT_INTERVAL_SECS: u64 = 10;
 
+/// Maximum transport snapshot interval. The interval runs with
+/// `MissedTickBehavior::Delay`, which computes `now + period` for a late tick
+/// without overflow checking, so an unbounded configured period could panic
+/// the telemetry worker. One day is far beyond any useful snapshot cadence.
+const MAX_TRANSPORT_SNAPSHOT_INTERVAL_SECS: u64 = 24 * 60 * 60;
+
+/// The transport snapshot period for a configured interval, or `None` when
+/// snapshots are disabled (`0`). Clamped to
+/// `[MIN_TRANSPORT_SNAPSHOT_INTERVAL_SECS, MAX_TRANSPORT_SNAPSHOT_INTERVAL_SECS]`.
+///
+/// Disabled must stay `None` (the caller then never polls a timer). Do NOT
+/// stand in a huge period for "never": a late tick under
+/// `MissedTickBehavior::Delay` computes `now + period`, and the former
+/// `u64::MAX / 2` seconds overflowed `Instant` and panicked the worker.
+fn transport_snapshot_period(configured_secs: u64) -> Option<Duration> {
+    let secs = match configured_secs {
+        0 => return None,
+        s if s < MIN_TRANSPORT_SNAPSHOT_INTERVAL_SECS => {
+            tracing::warn!(
+                "Transport snapshot interval {s}s is below minimum \
+                 {MIN_TRANSPORT_SNAPSHOT_INTERVAL_SECS}s, using minimum"
+            );
+            MIN_TRANSPORT_SNAPSHOT_INTERVAL_SECS
+        }
+        s if s > MAX_TRANSPORT_SNAPSHOT_INTERVAL_SECS => {
+            tracing::warn!(
+                "Transport snapshot interval {s}s is above maximum \
+                 {MAX_TRANSPORT_SNAPSHOT_INTERVAL_SECS}s, using maximum"
+            );
+            MAX_TRANSPORT_SNAPSHOT_INTERVAL_SECS
+        }
+        s => s,
+    };
+    Some(Duration::from_secs(secs))
+}
+
+/// The transport snapshot timer for a configured interval, or `None` when
+/// snapshots are disabled. Uses `MissedTickBehavior::Delay` for the same
+/// reason as the worker's batch interval: after a stall, `Burst` would fire
+/// every missed tick at once, and snapshots bypass the rate limit (#6001).
+fn transport_snapshot_interval(configured_secs: u64) -> Option<tokio::time::Interval> {
+    let mut interval = tokio::time::interval(transport_snapshot_period(configured_secs)?);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    Some(interval)
+}
+
+/// Waits for the next transport snapshot tick; never completes when
+/// snapshots are disabled. Cancel-safe: `Interval::tick` is.
+async fn next_transport_snapshot_tick(interval: &mut Option<tokio::time::Interval>) {
+    match interval {
+        Some(interval) => {
+            interval.tick().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
 /// Maximum backoff duration
 const MAX_BACKOFF_MS: u64 = 300_000; // 5 minutes
 
@@ -870,6 +1003,78 @@ pub fn current_timestamp_ms() -> u64 {
             );
             0
         }
+    }
+}
+
+/// Snapshot of the node's telemetry configuration for the local dashboard (#6516).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TelemetryControlState {
+    /// Whether telemetry is actually sending in this running process.
+    pub running_enabled: bool,
+    /// Persisted `telemetry-enabled` value in `config.toml`.
+    pub saved_enabled: bool,
+    /// Whether the user has already answered or dismissed the one-time prompt.
+    pub prompted: bool,
+    /// True when `saved_enabled != running_enabled` (a restart is needed).
+    pub restart_required: bool,
+    /// True when a CLI flag or `FREENET_TELEMETRY_ENABLED` env var overrides
+    /// `config.toml` for this process.
+    pub overridden_by_cli_or_env: bool,
+}
+
+/// Per-node controller for reading and persisting the telemetry opt-in setting
+/// from the local dashboard (#6516).
+pub(crate) struct TelemetryControl {
+    running_enabled: bool,
+    overridden_by_cli_or_env: bool,
+    config_dir: Option<std::path::PathBuf>,
+    state: parking_lot::Mutex<(bool, bool)>,
+    persist_lock: parking_lot::Mutex<()>,
+}
+
+impl TelemetryControl {
+    pub(crate) fn new(
+        running_enabled: bool,
+        saved_enabled: bool,
+        prompted: bool,
+        overridden_by_cli_or_env: bool,
+        config_dir: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            running_enabled,
+            overridden_by_cli_or_env,
+            config_dir,
+            state: parking_lot::Mutex::new((saved_enabled, prompted)),
+            persist_lock: parking_lot::Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> TelemetryControlState {
+        let (saved_enabled, prompted) = *self.state.lock();
+        TelemetryControlState {
+            running_enabled: self.running_enabled,
+            saved_enabled,
+            prompted,
+            restart_required: saved_enabled != self.running_enabled,
+            overridden_by_cli_or_env: self.overridden_by_cli_or_env,
+        }
+    }
+
+    /// Persist `telemetry-enabled = enabled` and `telemetry-prompted = true`
+    /// to `config.toml` and update the cached dashboard state.
+    pub(crate) fn set_preference(&self, enabled: bool) -> std::io::Result<TelemetryControlState> {
+        let _guard = self.persist_lock.lock();
+        if let Some(dir) = &self.config_dir {
+            crate::config::persist_telemetry_preference(dir, enabled, true)?;
+        }
+        *self.state.lock() = (enabled, true);
+        Ok(TelemetryControlState {
+            running_enabled: self.running_enabled,
+            saved_enabled: enabled,
+            prompted: true,
+            restart_required: enabled != self.running_enabled,
+            overridden_by_cli_or_env: self.overridden_by_cli_or_env,
+        })
     }
 }
 
@@ -986,13 +1191,18 @@ fn try_enqueue_event(
 
 /// Best-effort runtime detection of a cargo test/bench harness.
 ///
-/// Cargo builds every unit-test, integration-test and bench binary into a
-/// `deps/` directory (e.g. `target/debug/deps/operations_before_join-<hash>`)
-/// and runs it from there. The real node binary is run as `…/freenet` (from a
-/// `bin/` install dir, or `target/<profile>/freenet` under `cargo run`), whose
-/// parent directory is never `deps`. So "the current executable's parent dir is
-/// named `deps`" cleanly distinguishes a cargo test harness from a production
-/// node, regardless of which Cargo features were enabled.
+/// Cargo builds every unit-test, integration-test and bench binary into its
+/// build directory and runs it from there, never from the final-artifact dir:
+///
+/// - build-dir layout v1 (cargo <= 1.99): `target/<profile>/deps/<name>-<hash>`
+/// - build-dir layout v2 (the default since cargo 1.100):
+///   `target/<profile>/build/<pkg>/<hash>/out/<name>-<hash>`
+///
+/// The real node binary is run as `…/freenet` (from a `bin/` install dir, or
+/// `target/<profile>/freenet` under `cargo run`), which matches neither shape.
+/// So the current executable's location cleanly distinguishes a cargo test
+/// harness from a production node, regardless of which Cargo features were
+/// enabled. See [`is_cargo_harness_exe_path`] for the exact shapes.
 ///
 /// This is the only signal that catches the documented local dev command
 /// `cargo test -p freenet` run WITHOUT `--features testing`: there the library
@@ -1005,19 +1215,35 @@ fn try_enqueue_event(
 pub(crate) fn running_under_cargo_test() -> bool {
     std::env::current_exe()
         .ok()
-        .and_then(|exe| {
-            exe.parent()
-                .and_then(|dir| dir.file_name())
-                .map(|name| name == "deps")
-        })
-        .unwrap_or(false)
+        .is_some_and(|exe| is_cargo_harness_exe_path(&exe))
+}
+
+/// Whether `exe` sits where cargo puts test/bench harness binaries, in either
+/// build-dir layout (see [`running_under_cargo_test`]):
+///
+/// - v1: the parent directory is named `deps`;
+/// - v2: the parent directory is named `out` and sits at
+///   `build/<pkg>/<hash>/out`.
+fn is_cargo_harness_exe_path(exe: &std::path::Path) -> bool {
+    let Some(parent) = exe.parent() else {
+        return false;
+    };
+    match parent.file_name().and_then(|n| n.to_str()) {
+        Some("deps") => true,
+        Some("out") => parent
+            .ancestors()
+            .nth(3)
+            .and_then(|dir| dir.file_name())
+            .is_some_and(|name| name == "build"),
+        _ => false,
+    }
 }
 
 /// Why a [`TelemetryReporter`] was not initialized.
 ///
 /// Extracted from [`TelemetryReporter::new`] so the prod-vs-test decision is a
 /// pure function that can be unit-tested for BOTH directions without being
-/// defeated by the ambient `cfg(test)` / cargo-`deps/` environment of the test
+/// defeated by the ambient `cfg(test)` / cargo build-dir environment of the test
 /// process itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TelemetrySuppression {
@@ -1046,7 +1272,7 @@ enum TelemetrySuppression {
 /// `features = ["testing"]`), so every auto-updating release node since 0.2.81
 /// silently self-disabled telemetry. The real test/sim runs that #4366 must
 /// keep suppressed all run either under `cfg(test)` (unit tests) or from a
-/// cargo `deps/` harness (integration tests + nightly nextest sims), so the two
+/// cargo build-dir harness (integration tests + nightly nextest sims), so the two
 /// remaining signals still catch them. The DST simulation framework
 /// (`node/testing_impl.rs`, used by `fdev` sims) never constructs a
 /// `TelemetryReporter` at all, so it cannot emit regardless.
@@ -1075,8 +1301,8 @@ impl TelemetryReporter {
     /// that have no `NetLogMessage` context.
     ///
     /// Returns None if telemetry is disabled, in a `--id` test environment,
-    /// or in a test build/harness (`cfg(test)` / running under a cargo
-    /// `deps/` harness — see `running_under_cargo_test` and
+    /// or in a test build/harness (`cfg(test)` / running from cargo's
+    /// build dir — see `running_under_cargo_test` and
     /// `telemetry_suppression_reason`).
     pub fn new(config: &TelemetryConfig, local_peer_id: TelemetryPeerId) -> Option<Self> {
         // The suppression decision lives in the pure `telemetry_suppression_reason`
@@ -1091,21 +1317,23 @@ impl TelemetryReporter {
         // `crates/core/tests/*.rs` (operations_before_join / hosted_mode_* /
         // in_process_restart / …) build `NodeConfig` directly without `--id`, so
         // `is_test_environment` stays false; they still trip the
-        // `running_under_cargo_test()` signal (every cargo test binary runs from a
-        // `deps/` dir), so they continue to be suppressed and do not re-pollute the
+        // `running_under_cargo_test()` signal (every cargo test binary runs from
+        // cargo's build dir), so they continue to be suppressed and do not re-pollute the
         // production OTLP collector.
         //
-        // CAVEAT: that `deps/` signal only covers nodes running INSIDE the test
+        // CAVEAT: that build-dir signal only covers nodes running INSIDE the test
         // binary. A test that spawns the real `freenet` binary as a SUBPROCESS
         // (e.g. `crates/core/tests/persistence_roundtrip.rs`) runs it from
-        // `target/<profile>/freenet`, whose parent is not `deps/`, and without
+        // `target/<profile>/freenet`, which is not in the build dir, and without
         // `--id` — so neither test signal fires and the subprocess would default
         // telemetry ON. Such tests MUST pin it off explicitly with
         // `.env("FREENET_TELEMETRY_ENABLED", "false")` (the same env this flag
         // reads). Do not assume subprocess-spawned nodes are auto-suppressed.
         match telemetry_suppression_reason(config, cfg!(test), running_under_cargo_test()) {
             Some(TelemetrySuppression::Disabled) => {
-                tracing::info!("Telemetry reporting is disabled");
+                tracing::info!(
+                    "Telemetry reporting is off. Turn it on with --telemetry-enabled, FREENET_TELEMETRY_ENABLED=true, or in the node dashboard."
+                );
                 return None;
             }
             Some(TelemetrySuppression::TestEnvironmentFlag) => {
@@ -1125,7 +1353,7 @@ impl TelemetryReporter {
         tracing::info!(
             endpoint = %endpoint,
             transport_snapshot_interval_secs,
-            "Telemetry reporting enabled"
+            "Telemetry reporting enabled (turn off with --telemetry-enabled=false, FREENET_TELEMETRY_ENABLED=false, or in the node dashboard)"
         );
 
         // Channel capacity: 1000 events provides ~100 seconds of buffer at max rate (10 events/sec)
@@ -1194,9 +1422,10 @@ impl NetEventRegister for TelemetryReporter {
                 }
                 // Aggregate connect-emission counts onto the periodic
                 // RouterSnapshot (`connect_accepts_emitted`/`_rejects_emitted`).
-                // This is the exact point the per-event `connect_connected` /
-                // `connect_rejected` firehose (~92k events / 18 min) is emitted
-                // to the collector.
+                // Since #6707, `connect_connected` is emitted once per newly
+                // established ring connection (not on ConnectMsg::Response
+                // messages before dialing), so `connect_accepts_emitted` drops
+                // across that release boundary to reflect real ring additions.
                 //
                 // TODO(follow-up): retire per-event connect_rejected/
                 // connect_connected once the dashboard reads the snapshot
@@ -1442,13 +1671,30 @@ impl TelemetryWorker {
     fn transfer_event_to_telemetry(&self, transfer_event: super::TransferEvent) -> TelemetryEvent {
         let event_type = match &transfer_event {
             super::TransferEvent::Started { .. } => "transfer_started",
-            super::TransferEvent::Completed { .. } => "transfer_completed",
+            super::TransferEvent::Completed { quic, .. } => completed_event_type(quic.is_some()),
             super::TransferEvent::Failed { .. } => "transfer_failed",
+        };
+        // A large QUIC transfer knows its operation (read from the stream's
+        // metadata); others leave it empty.
+        let transaction_id = match &transfer_event {
+            super::TransferEvent::Completed {
+                quic: Some(detail), ..
+            }
+            | super::TransferEvent::Failed {
+                quic: Some(detail), ..
+            } => detail
+                .tx_id
+                .as_ref()
+                .map(|tx| tx.to_string())
+                .unwrap_or_default(),
+            super::TransferEvent::Started { .. }
+            | super::TransferEvent::Completed { quic: None, .. }
+            | super::TransferEvent::Failed { quic: None, .. } => String::new(),
         };
         TelemetryEvent {
             timestamp: current_timestamp_ms(),
             peer_id: self.local_peer_id.get(),
-            transaction_id: String::new(), // Not available at transport layer
+            transaction_id,
             event_type: event_type.to_string(),
             event_data: event_kind_to_json(&super::EventKind::Transfer(transfer_event)),
             priority: priority_for_event_type(event_type),
@@ -1478,27 +1724,12 @@ impl TelemetryWorker {
         // which bypass the rate limit (#6001).
         batch_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-        // Transport snapshots are optional (disabled if interval is 0)
-        // Clamp to minimum to prevent spamming telemetry server
-        let snapshot_interval_secs = if self.transport_snapshot_interval_secs == 0 {
-            // Use a long interval but we'll skip the actual snapshot logic
-            u64::MAX / 2 // Effectively disabled
-        } else if self.transport_snapshot_interval_secs < MIN_TRANSPORT_SNAPSHOT_INTERVAL_SECS {
-            tracing::warn!(
-                "Transport snapshot interval {}s is below minimum {}s, using minimum",
-                self.transport_snapshot_interval_secs,
-                MIN_TRANSPORT_SNAPSHOT_INTERVAL_SECS
-            );
-            MIN_TRANSPORT_SNAPSHOT_INTERVAL_SECS
-        } else {
-            self.transport_snapshot_interval_secs
-        };
+        // Transport snapshots are optional: `None` when disabled, and the
+        // timer arm below then never fires.
         let mut transport_snapshot_interval =
-            tokio::time::interval(Duration::from_secs(snapshot_interval_secs));
-        // Same reason as `batch_interval`.
-        transport_snapshot_interval
-            .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            transport_snapshot_interval(self.transport_snapshot_interval_secs);
 
+        let mut transfer_events_open = true;
         loop {
             crate::deterministic_select! {
                 cmd = async {
@@ -1537,10 +1768,37 @@ impl TelemetryWorker {
                         }
                     }
                 },
-                transfer_event = self.transfer_event_receiver.recv() => {
+                transfer_event = async {
+                    if transfer_events_open {
+                        self.transfer_event_receiver.recv().await
+                    } else {
+                        std::future::pending::<Option<super::TransferEvent>>().await
+                    }
+                } => {
                     // Handle per-transfer telemetry events from transport layer.
-                    if let Some(transfer_event) = transfer_event {
-                        self.handle_transfer_event(transfer_event).await;
+                    match transfer_event {
+                        Some(transfer_event) => {
+                            self.handle_transfer_event(transfer_event).await;
+                        }
+                        None => {
+                            // The only sender is the global
+                            // `TRANSFER_EVENT_SENDER`, which a later
+                            // `init_transfer_event_channel` replaces. A closed
+                            // receiver is ready with `None` on every poll, so
+                            // without this the loop would spin at 100% CPU
+                            // (#6792). Disable only this branch: commands,
+                            // flushes and snapshots keep running.
+                            // `info!`: logged at most once per worker, and
+                            // `debug!` is compiled out of release builds, where
+                            // this would otherwise leave no trace.
+                            tracing::info!(
+                                peer_id = %self.local_peer_id.get(),
+                                "transfer event channel closed (a newer telemetry \
+                                 reporter took the global sender); this worker \
+                                 ignores further transfer events"
+                            );
+                            transfer_events_open = false;
+                        }
                     }
                 },
                 _ = batch_interval.tick() => {
@@ -1562,13 +1820,11 @@ impl TelemetryWorker {
                     }
                     self.flush().await;
                 },
-                _ = transport_snapshot_interval.tick() => {
+                _ = next_transport_snapshot_tick(&mut transport_snapshot_interval) => {
                     // Emit transport layer metrics snapshot (only if enabled)
-                    if self.transport_snapshot_interval_secs > 0 {
-                        if let Some(snapshot) = TRANSPORT_METRICS.take_snapshot() {
-                            let event = self.snapshot_to_telemetry(&snapshot);
-                            self.handle_event(event).await;
-                        }
+                    if let Some(snapshot) = TRANSPORT_METRICS.take_snapshot() {
+                        let event = self.snapshot_to_telemetry(&snapshot);
+                        self.handle_event(event).await;
                     }
                 },
             }
@@ -1871,6 +2127,19 @@ impl TelemetryWorker {
     }
 }
 
+/// The OTLP batch the reporter would upload for one standalone event. Lets
+/// other modules' tests run a consumer of the collector log (for example
+/// `scripts/gateway_joins_below_floor.sh`) on the real envelope instead of a
+/// hand-written copy that would keep passing after a rename here.
+#[cfg(test)]
+pub(crate) fn otlp_batch_for_standalone_event(
+    event_type: &str,
+    peer_id: &str,
+    event_data: serde_json::Value,
+) -> serde_json::Value {
+    to_otlp_logs(&[standalone_event(event_type, peer_id, event_data)])
+}
+
 fn to_otlp_logs(events: &[TelemetryEvent]) -> serde_json::Value {
     let log_records: Vec<serde_json::Value> = events
         .iter()
@@ -2016,7 +2285,9 @@ fn event_kind_to_string(kind: &EventKind) -> String {
             use super::TransferEvent;
             match transfer_event {
                 TransferEvent::Started { .. } => "transfer_started".to_string(),
-                TransferEvent::Completed { .. } => "transfer_completed".to_string(),
+                TransferEvent::Completed { quic, .. } => {
+                    completed_event_type(quic.is_some()).to_string()
+                }
                 TransferEvent::Failed { .. } => "transfer_failed".to_string(),
             }
         }
@@ -2929,11 +3200,14 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     total_timeouts,
                     min_rtt_ms,
                     peak_flightsize_bytes,
+                    lost_packets,
+                    sent_packets,
+                    quic,
                     direction,
                     transport,
                     timestamp,
                 } => {
-                    serde_json::json!({
+                    let mut json = serde_json::json!({
                         "type": "completed",
                         "stream_id": stream_id,
                         "peer_addr": peer_addr.to_string(),
@@ -2949,10 +3223,16 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                         "total_timeouts": total_timeouts,
                         "min_rtt_ms": min_rtt_ms,
                         "peak_flightsize_bytes": peak_flightsize_bytes,
+                        "lost_packets": lost_packets,
+                        "sent_packets": sent_packets,
                         "direction": format!("{:?}", direction),
                         "transport": transport.label(),
                         "timestamp": timestamp,
-                    })
+                    });
+                    if let (Some(detail), Some(object)) = (quic, json.as_object_mut()) {
+                        object.extend(quic_transfer_detail_json(detail));
+                    }
+                    json
                 }
                 TransferEvent::Failed {
                     stream_id,
@@ -2962,19 +3242,30 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     elapsed_ms,
                     direction,
                     transport,
+                    lost_packets,
+                    sent_packets,
+                    fell_back_to_udp,
+                    quic,
                     timestamp,
                 } => {
-                    serde_json::json!({
+                    let mut json = serde_json::json!({
                         "type": "failed",
                         "stream_id": stream_id,
                         "peer_addr": peer_addr.to_string(),
                         "bytes_transferred": bytes_transferred,
                         "reason": reason,
                         "elapsed_ms": elapsed_ms,
+                        "lost_packets": lost_packets,
+                        "sent_packets": sent_packets,
+                        "fell_back_to_udp": fell_back_to_udp,
                         "direction": format!("{:?}", direction),
                         "transport": transport.label(),
                         "timestamp": timestamp,
-                    })
+                    });
+                    if let (Some(detail), Some(object)) = (quic, json.as_object_mut()) {
+                        object.extend(quic_transfer_detail_json(detail));
+                    }
+                    json
                 }
             }
         }
@@ -3251,6 +3542,34 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                 serde_json::json!(snapshot.inbound_queue_drops),
             );
             m.insert(
+                "gw_intro_bucket_drops".into(),
+                serde_json::json!(snapshot.gw_intro_bucket_drops),
+            );
+            m.insert(
+                "gw_intro_demotion_denials".into(),
+                serde_json::json!(snapshot.gw_intro_demotion_denials),
+            );
+            m.insert(
+                "gw_handshake_evictions".into(),
+                serde_json::json!(snapshot.gw_handshake_evictions),
+            );
+            m.insert(
+                "gw_ramp_window_full_refusals".into(),
+                serde_json::json!(snapshot.gw_ramp_window_full_refusals),
+            );
+            m.insert(
+                "gw_ramp_group_share_refusals".into(),
+                serde_json::json!(snapshot.gw_ramp_group_share_refusals),
+            );
+            m.insert(
+                "gw_ramp_refusals_after_decrypt".into(),
+                serde_json::json!(snapshot.gw_ramp_refusals_after_decrypt),
+            );
+            m.insert(
+                "gw_intro_no_session_key".into(),
+                serde_json::json!(snapshot.gw_intro_no_session_key),
+            );
+            m.insert(
                 "upgrade_control_received".into(),
                 serde_json::json!(snapshot.upgrade_control_received),
             );
@@ -3325,6 +3644,14 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
             m.insert(
                 "connect_native_admission_refused".into(),
                 serde_json::json!(snapshot.connect_native_admission_refused),
+            );
+            m.insert(
+                "connect_native_setup_declined".into(),
+                serde_json::json!(snapshot.connect_native_setup_declined),
+            );
+            m.insert(
+                "connect_native_refused_decided_udp".into(),
+                serde_json::json!(snapshot.connect_native_refused_decided_udp),
             );
             m.insert(
                 "connect_native_admission_control_dropped".into(),
@@ -3609,6 +3936,10 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
             m.insert(
                 "inbound_stream_complete_charge_past_age".into(),
                 serde_json::json!(snapshot.inbound_stream_complete_charge_past_age),
+            );
+            m.insert(
+                "inbound_stream_evicted_below_rate".into(),
+                serde_json::json!(snapshot.inbound_stream_evicted_below_rate),
             );
             m.insert(
                 "nat_attempts_connect_joiner".into(),
@@ -4285,6 +4616,10 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     serde_json::json!(snapshot.hosting_resident_overhead_evictions_total),
                 );
                 obj.insert(
+                    "hosting_resident_overhead_eviction_deferrals_total".to_string(),
+                    serde_json::json!(snapshot.hosting_resident_overhead_eviction_deferrals_total),
+                );
+                obj.insert(
                     "hosting_resident_overhead_evicted_charged_bytes_total".to_string(),
                     serde_json::json!(
                         snapshot.hosting_resident_overhead_evicted_charged_bytes_total
@@ -4428,6 +4763,50 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     "phantom_in_use_contracts".to_string(),
                     serde_json::json!(snapshot.phantom_in_use_contracts),
                 );
+                // Contracts with a downstream subscriber that are not in the
+                // hosting cache; should read 0. Hand-mirrored like the gauges
+                // above. Pinned by
+                // `router_snapshot_json_includes_in_use_unhosted_gauge`.
+                obj.insert(
+                    "in_use_unhosted_contracts".to_string(),
+                    serde_json::json!(snapshot.in_use_unhosted_contracts),
+                );
+                // Live transaction tracker size and retention-sweep total
+                // (#4565). Hand-mirrored; pinned by
+                // `router_snapshot_json_includes_live_tx_tracker_gauges`.
+                obj.insert(
+                    "live_tx_tracked_transactions".to_string(),
+                    serde_json::json!(snapshot.live_tx_tracked_transactions),
+                );
+                obj.insert(
+                    "live_tx_swept_total".to_string(),
+                    serde_json::json!(snapshot.live_tx_swept_total),
+                );
+                // Relayed SUBSCRIBEs that registered no downstream subscriber,
+                // by cause. Hand-mirrored; pinned by
+                // `router_snapshot_json_includes_subscribe_unadmitted_counters`.
+                obj.insert(
+                    "subscribe_unadmitted_overload_total".to_string(),
+                    serde_json::json!(snapshot.subscribe_unadmitted_overload_total),
+                );
+                obj.insert(
+                    "subscribe_unadmitted_cannot_host_total".to_string(),
+                    serde_json::json!(snapshot.subscribe_unadmitted_cannot_host_total),
+                );
+                obj.insert(
+                    "subscribe_unadmitted_evicted_total".to_string(),
+                    serde_json::json!(snapshot.subscribe_unadmitted_evicted_total),
+                );
+                // Renewal shortfall (#5564). Hand-mirrored; pinned by
+                // `router_snapshot_json_includes_renewal_shortfall_counters`.
+                obj.insert(
+                    "subscription_leases_lapsed_total".to_string(),
+                    serde_json::json!(snapshot.subscription_leases_lapsed_total),
+                );
+                obj.insert(
+                    "subscription_renewals_deferred_total".to_string(),
+                    serde_json::json!(snapshot.subscription_renewals_deferred_total),
+                );
                 // Terminal advertisement-consult counters (hosting redesign
                 // piece C, #4646; exported per #4658). Same hand-mirrored
                 // footgun as the gauges above: a new `RouterSnapshotInfo` field
@@ -4531,6 +4910,10 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                         snapshot.stream_recv_aborts_cancelled_total,
                     ),
                     (
+                        "stream_recv_aborts_below_min_rate_total",
+                        snapshot.stream_recv_aborts_below_min_rate_total,
+                    ),
+                    (
                         "stream_recv_aborts_claim_timeout_total",
                         snapshot.stream_recv_aborts_claim_timeout_total,
                     ),
@@ -4569,6 +4952,18 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                         snapshot.transient_largest_source,
                     ),
                     ("connections_to_gateways", snapshot.connections_to_gateways),
+                    (
+                        "connect_rejected_received_total",
+                        snapshot.connect_rejected_received_total,
+                    ),
+                    (
+                        "connect_rejected_while_isolated_total",
+                        snapshot.connect_rejected_while_isolated_total,
+                    ),
+                    (
+                        "transient_gateway_connections",
+                        snapshot.transient_gateway_connections,
+                    ),
                     ("relayed_gets_total", snapshot.relayed_gets_total),
                     ("relayed_puts_total", snapshot.relayed_puts_total),
                     (
@@ -4599,6 +4994,144 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     (
                         "put_finalized_local_after_forward_failure_total",
                         snapshot.put_finalized_local_after_forward_failure_total,
+                    ),
+                    (
+                        "put_underconnected_forward_total",
+                        snapshot.put_underconnected_forward_total,
+                    ),
+                    (
+                        "link_loss_measured_links",
+                        snapshot.link_loss_measured_links,
+                    ),
+                    ("link_loss_baseline_ppm", snapshot.link_loss_baseline_ppm),
+                    ("link_loss_max_ppm", snapshot.link_loss_max_ppm),
+                    (
+                        "link_loss_links_lt_0_5pct",
+                        snapshot.link_loss_links_lt_0_5pct,
+                    ),
+                    (
+                        "link_loss_links_0_5_1pct",
+                        snapshot.link_loss_links_0_5_1pct,
+                    ),
+                    ("link_loss_links_1_2pct", snapshot.link_loss_links_1_2pct),
+                    ("link_loss_links_2_5pct", snapshot.link_loss_links_2_5pct),
+                    ("link_loss_links_ge_5pct", snapshot.link_loss_links_ge_5pct),
+                    ("link_loss_lossy_links", snapshot.link_loss_lossy_links),
+                    (
+                        "link_loss_persistently_lossy_links",
+                        snapshot.link_loss_persistently_lossy_links,
+                    ),
+                    ("link_loss_common_mode", snapshot.link_loss_common_mode),
+                    (
+                        "link_loss_below_bar_links",
+                        snapshot.link_loss_below_bar_links,
+                    ),
+                    ("link_loss_victims_total", snapshot.link_loss_victims_total),
+                    (
+                        "link_loss_queue_ticks_excluded_total",
+                        snapshot.link_loss_queue_ticks_excluded_total,
+                    ),
+                    ("link_loss_evicted_total", snapshot.link_loss_evicted_total),
+                    (
+                        "link_loss_priced_decisions_total",
+                        snapshot.link_loss_priced_decisions_total,
+                    ),
+                    (
+                        "link_loss_changed_picks_total",
+                        snapshot.link_loss_changed_picks_total,
+                    ),
+                    (
+                        "ghost_ring_entries_removed_total",
+                        snapshot.ghost_ring_entries_removed_total,
+                    ),
+                    (
+                        "ghost_ring_entries_removed_by_sweep_total",
+                        snapshot.ghost_ring_entries_removed_by_sweep_total,
+                    ),
+                    (
+                        "ghost_ring_entries_removed_after_dial_failed_total",
+                        snapshot.ghost_ring_entries_removed_after_dial_failed_total,
+                    ),
+                    (
+                        "ghost_ring_entries_removed_on_replace_total",
+                        snapshot.ghost_ring_entries_removed_on_replace_total,
+                    ),
+                    (
+                        "ghost_ring_entries_same_key_relocated_total",
+                        snapshot.ghost_ring_entries_same_key_relocated_total,
+                    ),
+                    (
+                        "get_lost_route_waits_started_total",
+                        snapshot.get_lost_route_waits_started_total,
+                    ),
+                    (
+                        "get_lost_route_wait_peer_back_total",
+                        snapshot.get_lost_route_wait_peer_back_total,
+                    ),
+                    (
+                        "get_lost_route_wait_not_back_total",
+                        snapshot.get_lost_route_wait_not_back_total,
+                    ),
+                    (
+                        "get_lost_route_wait_success_total",
+                        snapshot.get_lost_route_wait_success_total,
+                    ),
+                    (
+                        "not_found_backoff_suppressed_total",
+                        snapshot.not_found_backoff_suppressed_total,
+                    ),
+                    (
+                        "not_found_backoff_inconclusive_total",
+                        snapshot.not_found_backoff_inconclusive_total,
+                    ),
+                    (
+                        "client_responses_dropped_total",
+                        snapshot.client_responses_dropped_total,
+                    ),
+                    (
+                        "client_response_queue_peak",
+                        snapshot.client_response_queue_peak,
+                    ),
+                    (
+                        "contract_lane_refused_control_total",
+                        snapshot.contract_lane_refused_control_total,
+                    ),
+                    (
+                        "contract_control_lane_peak",
+                        snapshot.contract_control_lane_peak,
+                    ),
+                    (
+                        "hosting_offer_declined_total",
+                        snapshot.hosting_offer_declined_total,
+                    ),
+                    (
+                        "hosting_refused_growth_total",
+                        snapshot.hosting_refused_growth_total,
+                    ),
+                    (
+                        "hosting_refused_growth_hosted_total",
+                        snapshot.hosting_refused_growth_hosted_total,
+                    ),
+                    ("hosting_tier0_count_cap", snapshot.hosting_tier0_count_cap),
+                    (
+                        "hosting_tier0_contract_count",
+                        snapshot.hosting_tier0_contract_count,
+                    ),
+                    (
+                        "hosting_tier0_count_evictions_total",
+                        snapshot.hosting_tier0_count_evictions_total,
+                    ),
+                    (
+                        "hosting_evictions_tier0_total",
+                        snapshot.hosting_evictions_tier0_total,
+                    ),
+                    (
+                        "hosting_evictions_tier1_total",
+                        snapshot.hosting_evictions_tier1_total,
+                    ),
+                    (
+                        "hosting_evictions_tier2_total",
+                        snapshot.hosting_evictions_tier2_total,
                     ),
                     ("connect_accepts_emitted", snapshot.connect_accepts_emitted),
                     ("connect_rejects_emitted", snapshot.connect_rejects_emitted),
@@ -4657,6 +5190,34 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     "bootstrap_time_to_min_connections_secs".to_string(),
                     serde_json::json!(snapshot.bootstrap_time_to_min_connections_secs),
                 );
+                // Per-axis unified hosting decision shadow prices (`Option<f64>`).
+                // Same hand-mirror footgun: pinned by
+                // `router_snapshot_json_includes_hosting_decision_telemetry`.
+                for (key, value) in [
+                    (
+                        "hosting_shadow_price_disk",
+                        snapshot.hosting_shadow_price_disk,
+                    ),
+                    (
+                        "hosting_shadow_price_mem",
+                        snapshot.hosting_shadow_price_mem,
+                    ),
+                    (
+                        "hosting_shadow_price_cpu",
+                        snapshot.hosting_shadow_price_cpu,
+                    ),
+                    ("hosting_shadow_price_bw", snapshot.hosting_shadow_price_bw),
+                    (
+                        "hosting_shadow_price_msgs",
+                        snapshot.hosting_shadow_price_msgs,
+                    ),
+                    (
+                        "hosting_shadow_price_tier0_count",
+                        snapshot.hosting_shadow_price_tier0_count,
+                    ),
+                ] {
+                    obj.insert(key.to_string(), serde_json::json!(value));
+                }
                 // Disambiguates the `null` above: `false` = this node has never
                 // reached min_connections, absent = the field wasn't reported.
                 obj.insert(
@@ -4811,6 +5372,9 @@ mod tests {
             is_test_environment: false,
             reference_ping_enabled: false,
             iface_tx_enabled: false,
+            prompted: false,
+            saved_enabled: true,
+            overridden_by_cli_or_env: false,
         }
     }
 
@@ -4822,7 +5386,7 @@ mod tests {
     /// which leaves `--id` unset). Before the fix they leaked synthetic peers /
     /// simulation-loopback `get_not_found` events to `nova.locut.us:4318`.
     ///
-    /// This test runs under `cfg(test)` AND from the cargo `deps/` harness, so
+    /// This test runs under `cfg(test)` AND from the cargo build-dir harness, so
     /// it pins the real entry point's early-return via the two surviving
     /// signals — `cfg!(test)` and `running_under_cargo_test()`. The production
     /// binary trips neither and is unaffected.
@@ -4839,7 +5403,7 @@ mod tests {
     }
 
     /// The fix for the 0.2.81 telemetry blackout: a genuine production release
-    /// binary — `cfg(test)` false, NOT run from a cargo `deps/` harness, no
+    /// binary — `cfg(test)` false, NOT run from a cargo build-dir harness, no
     /// `--id` — must NOT self-suppress telemetry. Regressing this is exactly
     /// what happened when Cargo feature-unification with `fdev` leaked
     /// `feature = "testing"` onto the shipped `freenet` binary and the guard
@@ -4862,7 +5426,7 @@ mod tests {
     /// `TelemetryReporter::new` must still be suppressed so it can't re-pollute
     /// the production collector. The DST simulation framework never builds a
     /// `TelemetryReporter` at all; the paths that DO are unit tests (`cfg(test)`)
-    /// and integration / nightly-nextest sims (run from a cargo `deps/` harness),
+    /// and integration / nightly-nextest sims (run from a cargo build-dir harness),
     /// both covered here, plus the `--id` CLI harness.
     #[test]
     fn test_and_sim_runs_still_suppress_telemetry() {
@@ -4873,11 +5437,11 @@ mod tests {
             "cfg(test) unit-test builds must suppress (#4366)"
         );
         // Integration test / nightly nextest sim: not a cfg(test) build, but the
-        // binary runs from a cargo `deps/` dir (no `--id`).
+        // binary runs from cargo's build dir (no `--id`).
         assert_eq!(
             telemetry_suppression_reason(&prod_like_config(), false, true),
             Some(TelemetrySuppression::TestHarness),
-            "cargo deps/ test harness runs must suppress (#4366)"
+            "cargo build-dir test harness runs must suppress (#4366)"
         );
         // `--id` test environment (integration/CLI harness).
         let mut id_env = prod_like_config();
@@ -4898,15 +5462,61 @@ mod tests {
     }
 
     /// The runtime harness detector must fire for this test binary: cargo
-    /// always runs test binaries from a `deps/` directory. This is the signal
-    /// that covers the documented `cargo test -p freenet` path run without
+    /// always runs test binaries from its build dir. This is the signal that
+    /// covers the documented `cargo test -p freenet` path run without
     /// `--features testing`, where the compile-time guards don't apply.
     #[test]
     fn detects_running_under_cargo_test() {
         assert!(
             running_under_cargo_test(),
-            "test binaries run from a cargo deps/ dir and must be detected (#4366)"
+            "test binaries run from cargo's build dir and must be detected (#4366); \
+             current_exe = {:?}",
+            std::env::current_exe()
         );
+    }
+
+    /// Both cargo build-dir layouts are recognised as a harness, and the
+    /// places a real node binary runs from are not. Layout v2 became cargo's
+    /// default in 1.100 and moved test binaries out of `deps/`; without the v2
+    /// arm, in-process integration tests would report to the production
+    /// collector again (#4366).
+    #[test]
+    fn cargo_harness_path_shapes() {
+        use std::path::Path;
+        for harness in [
+            "/w/target/debug/deps/operations_before_join-0123abcd",
+            "/w/target/release/deps/transport_ci-0123abcd",
+            "/w/target/debug/build/freenet/0123abcd/out/operations_before_join-0123abcd",
+            "/w/target/x86_64-unknown-linux-musl/release/build/freenet/0123abcd/out/freenet-0123abcd",
+            // Any executable at `build/<a>/<b>/out/` is treated as a harness,
+            // deliberately: that is the whole v2 shape, and a real node
+            // never runs from there.
+            "/x/build/pkg/hash/out/freenet",
+        ] {
+            assert!(
+                is_cargo_harness_exe_path(Path::new(harness)),
+                "{harness} is a cargo test harness path"
+            );
+        }
+        for node in [
+            "/usr/local/bin/freenet",
+            "/home/u/.local/bin/freenet",
+            "/w/target/debug/freenet",
+            "/w/target/release/freenet",
+            "/w/target/debug/examples/analyze_event_logs",
+            "/opt/out/freenet",
+            "/srv/build/out/freenet",
+            // `out/` at the wrong depth below `build/`.
+            "/w/target/debug/build/out/freenet",
+            "/w/target/debug/build/a/b/c/out/freenet",
+            "freenet",
+            "/",
+        ] {
+            assert!(
+                !is_cargo_harness_exe_path(Path::new(node)),
+                "{node} is not a cargo test harness path"
+            );
+        }
     }
 
     /// Pin: the chain-blame timeout-label histogram (#5657) must reach the
@@ -5375,6 +5985,7 @@ mod tests {
         info.hosting_resident_overhead_budget_bytes = Some(277);
         info.hosting_resident_overhead_bytes = Some(281);
         info.hosting_resident_overhead_evictions_total = Some(293);
+        info.hosting_resident_overhead_eviction_deferrals_total = Some(337);
         info.hosting_resident_overhead_evicted_charged_bytes_total = Some(307);
         info.interest_resident_bytes_total = Some(311);
         info.interest_summary_bound_trims_total = Some(313);
@@ -5385,6 +5996,7 @@ mod tests {
             ("hosting_resident_overhead_budget_bytes", 277),
             ("hosting_resident_overhead_bytes", 281),
             ("hosting_resident_overhead_evictions_total", 293),
+            ("hosting_resident_overhead_eviction_deferrals_total", 337),
             ("hosting_resident_overhead_evicted_charged_bytes_total", 307),
             ("interest_resident_bytes_total", 311),
             ("interest_summary_bound_trims_total", 313),
@@ -5440,6 +6052,113 @@ mod tests {
         ] {
             assert_eq!(json[key], want, "{key} must reach the OTLP body");
         }
+    }
+
+    /// Pin: all 15 hosting decision telemetry fields (offer-declines, Tier-0
+    /// count cap/gauge/evictions, victim tiers, and 6-axis shadow prices) must
+    /// reach the hand-mirrored OTLP JSON body under their exact keys, and must
+    /// preserve bincode roundtrip + legacy JSON backwards compatibility.
+    #[test]
+    fn router_snapshot_json_includes_hosting_decision_telemetry() {
+        use arbitrary::{Arbitrary, Unstructured};
+        let mut u = Unstructured::new(&[0u8; 4096]);
+        let mut info = crate::router::RouterSnapshotInfo::arbitrary(&mut u)
+            .expect("construct RouterSnapshotInfo for test");
+        info.hosting_offer_declined_total = Some(503);
+        info.hosting_refused_growth_total = Some(569);
+        info.hosting_refused_growth_hosted_total = Some(557);
+        info.hosting_tier0_count_cap = Some(8192);
+        info.hosting_tier0_contract_count = Some(509);
+        info.hosting_tier0_count_evictions_total = Some(521);
+        info.hosting_evictions_tier0_total = Some(523);
+        info.hosting_evictions_tier1_total = Some(541);
+        info.hosting_evictions_tier2_total = Some(547);
+        info.hosting_shadow_price_disk = Some(0.125);
+        info.hosting_shadow_price_mem = Some(0.25);
+        info.hosting_shadow_price_cpu = Some(0.5);
+        info.hosting_shadow_price_bw = Some(1.5);
+        info.hosting_shadow_price_msgs = Some(2.5);
+        info.hosting_shadow_price_tier0_count = Some(3.5);
+
+        let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info.clone())));
+        for (key, want) in [
+            ("hosting_offer_declined_total", 503u64),
+            ("hosting_refused_growth_total", 569),
+            ("hosting_refused_growth_hosted_total", 557),
+            ("hosting_tier0_count_cap", 8192),
+            ("hosting_tier0_contract_count", 509),
+            ("hosting_tier0_count_evictions_total", 521),
+            ("hosting_evictions_tier0_total", 523),
+            ("hosting_evictions_tier1_total", 541),
+            ("hosting_evictions_tier2_total", 547),
+        ] {
+            assert_eq!(json[key], want, "{key} must reach the OTLP body");
+        }
+        for (key, want) in [
+            ("hosting_shadow_price_disk", 0.125f64),
+            ("hosting_shadow_price_mem", 0.25),
+            ("hosting_shadow_price_cpu", 0.5),
+            ("hosting_shadow_price_bw", 1.5),
+            ("hosting_shadow_price_msgs", 2.5),
+            ("hosting_shadow_price_tier0_count", 3.5),
+        ] {
+            assert_eq!(json[key], want, "{key} must reach the OTLP body");
+        }
+
+        // Bincode roundtrip: new fields are appended last and roundtrip cleanly.
+        let event = EventKind::RouterSnapshot(Box::new(info.clone()));
+        let encoded = bincode::serialize(&event).expect("bincode serialize RouterSnapshot");
+        let decoded: EventKind =
+            bincode::deserialize(&encoded).expect("bincode deserialize RouterSnapshot");
+        assert_eq!(
+            bincode::serialize(&decoded).expect("re-encode"),
+            encoded,
+            "RouterSnapshot bincode encoding must be bit-identical after roundtrip"
+        );
+
+        // Self-describing JSON backwards compatibility: stripping all 15 new
+        // keys (a pre-upgrade JSON payload) deserializes cleanly with `None`.
+        let mut raw_val = serde_json::to_value(&info).expect("serialize RouterSnapshotInfo");
+        let obj = raw_val.as_object_mut().expect("JSON object");
+        for key in [
+            "hosting_offer_declined_total",
+            "hosting_refused_growth_total",
+            "hosting_refused_growth_hosted_total",
+            "hosting_tier0_count_cap",
+            "hosting_tier0_contract_count",
+            "hosting_tier0_count_evictions_total",
+            "hosting_evictions_tier0_total",
+            "hosting_evictions_tier1_total",
+            "hosting_evictions_tier2_total",
+            "hosting_shadow_price_disk",
+            "hosting_shadow_price_mem",
+            "hosting_shadow_price_cpu",
+            "hosting_shadow_price_bw",
+            "hosting_shadow_price_msgs",
+            "hosting_shadow_price_tier0_count",
+        ] {
+            assert!(
+                obj.remove(key).is_some(),
+                "expected {key} in serialized JSON"
+            );
+        }
+        let legacy: crate::router::RouterSnapshotInfo =
+            serde_json::from_value(raw_val).expect("legacy JSON missing new fields must decode");
+        assert_eq!(legacy.hosting_offer_declined_total, None);
+        assert_eq!(legacy.hosting_refused_growth_total, None);
+        assert_eq!(legacy.hosting_refused_growth_hosted_total, None);
+        assert_eq!(legacy.hosting_tier0_count_cap, None);
+        assert_eq!(legacy.hosting_tier0_contract_count, None);
+        assert_eq!(legacy.hosting_tier0_count_evictions_total, None);
+        assert_eq!(legacy.hosting_evictions_tier0_total, None);
+        assert_eq!(legacy.hosting_evictions_tier1_total, None);
+        assert_eq!(legacy.hosting_evictions_tier2_total, None);
+        assert_eq!(legacy.hosting_shadow_price_disk, None);
+        assert_eq!(legacy.hosting_shadow_price_mem, None);
+        assert_eq!(legacy.hosting_shadow_price_cpu, None);
+        assert_eq!(legacy.hosting_shadow_price_bw, None);
+        assert_eq!(legacy.hosting_shadow_price_msgs, None);
+        assert_eq!(legacy.hosting_shadow_price_tier0_count, None);
     }
 
     /// Pin: the aggregate on-disk usage gauges (#4683) must also reach the
@@ -5602,6 +6321,72 @@ mod tests {
         );
     }
 
+    /// Pin: the in-use-but-unhosted gauge must reach the hand-mirrored OTLP
+    /// body, or a regression of admit-before-register is invisible centrally.
+    #[test]
+    fn router_snapshot_json_includes_in_use_unhosted_gauge() {
+        use arbitrary::{Arbitrary, Unstructured};
+        let mut u = Unstructured::new(&[0u8; 4096]);
+        let mut info = crate::router::RouterSnapshotInfo::arbitrary(&mut u)
+            .expect("construct RouterSnapshotInfo for test");
+        info.in_use_unhosted_contracts = Some(3);
+        let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
+        assert_eq!(
+            json["in_use_unhosted_contracts"], 3,
+            "in_use_unhosted_contracts must reach the OTLP body"
+        );
+    }
+
+    /// Pin: the live transaction tracker gauges must reach the hand-mirrored
+    /// body, or tracker growth (#4565) is invisible centrally.
+    #[test]
+    fn router_snapshot_json_includes_live_tx_tracker_gauges() {
+        use arbitrary::{Arbitrary, Unstructured};
+        let mut u = Unstructured::new(&[0u8; 4096]);
+        let mut info = crate::router::RouterSnapshotInfo::arbitrary(&mut u)
+            .expect("construct RouterSnapshotInfo for test");
+        info.live_tx_tracked_transactions = Some(11);
+        info.live_tx_swept_total = Some(13);
+        let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
+        assert_eq!(json["live_tx_tracked_transactions"], 11);
+        assert_eq!(json["live_tx_swept_total"], 13);
+    }
+
+    /// Pin: the renewal-shortfall counters (#5564) must reach the hand-mirrored
+    /// OTLP body, or lapsed leases stay invisible centrally.
+    #[test]
+    fn router_snapshot_json_includes_renewal_shortfall_counters() {
+        use arbitrary::{Arbitrary, Unstructured};
+        let mut u = Unstructured::new(&[0u8; 4096]);
+        let mut info = crate::router::RouterSnapshotInfo::arbitrary(&mut u)
+            .expect("construct RouterSnapshotInfo for test");
+        info.subscription_leases_lapsed_total = Some(8);
+        info.subscription_renewals_deferred_total = Some(9);
+        let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
+        assert_eq!(json["subscription_leases_lapsed_total"], 8);
+        assert_eq!(json["subscription_renewals_deferred_total"], 9);
+    }
+
+    /// Pin: the unadmitted-subscribe counters must reach the hand-mirrored OTLP
+    /// body, so field data shows how often honest subscribes hit each cause.
+    #[test]
+    fn router_snapshot_json_includes_subscribe_unadmitted_counters() {
+        use arbitrary::{Arbitrary, Unstructured};
+        let mut u = Unstructured::new(&[0u8; 4096]);
+        let mut info = crate::router::RouterSnapshotInfo::arbitrary(&mut u)
+            .expect("construct RouterSnapshotInfo for test");
+        info.subscribe_unadmitted_overload_total = Some(5);
+        info.subscribe_unadmitted_cannot_host_total = Some(6);
+        info.subscribe_unadmitted_evicted_total = Some(7);
+        let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
+        assert_eq!(
+            json["subscribe_unadmitted_overload_total"], 5,
+            "subscribe_unadmitted_overload_total must reach the OTLP body"
+        );
+        assert_eq!(json["subscribe_unadmitted_cannot_host_total"], 6);
+        assert_eq!(json["subscribe_unadmitted_evicted_total"], 7);
+    }
+
     /// Pin: the version-gate refusal counters (#5156) must reach the
     /// hand-mirrored OTLP body — same footgun as the gauges above. These
     /// split why `supports_hash_first_summaries` / `supports_summary_first_put`
@@ -5735,6 +6520,7 @@ mod tests {
             .expect("construct RouterSnapshotInfo for test");
         info.stream_recv_aborts_inactivity_total = Some(11);
         info.stream_recv_aborts_cancelled_total = Some(12);
+        info.stream_recv_aborts_below_min_rate_total = Some(16);
         info.stream_recv_aborts_claim_timeout_total = Some(13);
         info.stream_recv_aborts_deserialize_total = Some(14);
         info.stream_send_aborts_cwnd_total = Some(15);
@@ -5747,6 +6533,7 @@ mod tests {
         for (key, want) in [
             ("stream_recv_aborts_inactivity_total", 11),
             ("stream_recv_aborts_cancelled_total", 12),
+            ("stream_recv_aborts_below_min_rate_total", 16),
             ("stream_recv_aborts_claim_timeout_total", 13),
             ("stream_recv_aborts_deserialize_total", 14),
             ("stream_send_aborts_cwnd_total", 15),
@@ -5782,7 +6569,23 @@ mod tests {
         info.relay_admission_refused_total = Some(31);
         info.relay_get_overload_not_found_total = Some(32);
         info.put_finalized_local_after_forward_failure_total = Some(33);
-        let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
+        info.put_underconnected_forward_total = Some(34);
+        info.ghost_ring_entries_removed_total = Some(35);
+        info.ghost_ring_entries_removed_by_sweep_total = Some(36);
+        info.ghost_ring_entries_removed_after_dial_failed_total = Some(37);
+        info.ghost_ring_entries_removed_on_replace_total = Some(38);
+        info.ghost_ring_entries_same_key_relocated_total = Some(39);
+        info.get_lost_route_waits_started_total = Some(40);
+        info.get_lost_route_wait_peer_back_total = Some(41);
+        info.get_lost_route_wait_not_back_total = Some(42);
+        info.get_lost_route_wait_success_total = Some(43);
+        info.not_found_backoff_suppressed_total = Some(44);
+        info.not_found_backoff_inconclusive_total = Some(45);
+        info.client_responses_dropped_total = Some(46);
+        info.client_response_queue_peak = Some(47);
+        info.contract_lane_refused_control_total = Some(48);
+        info.contract_control_lane_peak = Some(49);
+        let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info.clone())));
         for (key, want) in [
             ("ring_connections", 21),
             ("transient_connections", 22),
@@ -5798,6 +6601,210 @@ mod tests {
             ("relay_admission_refused_total", 31),
             ("relay_get_overload_not_found_total", 32),
             ("put_finalized_local_after_forward_failure_total", 33),
+            ("put_underconnected_forward_total", 34),
+            ("ghost_ring_entries_removed_total", 35),
+            ("ghost_ring_entries_removed_by_sweep_total", 36),
+            ("ghost_ring_entries_removed_after_dial_failed_total", 37),
+            ("ghost_ring_entries_removed_on_replace_total", 38),
+            ("ghost_ring_entries_same_key_relocated_total", 39),
+            ("get_lost_route_waits_started_total", 40),
+            ("get_lost_route_wait_peer_back_total", 41),
+            ("get_lost_route_wait_not_back_total", 42),
+            ("get_lost_route_wait_success_total", 43),
+            ("not_found_backoff_suppressed_total", 44),
+            ("not_found_backoff_inconclusive_total", 45),
+            ("client_responses_dropped_total", 46),
+            ("client_response_queue_peak", 47),
+            ("contract_lane_refused_control_total", 48),
+            ("contract_control_lane_peak", 49),
+        ] {
+            assert_eq!(json[key], want, "{key} must reach the OTLP body");
+        }
+
+        // Bincode roundtrip with populated ghost and GET lost-route wait fields.
+        let event = EventKind::RouterSnapshot(Box::new(info.clone()));
+        let encoded = bincode::serialize(&event).expect("bincode serialize RouterSnapshot");
+        let decoded: EventKind =
+            bincode::deserialize(&encoded).expect("bincode deserialize RouterSnapshot");
+        assert_eq!(
+            bincode::serialize(&decoded).expect("re-encode"),
+            encoded,
+            "RouterSnapshot bincode encoding with appended counters must roundtrip identically"
+        );
+        let EventKind::RouterSnapshot(snap) = decoded else {
+            panic!("expected RouterSnapshot, got {decoded:?}");
+        };
+        assert_eq!(snap.ghost_ring_entries_same_key_relocated_total, Some(39));
+        assert_eq!(snap.get_lost_route_waits_started_total, Some(40));
+        assert_eq!(snap.get_lost_route_wait_peer_back_total, Some(41));
+        assert_eq!(snap.get_lost_route_wait_not_back_total, Some(42));
+        assert_eq!(snap.get_lost_route_wait_success_total, Some(43));
+        assert_eq!(snap.not_found_backoff_suppressed_total, Some(44));
+        assert_eq!(snap.not_found_backoff_inconclusive_total, Some(45));
+
+        // Wire-order / old-layout bincode reader compatibility (#6722):
+        // The 4 GET lost-route wait fields must be strictly appended after
+        // `ghost_ring_entries_same_key_relocated_total`. Setting them to `Some`
+        // only extends the trailing bytes and leaves the entire prior prefix
+        // byte-for-byte identical, so an old-layout bincode reader (which uses
+        // bincode's default `allow_trailing_bytes`) still decodes every earlier
+        // field cleanly from a new-layout payload.
+        let mut baseline = info.clone();
+        baseline.get_lost_route_waits_started_total = None;
+        baseline.get_lost_route_wait_peer_back_total = None;
+        baseline.get_lost_route_wait_not_back_total = None;
+        baseline.get_lost_route_wait_success_total = None;
+        baseline.not_found_backoff_suppressed_total = None;
+        baseline.not_found_backoff_inconclusive_total = None;
+        baseline.client_responses_dropped_total = None;
+        baseline.client_response_queue_peak = None;
+        baseline.contract_lane_refused_control_total = None;
+        baseline.contract_control_lane_peak = None;
+        let baseline_bytes = bincode::serialize(&EventKind::RouterSnapshot(Box::new(baseline)))
+            .expect("bincode serialize baseline RouterSnapshot");
+        // Ten appended fields: the 4 GET lost-route wait counters, then
+        // `not_found_backoff_suppressed_total` and
+        // `not_found_backoff_inconclusive_total` (#6782), then the 4 contract
+        // handler queue fields (#3333).
+        assert!(
+            baseline_bytes.ends_with(&[0u8; 10]),
+            "the 10 appended Option<u64> fields must encode as 10 trailing zero tag bytes when None"
+        );
+        // Anchor: `ghost_ring_entries_same_key_relocated_total = Some(39)` sits
+        // immediately before those trailing zero tag bytes (1-byte tag `1` +
+        // 8-byte little-endian `39`).
+        let anchor_start = baseline_bytes.len() - 10 - 9;
+        assert_eq!(
+            &baseline_bytes[anchor_start..anchor_start + 9],
+            &[1u8, 39, 0, 0, 0, 0, 0, 0, 0],
+            "the 4 GET lost-route wait fields must immediately follow ghost_ring_entries_same_key_relocated_total"
+        );
+        // Every byte before the appended fields is identical between baseline
+        // and populated encodings, and the trailing bytes decode cleanly as
+        // the populated Option<u64> values.
+        let prefix_len = baseline_bytes.len() - 10;
+        assert_eq!(
+            &encoded[..prefix_len],
+            &baseline_bytes[..prefix_len],
+            "appending GET lost-route wait fields must not perturb any earlier bincode bytes"
+        );
+        // A fixed-size array encodes like a tuple in bincode: no length prefix.
+        let tail: [Option<u64>; 10] = bincode::deserialize(&encoded[prefix_len..])
+            .expect("trailing bytes must decode as the 10 appended counters");
+        assert_eq!(tail, [40, 41, 42, 43, 44, 45, 46, 47, 48, 49].map(Some));
+        // Exercise bincode::deserialize with extra appended trailing bytes
+        // (matching what an old-layout reader executes on a newer record).
+        let mut with_future_tail = encoded.clone();
+        with_future_tail.extend_from_slice(&[1u8, 99, 0, 0, 0, 0, 0, 0, 0]);
+        let decoded_from_longer: EventKind = bincode::deserialize(&with_future_tail)
+            .expect("old-layout bincode reader must ignore strictly-appended trailing bytes");
+        assert_eq!(
+            bincode::serialize(&decoded_from_longer).expect("re-encode"),
+            encoded,
+            "old-layout bincode reader must decode all known fields identically"
+        );
+
+        // JSON backwards compatibility: stripping the 3 appended ghost fields
+        // and the 4 appended GET lost-route wait fields decodes cleanly to
+        // `None` while preserving earlier fields.
+        let mut raw_val = serde_json::to_value(&info).expect("serialize RouterSnapshotInfo");
+        let obj = raw_val.as_object_mut().expect("JSON object");
+        for key in [
+            "ghost_ring_entries_removed_after_dial_failed_total",
+            "ghost_ring_entries_removed_on_replace_total",
+            "ghost_ring_entries_same_key_relocated_total",
+            "get_lost_route_waits_started_total",
+            "get_lost_route_wait_peer_back_total",
+            "get_lost_route_wait_not_back_total",
+            "get_lost_route_wait_success_total",
+            "not_found_backoff_suppressed_total",
+            "not_found_backoff_inconclusive_total",
+            "client_responses_dropped_total",
+            "client_response_queue_peak",
+            "contract_lane_refused_control_total",
+            "contract_control_lane_peak",
+        ] {
+            assert!(
+                obj.remove(key).is_some(),
+                "expected {key} in serialized JSON"
+            );
+        }
+        let legacy: crate::router::RouterSnapshotInfo = serde_json::from_value(raw_val)
+            .expect("legacy JSON missing new ghost and GET lost-route wait fields");
+        assert_eq!(legacy.ghost_ring_entries_removed_total, Some(35));
+        assert_eq!(legacy.ghost_ring_entries_removed_by_sweep_total, Some(36));
+        assert_eq!(
+            legacy.ghost_ring_entries_removed_after_dial_failed_total,
+            None
+        );
+        assert_eq!(legacy.ghost_ring_entries_removed_on_replace_total, None);
+        assert_eq!(legacy.ghost_ring_entries_same_key_relocated_total, None);
+        assert_eq!(legacy.get_lost_route_waits_started_total, None);
+        assert_eq!(legacy.get_lost_route_wait_peer_back_total, None);
+        assert_eq!(legacy.get_lost_route_wait_not_back_total, None);
+        assert_eq!(legacy.get_lost_route_wait_success_total, None);
+        assert_eq!(legacy.not_found_backoff_suppressed_total, None);
+        assert_eq!(legacy.not_found_backoff_inconclusive_total, None);
+        assert_eq!(legacy.client_responses_dropped_total, None);
+        assert_eq!(legacy.client_response_queue_peak, None);
+        assert_eq!(legacy.contract_lane_refused_control_total, None);
+        assert_eq!(legacy.contract_control_lane_peak, None);
+
+        // JSON forwards compatibility: unknown trailing fields are ignored.
+        let mut future_val = serde_json::to_value(&info).expect("serialize RouterSnapshotInfo");
+        future_val.as_object_mut().expect("JSON object").insert(
+            "future_appended_counter_total".to_string(),
+            serde_json::json!(77),
+        );
+        let decoded_future: crate::router::RouterSnapshotInfo =
+            serde_json::from_value(future_val).expect("JSON reader must ignore unknown fields");
+        assert_eq!(decoded_future.get_lost_route_wait_success_total, Some(43));
+    }
+
+    /// Pin: the link-loss gauges and decision counters (`ring::link_quality`)
+    /// must reach the hand-mirrored OTLP body.
+    #[test]
+    fn router_snapshot_json_includes_link_loss_fields() {
+        use arbitrary::{Arbitrary, Unstructured};
+        let mut u = Unstructured::new(&[0u8; 4096]);
+        let mut info = crate::router::RouterSnapshotInfo::arbitrary(&mut u)
+            .expect("construct RouterSnapshotInfo for test");
+        info.link_loss_measured_links = Some(100);
+        info.link_loss_baseline_ppm = Some(101);
+        info.link_loss_max_ppm = Some(102);
+        info.link_loss_links_lt_0_5pct = Some(103);
+        info.link_loss_links_0_5_1pct = Some(104);
+        info.link_loss_links_1_2pct = Some(105);
+        info.link_loss_links_2_5pct = Some(106);
+        info.link_loss_links_ge_5pct = Some(107);
+        info.link_loss_lossy_links = Some(108);
+        info.link_loss_persistently_lossy_links = Some(109);
+        info.link_loss_common_mode = Some(110);
+        info.link_loss_victims_total = Some(111);
+        info.link_loss_below_bar_links = Some(112);
+        info.link_loss_evicted_total = Some(113);
+        info.link_loss_queue_ticks_excluded_total = Some(114);
+        info.link_loss_priced_decisions_total = Some(115);
+        info.link_loss_changed_picks_total = Some(116);
+        let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
+        for (key, want) in [
+            ("link_loss_measured_links", 100),
+            ("link_loss_baseline_ppm", 101),
+            ("link_loss_max_ppm", 102),
+            ("link_loss_links_lt_0_5pct", 103),
+            ("link_loss_links_0_5_1pct", 104),
+            ("link_loss_links_1_2pct", 105),
+            ("link_loss_links_2_5pct", 106),
+            ("link_loss_links_ge_5pct", 107),
+            ("link_loss_lossy_links", 108),
+            ("link_loss_persistently_lossy_links", 109),
+            ("link_loss_common_mode", 110),
+            ("link_loss_victims_total", 111),
+            ("link_loss_below_bar_links", 112),
+            ("link_loss_evicted_total", 113),
+            ("link_loss_queue_ticks_excluded_total", 114),
+            ("link_loss_priced_decisions_total", 115),
+            ("link_loss_changed_picks_total", 116),
         ] {
             assert_eq!(json[key], want, "{key} must reach the OTLP body");
         }
@@ -5816,6 +6823,31 @@ mod tests {
         let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
         assert_eq!(json["connect_accepts_emitted"], 41);
         assert_eq!(json["connect_rejects_emitted"], 42);
+    }
+
+    /// Pin (#6813): the join-failure fields reach the hand-mirrored OTLP body,
+    /// and an old-format body without them still deserializes.
+    #[test]
+    fn router_snapshot_json_includes_join_failure_fields() {
+        use arbitrary::{Arbitrary, Unstructured};
+        let mut u = Unstructured::new(&[0u8; 4096]);
+        let mut info = crate::router::RouterSnapshotInfo::arbitrary(&mut u)
+            .expect("construct RouterSnapshotInfo for test");
+        info.connect_rejected_received_total = Some(6);
+        info.connect_rejected_while_isolated_total = Some(4);
+        info.transient_gateway_connections = Some(3);
+        let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info.clone())));
+        assert_eq!(json["connect_rejected_received_total"], 6);
+        assert_eq!(json["connect_rejected_while_isolated_total"], 4);
+        assert_eq!(json["transient_gateway_connections"], 3);
+        // Old readers/writers: serde defaults make the fields optional.
+        let mut v = serde_json::to_value(&info).unwrap();
+        let o = v.as_object_mut().unwrap();
+        o.remove("connect_rejected_received_total");
+        o.remove("connect_rejected_while_isolated_total");
+        o.remove("transient_gateway_connections");
+        let back: crate::router::RouterSnapshotInfo = serde_json::from_value(v).unwrap();
+        assert_eq!(back.connect_rejected_received_total, None);
     }
 
     /// Pin: the bootstrap-acceptance-churn counters (#4787 instrumentation)
@@ -6740,6 +7772,9 @@ mod tests {
             "secret_read_auth_failures",
             "secret_read_io_failures",
             "secret_delegates_with_failures",
+            "secrets_kek_mismatch",
+            "secret_writes_refused_kek_mismatch",
+            "secret_overwrites_refused_unauthenticated",
         ] {
             assert!(obj.contains_key(key), "event_data missing key `{key}`");
         }
@@ -6881,6 +7916,10 @@ mod tests {
             elapsed_ms: 3000,
             direction: crate::tracing::TransferDirection::Send,
             transport: crate::tracing::TransferTransport::Udp,
+            lost_packets: None,
+            sent_packets: None,
+            fell_back_to_udp: false,
+            quic: None,
             timestamp: 1_700_000_000_000,
         });
         assert_eq!(event.event_type, "transfer_failed");
@@ -6889,6 +7928,367 @@ mod tests {
             "transfer events must be attributed to the emitting node's \
              own peer id (#4345)"
         );
+    }
+
+    /// The worker for the transfer-pipeline tests.
+    fn transfer_test_worker() -> TelemetryWorker {
+        let (_cmd_tx, cmd_rx) = mpsc::channel(1);
+        let (_transfer_tx, transfer_rx) = mpsc::channel(1);
+        TelemetryWorker::new(
+            "http://localhost:4318".to_string(),
+            cmd_rx,
+            0,
+            transfer_rx,
+            TelemetryPeerId::fixed("test-local-peer-id"),
+            Arc::new(TelemetryLocalMetrics::default()),
+        )
+    }
+
+    fn completed_transfer(
+        bytes: u64,
+        quic: Option<Box<crate::tracing::QuicTransferDetail>>,
+        direction: crate::tracing::TransferDirection,
+        transport: crate::tracing::TransferTransport,
+    ) -> crate::tracing::TransferEvent {
+        crate::tracing::TransferEvent::Completed {
+            stream_id: 7,
+            peer_addr: "127.0.0.1:31337".parse().unwrap(),
+            bytes_transferred: bytes,
+            elapsed_ms: 75_000,
+            avg_throughput_bps: 0,
+            peak_cwnd_bytes: None,
+            final_cwnd_bytes: Some(12_000),
+            slowdowns_triggered: None,
+            final_srtt_ms: Some(400),
+            final_ssthresh_bytes: None,
+            min_ssthresh_floor_bytes: None,
+            total_timeouts: None,
+            min_rtt_ms: Some(90),
+            peak_flightsize_bytes: None,
+            lost_packets: Some(40),
+            sent_packets: Some(4000),
+            quic,
+            direction,
+            transport,
+            timestamp: 0,
+        }
+    }
+
+    /// Every detail key, as the collector sees it, for each direction. A key
+    /// added to the detail without a JSON field (or the other way round)
+    /// fails here.
+    const DETAIL_KEYS: [&str; 29] = [
+        "tx_id",
+        "peer_key",
+        "srtt_start_ms",
+        "srtt_end_ms",
+        "min_rtt_start_ms",
+        "min_rtt_end_ms",
+        "concurrent_peak",
+        "controller",
+        "cwnd_start",
+        "cwnd_min",
+        "cwnd_mean",
+        "cwnd_end",
+        "congestion_events",
+        "ack_batches",
+        "congestion_limited_batches",
+        "acked_packets",
+        "cap_limited_acks",
+        "cap_holds",
+        "cap_held_ms",
+        "data_blocked_sent",
+        "stream_data_blocked_sent",
+        "source_wait_ms",
+        "gate_verdicts",
+        "floor_p0_ppm",
+        "data_blocked_received",
+        "stream_data_blocked_received",
+        "longest_gap_ms",
+        "announce_wait_ms",
+        "throttled",
+    ];
+
+    /// A detail whose every number differs, so a field wired to the wrong
+    /// JSON key shows up as a wrong value.
+    fn distinct_detail(
+        tx: crate::message::Transaction,
+        side: crate::tracing::QuicTransferSide,
+    ) -> crate::tracing::QuicTransferDetail {
+        crate::tracing::QuicTransferDetail {
+            tx_id: Some(tx),
+            peer_key: Some("peer".into()),
+            srtt_start_ms: 1,
+            srtt_end_ms: 2,
+            min_rtt_start_ms: 3,
+            min_rtt_end_ms: 4,
+            concurrent_peak: 5,
+            side,
+        }
+    }
+
+    /// A large QUIC transfer goes to the collector as
+    /// `transfer_completed_large`, which the collector does not sample (it
+    /// samples `transfer_completed` at 5% of peers), with its operation as
+    /// the record's transaction id and every detail field at the top level
+    /// of the JSON, each under its own key. A receive reports the sender-side
+    /// keys as null, and the send the receive-side ones, so the schema does
+    /// not depend on direction. A transfer with no detail (UDP, however
+    /// large, or a QUIC transfer below the threshold) stays
+    /// `transfer_completed`. The new type is in the admission-counter list,
+    /// not counted as `other`.
+    #[test]
+    fn a_large_transfer_reaches_the_collector_unsampled_with_its_detail() {
+        use crate::tracing::{
+            QuicReceiveDetail, QuicSendDetail, QuicTransferDetail, QuicTransferSide,
+            TransferDirection, TransferTransport,
+        };
+        let worker = transfer_test_worker();
+        let tx = crate::message::Transaction::new::<crate::operations::get::GetMsg>();
+        let send = distinct_detail(
+            tx,
+            QuicTransferSide::Send(QuicSendDetail {
+                controller: "cubic_gate".into(),
+                cwnd_start: 10,
+                cwnd_min: Some(11),
+                cwnd_mean: Some(12),
+                cwnd_end: 13,
+                congestion_events: 14,
+                ack_batches: 15,
+                congestion_limited_batches: 16,
+                acked_packets: 17,
+                cap_limited_acks: 18,
+                cap_holds: 19,
+                cap_held_ms: 20,
+                data_blocked_sent: 21,
+                stream_data_blocked_sent: 22,
+                source_wait_ms: Some(23),
+                gate_verdicts: vec![("queue".into(), 24), ("ignored".into(), 25)],
+                floor_p0_ppm: Some(26),
+            }),
+        );
+        let large = worker.transfer_event_to_telemetry(completed_transfer(
+            QuicTransferDetail::MIN_BYTES,
+            Some(Box::new(send)),
+            TransferDirection::Send,
+            TransferTransport::Quic,
+        ));
+        assert_eq!(large.event_type, "transfer_completed_large");
+        assert_eq!(large.transaction_id, tx.to_string());
+        let json = &large.event_data;
+        for key in DETAIL_KEYS {
+            assert!(json.get(key).is_some(), "missing {key}: {json}");
+        }
+        let expected = serde_json::json!({
+            "tx_id": tx.to_string(),
+            "peer_key": "peer",
+            "srtt_start_ms": 1,
+            "srtt_end_ms": 2,
+            "min_rtt_start_ms": 3,
+            "min_rtt_end_ms": 4,
+            "concurrent_peak": 5,
+            "controller": "cubic_gate",
+            "cwnd_start": 10,
+            "cwnd_min": 11,
+            "cwnd_mean": 12,
+            "cwnd_end": 13,
+            "congestion_events": 14,
+            "ack_batches": 15,
+            "congestion_limited_batches": 16,
+            "acked_packets": 17,
+            "cap_limited_acks": 18,
+            "cap_holds": 19,
+            "cap_held_ms": 20,
+            "data_blocked_sent": 21,
+            "stream_data_blocked_sent": 22,
+            "source_wait_ms": 23,
+            "gate_verdicts": {"queue": 24, "ignored": 25},
+            "floor_p0_ppm": 26,
+            "data_blocked_received": null,
+            "stream_data_blocked_received": null,
+            "longest_gap_ms": null,
+            "announce_wait_ms": null,
+            "throttled": null,
+        });
+        for (key, value) in expected.as_object().expect("object") {
+            assert_eq!(&json[key], value, "{key}");
+        }
+        assert_eq!(json["direction"], "Send");
+        assert_eq!(json["lost_packets"], 40);
+
+        let receive = distinct_detail(
+            tx,
+            QuicTransferSide::Receive(QuicReceiveDetail {
+                data_blocked_received: 30,
+                stream_data_blocked_received: 31,
+                longest_gap_ms: Some(32),
+                announce_wait_ms: 33,
+                throttled: true,
+            }),
+        );
+        let received = worker.transfer_event_to_telemetry(completed_transfer(
+            QuicTransferDetail::MIN_BYTES,
+            Some(Box::new(receive)),
+            TransferDirection::Receive,
+            TransferTransport::Quic,
+        ));
+        assert_eq!(received.event_type, "transfer_completed_large");
+        let json = &received.event_data;
+        for key in DETAIL_KEYS {
+            assert!(json.get(key).is_some(), "missing {key}: {json}");
+        }
+        assert_eq!(json["data_blocked_received"], 30);
+        assert_eq!(json["stream_data_blocked_received"], 31);
+        assert_eq!(json["longest_gap_ms"], 32);
+        assert_eq!(json["announce_wait_ms"], 33);
+        assert_eq!(json["throttled"], true);
+        assert_eq!(json["concurrent_peak"], 5);
+        for key in [
+            "controller",
+            "cwnd_start",
+            "cwnd_min",
+            "cwnd_mean",
+            "cwnd_end",
+            "congestion_events",
+            "ack_batches",
+            "congestion_limited_batches",
+            "acked_packets",
+            "cap_limited_acks",
+            "cap_holds",
+            "cap_held_ms",
+            "data_blocked_sent",
+            "stream_data_blocked_sent",
+            "source_wait_ms",
+            "gate_verdicts",
+            "floor_p0_ppm",
+        ] {
+            assert_eq!(json[key], serde_json::Value::Null, "{key} on a receive");
+        }
+
+        // The rename follows the detail, not the size.
+        for (bytes, transport) in [
+            (QuicTransferDetail::MIN_BYTES - 1, TransferTransport::Quic),
+            (QuicTransferDetail::MIN_BYTES * 4, TransferTransport::Udp),
+        ] {
+            let plain = worker.transfer_event_to_telemetry(completed_transfer(
+                bytes,
+                None,
+                TransferDirection::Send,
+                transport,
+            ));
+            assert_eq!(plain.event_type, "transfer_completed", "{transport:?}");
+            assert!(plain.transaction_id.is_empty());
+            assert!(plain.event_data.get("controller").is_none());
+        }
+
+        assert_ne!(
+            event_type_index("transfer_completed_large"),
+            OTHER_EVENT_TYPE_INDEX
+        );
+    }
+
+    /// A large QUIC transfer that fails keeps the name `transfer_failed`
+    /// (the collector does not sample it) and carries its detail and its
+    /// operation, as a completed one does.
+    #[test]
+    fn a_failed_large_transfer_carries_its_detail() {
+        use crate::tracing::{
+            QuicReceiveDetail, QuicTransferSide, TransferDirection, TransferEvent,
+            TransferTransport,
+        };
+        let worker = transfer_test_worker();
+        let tx = crate::message::Transaction::new::<crate::operations::get::GetMsg>();
+        let detail = distinct_detail(
+            tx,
+            QuicTransferSide::Receive(QuicReceiveDetail {
+                longest_gap_ms: Some(32),
+                ..QuicReceiveDetail::default()
+            }),
+        );
+        let failed = worker.transfer_event_to_telemetry(TransferEvent::Failed {
+            stream_id: 7,
+            peer_addr: "127.0.0.1:31337".parse().unwrap(),
+            bytes_transferred: 100_000,
+            reason: "QUIC receive: Idle".into(),
+            elapsed_ms: 30_000,
+            direction: TransferDirection::Receive,
+            transport: TransferTransport::Quic,
+            lost_packets: Some(4),
+            sent_packets: Some(90),
+            fell_back_to_udp: true,
+            quic: Some(Box::new(detail)),
+            timestamp: 0,
+        });
+        assert_eq!(failed.event_type, "transfer_failed");
+        assert_eq!(failed.transaction_id, tx.to_string());
+        let json = &failed.event_data;
+        for key in DETAIL_KEYS {
+            assert!(json.get(key).is_some(), "missing {key}: {json}");
+        }
+        assert_eq!(json["type"], "failed");
+        assert_eq!(json["longest_gap_ms"], 32);
+        assert_eq!(json["reason"], "QUIC receive: Idle");
+        assert_eq!(json["lost_packets"], 4);
+        assert_eq!(json["sent_packets"], 90);
+        assert_eq!(json["fell_back_to_udp"], true);
+        assert_eq!(json["controller"], serde_json::Value::Null);
+    }
+
+    /// The size of a large-transfer record as the collector receives it,
+    /// measured rather than assumed, with every field at a wide value. The
+    /// PR's volume estimate rests on it; this bound fails if the record
+    /// grows past it.
+    #[test]
+    fn a_large_transfer_record_stays_under_two_kib() {
+        use crate::tracing::{
+            QuicSendDetail, QuicTransferDetail, QuicTransferSide, TransferDirection,
+            TransferTransport,
+        };
+        let worker = transfer_test_worker();
+        let tx = crate::message::Transaction::new::<crate::operations::get::GetMsg>();
+        let wide = u64::from(u32::MAX);
+        let detail = QuicTransferDetail {
+            peer_key: Some("A".repeat(44)),
+            srtt_start_ms: u32::MAX,
+            srtt_end_ms: u32::MAX,
+            min_rtt_start_ms: u32::MAX,
+            min_rtt_end_ms: u32::MAX,
+            concurrent_peak: u32::MAX,
+            ..distinct_detail(
+                tx,
+                QuicTransferSide::Send(QuicSendDetail {
+                    controller: "cubic_gate".into(),
+                    cwnd_start: wide,
+                    cwnd_min: Some(wide),
+                    cwnd_mean: Some(wide),
+                    cwnd_end: wide,
+                    congestion_events: wide,
+                    ack_batches: wide,
+                    congestion_limited_batches: wide,
+                    acked_packets: wide,
+                    cap_limited_acks: wide,
+                    cap_holds: wide,
+                    cap_held_ms: wide,
+                    data_blocked_sent: wide,
+                    stream_data_blocked_sent: wide,
+                    source_wait_ms: Some(wide),
+                    gate_verdicts: crate::transport::quic::recycle::loss_gate::VERDICT_LABELS
+                        .iter()
+                        .map(|label| ((*label).to_string(), wide))
+                        .collect(),
+                    floor_p0_ppm: Some(wide),
+                }),
+            )
+        };
+        let event = worker.transfer_event_to_telemetry(completed_transfer(
+            QuicTransferDetail::MIN_BYTES,
+            Some(Box::new(detail)),
+            TransferDirection::Send,
+            TransferTransport::Quic,
+        ));
+        let record = serde_json::to_vec(&event).expect("serializes");
+        println!("large-transfer record: {} bytes", record.len());
+        assert!(record.len() < 2048, "{} bytes", record.len());
     }
 
     /// `transfer_started`, `transfer_failed` and `transfer_completed` say which
@@ -6906,6 +8306,10 @@ mod tests {
                 elapsed_ms: 0,
                 direction: TransferDirection::Send,
                 transport,
+                lost_packets: None,
+                sent_packets: None,
+                fell_back_to_udp: false,
+                quic: None,
                 timestamp: 0,
             }));
             let completed = event_kind_to_json(&EventKind::Transfer(TransferEvent::Completed {
@@ -6923,6 +8327,9 @@ mod tests {
                 total_timeouts: None,
                 min_rtt_ms: None,
                 peak_flightsize_bytes: None,
+                lost_packets: None,
+                sent_packets: None,
+                quic: None,
                 direction: TransferDirection::Send,
                 transport,
                 timestamp: 0,
@@ -7256,6 +8663,7 @@ mod tests {
 
         let json = event_kind_to_json(&event);
         assert_eq!(json["exhaustion_reason"], "addressless_candidate");
+        assert_eq!(GetExhaustionReason::NotConnected.as_str(), "not_connected");
     }
 
     /// A terminal that reached a real reply (success) never carries an
@@ -7964,7 +9372,18 @@ mod tests {
         // Exact, so a scrape that silently stops matching some arms fails
         // here. Adding or removing an `event_kind_to_string` arm changes this
         // count: bump it deliberately, together with `KNOWN_EVENT_TYPES`.
-        const EXPECTED_NET_EVENT_NAMES: usize = 57;
+        // The transfer-completed arm names its type through
+        // `completed_event_type`, which the scrape cannot see; both of its
+        // names are checked below.
+        const EXPECTED_NET_EVENT_NAMES: usize = 56;
+        for has_detail in [false, true] {
+            let name = completed_event_type(has_detail);
+            assert_ne!(
+                event_type_index(name),
+                OTHER_EVENT_TYPE_INDEX,
+                "`{name}` is missing from KNOWN_EVENT_TYPES"
+            );
+        }
         assert_eq!(
             names.len(),
             EXPECTED_NET_EVENT_NAMES,
@@ -8030,11 +9449,11 @@ mod tests {
                         if file.ends_with("tracing/telemetry.rs") && ident == "event_type" {
                             continue;
                         }
-                        assert_eq!(
-                            ident,
-                            "FLAG_TELEMETRY_EVENT",
-                            "{}: non-literal event type; add it to KNOWN_EVENT_TYPES \
-                             and to this test",
+                        assert!(
+                            ["FLAG_TELEMETRY_EVENT", "JOIN_VERSIONS_EVENT_TYPE"]
+                                .contains(&ident.as_str()),
+                            "{}: non-literal event type `{ident}`; add it to \
+                             KNOWN_EVENT_TYPES and to this test",
                             file.display()
                         );
                     }
@@ -8044,7 +9463,7 @@ mod tests {
         // Exact count of call sites with a literal event type (production and
         // test). A new producer changes it: bump it deliberately after giving
         // the event its own `KNOWN_EVENT_TYPES` row.
-        const EXPECTED_LITERAL_STANDALONE_CALLS: usize = 20;
+        const EXPECTED_LITERAL_STANDALONE_CALLS: usize = 19;
         assert_eq!(
             literal_names.len(),
             EXPECTED_LITERAL_STANDALONE_CALLS,
@@ -8062,6 +9481,10 @@ mod tests {
         }
         assert_ne!(
             event_type_index(crate::ring::FLAG_TELEMETRY_EVENT),
+            OTHER_EVENT_TYPE_INDEX
+        );
+        assert_ne!(
+            event_type_index(crate::transport::join_versions::JOIN_VERSIONS_EVENT_TYPE),
             OTHER_EVENT_TYPE_INDEX
         );
     }
@@ -8694,6 +10117,8 @@ mod tests {
         data.path_tx_bps = (1131..1137).collect();
         data.late_end_judged = (1137..1140).collect();
         data.short_dropped = (1140..1152).collect();
+        data.floor_loss = (1152..1160).collect();
+        data.floor_pool_full = 1160;
         let want: std::collections::BTreeMap<String, u64> =
             snapshot.quic_data.keys().into_iter().collect();
         assert!(want.values().all(|value| *value != 0));
@@ -8841,6 +10266,7 @@ mod tests {
             inbound_stream_evicted_age: 6,
             inbound_stream_stream_id_on_both_paths: 61,
             inbound_stream_complete_charge_past_age: 62,
+            inbound_stream_evicted_below_rate: 63,
             ..Default::default()
         };
         let reference = serde_json::to_value(&snapshot).unwrap();
@@ -8856,6 +10282,7 @@ mod tests {
             ("inbound_stream_evicted_age", 6),
             ("inbound_stream_stream_id_on_both_paths", 61),
             ("inbound_stream_complete_charge_past_age", 62),
+            ("inbound_stream_evicted_below_rate", 63),
         ] {
             assert_eq!(json[key], expected, "event-log value for {key}");
             assert_eq!(json[key], reference[key], "serde value for {key}");
@@ -8879,6 +10306,32 @@ mod tests {
             assert_eq!(json[key], expected, "event-log value for {key}");
             assert_eq!(uploaded[key], expected, "upload_json value for {key}");
         }
+    }
+
+    /// The event-log JSON carries each gateway intro counter under its own
+    /// key (distinct values, so a swapped key is caught).
+    #[test]
+    fn transport_snapshot_json_carries_gateway_intro_counters() {
+        let snapshot = crate::transport::metrics::TransportSnapshot {
+            gw_intro_bucket_drops: 2,
+            gw_intro_demotion_denials: 3,
+            gw_handshake_evictions: 5,
+            gw_ramp_window_full_refusals: 7,
+            gw_ramp_group_share_refusals: 11,
+            gw_ramp_refusals_after_decrypt: 13,
+            gw_intro_no_session_key: 17,
+            ..Default::default()
+        };
+        let json = event_kind_to_json(&super::super::EventKind::TransportSnapshot(Box::new(
+            snapshot,
+        )));
+        assert_eq!(json["gw_intro_bucket_drops"], 2);
+        assert_eq!(json["gw_intro_demotion_denials"], 3);
+        assert_eq!(json["gw_handshake_evictions"], 5);
+        assert_eq!(json["gw_ramp_window_full_refusals"], 7);
+        assert_eq!(json["gw_ramp_group_share_refusals"], 11);
+        assert_eq!(json["gw_ramp_refusals_after_decrypt"], 13);
+        assert_eq!(json["gw_intro_no_session_key"], 17);
     }
 
     /// The event-log JSON carries the dropped-handshake-packet count.
@@ -9569,6 +11022,9 @@ mod tests {
                 total_timeouts: None,
                 min_rtt_ms: None,
                 peak_flightsize_bytes: None,
+                lost_packets: None,
+                sent_packets: None,
+                quic: None,
                 direction: TransferDirection::Send,
                 transport: TransferTransport::Quic,
                 timestamp: 100,
@@ -9583,6 +11039,10 @@ mod tests {
                 elapsed_ms: 50,
                 direction: TransferDirection::Receive,
                 transport: TransferTransport::Udp,
+                lost_packets: None,
+                sent_packets: None,
+                fell_back_to_udp: false,
+                quic: None,
                 timestamp: 101,
             })
             .await;
@@ -9764,5 +11224,126 @@ mod tests {
                 .expect("truncated 200 OK body must not fail an already-acknowledged batch");
             server.await.expect("server join");
         }
+    }
+
+    /// Runs `worker` on a paused-clock runtime for two virtual minutes, then
+    /// sends `Shutdown` and requires `run` to return, all within 60 real
+    /// seconds. Tokio advances a paused clock only when no task is runnable,
+    /// so a worker that spins keeps the `sleep` from completing and the
+    /// watchdog fails the test; a worker that panics fails it through
+    /// `resume_unwind`. When the watchdog fires, the runner thread is left
+    /// spinning until the test process exits: a spinning task cannot be
+    /// stopped from outside its runtime.
+    fn run_worker_for_two_virtual_minutes_then_shut_down(
+        build: impl FnOnce(mpsc::Receiver<TelemetryCommand>) -> TelemetryWorker + Send + 'static,
+        on_hang: &str,
+    ) {
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let runner = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .expect("build runtime");
+            rt.block_on(async {
+                let (cmd_tx, cmd_rx) = mpsc::channel(8);
+                let handle = tokio::spawn(build(cmd_rx).run());
+                tokio::time::sleep(Duration::from_secs(120)).await;
+                // A send error means the worker already ended; the join below
+                // reports why (a panic) or the next assert catches a return.
+                let shutdown_sent = cmd_tx.send(TelemetryCommand::Shutdown).await.is_ok();
+                if let Err(join) = handle.await {
+                    std::panic::resume_unwind(join.into_panic());
+                }
+                assert!(
+                    shutdown_sent,
+                    "worker returned before it was told to shut down"
+                );
+            });
+            if done_tx.send(()).is_err() {
+                eprintln!("watchdog gone before the worker finished");
+            }
+        });
+        match done_rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(()) => runner.join().expect("runner thread"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("{on_hang}"),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if let Err(panic) = runner.join() {
+                    std::panic::resume_unwind(panic);
+                }
+                unreachable!("runner exited without reporting");
+            }
+        }
+    }
+
+    /// #6792: the transfer-event channel's only sender is the global
+    /// `TRANSFER_EVENT_SENDER`, which `init_transfer_event_channel` replaces,
+    /// so a second reporter in one process closes the first one's receiver.
+    /// A closed receiver returns `Ready(None)` on every poll; the worker used
+    /// to ignore `None` and loop straight back into it, spinning at 100% CPU.
+    /// The worker must also keep serving its command channel afterwards.
+    #[test]
+    fn worker_does_not_spin_after_the_transfer_event_channel_closes() {
+        run_worker_for_two_virtual_minutes_then_shut_down(
+            |cmd_rx| {
+                let (transfer_tx, transfer_rx) = mpsc::channel(1);
+                drop(transfer_tx);
+                TelemetryWorker::new(
+                    // Nothing listens on port 1, so a flush fails fast.
+                    "http://127.0.0.1:1".to_string(),
+                    cmd_rx,
+                    // Snapshots off: the snapshot arm would read the
+                    // process-global `TRANSPORT_METRICS`, which other tests
+                    // in the same process (plain `cargo test`) also write.
+                    0,
+                    transfer_rx,
+                    TelemetryPeerId::fixed("closed-transfer-channel"),
+                    Arc::new(TelemetryLocalMetrics::default()),
+                )
+            },
+            "the runtime never went idle after the transfer-event channel closed: \
+             the telemetry worker is spinning on it (#6792), or it never returned \
+             after Shutdown",
+        );
+    }
+
+    /// `transport-snapshot-interval-secs = 0` is documented as "disable
+    /// transport snapshots". `run` used to implement that with an interval of
+    /// `u64::MAX / 2` seconds, and under `MissedTickBehavior::Delay` a late
+    /// tick computes `now + period`, which overflowed `Instant` and panicked
+    /// the worker. A huge configured interval did the same. Drives every
+    /// period through a late FIRST tick, the production trigger,
+    /// deterministically: the paused clock is advanced 1 s past the
+    /// interval's first deadline before the tick. Uses the same two helpers
+    /// `run` calls (`transport_snapshot_interval`,
+    /// `next_transport_snapshot_tick`).
+    #[tokio::test(start_paused = true)]
+    async fn transport_snapshot_period_survives_late_ticks() {
+        assert_eq!(transport_snapshot_period(0), None, "0 disables snapshots");
+        assert_eq!(
+            transport_snapshot_period(1),
+            Some(Duration::from_secs(MIN_TRANSPORT_SNAPSHOT_INTERVAL_SECS))
+        );
+        assert_eq!(
+            transport_snapshot_period(u64::MAX),
+            Some(Duration::from_secs(MAX_TRANSPORT_SNAPSHOT_INTERVAL_SECS))
+        );
+        for configured in [30, MAX_TRANSPORT_SNAPSHOT_INTERVAL_SECS, u64::MAX] {
+            let mut interval = transport_snapshot_interval(configured);
+            assert!(interval.is_some(), "{configured}s enables snapshots");
+            tokio::time::advance(Duration::from_secs(1)).await;
+            // Late tick: Delay computes `now + period` here.
+            next_transport_snapshot_tick(&mut interval).await;
+        }
+
+        // Disabled: the timer never fires, however long the worker runs.
+        let mut disabled = transport_snapshot_interval(0);
+        assert!(disabled.is_none(), "0 disables snapshots");
+        let tick = tokio::time::timeout(
+            Duration::from_secs(2 * MAX_TRANSPORT_SNAPSHOT_INTERVAL_SECS),
+            next_transport_snapshot_tick(&mut disabled),
+        )
+        .await;
+        assert!(tick.is_err(), "a disabled snapshot timer must never tick");
     }
 }

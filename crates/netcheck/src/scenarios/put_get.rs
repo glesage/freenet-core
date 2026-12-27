@@ -89,17 +89,30 @@ struct PutOutcome {
     /// This run's successful PUTs, for the manifest. None when nothing was
     /// stored, so later runs never chase contracts that do not exist.
     record: Option<RunRecord>,
+    /// Historical untouched durability cohort contracts scheduled for their
+    /// one-shot fetch in this run, to be marked consumed in the manifest.
+    consumed_untouched: Vec<(String, ContractInstanceId)>,
     now: u64,
 }
 
 impl PutOutcome {
-    /// Record this run's PUTs in the manifest. On failure the error is noted
-    /// in the handoff and returned, for the caller to persist and report.
+    /// Record this run's PUTs and mark scheduled untouched cohort targets as
+    /// consumed in the manifest. On failure the error is noted in the handoff
+    /// and returned, for the caller to persist and report.
     fn record(&mut self, path: &Path) -> Result<()> {
-        let Some(record) = self.record.take() else {
-            return Ok(());
+        let consumed_changed = self
+            .manifest
+            .mark_untouched_consumed(&self.consumed_untouched);
+        self.consumed_untouched.clear();
+        let record_added = if let Some(record) = self.record.take() {
+            self.manifest.record_run(record, self.now);
+            true
+        } else {
+            false
         };
-        self.manifest.record_run(record, self.now);
+        if !consumed_changed && !record_added {
+            return Ok(());
+        }
         if let Err(e) = self.manifest.save(path) {
             let e = e.context(format!("recording this run in {}", path.display()));
             eprintln!("WARNING: {e:#}");
@@ -182,18 +195,28 @@ pub async fn run_get(args: GetCmd) -> Result<bool> {
 
 /// The GET phase, then the PUT host's manifest error if it had one: the GETs
 /// ran and were reported, but a night whose run is missing from the manifest
-/// must not end clean.
+/// must not end clean. When the GET phase itself fails (a failed join, say),
+/// the manifest error is appended to its error rather than lost behind it.
 async fn finish_get(
     handoff: &Handoff,
     args: &GetArgs,
     op_timeout: Duration,
-    report: Report,
+    mut report: Report,
 ) -> Result<bool> {
-    let all_ok = get_phase(handoff, args, op_timeout, report).await?;
+    let all_ok = get_phase(handoff, args, op_timeout, &mut report)
+        .await
+        .map_err(|e| match &handoff.manifest_error {
+            Some(m) => anyhow::anyhow!("{e:#}; also, {}", manifest_error_message(m)),
+            None => e,
+        })?;
     if let Some(e) = &handoff.manifest_error {
-        anyhow::bail!("the PUT host could not record this run for later retention windows: {e}");
+        anyhow::bail!("{}", manifest_error_message(e));
     }
     Ok(all_ok)
+}
+
+fn manifest_error_message(e: &str) -> String {
+    format!("the PUT host could not record this run for later retention windows: {e}")
 }
 
 /// A run's id: its start time, which is also what the GET order's seed is
@@ -278,7 +301,16 @@ async fn put_phase(
 
     eprintln!("netcheck put: run {run_id}");
     let wasm = contracts::compile_contract_wasm(&args.contract_dir)?;
-    let run_contracts = contracts::build_run_contracts(&wasm, &run_id, args.small_contracts)?;
+    let untouched_windows: Vec<&str> = crate::manifest::WINDOWS
+        .iter()
+        .map(|(w, _, _)| *w)
+        .collect();
+    let run_contracts = contracts::build_run_contracts_with_untouched(
+        &wasm,
+        &run_id,
+        args.small_contracts,
+        &untouched_windows,
+    )?;
     let manifest = Manifest::load(&args.manifest)?;
     let retention: Vec<(&'static str, &RunRecord)> = manifest.retention_targets(now);
     eprintln!(
@@ -336,7 +368,7 @@ async fn put_phase(
     client::disconnect(&mut gw).await;
     eprintln!("{}/{} PUTs ok", put_ok.len(), run_contracts.len());
 
-    let targets = get_targets(&put_ok, &retention);
+    let (targets, consumed_untouched) = get_targets_and_consumed(&put_ok, &retention);
     let handoff = handoff_from(
         run_id.clone(),
         args.gateway_ws.clone(),
@@ -347,6 +379,7 @@ async fn put_phase(
     );
     Ok(PutOutcome {
         record: run_record(run_id, now, &put_ok),
+        consumed_untouched,
         handoff,
         manifest,
         now,
@@ -375,13 +408,21 @@ fn handoff_from(
     }
 }
 
-/// This run's own contracts, then each retention window's, in build order.
-fn get_targets(
+/// This run's own contracts (excluding untouched durability cohorts, which
+/// must have zero reads before their assigned retention window), then each
+/// retention window's contracts, in build order. Also returns the
+/// `(run_id, ContractInstanceId)` pairs for untouched targets scheduled so the
+/// manifest marks them consumed and overlapping runs never re-fetch them.
+fn get_targets_and_consumed(
     put_ok: &[&contracts::RunContract],
     retention: &[(&'static str, &RunRecord)],
-) -> Vec<GetTarget> {
+) -> (Vec<GetTarget>, Vec<(String, ContractInstanceId)>) {
     let mut targets = Vec::new();
+    let mut consumed_untouched = Vec::new();
     for c in put_ok {
+        if c.untouched_window.is_some() {
+            continue;
+        }
         targets.push(GetTarget {
             age: "0h".to_string(),
             label: c.label.clone(),
@@ -392,8 +433,16 @@ fn get_targets(
     }
     for (window, run) in retention {
         for rec in &run.contracts {
+            let age = match rec.untouched_window.as_deref() {
+                None => (*window).to_string(),
+                Some(assigned) if assigned == *window && !rec.untouched_consumed => {
+                    consumed_untouched.push((run.run_id.clone(), rec.id));
+                    format!("{window}-untouched")
+                }
+                Some(_) => continue,
+            };
             targets.push(GetTarget {
-                age: window.to_string(),
+                age,
                 label: format!("{}/{}", run.run_id, rec.label),
                 id: rec.id,
                 size: rec.size,
@@ -401,7 +450,15 @@ fn get_targets(
             });
         }
     }
-    targets
+    (targets, consumed_untouched)
+}
+
+#[cfg(test)]
+fn get_targets(
+    put_ok: &[&contracts::RunContract],
+    retention: &[(&'static str, &RunRecord)],
+) -> Vec<GetTarget> {
+    get_targets_and_consumed(put_ok, retention).0
 }
 
 /// Boot the ephemeral getter, wait for it to join the ring, and GET every
@@ -410,7 +467,7 @@ async fn get_phase(
     handoff: &Handoff,
     args: &GetArgs,
     op_timeout: Duration,
-    mut report: Report,
+    report: &mut Report,
 ) -> Result<bool> {
     let started = Instant::now();
     let run_id = &handoff.run_id;
@@ -446,38 +503,76 @@ async fn get_phase(
     {
         Ok(node) => node,
         Err(e) => {
+            let reason = record_join_failure(
+                &mut meta,
+                report,
+                &args.gateway_spec,
+                Duration::ZERO,
+                JoinFailed::harness(format!("could not start the getter node: {e:#}")),
+                handoff.targets.len(),
+            );
             meta.duration_ms = duration(started);
             meta.print();
             report.print_summary();
-            return Err(e.context("booting the ephemeral getter"));
+            anyhow::bail!(reason);
         }
     };
 
+    // One budget for the whole join, counted from the node's start: the wait
+    // for its API and the wait for a ring connection share it, so the join
+    // cannot take longer than `--join-timeout-secs`, plus up to one poll interval
+    // and one poll (about 7.5 s).
     let join_timeout = Duration::from_secs(args.join_timeout_secs);
+    let join_started = Instant::now();
+    let join_deadline = join_started + join_timeout;
     let mut peer = match client::connect(&node.ws_base, join_timeout).await {
         Ok(p) => p,
         Err(e) => {
             eprintln!("ephemeral node log tail:\n{}", node.log_tail());
+            let reason = record_join_failure(
+                &mut meta,
+                report,
+                &args.gateway_spec,
+                join_started.elapsed(),
+                JoinFailed::harness(format!(
+                    "the getter node's API did not answer within {join_timeout:?}: {e:#}"
+                )),
+                handoff.targets.len(),
+            );
             meta.duration_ms = duration(started);
             meta.print();
             report.print_summary();
             node.shutdown().await;
-            return Err(e.context("connecting to ephemeral node ws api"));
+            anyhow::bail!(reason);
         }
     };
-    match client::wait_for_ring_join(&mut peer, join_timeout).await {
+    let join_remaining = join_deadline.saturating_duration_since(Instant::now());
+    match client::wait_for_ring_join(&mut peer, join_remaining).await {
         Ok(joined) => {
             meta.ephemeral_peers = joined.peers;
             meta.ephemeral_addr = joined.own_addr;
             meta.ephemeral_location = joined.own_location;
+            report.push(join_report(
+                &args.gateway_spec,
+                join_started.elapsed(),
+                Ok(()),
+            ));
         }
-        Err(e) => {
+        Err(not_joined) => {
             eprintln!("ephemeral node log tail:\n{}", node.log_tail());
+            let reason = record_join_failure(
+                &mut meta,
+                report,
+                &args.gateway_spec,
+                join_started.elapsed(),
+                JoinFailed::from_wait(&not_joined, join_timeout),
+                handoff.targets.len(),
+            );
             meta.duration_ms = duration(started);
             meta.print();
             report.print_summary();
             node.shutdown().await;
-            return Err(e);
+            anyhow::bail!(reason);
         }
     }
 
@@ -499,7 +594,7 @@ async fn get_phase(
             .await
             .and_then(|(contract, state)| verify_get(op, &contract, &state));
         push_get_report(
-            &mut report,
+            report,
             &op.age,
             &op.label,
             op.id.to_string(),
@@ -515,6 +610,147 @@ async fn get_phase(
     meta.print();
     report.print_summary();
     Ok(report.all_ok())
+}
+
+/// The `op` of the record the getter's join leaves in the report.
+pub const JOIN_OP: &str = "join";
+/// The dimension of every successful join, and of a failed one that is a
+/// network outcome: the node ran, answered its API, and had no ring
+/// connection at the deadline. Not a duration, so `emit` gives it no
+/// `dimension_secs`, and not a retention window, so a failure is hard.
+pub const JOIN_DIMENSION: &str = "ring";
+/// The dimension of a failed join that is the harness's: the getter node did
+/// not start, its API did not answer, its API connection dropped, or it never
+/// gave a clean empty-ring answer during the wait. `emit` publishes such a night as `error`, since it says
+/// nothing about whether a fresh peer could have joined.
+pub const JOIN_HARNESS_DIMENSION: &str = "getter";
+
+/// Who a failed join is about. See [`JOIN_DIMENSION`] and
+/// [`JOIN_HARNESS_DIMENSION`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JoinFailureKind {
+    Network,
+    Harness,
+}
+
+/// A failed join, before it is recorded.
+#[derive(Debug)]
+struct JoinFailed {
+    kind: JoinFailureKind,
+    cause: String,
+    own_addr: Option<String>,
+    own_location: Option<String>,
+}
+
+impl JoinFailed {
+    fn harness(cause: String) -> Self {
+        Self {
+            kind: JoinFailureKind::Harness,
+            cause,
+            own_addr: None,
+            own_location: None,
+        }
+    }
+
+    /// Classified from the wait's structured outcome, never by parsing the
+    /// message: see `NotJoined::is_network_outcome`.
+    fn from_wait(not_joined: &client::NotJoined, budget: Duration) -> Self {
+        Self {
+            kind: if not_joined.is_network_outcome() {
+                JoinFailureKind::Network
+            } else {
+                JoinFailureKind::Harness
+            },
+            cause: format!("{not_joined} (join budget {budget:?})"),
+            own_addr: not_joined.own_addr.clone(),
+            own_location: not_joined.own_location.clone(),
+        }
+    }
+}
+
+/// Record a failed join: the getter's address in the run line, when the node
+/// reported one, and a failed `join` record in the report. Returns the
+/// reason, which is also the run's fatal error.
+///
+/// The record is the GET phase's result for the night: a report holding only
+/// the PUTs reads as "nothing to say about retention" rather than "the getter
+/// could not get in". It carries how many GETs went unattempted. The GET
+/// targets are deliberately NOT recorded as failed GETs: none was attempted,
+/// and counting them would put a join failure into every retention window's
+/// success rate.
+fn record_join_failure(
+    meta: &mut RunMeta,
+    report: &mut Report,
+    gateway_spec: &[String],
+    latency: Duration,
+    failed: JoinFailed,
+    targets: usize,
+) -> String {
+    if failed.own_addr.is_some() {
+        meta.ephemeral_addr = failed.own_addr;
+        meta.ephemeral_location = failed.own_location;
+    }
+    let reason = format!(
+        "join failed: {}; {targets} GET(s) not attempted",
+        failed.cause
+    );
+    report.push(join_report(
+        gateway_spec,
+        latency,
+        Err((failed.kind, reason.clone())),
+    ));
+    reason
+}
+
+/// The getter's join, as a record of its own, on every night it gets far
+/// enough to try.
+///
+/// Recorded on success too, with how long it took, so the published series
+/// has a join row with a value every night rather than one that appears only
+/// when it fails, and so whether the join budget is tight can be read from
+/// the measured distribution. `latency_ms` runs from just after the node is
+/// spawned, so it includes the wait for the node's websocket API to answer as
+/// well as the ring join.
+///
+/// A failed join that is a network outcome is a hard failure: the getter is a
+/// fresh peer joining the way a new user's node does, and a fresh peer that
+/// cannot get a single ring connection is a network finding (#6247).
+fn join_report(
+    gateway_spec: &[String],
+    latency: Duration,
+    outcome: std::result::Result<(), (JoinFailureKind, String)>,
+) -> OpReport {
+    let (age, error) = match outcome {
+        Ok(()) => (JOIN_DIMENSION, None),
+        Err((JoinFailureKind::Network, e)) => (JOIN_DIMENSION, Some(e)),
+        Err((JoinFailureKind::Harness, e)) => (JOIN_HARNESS_DIMENSION, Some(e)),
+    };
+    OpReport {
+        seq: Report::SEQ_ASSIGNED_ON_PUSH,
+        op: JOIN_OP.to_string(),
+        age: age.to_string(),
+        label: "ephemeral-getter".to_string(),
+        key: joined_through(gateway_spec),
+        ok: error.is_none(),
+        latency_ms: latency.as_millis(),
+        size: 0,
+        errors_ignored: 0,
+        error,
+        vantage: None,
+    }
+}
+
+/// The gateway(s) the getter joined through, without their keys, for the
+/// join record's `key`: that is what the join was addressed to.
+fn joined_through(gateway_spec: &[String]) -> String {
+    if gateway_spec.is_empty() {
+        return "public-index".to_string();
+    }
+    gateway_spec
+        .iter()
+        .map(|spec| spec.split(',').next().unwrap_or(spec.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// A GET counts only if it returned the contract asked for, with the state
@@ -566,6 +802,8 @@ fn run_record(run_id: String, now: u64, put_ok: &[&contracts::RunContract]) -> O
                 label: c.label.clone(),
                 size: c.state.as_ref().len(),
                 state_hash: blake3::hash(c.state.as_ref()).to_hex().to_string(),
+                untouched_window: c.untouched_window.clone(),
+                untouched_consumed: false,
             })
             .collect(),
     })
@@ -702,7 +940,8 @@ mod tests {
     /// unique so a shuffle that drops or duplicates one is visible.
     fn fixed_sequence() -> Vec<(&'static str, usize)> {
         let mut ops = Vec::new();
-        for age in ["0h", "24h", "48h", "7d"] {
+        for age in std::iter::once("0h").chain(crate::manifest::WINDOWS.iter().map(|&(w, _, _)| w))
+        {
             for i in 0..3 {
                 ops.push((age, i));
             }
@@ -722,7 +961,7 @@ mod tests {
         assert_ne!(
             sequence_for("20260811-051006"),
             fixed_sequence(),
-            "the run must not issue 0h, then 24h, then 48h, then 7d in that order"
+            "the run must not issue 0h, then 24h, then 48h, then 7d, then 15d in that order"
         );
     }
 
@@ -1013,6 +1252,8 @@ mod tests {
                     label: label.to_string(),
                     size: c.state.as_ref().len(),
                     state_hash: blake3::hash(c.state.as_ref()).to_hex().to_string(),
+                    untouched_window: None,
+                    untouched_consumed: false,
                 })
                 .collect(),
         }
@@ -1026,7 +1267,8 @@ mod tests {
         let put_ok: Vec<&contracts::RunContract> = own.iter().collect();
         let d1 = retention_run("20261025-040000", &["small-0", "large-1MB"]);
         let d7 = retention_run("20261019-040000", &["small-0"]);
-        let targets = get_targets(&put_ok, &[("24h", &d1), ("7d", &d7)]);
+        let d15 = retention_run("20261011-040000", &["small-0"]);
+        let targets = get_targets(&put_ok, &[("24h", &d1), ("7d", &d7), ("15d", &d15)]);
 
         let got: Vec<(&str, &str)> = targets
             .iter()
@@ -1040,6 +1282,7 @@ mod tests {
                 ("24h", "20261025-040000/small-0"),
                 ("24h", "20261025-040000/large-1MB"),
                 ("7d", "20261019-040000/small-0"),
+                ("15d", "20261011-040000/small-0"),
             ]
         );
         assert_eq!(targets[0].id, *own[0].contract.key().id());
@@ -1049,6 +1292,57 @@ mod tests {
             "a 0h target must carry the hash of the state that was PUT"
         );
         assert_eq!(targets[4].state_hash, d7.contracts[0].state_hash);
+    }
+
+    #[test]
+    fn untouched_cohorts_skip_0h_and_non_matching_windows() {
+        let windows = ["24h", "48h", "7d", "15d"];
+        let own = contracts::build_run_contracts_with_untouched(
+            b"not wasm, only hashed",
+            "20261026-040000",
+            1,
+            &windows,
+        )
+        .expect("contracts");
+        let put_ok: Vec<&contracts::RunContract> = own.iter().collect();
+        let rec = run_record("20261019-040000".to_string(), 0, &put_ok).expect("run record");
+
+        let (targets, consumed) = get_targets_and_consumed(&put_ok, &[("24h", &rec), ("7d", &rec)]);
+        let got: Vec<(&str, &str)> = targets
+            .iter()
+            .map(|t| (t.age.as_str(), t.label.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("0h", "small-0"),
+                ("0h", "large-1MB"),
+                ("24h", "20261019-040000/small-0"),
+                ("24h", "20261019-040000/large-1MB"),
+                ("24h-untouched", "20261019-040000/untouched-24h"),
+                ("7d", "20261019-040000/small-0"),
+                ("7d", "20261019-040000/large-1MB"),
+                ("7d-untouched", "20261019-040000/untouched-7d"),
+            ],
+            "untouched cohorts must never be read at 0h or at any window other than their own"
+        );
+        assert_eq!(consumed.len(), 2);
+
+        // Once marked consumed in the manifest, a second run in the same window
+        // must NOT schedule those untouched cohorts again.
+        let mut manifest = Manifest { runs: vec![rec] };
+        assert!(manifest.mark_untouched_consumed(&consumed));
+        let (second_targets, second_consumed) = get_targets_and_consumed(
+            &put_ok,
+            &[("24h", &manifest.runs[0]), ("7d", &manifest.runs[0])],
+        );
+        assert!(second_consumed.is_empty());
+        assert!(
+            second_targets
+                .iter()
+                .all(|t| !t.age.ends_with("-untouched")),
+            "consumed untouched targets must not be re-fetched on overlapping runs: {second_targets:?}"
+        );
     }
 
     #[test]
@@ -1251,6 +1545,7 @@ mod tests {
             ),
             manifest: Manifest::default(),
             record: run_record("20261026-040000".to_string(), 1_800_000_000, &put_ok),
+            consumed_untouched: Vec::new(),
             now: 1_800_000_000,
         };
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1304,6 +1599,318 @@ mod tests {
         assert!(
             after.contains("put.handoff.save(&args.handoff)?;") && !before.contains(".save("),
             "the PUT records must be stamped before the handoff is first written"
+        );
+    }
+
+    /// The getter node a test drives `get_phase` against.
+    #[cfg(unix)]
+    enum StandIn {
+        /// Starts, and its API answers every poll like this.
+        Answers(client::tests::Poll),
+        /// Starts, but nothing answers on its API port.
+        NoApi,
+        /// Cannot be started at all.
+        Missing,
+    }
+
+    /// A handoff with one PUT and a GET target per age in `targets`.
+    #[cfg(unix)]
+    fn handoff_with_targets(targets: &[&str]) -> Handoff {
+        let target = |age: &str| GetTarget {
+            age: age.to_string(),
+            label: format!("{age}-target"),
+            id: ContractInstanceId::new([7; 32]),
+            size: 1,
+            state_hash: String::new(),
+        };
+        let mut put_report = Report::default();
+        put_report.push(OpReport {
+            seq: Report::SEQ_ASSIGNED_ON_PUSH,
+            op: "put".to_string(),
+            age: "0h".to_string(),
+            label: "small-0".to_string(),
+            key: "k".to_string(),
+            ok: true,
+            latency_ms: 1,
+            size: 1,
+            errors_ignored: 0,
+            error: None,
+            vantage: Some("nova".to_string()),
+        });
+        handoff_from(
+            "20261207-041652".to_string(),
+            "ws://127.0.0.1:7509".to_string(),
+            0,
+            0,
+            &put_report,
+            targets.iter().map(|t| target(t)).collect(),
+        )
+    }
+
+    /// `GetArgs` for a stand-in node, and the temp dirs they point into.
+    #[cfg(unix)]
+    async fn stand_in_args(node: StandIn) -> (GetArgs, Vec<tempfile::TempDir>) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0u16))
+            .await
+            .expect("bind");
+        let ws_port = listener.local_addr().expect("local addr").port();
+        match &node {
+            StandIn::Answers(ring) => {
+                tokio::spawn(client::tests::joining_node(
+                    listener,
+                    "5.9.111.215:31338",
+                    vec![ring.clone()],
+                ));
+            }
+            // Freed, so a connect to it is refused.
+            StandIn::NoApi | StandIn::Missing => drop(listener),
+        }
+        let bin_dir = tempfile::tempdir().expect("tempdir");
+        let fake = bin_dir.path().join("freenet");
+        if !matches!(node, StandIn::Missing) {
+            // Answers --version, otherwise idles until killed.
+            std::fs::write(
+                &fake,
+                "#!/bin/sh\n[ \"$1\" = --version ] && { echo 'Freenet version: fake'; exit 0; }\nexec sleep 60\n",
+            )
+            .expect("write stand-in");
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let run_dir = tempfile::tempdir().expect("tempdir");
+        let args = GetArgs {
+            freenet_bin: fake,
+            ephemeral_network_port: 0,
+            ephemeral_ws_port: ws_port,
+            ephemeral_dir: Some(run_dir.path().to_path_buf()),
+            gateway_spec: vec!["5.9.111.215:31338,a7e9".to_string()],
+            join_timeout_secs: 1,
+        };
+        (args, vec![bin_dir, run_dir])
+    }
+
+    /// Runs the real `get_phase` against `node`, after a PUT phase that left
+    /// one PUT and a GET target per age in `targets`.
+    #[cfg(unix)]
+    async fn drive_get_phase(node: StandIn, targets: &[&str]) -> (anyhow::Result<bool>, Report) {
+        let (args, _dirs) = stand_in_args(node).await;
+        let handoff = handoff_with_targets(targets);
+        let mut report = replay_puts(&handoff);
+        let result = get_phase(&handoff, &args, Duration::from_secs(1), &mut report).await;
+        (result, report)
+    }
+
+    /// The one `join` record a failed GET phase must leave, with no GET
+    /// records beside it.
+    fn the_failed_join(report: &Report) -> &OpReport {
+        let ops = report.ops();
+        assert!(
+            ops.iter().all(|o| o.op != "get"),
+            "no GET ran, so none may be recorded: a fabricated GET failure would count a join \
+             failure against every retention window"
+        );
+        let join: Vec<&OpReport> = ops.iter().filter(|o| o.op == JOIN_OP).collect();
+        assert_eq!(
+            join.len(),
+            1,
+            "exactly one join record among {} ops",
+            ops.len()
+        );
+        assert!(!join[0].ok);
+        join[0]
+    }
+
+    /// Run 47747979707 (2026-12-07): the getter never got a ring connection,
+    /// and the report it left held the eight PUTs and nothing else, which
+    /// `emit` published as "8 operations, 0 failed" with verdict `error`. The
+    /// GET phase's outcome for the night existed only in a job log.
+    ///
+    /// Drives the real `get_phase` against a stand-in node that never joins,
+    /// and asserts on the report it leaves: one failed `join` record carrying
+    /// the reason and the getter's address, no GET records, and a verdict of
+    /// `fail` once published.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_getter_that_never_joins_leaves_a_failed_join_record_in_the_report() {
+        let (result, report) = drive_get_phase(
+            StandIn::Answers(client::tests::Poll::Ring(vec![])),
+            &["0h", "7d"],
+        )
+        .await;
+        let err = result.expect_err("a getter that never joins cannot pass");
+        assert!(
+            format!("{err:#}").starts_with("join failed:"),
+            "the run's fatal line must say the join failed: {err:#}"
+        );
+
+        let join = the_failed_join(&report);
+        assert_eq!(
+            join.age, JOIN_DIMENSION,
+            "an empty ring is a network outcome"
+        );
+        assert_eq!(
+            join.key, "5.9.111.215:31338",
+            "joined through, without the key"
+        );
+        let error = join
+            .error
+            .as_deref()
+            .expect("a failed join carries its reason");
+        for needle in [
+            "join failed:",
+            "did not join the ring",
+            "empty ring",
+            "198.51.100.9:32177",
+            "2 GET(s) not attempted",
+        ] {
+            assert!(error.contains(needle), "{needle:?} missing from {error:?}");
+        }
+
+        // And published, it is a failure of the night, not a check that
+        // could not run.
+        assert_eq!(
+            crate::emit::verdict(SCENARIO, report.ops(), 1),
+            crate::emit::Verdict::Fail
+        );
+    }
+
+    /// A node that never showed an empty ring (it only answered with errors),
+    /// one whose API never answered, and one that could not be started all
+    /// leave a failed `join` record too, under the harness dimension, so the
+    /// night publishes as `error` with its reason instead of with nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_getter_the_harness_lost_leaves_a_harness_join_record() {
+        for (node, why) in [
+            (
+                StandIn::Answers(client::tests::Poll::Error),
+                "a query error",
+            ),
+            (StandIn::NoApi, "API did not answer"),
+            (StandIn::Missing, "could not start the getter node"),
+        ] {
+            let (result, report) = drive_get_phase(node, &["0h"]).await;
+            let err = result.expect_err("a getter the harness lost cannot pass");
+            let err = format!("{err:#}");
+            assert!(
+                err.starts_with("join failed:") && err.contains(why),
+                "{err}"
+            );
+
+            let join = the_failed_join(&report);
+            assert_eq!(join.age, JOIN_HARNESS_DIMENSION, "{why}");
+            let error = join.error.as_deref().expect("a reason");
+            assert!(
+                error.contains(why) && error.contains("1 GET(s) not attempted"),
+                "{error}"
+            );
+            assert_eq!(
+                crate::emit::verdict(SCENARIO, report.ops(), 1),
+                crate::emit::Verdict::Error,
+                "{why}: the harness's failure says nothing about the network"
+            );
+        }
+    }
+
+    /// The getter's address on the run line is what lets a failed night be
+    /// compared with the others, so it must be set on the failure path too.
+    #[test]
+    fn a_recorded_join_failure_carries_the_getters_address_into_the_run_line() {
+        let mut meta = RunMeta::default();
+        let mut report = Report::default();
+        let reason = record_join_failure(
+            &mut meta,
+            &mut report,
+            &["1.2.3.4:31338,ff".to_string()],
+            Duration::from_secs(120),
+            JoinFailed {
+                kind: JoinFailureKind::Network,
+                cause: "no ring".to_string(),
+                own_addr: Some("203.0.113.9:33894".to_string()),
+                own_location: Some("0.621137".to_string()),
+            },
+            3,
+        );
+        assert_eq!(meta.ephemeral_addr.as_deref(), Some("203.0.113.9:33894"));
+        assert_eq!(meta.ephemeral_location.as_deref(), Some("0.621137"));
+        assert_eq!(reason, "join failed: no ring; 3 GET(s) not attempted");
+        let join = the_failed_join(&report);
+        assert_eq!(join.age, JOIN_DIMENSION);
+        assert_eq!(join.latency_ms, 120_000);
+
+        // And `get_phase` routes the wait's failure through it, classified
+        // from the wait's structured outcome.
+        let body = fn_body(include_str!("put_get.rs"), "async fn get_phase(");
+        assert!(
+            body.contains("JoinFailed::from_wait(&not_joined, join_timeout)"),
+            "get_phase must record a failed join wait with record_join_failure"
+        );
+    }
+
+    /// The address on the run line comes from the wait's failure through
+    /// `from_wait`; dropping it there must fail a test, not just a scrape.
+    #[test]
+    fn a_failed_wait_keeps_the_getters_address_and_kind() {
+        let empty = client::NotJoined {
+            last_poll: client::LastPoll::QueryTimedOut,
+            saw_empty_ring: true,
+            own_addr: Some("203.0.113.9:33894".to_string()),
+            own_location: Some("0.621137".to_string()),
+        };
+        let failed = JoinFailed::from_wait(&empty, Duration::from_secs(120));
+        assert_eq!(failed.own_addr, empty.own_addr);
+        assert_eq!(failed.own_location, empty.own_location);
+        assert_eq!(failed.kind, JoinFailureKind::Network);
+        assert!(failed.cause.contains("120s"), "{}", failed.cause);
+
+        let lost = client::NotJoined {
+            last_poll: client::LastPoll::SendFailed("closed".to_string()),
+            ..empty
+        };
+        assert_eq!(
+            JoinFailed::from_wait(&lost, Duration::from_secs(120)).kind,
+            JoinFailureKind::Harness
+        );
+    }
+
+    /// A join failure must not hide that the PUT host could not record the run.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_join_still_reports_the_manifest_error() {
+        let (args, _dirs) = stand_in_args(StandIn::Missing).await;
+        let mut handoff = handoff_with_targets(&["0h"]);
+        handoff.manifest_error = Some("disk full".to_string());
+        let report = replay_puts(&handoff);
+        let err = finish_get(&handoff, &args, Duration::from_secs(1), report)
+            .await
+            .expect_err("cannot pass");
+        let err = format!("{err:#}");
+        assert!(
+            err.starts_with("join failed:")
+                && err.contains("could not record this run")
+                && err.contains("disk full"),
+            "{err}"
+        );
+    }
+
+    /// The join is recorded on the nights it succeeds too, so the series has
+    /// a value every night and the join budget can be sized from it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_getter_that_joins_leaves_a_successful_join_record() {
+        let (result, report) = drive_get_phase(
+            StandIn::Answers(client::tests::Poll::Ring(vec!["203.0.113.7:40000"])),
+            &[],
+        )
+        .await;
+        assert!(result.expect("joined, and had nothing to GET"));
+        let join: Vec<&OpReport> = report.ops().iter().filter(|o| o.op == JOIN_OP).collect();
+        assert_eq!(join.len(), 1);
+        assert!(join[0].ok && join[0].error.is_none());
+        assert_eq!(
+            crate::emit::verdict(SCENARIO, report.ops(), 0),
+            crate::emit::Verdict::Pass
         );
     }
 }

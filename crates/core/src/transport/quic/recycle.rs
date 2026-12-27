@@ -208,6 +208,7 @@ use parking_lot::Mutex;
 use quinn::FrameStats;
 use quinn::congestion::{Controller, ControllerFactory, ControllerMetrics};
 
+use self::floor_gate::{FloorCounts, FloorGate, FloorSlots};
 use self::loss_gate::{GateVerdicts, LossGate};
 use super::QuicCloser;
 use super::config::{MAX_UDP_PAYLOAD, QuicRateLimit};
@@ -422,24 +423,80 @@ impl SendAborts {
 /// UDP transport does.
 pub(crate) const INITIAL_WINDOW_DATAGRAMS: u64 = 32;
 
-/// Builds [`CappedCubic`] controllers around Cubic, capped by `rate`.
+/// Which loss filter sits between [`CappedCubic`] and Cubic.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum LossFilter {
+    /// [`LossGate`]: a loss counts only with a queue or a high loss share.
+    #[default]
+    Gate,
+    /// [`FloorGate`]: the measured random-loss floor is not passed on
+    /// (#6641). Chosen per connection by `quic-floor-gate-percent`
+    /// ([`floor_selected`]), while the node's pool has a slot; without
+    /// one the connection runs [`LossGate`].
+    Floor(Arc<FloorSlots>),
+}
+
+/// Whether a connection runs [`FloorGate`]: a hash of this node's transport
+/// key and the peer's address (IP and port) falls in the first `percent` of
+/// 100 buckets. Each end decides for what it sends, so the two ends of one
+/// connection may differ. The choice is stable while the peer keeps its
+/// address; a NAT rebinding that changes the port can change it for that
+/// peer's next connection. Nothing is selected at 0, and everything at 100
+/// or above.
+pub(crate) fn floor_selected(
+    own: &crate::transport::TransportPublicKey,
+    remote: std::net::SocketAddr,
+    percent: u8,
+) -> bool {
+    if percent == 0 {
+        return false;
+    }
+    if percent >= 100 {
+        return true;
+    }
+    let remote = crate::transport::normalize_mapped_addr(remote);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"freenet-quic-floor-gate-v1");
+    hasher.update(own.as_bytes());
+    match remote.ip() {
+        std::net::IpAddr::V4(ip) => hasher.update(&ip.octets()),
+        std::net::IpAddr::V6(ip) => hasher.update(&ip.octets()),
+    };
+    hasher.update(&remote.port().to_be_bytes());
+    let mut first = [0u8; 8];
+    hasher.finalize_xof().fill(&mut first);
+    u64::from_be_bytes(first) % 100 < u64::from(percent)
+}
+
+/// Builds [`CappedCubic`] controllers around Cubic behind a loss filter,
+/// capped by `rate`.
 #[derive(Debug)]
 pub(crate) struct CappedCubicFactory {
     cubic: Arc<quinn::congestion::CubicConfig>,
     rate: QuicRateLimit,
+    filter: LossFilter,
 }
 
 impl CappedCubicFactory {
+    /// The loss gate on every connection. Production builds the factory with
+    /// [`Self::with_filter`] (`quic::config`), so this is for tests.
+    #[cfg(test)]
     pub(crate) fn new(rate: QuicRateLimit) -> Self {
+        Self::with_filter(rate, LossFilter::Gate)
+    }
+
+    pub(crate) fn with_filter(rate: QuicRateLimit, filter: LossFilter) -> Self {
         let mut cubic = quinn::congestion::CubicConfig::default();
         cubic.initial_window(INITIAL_WINDOW_DATAGRAMS * u64::from(MAX_UDP_PAYLOAD));
         Self {
             cubic: Arc::new(cubic),
             rate,
+            filter,
         }
     }
 }
 
+#[cfg(test)]
 impl Default for CappedCubicFactory {
     fn default() -> Self {
         Self::new(QuicRateLimit::default())
@@ -453,11 +510,15 @@ impl ControllerFactory for CappedCubicFactory {
         if self.rate.without_loss_gate {
             return Box::new(CappedCubic::new(cubic, self.rate.clone(), current_mtu));
         }
-        Box::new(CappedCubic::new(
-            Box::new(LossGate::new(cubic)),
-            self.rate.clone(),
-            current_mtu,
-        ))
+        let filtered: Box<dyn Controller> = match &self.filter {
+            LossFilter::Gate => Box::new(LossGate::new(cubic)),
+            LossFilter::Floor(slots) => match slots.try_take() {
+                Some(slot) => Box::new(FloorGate::new(cubic, now, current_mtu, slot)),
+                // The pool is full: the loss gate, counted by the pool.
+                None => Box::new(LossGate::new(cubic)),
+            },
+        };
+        Box::new(CappedCubic::new(filtered, self.rate.clone(), current_mtu))
     }
 }
 
@@ -507,7 +568,22 @@ pub(crate) struct AckState {
     /// !congestion_blocked`), so it had nothing left to send but what the
     /// peer's flow control held.
     last_batch_app_limited: bool,
+    /// Acknowledgements that came while the cap's window was below the
+    /// wrapped controller's (`on_ack`'s `capped`).
+    capped_acks: u64,
+    /// The window (after the cap) at each batch, summed: with `batches`, the
+    /// batch-weighted mean window over any span.
+    window_sum: u64,
+    /// The lowest window seen at a batch by each watching transfer
+    /// ([`AckProgress::watch_window`]), in the slots `window_slots` marks
+    /// taken.
+    window_lows: [u64; WINDOW_WATCHERS],
+    window_slots: u8,
 }
+
+/// How many transfers on one connection may watch its lowest window at once
+/// ([`AckProgress::watch_window`]); one more gets no low.
+const WINDOW_WATCHERS: usize = 8;
 
 impl AckState {
     /// Bytes still outstanding of those in flight at the latest batch of
@@ -516,6 +592,37 @@ impl AckState {
         self.in_flight_after_acks
             .saturating_sub(self.lost_since_acks)
     }
+}
+
+/// A transfer's watch of its connection's lowest window
+/// ([`AckProgress::watch_window`]). Dropping it frees its slot.
+pub(crate) struct WindowWatch {
+    record: Arc<Mutex<AckState>>,
+    slot: usize,
+}
+
+impl WindowWatch {
+    /// The lowest window seen at a batch since the watch began, or the
+    /// window it began with.
+    pub(crate) fn low(&self) -> u64 {
+        self.record.lock().window_lows[self.slot]
+    }
+}
+
+impl Drop for WindowWatch {
+    fn drop(&mut self) {
+        self.record.lock().window_slots &= !(1 << self.slot);
+    }
+}
+
+/// [`AckState`]'s running counts at one moment ([`AckProgress::counts`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AckCounts {
+    pub(crate) acked: u64,
+    pub(crate) batches: u64,
+    pub(crate) congestion_limited_batches: u64,
+    pub(crate) capped_acks: u64,
+    pub(crate) window_sum: u64,
 }
 
 /// The count of packets a connection's peer newly acknowledged, read without
@@ -550,6 +657,38 @@ impl AckProgress {
     pub(crate) fn batches_app_limited(&self) -> (u64, bool) {
         let state = self.0.lock();
         (state.batches, state.last_batch_app_limited)
+    }
+
+    /// The counts a transfer's telemetry takes deltas of ([`AckCounts`]).
+    pub(crate) fn counts(&self) -> AckCounts {
+        let state = self.0.lock();
+        AckCounts {
+            acked: state.acked,
+            batches: state.batches,
+            congestion_limited_batches: state.congestion_limited_batches,
+            capped_acks: state.capped_acks,
+            window_sum: state.window_sum,
+        }
+    }
+
+    /// Watch the lowest window seen at a batch of acknowledgements from now
+    /// on, starting at `start`, until the watch is dropped. `None` while
+    /// [`WINDOW_WATCHERS`] transfers on the connection already watch.
+    pub(crate) fn watch_window(&self, start: u64) -> Option<WindowWatch> {
+        let mut state = self.0.lock();
+        let slot = (0..WINDOW_WATCHERS).find(|slot| state.window_slots & (1 << slot) == 0)?;
+        state.window_slots |= 1 << slot;
+        state.window_lows[slot] = start;
+        Some(WindowWatch {
+            record: self.0.clone(),
+            slot,
+        })
+    }
+
+    /// The window watches live now. Tests only.
+    #[cfg(test)]
+    pub(crate) fn window_watchers(&self) -> u32 {
+        self.0.lock().window_slots.count_ones()
     }
 
     /// A record of no connection, moved by [`Self::ack`]. Tests only.
@@ -616,13 +755,44 @@ impl CappedCubic {
     }
 
     /// The loss gate's verdict counts, if the wrapped controller is a gate.
-    fn gate_verdicts(&self) -> Option<Arc<GateVerdicts>> {
+    pub(crate) fn gate_verdicts(&self) -> Option<Arc<GateVerdicts>> {
         self.inner
             .clone_box()
             .into_any()
             .downcast::<LossGate>()
             .ok()
             .map(|gate| gate.verdicts())
+    }
+
+    /// FloorGate's decision counts, if the wrapped controller is one.
+    pub(crate) fn floor_counts(&self) -> Option<Arc<FloorCounts>> {
+        self.inner
+            .clone_box()
+            .into_any()
+            .downcast::<FloorGate>()
+            .ok()
+            .map(|floor| floor.counts())
+    }
+
+    /// The record of acknowledgements every clone shares.
+    pub(crate) fn ack_progress(&self) -> AckProgress {
+        AckProgress(self.state.clone())
+    }
+
+    /// The wrapped controller's name for telemetry: `cubic_gate` for the
+    /// loss gate, `cubic_floor` for FloorGate, `cubic` for plain Cubic,
+    /// `other` otherwise.
+    pub(crate) fn controller_name(&self) -> &'static str {
+        let inner = self.inner.clone_box().into_any();
+        if inner.is::<LossGate>() {
+            "cubic_gate"
+        } else if inner.is::<FloorGate>() {
+            "cubic_floor"
+        } else if inner.is::<quinn::congestion::Cubic>() {
+            "cubic"
+        } else {
+            "other"
+        }
     }
 
     /// The loss gate inside, if the wrapped controller is one.
@@ -649,11 +819,6 @@ impl Controller for CappedCubic {
         app_limited: bool,
         rtt: &quinn_proto::RttEstimator,
     ) {
-        {
-            let mut state = self.state.lock();
-            state.acked += 1;
-            state.acked_bytes = state.acked_bytes.saturating_add(bytes);
-        }
         // quinn updates `rtt` only after this call for the ACK frame, so this
         // is the estimate from before it: the initial 333 ms on the first
         // frames, and possibly still when the first data goes out after the
@@ -668,6 +833,14 @@ impl Controller for CappedCubic {
             Some(rate) => rate_window(rate, rtt.get(), self.mtu) < self.inner.window(),
             None => false,
         };
+        {
+            let mut state = self.state.lock();
+            state.acked += 1;
+            state.acked_bytes = state.acked_bytes.saturating_add(bytes);
+            if capped {
+                state.capped_acks += 1;
+            }
+        }
         self.inner
             .on_ack(now, sent, bytes, app_limited || capped, rtt);
     }
@@ -679,8 +852,17 @@ impl Controller for CappedCubic {
         app_limited: bool,
         largest_packet_num_acked: Option<u64>,
     ) {
+        let window = self.window();
         {
             let mut state = self.state.lock();
+            state.window_sum = state.window_sum.saturating_add(window);
+            if state.window_slots != 0 {
+                for slot in 0..WINDOW_WATCHERS {
+                    if state.window_slots & (1 << slot) != 0 {
+                        state.window_lows[slot] = state.window_lows[slot].min(window);
+                    }
+                }
+            }
             state.batches += 1;
             if !app_limited {
                 state.congestion_limited_batches += 1;
@@ -2254,9 +2436,9 @@ pub(crate) async fn watch_acknowledgements<T: TimeSource>(
                 tracing::warn!(
                     remote = %connection.remote_address(),
                     stall = watch.stall().map_or("", Stall::label),
-                    "QUIC path: the peer stopped delivering on this path (see the stall \
-                     reason); closing the path (a connection with a UDP session \
-                     falls back to UDP)"
+                    udp_fallback,
+                    "{}",
+                    stall_close_message(udp_fallback)
                 );
             }
             return;
@@ -2264,6 +2446,17 @@ pub(crate) async fn watch_acknowledgements<T: TimeSource>(
     }
 }
 
+fn stall_close_message(udp_fallback: bool) -> &'static str {
+    if udp_fallback {
+        "QUIC path: the peer stopped delivering on this path (see the stall \
+         reason); closing the path and falling back to UDP"
+    } else {
+        "QUIC path (no UDP fallback): the peer stopped delivering on this path \
+         (see the stall reason); closing the path"
+    }
+}
+
+pub(crate) mod floor_gate;
 pub(crate) mod loss_gate;
 
 #[cfg(test)]
@@ -2357,6 +2550,9 @@ pub(crate) struct PathReport {
     /// The loss gate's verdict counts and those already reported; `None` when
     /// the connection's controller has no gate.
     gate: Option<(Arc<GateVerdicts>, [u64; loss_gate::GATE_VERDICTS])>,
+    /// FloorGate's decision counts and those already reported; `None` when
+    /// the connection's controller is not FloorGate.
+    floor: Option<(Arc<FloorCounts>, [u64; floor_gate::FLOOR_COUNTS])>,
     gate_window: crate::transport::metrics::PathGateWindow,
     /// When the path's time was last reported, in the time source's
     /// nanoseconds.
@@ -2366,6 +2562,9 @@ pub(crate) struct PathReport {
     meter: Option<Arc<super::budget::ConnMeter>>,
     /// Whether the path carries data ([`Carrying`]).
     carrying: Carrying,
+    /// Where the path's packet counts are also recorded per peer, for
+    /// routing (`ring::link_quality`); `None` records nothing.
+    link_quality: Option<Arc<crate::ring::link_quality::LinkQuality>>,
     /// The next report that finds the path in a bucket panics, once
     /// (supervisor test).
     #[cfg(test)]
@@ -2385,15 +2584,24 @@ impl PathReport {
         carrying: Carrying,
     ) -> Self {
         let stats = connection.stats();
-        let gate = connection
+        let capped = connection
             .congestion_state()
             .into_any()
             .downcast::<CappedCubic>()
-            .ok()
+            .ok();
+        let gate = capped
+            .as_ref()
             .and_then(|capped| capped.gate_verdicts())
             .map(|verdicts| {
                 let seen = verdicts.read();
                 (verdicts, seen)
+            });
+        let floor = capped
+            .as_ref()
+            .and_then(|capped| capped.floor_counts())
+            .map(|counts| {
+                let seen = counts.read();
+                (counts, seen)
             });
         Self {
             timed_at: built_at,
@@ -2406,10 +2614,12 @@ impl PathReport {
             loss: PathLoss::of(&stats),
             window: crate::transport::metrics::PathLossWindow::new(node),
             gate,
+            floor,
             gate_window: crate::transport::metrics::PathGateWindow::new(node),
             connection,
             node,
             carrying,
+            link_quality: None,
             #[cfg(test)]
             panic_once_bucketed: false,
             #[cfg(test)]
@@ -2424,6 +2634,15 @@ impl PathReport {
     ) -> Self {
         self.read_reported = read.read_bytes();
         self.read = Some(read);
+        self
+    }
+
+    /// Record the path's packet counts per peer in `link_quality` too.
+    pub(in crate::transport::quic) fn with_link_quality(
+        mut self,
+        link_quality: Option<Arc<crate::ring::link_quality::LinkQuality>>,
+    ) -> Self {
+        self.link_quality = link_quality;
         self
     }
 
@@ -2470,10 +2689,12 @@ impl PathReport {
             let total = read.read_bytes();
             let delta = total.saturating_sub(self.read_reported);
             self.read_reported = total;
-            // The final report (no clock) runs after the connection is gone:
-            // it must not recreate the peer's entry in the per-peer table.
+            // The final report (no clock), or any tick racing after quinn has
+            // already closed the connection, updates only the cumulative
+            // counter so it cannot recreate a removed per-peer entry.
+            let live = now.filter(|_| self.connection.close_reason().is_none());
             self.wire
-                .record_quic_received(now.map(|_| self.remote), delta);
+                .record_quic_received(live.map(|_| self.remote), delta);
         }
         self.bytes = next;
         let (next, delta) = self.loss.step(PathLoss::of(&stats));
@@ -2485,6 +2706,20 @@ impl PathReport {
                     .load(std::sync::atomic::Ordering::Acquire));
         self.node
             .record_path_loss(&mut self.window, delta, carrying);
+        // The same change, per peer, for routing. The final report has no
+        // clock and is stamped with the last tick's time: its packets are
+        // often the losses that ended the path, which is exactly what routing
+        // should remember about the peer, unless the last timed tick was left
+        // out as queued (link_quality module docs: its late losses follow it).
+        if let Some(quality) = &self.link_quality {
+            quality.record(
+                self.remote,
+                delta.sent_packets,
+                delta.lost_packets,
+                stats.path.rtt,
+                now.unwrap_or(self.timed_at),
+            );
+        }
         self.loss = next;
         // The round-trip time and send-rate gauges of data paths
         // (`quic_srtt_<bucket>`, `quic_tx_bps_<bucket>`), at each timed tick.
@@ -2500,6 +2735,13 @@ impl PathReport {
                 std::array::from_fn(|i| now[i].saturating_sub(seen[i]));
             *seen = now;
             self.node.record_gate(&mut self.gate_window, delta);
+        }
+        if let Some((counts, seen)) = &mut self.floor {
+            let now = counts.read();
+            let delta: [u64; floor_gate::FLOOR_COUNTS] =
+                std::array::from_fn(|i| now[i].saturating_sub(seen[i]));
+            *seen = now;
+            self.node.record_floor(delta);
         }
         #[cfg(test)]
         if self.panic_once_bucketed && self.window.is_bucketed() {

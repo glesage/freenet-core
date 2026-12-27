@@ -17,11 +17,13 @@
 //!   (`stamp_user_last_seen`, `reclaim_inactive_users`,
 //!   `should_spawn_inactive_user_sweep`, `spawn_inactive_user_sweep`,
 //!   `SweepOutcome`)
+//! - `kek_check`: the node KEK check value (`secrets_dir/kek_check`, #6368)
 //! - `store`: [`SecretStoreError`], [`SecretsStore`] struct + impl,
 //!   [`ExportSecretEntry`], [`ExportScopeError`],
 //!   `decrypt_secret_blob`, `log_legacy_decrypt`, and the
 //!   `#[cfg(test)]` test module
 
+pub(crate) mod kek_check;
 mod quota;
 pub(crate) mod read_failures;
 mod store;
@@ -45,11 +47,13 @@ pub use user::{
     user_id,
 };
 
+pub(crate) use quota::invalidate_local_quota_counters;
 #[allow(unused_imports)]
 pub use quota::{
-    DEFAULT_PER_USER_INACTIVE_TTL_SECS, DEFAULT_PER_USER_SECRET_QUOTA_BYTES,
-    MAX_RECLAIMS_PER_SWEEP, SWEEP_MAX_GAP_INTERVAL_MULTIPLE,
+    DEFAULT_LOCAL_DELEGATE_SECRET_QUOTA_BYTES, DEFAULT_PER_USER_INACTIVE_TTL_SECS,
+    DEFAULT_PER_USER_SECRET_QUOTA_BYTES, MAX_RECLAIMS_PER_SWEEP, SWEEP_MAX_GAP_INTERVAL_MULTIPLE,
 };
+pub(crate) use store::{MAX_SECRET_KEY_BYTES, MAX_SECRET_VALUE_BYTES};
 
 #[allow(unused_imports)]
 pub use sweep::{
@@ -57,8 +61,18 @@ pub use sweep::{
     spawn_inactive_user_sweep, stamp_user_last_seen, wall_clock_unix_secs,
 };
 
+#[allow(unused_imports)]
 pub use store::{
     ExportScopeError, ExportSecretEntry, MigrationReport, SecretStoreError, SecretsStore,
+    refused_unauthenticated_overwrites,
+};
+
+#[allow(unused_imports)]
+pub use kek_check::{BlobCensus, KekCheckState, kek_mismatch_detected};
+#[allow(unused_imports)]
+pub use store::{
+    KekCheckInspection, KekResetError, KekResetReport, inspect_kek_check, kek_reset,
+    refused_under_kek_mismatch,
 };
 
 // ── pub(super) re-exports ─────────────────────────────────────────────────────

@@ -3,7 +3,8 @@
 //! A `freenet://<contract-id><rest>` link is what the "Open in Freenet" button on
 //! <https://freenet.org/open> produces. The OS hands it to this handler, which
 //! opens the user's browser at the local peer:
-//! `http://127.0.0.1:<port>/v1/contract/web/<contract-id><rest>`.
+//! `http://127.0.0.1:<port>/v1/contract/web/<contract-id><rest>` (or `[::1]` /
+//! the configured `ws-api-address`).
 //!
 //! Any website can fire a `freenet://` link, so everything here treats the input
 //! as hostile:
@@ -14,9 +15,11 @@
 //!   every vector, the page's JS was checked against the same file when the
 //!   handler was written, and freenet/web carries a CI check over a copy of it
 //!   (#5726 follow-up). Change a rule on both sides together with the file.
-//! * The output URL is a fixed `http://127.0.0.1:<port>/v1/contract/web/` prefix
-//!   plus the validated id and rest. Nothing in the input can choose the scheme,
-//!   host, port or contract.
+//! * The output URL is a fixed `http://<answering-addr>/v1/contract/web/` prefix
+//!   from the node's own configured endpoint plus the validated id and rest.
+//!   Nothing in the input can choose the scheme, host, port or contract. A
+//!   configured `ws-api-address` other than `::1`, `127.0.0.1` or a wildcard is
+//!   the only address probed and opened, and only while this machine holds it.
 //! * The URL is handed to the browser opener as a single argument (`xdg-open`,
 //!   `open`) or wide string (`ShellExecuteW`), never through a shell.
 //! * The OS registrations put the link after a literal `--`
@@ -40,16 +43,25 @@
 //! deliver a link if it is not running, exactly as a double-click would; the
 //! in-app handler then waits for the node it just started.
 //!
-//! The port comes from `ws-api-port` in the node's config (`--config-dir` /
-//! `CONFIG_DIR` if given, else the default config directory). The URL is
-//! always `127.0.0.1`, so a node bound only to a specific non-loopback address
-//! reads as "not running".
+//! The endpoint comes from `ws-api-address` (default `::1`) and `ws-api-port`
+//! (default `7509`) in the node's config (`--config-dir` / `CONFIG_DIR` if
+//! given, else the default config directory). Wildcards map to their family's
+//! loopback and dual-stack loopback/wildcard configs include the other-family
+//! companion. A link opens only once the configured primary answers, with either
+//! a verified (`x-freenet-node: true`) or a legacy `/v1/version` reply.
+//! IPv4 loopback is opened in place of an IPv6 primary when both report the same
+//! `x-freenet-instance` id, because browsers reject `[::1]` in CSP sources.
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use std::ffi::OsString;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+/// Default HTTP/WebSocket API address, used when the user's config does not set
+/// `ws-api-address`.
+pub const DEFAULT_ADDRESS: IpAddr = freenet::config::default_local_address();
 
 /// Default HTTP/WebSocket API port, used when the user's config does not set
 /// `ws-api-port`. Mirrors `default_ws_api_port()` in the library config.
@@ -98,9 +110,10 @@ impl ShareTarget {
         format!("/v1/contract/web/{}{}", self.contract_id, self.rest)
     }
 
-    /// The URL to open: `http://127.0.0.1:<port>/v1/contract/web/<id><rest>`.
-    pub fn local_url(&self, port: u16) -> String {
-        format!("http://127.0.0.1:{port}{}", self.local_path())
+    /// The URL to open: `http://<addr>/v1/contract/web/<id><rest>`.
+    /// `SocketAddr`'s `Display` brackets IPv6 addresses automatically.
+    pub fn local_url(&self, addr: SocketAddr) -> String {
+        format!("http://{addr}{}", self.local_path())
     }
 }
 
@@ -318,6 +331,20 @@ fn default_config_dir() -> Option<PathBuf> {
     }
 }
 
+/// Whether a `config.toml` body says `mode = "local"`.
+fn mode_is_local(content: &str) -> bool {
+    toml::from_str::<toml::Value>(content)
+        .ok()
+        .and_then(|v| v.get("mode").and_then(|m| m.as_str().map(|m| m == "local")))
+        .unwrap_or(false)
+}
+
+/// `ws-api-address` from a `config.toml` body, if present and a valid IP.
+fn address_from_config_toml(content: &str) -> Option<IpAddr> {
+    let value: toml::Value = toml::from_str(content).ok()?;
+    value.get("ws-api-address")?.as_str()?.trim().parse().ok()
+}
+
 /// `ws-api-port` from a `config.toml` body, if present and valid.
 fn port_from_config_toml(content: &str) -> Option<u16> {
     let value: toml::Value = toml::from_str(content).ok()?;
@@ -325,86 +352,510 @@ fn port_from_config_toml(content: &str) -> Option<u16> {
     u16::try_from(port).ok().filter(|p| *p != 0)
 }
 
-/// The port the local node serves its HTTP API on: `ws-api-port` from the
-/// config in `config_dir` (or the default config directory), else
-/// [`DEFAULT_PORT`].
-pub fn configured_port(config_dir: Option<&Path>) -> u16 {
-    config_dir
+/// The `(address, port)` the local node serves its HTTP API on: `ws-api-address`
+/// and `ws-api-port` from the config in `config_dir` (or the default config
+/// directory, see [`node_config_content`]), else `([`DEFAULT_ADDRESS`], [`DEFAULT_PORT`])`.
+pub fn configured_endpoint(config_dir: Option<&Path>) -> (IpAddr, u16) {
+    let Some(dir) = config_dir
         .map(Path::to_path_buf)
         .or_else(default_config_dir)
-        .and_then(|dir| std::fs::read_to_string(dir.join("config.toml")).ok())
-        .and_then(|content| port_from_config_toml(&content))
-        .unwrap_or(DEFAULT_PORT)
+    else {
+        return (DEFAULT_ADDRESS, DEFAULT_PORT);
+    };
+    let Some(content) = node_config_content(&dir) else {
+        return (DEFAULT_ADDRESS, DEFAULT_PORT);
+    };
+    (
+        address_from_config_toml(&content).unwrap_or(DEFAULT_ADDRESS),
+        port_from_config_toml(&content).unwrap_or(DEFAULT_PORT),
+    )
 }
 
-/// Whether a Freenet node answers on `127.0.0.1:<port>`, polling until `wait`
-/// has elapsed (at least one attempt is always made).
-pub fn node_is_listening(port: u16, wait: Duration) -> bool {
-    poll_until(wait, Duration::from_millis(500), || {
-        freenet_answers_on(port)
+/// The port the local node serves its HTTP API on: `ws-api-port` from the
+/// config in `config_dir` (or the default config directory, see
+/// [`node_config_content`]), else [`DEFAULT_PORT`].
+#[cfg(test)]
+pub fn configured_port(config_dir: Option<&Path>) -> u16 {
+    configured_endpoint(config_dir).1
+}
+
+/// The `config.toml` of the node running on this machine, from config
+/// directory `dir`. The shared `config.toml` is the installed service's. The
+/// local node's own file (#6779) is read instead when there is no shared
+/// file, or when the shared one is a `mode = "local"` file an older
+/// `freenet local` left behind (no service has written it). `None` when
+/// neither can be read.
+pub fn node_config_content(dir: &Path) -> Option<String> {
+    let local_file = dir
+        .join(freenet::config::LOCAL_CONFIG_SUBDIR)
+        .join("config.toml");
+    match std::fs::read_to_string(dir.join("config.toml")) {
+        Ok(content) if mode_is_local(&content) => {
+            std::fs::read_to_string(&local_file).ok().or(Some(content))
+        }
+        Ok(content) => Some(content),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::read_to_string(&local_file).ok()
+        }
+        Err(_) => None,
+    }
+}
+
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+const VERSION_PROBE_MAX_BYTES: usize = 8192;
+
+fn connectable_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => IpAddr::V6(v6),
+    }
+}
+
+/// Ordered candidate socket addresses for the local node: maps wildcards to
+/// their family's loopback and includes the dual-stack companion when
+/// `server::companion_bind_addr` adds one. The configured primary comes first;
+/// [`select_answering_addr_with`] relies on that. Never returns an empty `Vec`.
+pub(crate) fn candidate_addrs(address: IpAddr, port: u16) -> Vec<SocketAddr> {
+    let primary = SocketAddr::new(connectable_ip(address), port);
+    let mut addrs = vec![primary];
+    if let Some(companion) = freenet::server::companion_bind_addr(address) {
+        let companion_addr = SocketAddr::new(connectable_ip(companion), port);
+        if companion_addr != primary {
+            addrs.push(companion_addr);
+        }
+    }
+    addrs
+}
+
+/// Probe `addrs` until [`select_answering_addr_with`] picks one or `wait` has
+/// elapsed (at least one attempt is always made).
+pub fn find_answering_addr(addrs: &[SocketAddr], wait: Duration) -> Option<SocketAddr> {
+    find_answering_addr_with(addrs, wait, is_local_ip, probe_version_on)
+}
+
+fn find_answering_addr_with(
+    addrs: &[SocketAddr],
+    wait: Duration,
+    is_local: impl Fn(IpAddr) -> bool,
+    mut probe: impl FnMut(SocketAddr) -> FreenetVersionMatch,
+) -> Option<SocketAddr> {
+    poll_until_some(wait, Duration::from_millis(500), || {
+        // A configured address this machine no longer holds (a laptop that
+        // changed networks) may now be another host.
+        if !addrs.first().is_some_and(|a| is_local(a.ip())) {
+            return None;
+        }
+        select_answering_addr_with(addrs, &mut probe)
     })
 }
 
-/// Call `probe` until it returns true or `wait` has elapsed, sleeping
+fn is_local_ip(ip: IpAddr) -> bool {
+    std::net::UdpSocket::bind((ip, 0)).is_ok()
+}
+
+/// Pick the address to open from `addrs` (configured primary first), or `None`
+/// while the primary does not answer as Freenet.
+///
+/// A running node always holds its configured primary (a failed bind is fatal)
+/// but only best-effort its other-family companion, so whatever answers on the
+/// companion alone may be another node, e.g. an `ssh -L` forward.
+///
+/// Not covered: a forward holding the primary itself while the local node is
+/// stopped; for a wildcard primary on macOS or Windows, a bind of the specific
+/// loopback address (on Windows, even one made before the node started); and
+/// Linux with `ip_nonlocal_bind=1`, where [`is_local_ip`] accepts any address.
+fn select_answering_addr_with(
+    addrs: &[SocketAddr],
+    mut probe: impl FnMut(SocketAddr) -> FreenetVersionMatch,
+) -> Option<SocketAddr> {
+    let (&primary, companions) = addrs.split_first()?;
+    let instance = match probe(primary) {
+        FreenetVersionMatch::Verified { instance } => instance,
+        FreenetVersionMatch::Legacy => return Some(primary),
+        FreenetVersionMatch::NoMatch => return None,
+    };
+    // Browsers reject `[::1]` in CSP sources, so open IPv4 instead, but only
+    // when it proves to be the same node by reporting the same instance id.
+    let same_node_ipv4 = instance.and_then(|id| {
+        let same = FreenetVersionMatch::Verified { instance: Some(id) };
+        companions
+            .iter()
+            .copied()
+            .find(|&addr| addr.is_ipv4() && probe(addr) == same)
+    });
+    Some(same_node_ipv4.unwrap_or(primary))
+}
+
+/// Call `probe` until it returns `Some` or `wait` has elapsed, sleeping
 /// `interval` between attempts. At least one attempt is always made.
-fn poll_until(wait: Duration, interval: Duration, mut probe: impl FnMut() -> bool) -> bool {
+fn poll_until_some<T>(
+    wait: Duration,
+    interval: Duration,
+    mut probe: impl FnMut() -> Option<T>,
+) -> Option<T> {
     let deadline = Instant::now() + wait;
     loop {
-        if probe() {
-            return true;
+        if let Some(found) = probe() {
+            return Some(found);
         }
         if Instant::now() >= deadline {
-            return false;
+            return None;
         }
         std::thread::sleep(interval);
     }
 }
 
-/// Whether a FREENET node answers on `127.0.0.1:<port>`, not merely whether
-/// something accepts connections there. With Freenet stopped, an unrelated
-/// local service on the port would otherwise receive the link, and with it any
-/// secret in its path or query. Asks `GET /v1/version` and expects the node's
-/// JSON (`{"version":"..."}`). This keeps accidental collisions out; a local
-/// process deliberately imitating the node is outside what a probe can stop.
-fn freenet_answers_on(port: u16) -> bool {
-    use std::io::{Read, Write};
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let timeout = Duration::from_millis(1500);
-    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, timeout) else {
-        return false;
-    };
-    if stream.set_read_timeout(Some(timeout)).is_err()
-        || stream.set_write_timeout(Some(timeout)).is_err()
-    {
-        return false;
+/// Whether a partial non-EOF response is already a complete non-Freenet reply,
+/// so the probe can return without waiting for EOF.
+fn is_definitive_non_freenet(response: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(response);
+    if text.starts_with("HTTP/") {
+        let Some((head, body)) = text.split_once("\r\n\r\n") else {
+            return false;
+        };
+        let status_code = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok());
+        return match status_code {
+            Some(200) => {
+                http_body_framing(head) == HttpBodyFraming::Invalid
+                    || complete_http_body_with_eof(head, body, false).is_some()
+            }
+            Some(_) | None => true,
+        };
     }
-    let request = format!(
-        "GET /v1/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\n\
-         Connection: close\r\n\r\n"
-    );
-    if stream.write_all(request.as_bytes()).is_err() {
-        return false;
-    }
-    let mut response = Vec::new();
-    // The node's reply is ~150 bytes; cap what a stranger can make us read.
-    drop(stream.take(8192).read_to_end(&mut response));
-    looks_like_freenet_version_response(&String::from_utf8_lossy(&response))
+    !"HTTP/".starts_with(text.as_ref())
 }
 
-/// Pure check of a raw HTTP response to `GET /v1/version`.
-fn looks_like_freenet_version_response(response: &str) -> bool {
-    let Some((head, body)) = response.split_once("\r\n\r\n") else {
-        return false;
+/// Outcome of a bounded `GET /v1/version` TCP probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VersionProbeOutcome<T> {
+    Refused,
+    Inconclusive,
+    Classified(T),
+}
+
+/// Shared bounded TCP transport for `GET /v1/version` probes (`open_link` and
+/// startup port-conflict classification in `bin/freenet.rs`). Enforces a single
+/// overall wall-clock `timeout` across connect, write, and reads, caps response
+/// bytes at `max_bytes`, and exits as soon as `classify(bytes, saw_eof, hit_cap)`
+/// returns `Some`.
+pub(crate) fn probe_version_tcp<T>(
+    addr: SocketAddr,
+    timeout: Duration,
+    max_bytes: usize,
+    mut classify: impl FnMut(&[u8], bool, bool) -> Option<T>,
+) -> VersionProbeOutcome<T> {
+    use std::io::{ErrorKind, Read, Write};
+
+    let deadline = Instant::now() + timeout;
+    let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
+        Ok(s) => s,
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::ConnectionRefused | ErrorKind::AddrNotAvailable
+            ) =>
+        {
+            return VersionProbeOutcome::Refused;
+        }
+        Err(_) => return VersionProbeOutcome::Inconclusive,
     };
-    let status_ok = head
-        .lines()
-        .next()
-        .is_some_and(|l| l.starts_with("HTTP/1.1 200") || l.starts_with("HTTP/1.0 200"));
-    status_ok
-        && serde_json::from_str::<serde_json::Value>(body.trim())
-            .ok()
-            .and_then(|v| v.get("version")?.as_str().map(str::to_owned))
-            .is_some()
+    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        return VersionProbeOutcome::Inconclusive;
+    };
+    if remaining.is_zero() || stream.set_write_timeout(Some(remaining)).is_err() {
+        return VersionProbeOutcome::Inconclusive;
+    }
+    let request = build_version_probe_request(addr);
+    if stream.write_all(request.as_bytes()).is_err() {
+        return VersionProbeOutcome::Inconclusive;
+    }
+
+    let mut response = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let mut saw_eof = false;
+    let mut timed_out = false;
+    // The node's reply is ~150 bytes; cap what a stranger can make us read.
+    while response.len() < max_bytes {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            timed_out = true;
+            break;
+        };
+        if remaining.is_zero() || stream.set_read_timeout(Some(remaining)).is_err() {
+            timed_out = true;
+            break;
+        }
+        let max_read = chunk.len().min(max_bytes - response.len());
+        match stream.read(&mut chunk[..max_read]) {
+            Ok(0) => {
+                saw_eof = true;
+                break;
+            }
+            Ok(n) => {
+                response.extend_from_slice(&chunk[..n]);
+                if let Some(result) = classify(&response, false, false) {
+                    return VersionProbeOutcome::Classified(result);
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => {
+                timed_out = true;
+                break;
+            }
+        }
+    }
+
+    let hit_cap = !saw_eof && !timed_out && response.len() >= max_bytes;
+    match classify(&response, saw_eof, hit_cap) {
+        Some(result) => VersionProbeOutcome::Classified(result),
+        None => VersionProbeOutcome::Inconclusive,
+    }
+}
+
+/// Probe `GET /v1/version` on `addr` to determine whether a Freenet node
+/// answers there, not merely whether something accepts connections. With
+/// Freenet stopped (or a non-Freenet process squatting on one family), an
+/// unrelated local service would otherwise receive the link, and with it any
+/// secret in its path or query.
+pub(crate) fn probe_version_on(addr: SocketAddr) -> FreenetVersionMatch {
+    probe_version_on_with_timeout(addr, VERSION_PROBE_TIMEOUT)
+}
+
+fn probe_version_on_with_timeout(addr: SocketAddr, timeout: Duration) -> FreenetVersionMatch {
+    let outcome = probe_version_tcp(
+        addr,
+        timeout,
+        VERSION_PROBE_MAX_BYTES,
+        |bytes, saw_eof, hit_cap| {
+            let m = classify_freenet_version_response(&String::from_utf8_lossy(bytes), saw_eof);
+            if m != FreenetVersionMatch::NoMatch {
+                return Some(m);
+            }
+            if saw_eof || hit_cap || is_definitive_non_freenet(bytes) {
+                return Some(FreenetVersionMatch::NoMatch);
+            }
+            None
+        },
+    );
+    match outcome {
+        VersionProbeOutcome::Classified(m) => m,
+        VersionProbeOutcome::Refused | VersionProbeOutcome::Inconclusive => {
+            FreenetVersionMatch::NoMatch
+        }
+    }
+}
+
+/// Build the raw HTTP/1.1 `GET /v1/version` probe request for `host`.
+///
+/// Shared between `open_link` and startup port-conflict classification
+/// (`bin/freenet.rs`) so both emit the exact same RFC-valid request bytes
+/// without risk of whitespace or header drift.
+pub(crate) fn build_version_probe_request(host: impl std::fmt::Display) -> String {
+    format!(
+        "GET /v1/version HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    )
+}
+
+/// Framing mode declared by an HTTP/1.x response header block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HttpBodyFraming {
+    Chunked,
+    ContentLength(usize),
+    CloseDelimited,
+    /// Malformed or conflicting `Content-Length` header(s).
+    Invalid,
+}
+
+/// Whether raw HTTP response headers declare `Transfer-Encoding: chunked`.
+pub(crate) fn is_http_chunked(head: &str) -> bool {
+    head.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+        })
+    })
+}
+
+/// Determine the response body framing from raw HTTP headers.
+///
+/// Distinguishes valid `Content-Length`, `Transfer-Encoding: chunked`,
+/// close-delimited responses (no framing header), and invalid/conflicting
+/// `Content-Length` headers so malformed values are never silently treated as
+/// close-delimited.
+pub(crate) fn http_body_framing(head: &str) -> HttpBodyFraming {
+    if is_http_chunked(head) {
+        return HttpBodyFraming::Chunked;
+    }
+    let mut parsed_len: Option<usize> = None;
+    for line in head.lines().skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        for part in value.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return HttpBodyFraming::Invalid;
+            }
+            let Ok(len) = trimmed.parse::<usize>() else {
+                return HttpBodyFraming::Invalid;
+            };
+            match parsed_len {
+                None => parsed_len = Some(len),
+                Some(prev) if prev == len => {}
+                Some(_) => return HttpBodyFraming::Invalid,
+            }
+        }
+    }
+    match parsed_len {
+        Some(len) => HttpBodyFraming::ContentLength(len),
+        None => HttpBodyFraming::CloseDelimited,
+    }
+}
+
+/// Decode a complete HTTP/1.1 chunked response body. Returns `None` if the
+/// chunk framing is incomplete, overflows `usize`, or is malformed.
+pub(crate) fn decode_complete_chunked_body(mut rest: &str) -> Option<String> {
+    let mut out = String::new();
+    loop {
+        let (size_line, after_size) = rest.split_once("\r\n")?;
+        let size_hex = size_line.split(';').next()?.trim();
+        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        if size == 0 {
+            if after_size.starts_with("\r\n") || after_size.contains("\r\n\r\n") {
+                return Some(out);
+            }
+            return None;
+        }
+        let next_offset = size.checked_add(2)?;
+        if after_size.len() < next_offset {
+            return None;
+        }
+        let chunk = after_size.get(..size)?;
+        if after_size.get(size..next_offset) != Some("\r\n") {
+            return None;
+        }
+        out.push_str(chunk);
+        rest = after_size.get(next_offset..)?;
+    }
+}
+
+/// Extract the complete decoded body of a raw HTTP response if its framing
+/// (`Content-Length`, `Transfer-Encoding: chunked`, or close-delimited at EOF)
+/// is complete. Returns `None` if the framed body is incomplete, invalid, or
+/// close-delimited without `eof == true`.
+pub(crate) fn complete_http_body_with_eof<'a>(
+    head: &str,
+    body: &'a str,
+    eof: bool,
+) -> Option<std::borrow::Cow<'a, str>> {
+    match http_body_framing(head) {
+        HttpBodyFraming::Chunked => decode_complete_chunked_body(body).map(std::borrow::Cow::Owned),
+        HttpBodyFraming::ContentLength(expected_len) => {
+            if body.len() < expected_len {
+                return None;
+            }
+            Some(std::borrow::Cow::Borrowed(body.get(..expected_len)?))
+        }
+        HttpBodyFraming::CloseDelimited => {
+            if eof {
+                Some(std::borrow::Cow::Borrowed(body))
+            } else {
+                None
+            }
+        }
+        HttpBodyFraming::Invalid => None,
+    }
+}
+
+/// Strength of a `/v1/version` HTTP response match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FreenetVersionMatch {
+    /// HTTP 200 with a complete `{"version": "<non-empty>"}` JSON body AND
+    /// the product-specific `x-freenet-node: true` response header.
+    /// `instance` is the node's per-process `x-freenet-instance` id, if sent.
+    Verified { instance: Option<u64> },
+    /// HTTP 200 with a complete `{"version": "<non-empty>"}` JSON body,
+    /// without `x-freenet-node: true` (older Freenet builds prior to the
+    /// identity header, or an unrelated server with a generic `/v1/version`).
+    Legacy,
+    /// Not a complete Freenet `/v1/version` response.
+    NoMatch,
+}
+
+fn has_freenet_node_header(head: &str) -> bool {
+    head.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim()
+                .eq_ignore_ascii_case(freenet::server::FREENET_NODE_HEADER)
+                && value.trim().eq_ignore_ascii_case("true")
+        })
+    })
+}
+
+fn freenet_instance_id(head: &str) -> Option<u64> {
+    head.lines().skip(1).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if !name
+            .trim()
+            .eq_ignore_ascii_case(freenet::server::FREENET_INSTANCE_HEADER)
+        {
+            return None;
+        }
+        u64::from_str_radix(value.trim(), 16).ok()
+    })
+}
+
+/// Classify a raw HTTP response to `GET /v1/version`, distinguishing a
+/// product-verified Freenet response (`x-freenet-node: true`) from a legacy
+/// `{"version": "..."}` response (older Freenet nodes).
+pub(crate) fn classify_freenet_version_response(response: &str, eof: bool) -> FreenetVersionMatch {
+    let Some((head, body)) = response.split_once("\r\n\r\n") else {
+        return FreenetVersionMatch::NoMatch;
+    };
+    let status_ok = head.lines().next().is_some_and(|l| {
+        let mut parts = l.split_whitespace();
+        matches!(parts.next(), Some("HTTP/1.1" | "HTTP/1.0")) && parts.next() == Some("200")
+    });
+    if !status_ok {
+        return FreenetVersionMatch::NoMatch;
+    }
+    let Some(complete_body) = complete_http_body_with_eof(head, body, eof) else {
+        return FreenetVersionMatch::NoMatch;
+    };
+    let has_version = serde_json::from_str::<serde_json::Value>(complete_body.trim())
+        .ok()
+        .and_then(|v| v.get("version")?.as_str().map(str::to_owned))
+        .is_some_and(|v| !v.is_empty());
+    if !has_version {
+        return FreenetVersionMatch::NoMatch;
+    }
+    if has_freenet_node_header(head) {
+        FreenetVersionMatch::Verified {
+            instance: freenet_instance_id(head),
+        }
+    } else {
+        FreenetVersionMatch::Legacy
+    }
+}
+
+/// Pure check of a raw HTTP response to `GET /v1/version` (assuming the read
+/// reached EOF or complete framing).
+#[cfg(test)]
+pub(crate) fn looks_like_freenet_version_response(response: &str) -> bool {
+    !matches!(
+        classify_freenet_version_response(response, true),
+        FreenetVersionMatch::NoMatch
+    )
 }
 
 // ── Opening things ──────────────────────────────────────────────────────────
@@ -413,7 +864,7 @@ fn dry_run() -> bool {
     std::env::var_os(DRY_RUN_ENV_VAR).is_some_and(|v| !v.is_empty())
 }
 
-/// Open `target` (an `http://127.0.0.1` URL or a local file path) in the
+/// Open `target` (a local Freenet URL or a local file path) in the
 /// default browser. The target is always a single argument; no shell.
 fn launch(target: &str) -> Result<()> {
     if dry_run() {
@@ -692,9 +1143,11 @@ pub fn handle_link(link: &str, wait: Duration, config_dir: Option<&Path>) -> Han
             return HandleOutcome::Invalid(e);
         }
     };
-    let port = configured_port(config_dir);
-    let local_url = target.local_url(port);
-    if node_is_listening(port, wait) {
+    let (address, port) = configured_endpoint(config_dir);
+    let addrs = candidate_addrs(address, port);
+    let fallback_addr = addrs[0];
+    if let Some(addr) = find_answering_addr(&addrs, wait) {
+        let local_url = target.local_url(addr);
         match launch(&local_url) {
             Ok(()) => HandleOutcome::OpenedLocal(local_url),
             Err(err) => {
@@ -703,6 +1156,7 @@ pub fn handle_link(link: &str, wait: Duration, config_dir: Option<&Path>) -> Han
             }
         }
     } else {
+        let local_url = target.local_url(fallback_addr);
         let page = FallbackPage::NotRunning { port };
         if let Err(err) = show_fallback_page(&page) {
             tracing::warn!(error = %err, "could not show the not-running page");
@@ -717,8 +1171,9 @@ pub fn handle_link(link: &str, wait: Duration, config_dir: Option<&Path>) -> Han
 ///
 /// This is what the operating system runs when you click a `freenet://` link
 /// (for example the "Open in Freenet" button on freenet.org/open). It opens
-/// `http://127.0.0.1:<port>/v1/contract/web/<contract-id>/...` using the port
-/// from your Freenet config.
+/// `http://127.0.0.1:<port>/v1/contract/web/<contract-id>/...` (or `[::1]` /
+/// your configured `ws-api-address`) using the endpoint from your Freenet
+/// config, once the node answers on its configured address.
 #[derive(Args, Debug, Clone)]
 pub struct OpenCommand {
     /// The freenet:// link. Exactly one; registered handlers pass it after `--`.
@@ -770,14 +1225,23 @@ impl OpenCommand {
                 std::process::exit(1);
             }
             HandleOutcome::NodeNotRunning(_) => {
-                // Only the port: the link itself can carry secrets in its
-                // fragment (e.g. River invites), and stderr from a
-                // browser-launched handler usually ends up in the journal.
-                eprintln!(
-                    "Freenet is not running (nothing answered on 127.0.0.1:{}). Start it \
-                     with `freenet service start`, then open the link again.",
-                    configured_port(config_dir)
-                );
+                // Only the probed endpoint addresses: the link itself can carry
+                // secrets in its fragment (e.g. River invites), and stderr from
+                // a browser-launched handler usually ends up in the journal.
+                let (address, port) = configured_endpoint(config_dir);
+                let checked = candidate_addrs(address, port)[0];
+                if is_local_ip(checked.ip()) {
+                    eprintln!(
+                        "Freenet is not running (nothing answered on {checked}). Start it \
+                         with `freenet service start`, then open the link again."
+                    );
+                } else {
+                    eprintln!(
+                        "Freenet was not contacted: this machine does not have the \
+                         configured address {}. Check `ws-api-address` in config.toml.",
+                        checked.ip()
+                    );
+                }
                 std::process::exit(1);
             }
             HandleOutcome::Invalid(e) => {
@@ -913,29 +1377,45 @@ mod tests {
         }
     }
 
-    /// The output is always the fixed loopback prefix plus the validated
+    /// The output is always the fixed endpoint prefix plus the validated
     /// input, whatever the input tries.
     #[test]
-    fn local_url_is_fixed_loopback_prefix() {
+    fn local_url_uses_fixed_endpoint_prefix() {
+        let v4: SocketAddr = "127.0.0.1:7509".parse().unwrap();
+        let v4_alt: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let v6: SocketAddr = "[::1]:7509".parse().unwrap();
+        let specific: SocketAddr = "127.0.0.5:7509".parse().unwrap();
         let t = parse_freenet_link(&format!("freenet://{RIVER}/a?b=c#d")).unwrap();
         assert_eq!(
-            t.local_url(7509),
+            t.local_url(v4),
             format!("http://127.0.0.1:7509/v1/contract/web/{RIVER}/a?b=c#d")
         );
         assert_eq!(
-            t.local_url(12345),
+            t.local_url(v4_alt),
             format!("http://127.0.0.1:12345/v1/contract/web/{RIVER}/a?b=c#d")
+        );
+        assert_eq!(
+            t.local_url(v6),
+            format!("http://[::1]:7509/v1/contract/web/{RIVER}/a?b=c#d")
+        );
+        assert_eq!(
+            t.local_url(specific),
+            format!("http://127.0.0.5:7509/v1/contract/web/{RIVER}/a?b=c#d")
         );
         // An '@' cannot turn the id into userinfo: it is never in the host position.
         let t = parse_freenet_link(&format!("freenet://{RIVER}/@evil.example")).unwrap();
         assert!(
-            t.local_url(7509)
+            t.local_url(v4)
                 .starts_with("http://127.0.0.1:7509/v1/contract/web/")
+        );
+        assert!(
+            t.local_url(v6)
+                .starts_with("http://[::1]:7509/v1/contract/web/")
         );
         let t = parse_freenet_link(&format!("freenet://{RIVER}#@evil.example:80")).unwrap();
         assert!(
-            t.local_url(7509)
-                .starts_with("http://127.0.0.1:7509/v1/contract/web/")
+            t.local_url(v6)
+                .starts_with("http://[::1]:7509/v1/contract/web/")
         );
     }
 
@@ -1016,6 +1496,40 @@ mod tests {
         assert_eq!(configured_port(Some(empty.path())), DEFAULT_PORT);
     }
 
+    /// #6779: `freenet local` keeps its config in `local/`. With no shared
+    /// file (only `freenet local` has run) its port is used; with one, the
+    /// service's port wins even when the shared file names no port.
+    #[test]
+    fn configured_port_reads_the_local_file_only_without_a_shared_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join(freenet::config::LOCAL_CONFIG_SUBDIR);
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(local.join("config.toml"), "ws-api-port = 7510\n").unwrap();
+        assert_eq!(configured_port(Some(dir.path())), 7510);
+
+        std::fs::write(dir.path().join("config.toml"), "mode = \"network\"\n").unwrap();
+        assert_eq!(configured_port(Some(dir.path())), DEFAULT_PORT);
+
+        // A shared file an older `freenet local` left behind is not the
+        // service's: the local node's current port wins.
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "mode = \"local\"\nws-api-port = 7600\n",
+        )
+        .unwrap();
+        assert_eq!(configured_port(Some(dir.path())), 7510);
+
+        // That leftover file before any upgraded `freenet local` has run (no
+        // `local/` yet): its own port is the one in use.
+        let upgraded = tempfile::tempdir().unwrap();
+        std::fs::write(
+            upgraded.path().join("config.toml"),
+            "mode = \"local\"\nws-api-port = 7600\n",
+        )
+        .unwrap();
+        assert_eq!(configured_port(Some(upgraded.path())), 7600);
+    }
+
     #[test]
     fn fallback_pages_escape_and_carry_no_link_text() {
         let page = render_fallback_page(&FallbackPage::NotRunning { port: 7509 });
@@ -1072,10 +1586,123 @@ mod tests {
     }
 
     #[test]
+    fn address_comes_from_config_toml() {
+        assert_eq!(
+            address_from_config_toml("ws-api-address = \"::1\"\n"),
+            Some(IpAddr::V6(Ipv6Addr::LOCALHOST))
+        );
+        assert_eq!(
+            address_from_config_toml("ws-api-address = \"127.0.0.1\"\n"),
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
+        assert_eq!(
+            address_from_config_toml("ws-api-address = \" 127.0.0.5 \"\n"),
+            Some("127.0.0.5".parse().unwrap())
+        );
+        assert_eq!(
+            address_from_config_toml("ws-api-address = \"not-an-ip\"\n"),
+            None
+        );
+        assert_eq!(address_from_config_toml("ws-api-address = 123\n"), None);
+        assert_eq!(address_from_config_toml("ws-api-port = 7509\n"), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "ws-api-address = \"127.0.0.1\"\nws-api-port = 8123\n",
+        )
+        .unwrap();
+        assert_eq!(
+            configured_endpoint(Some(dir.path())),
+            (IpAddr::V4(Ipv4Addr::LOCALHOST), 8123)
+        );
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(
+            configured_endpoint(Some(empty.path())),
+            (DEFAULT_ADDRESS, DEFAULT_PORT)
+        );
+    }
+
+    #[test]
+    fn candidate_addrs_lists_the_primary_first() {
+        let v6_lo: SocketAddr = "[::1]:7509".parse().unwrap();
+        let v4_lo: SocketAddr = "127.0.0.1:7509".parse().unwrap();
+
+        assert_eq!(
+            candidate_addrs(IpAddr::V6(Ipv6Addr::LOCALHOST), 7509),
+            vec![v6_lo, v4_lo]
+        );
+        assert_eq!(
+            candidate_addrs(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 7509),
+            vec![v6_lo, v4_lo]
+        );
+        assert_eq!(
+            candidate_addrs(IpAddr::V4(Ipv4Addr::LOCALHOST), 7509),
+            vec![v4_lo, v6_lo]
+        );
+        assert_eq!(
+            candidate_addrs(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 7509),
+            vec![v4_lo, v6_lo]
+        );
+        let specific_v4: IpAddr = "127.0.0.5".parse().unwrap();
+        assert_eq!(
+            candidate_addrs(specific_v4, 7509),
+            vec![SocketAddr::new(specific_v4, 7509)]
+        );
+        let specific_v6: IpAddr = "fd00::1".parse().unwrap();
+        assert_eq!(
+            candidate_addrs(specific_v6, 7509),
+            vec![SocketAddr::new(specific_v6, 7509)]
+        );
+    }
+
+    #[test]
+    fn is_local_ip_rejects_an_address_this_machine_does_not_hold() {
+        assert!(is_local_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        // TEST-NET-1 (RFC 5737) is never assigned to an interface.
+        assert!(!is_local_ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
+    }
+
+    #[test]
+    fn an_address_this_machine_does_not_hold_is_never_probed() {
+        let addr: SocketAddr = "192.0.2.1:7509".parse().unwrap();
+        let found =
+            find_answering_addr_with(&[addr], Duration::ZERO, |_| false, |a| panic!("probed {a}"));
+        assert_eq!(found, None);
+    }
+
+    #[test]
+    fn select_answering_addr_requires_the_primary() {
+        use FreenetVersionMatch::{Legacy, NoMatch, Verified};
+        let v6: SocketAddr = "[::1]:7509".parse().unwrap();
+        let v4: SocketAddr = "127.0.0.1:7509".parse().unwrap();
+        let id = |n| Verified { instance: Some(n) };
+        let none = Verified { instance: None };
+        let pick = |on_v6: FreenetVersionMatch, on_v4: FreenetVersionMatch| {
+            select_answering_addr_with(&[v6, v4], |a| if a == v6 { on_v6 } else { on_v4 })
+        };
+
+        // The same node on both: IPv4.
+        assert_eq!(pick(id(1), id(1)), Some(v4));
+        // Anything not proven to be the same node loses to the primary.
+        for on_v4 in [id(2), none, Legacy, NoMatch] {
+            assert_eq!(pick(id(1), on_v4), Some(v6), "{on_v4:?}");
+        }
+        assert_eq!(pick(none, none), Some(v6));
+        assert_eq!(pick(Legacy, id(2)), Some(v6));
+        // A silent primary is never replaced by the companion.
+        for on_v4 in [id(1), none, Legacy, NoMatch] {
+            assert_eq!(pick(NoMatch, on_v4), None, "{on_v4:?}");
+        }
+        // An IPv4 primary is used as is.
+        assert_eq!(select_answering_addr_with(&[v4, v6], |_| id(1)), Some(v4));
+    }
+
+    #[test]
     fn a_listener_that_is_not_freenet_is_not_the_node() {
         // Something listening that does not answer like Freenet.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             use std::io::{Read, Write};
             if let Ok((mut conn, _)) = listener.accept() {
@@ -1084,27 +1711,108 @@ mod tests {
                 drop(conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"));
             }
         });
-        assert!(!freenet_answers_on(port));
+        assert_eq!(probe_version_on(addr), FreenetVersionMatch::NoMatch);
         server.join().unwrap();
     }
 
     #[test]
-    fn a_listener_answering_like_freenet_is_the_node() {
+    fn probe_version_on_does_not_hang_on_keepalive_non_freenet_server() {
+        for reply in [
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi".as_slice(),
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found".as_slice(),
+            b"SSH-2.0-OpenSSH_9.6\r\n".as_slice(),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let server = std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                if let Ok((mut conn, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    drop(conn.read(&mut buf));
+                    drop(conn.write_all(reply));
+                    // Hold the socket open until the probe returns.
+                    done_rx.recv().ok();
+                }
+            });
+            let start = Instant::now();
+            let result = probe_version_on(addr);
+            let elapsed = start.elapsed();
+            done_tx.send(()).ok();
+            server.join().unwrap();
+            assert_eq!(result, FreenetVersionMatch::NoMatch);
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "keep-alive non-Freenet response stalled probe for {elapsed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn probe_version_on_enforces_overall_deadline_against_trickle_listener() {
+        use std::io::Write;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
         let server = std::thread::spawn(move || {
-            use std::io::{Read, Write};
             if let Ok((mut conn, _)) = listener.accept() {
-                let mut buf = [0u8; 1024];
-                let n = conn.read(&mut buf).unwrap_or(0);
-                assert!(String::from_utf8_lossy(&buf[..n]).starts_with("GET /v1/version "));
-                drop(conn.write_all(
-                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n{\"version\":\"0.2.139\"}",
-                ));
+                drop(conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n"));
+                while !stop_srv.load(Ordering::Relaxed) {
+                    if conn.write_all(b"X").is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
             }
         });
-        assert!(freenet_answers_on(port));
+
+        let start = Instant::now();
+        let result = probe_version_on_with_timeout(addr, Duration::from_millis(150));
+        let elapsed = start.elapsed();
+
+        stop.store(true, Ordering::Relaxed);
         server.join().unwrap();
+        assert_eq!(result, FreenetVersionMatch::NoMatch);
+        assert!(
+            elapsed < Duration::from_millis(1000),
+            "overall deadline must bound trickle reads, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_listener_answering_like_freenet_is_the_node() {
+        let mut addrs = vec![std::net::SocketAddr::from(([127, 0, 0, 1], 0))];
+        if std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok() {
+            addrs.push(std::net::SocketAddr::from((Ipv6Addr::LOCALHOST, 0)));
+        }
+        for bind_addr in addrs {
+            let listener = std::net::TcpListener::bind(bind_addr).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                if let Ok((mut conn, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let n = conn.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    assert!(req.starts_with("GET /v1/version "));
+                    assert!(req.contains(&format!("Host: {addr}\r\n")));
+                    drop(conn.write_all(
+                        b"HTTP/1.1 200 OK\r\nx-freenet-node: true\r\ncontent-type: application/json\r\nContent-Length: 21\r\n\r\n{\"version\":\"0.2.139\"}",
+                    ));
+                }
+            });
+            assert_eq!(
+                probe_version_on(addr),
+                FreenetVersionMatch::Verified { instance: None }
+            );
+            server.join().unwrap();
+        }
     }
 
     #[test]
@@ -1121,7 +1829,63 @@ mod tests {
         assert!(!looks_like_freenet_version_response(
             "HTTP/1.1 200 OK\r\n\r\n{\"version\":1}"
         ));
+        assert!(!looks_like_freenet_version_response(
+            "HTTP/1.1 200 OK\r\n\r\n{\"version\":\"\"}"
+        ));
         assert!(!looks_like_freenet_version_response("garbage"));
+        // Reject non-200 status codes that merely start with "200"
+        assert!(!looks_like_freenet_version_response(
+            "HTTP/1.1 2000 Weird\r\n\r\n{\"version\":\"0.2.139\"}"
+        ));
+        // Reject incomplete Content-Length body even if prefix parses as JSON
+        assert!(!looks_like_freenet_version_response(
+            "HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{\"version\":\"0.2.139\"}"
+        ));
+        // Accept complete chunked transfer encoding
+        assert!(looks_like_freenet_version_response(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n15\r\n{\"version\":\"0.2.139\"}\r\n0\r\n\r\n"
+        ));
+        // Reject incomplete chunked body (missing terminating 0-chunk)
+        assert!(!looks_like_freenet_version_response(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n15\r\n{\"version\":\"0.2.139\"}\r\n"
+        ));
+        // Hostile / huge chunk sizes must return None without overflowing `size + 2`.
+        assert_eq!(
+            decode_complete_chunked_body("FFFFFFFFFFFFFFFF\r\nfoo\r\n"),
+            None
+        );
+        assert_eq!(
+            decode_complete_chunked_body("FFFFFFFFFFFFFFFE\r\nfoo\r\n"),
+            None
+        );
+        assert_eq!(decode_complete_chunked_body("nothex\r\nfoo\r\n"), None);
+        // Invalid or conflicting Content-Length must be classified as Invalid, not CloseDelimited.
+        assert_eq!(
+            http_body_framing("HTTP/1.1 200 OK\r\nContent-Length: nope"),
+            HttpBodyFraming::Invalid
+        );
+        assert_eq!(
+            http_body_framing("HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Length: 20"),
+            HttpBodyFraming::Invalid
+        );
+        assert!(!looks_like_freenet_version_response(
+            "HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\n{\"version\":\"0.2.139\"}"
+        ));
+        // Close-delimited responses are only complete at EOF (never accept a JSON prefix mid-stream).
+        assert_eq!(
+            classify_freenet_version_response(ok, false),
+            FreenetVersionMatch::NoMatch
+        );
+        assert_eq!(
+            classify_freenet_version_response(ok, true),
+            FreenetVersionMatch::Legacy
+        );
+        // Product-specific identity header upgrades match to Verified even mid-stream when framed.
+        let verified = "HTTP/1.1 200 OK\r\nx-freenet-node: true\r\nContent-Length: 21\r\n\r\n{\"version\":\"0.2.139\"}";
+        assert_eq!(
+            classify_freenet_version_response(verified, false),
+            FreenetVersionMatch::Verified { instance: None }
+        );
     }
 
     /// The macOS in-app handler waits for a node LaunchServices just started:
@@ -1129,24 +1893,22 @@ mod tests {
     #[test]
     fn polling_keeps_trying_until_the_node_answers() {
         let mut calls = 0;
-        assert!(poll_until(
-            Duration::from_secs(5),
-            Duration::from_millis(1),
-            || {
+        assert_eq!(
+            poll_until_some(Duration::from_secs(5), Duration::from_millis(1), || {
                 calls += 1;
-                calls == 3
-            }
-        ));
+                (calls == 3).then_some(calls)
+            }),
+            Some(3)
+        );
         assert_eq!(calls, 3);
         let mut calls = 0;
-        assert!(!poll_until(
-            Duration::ZERO,
-            Duration::from_millis(1),
-            || {
+        assert_eq!(
+            poll_until_some(Duration::ZERO, Duration::from_millis(1), || {
                 calls += 1;
-                false
-            }
-        ));
+                Option::<u16>::None
+            }),
+            None
+        );
         assert_eq!(calls, 1, "at least, and with no wait exactly, one attempt");
     }
 }

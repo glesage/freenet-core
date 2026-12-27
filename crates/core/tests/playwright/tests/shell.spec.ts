@@ -758,6 +758,7 @@ test("browser Back restores the previous subpage via the popstate handler (#3839
 }) => {
   await page.goto(shellUrl!);
   const frame = await fixtureFrame(page);
+  const startUrl = page.url();
 
   // Navigate forward to page 2 (in-place hop, pushes a history entry).
   await frame.locator("#same-origin-link").click();
@@ -765,25 +766,217 @@ test("browser Back restores the previous subpage via the popstate handler (#3839
     page.frameLocator("iframe#app").locator("#page2-title"),
   ).toBeVisible();
   await expect(page).toHaveURL(/page2\.html/);
+  // No assertion on history.length: Chromium updates it in the page
+  // asynchronously, so a read right after the hop can lag (seen once: 2
+  // before and 2 after). The Back/Forward assertions below are what fail
+  // when a hop adds a second entry for the frame (#6550).
 
   // Browser Back must fire the bridge's popstate handler, which restores the
   // iframe to the PREVIOUS subpage (index) rather than leaving it on page 2 or
-  // blanking it. Restoring iframe.src is exactly the behaviour the popstate
-  // handler owns (path_handlers.rs SHELL_BRIDGE_JS popstate listener), so we
-  // assert on the iframe content — the observable effect of that handler.
-  //
-  // We deliberately do NOT assert on the top-level address-bar URL here: the
-  // forward hop used history.pushState, so going back is a popstate event that
-  // only swaps iframe.src and never triggers a document load. Whether/when the
-  // browser's address bar reverts on a scripted history.back() is a browser
-  // history detail, not part of the bridge's contract, and asserting it is
-  // flaky under headless automation. The forward-navigate test above already
-  // pins the address-bar behaviour for the push direction.
-  await page.evaluate(() => window.history.back());
+  // blanking it, and the address bar must show the page the iframe shows
+  // (#6550): reloading or copying it after Back must give index, not page 2.
+  await page.goBack();
   await expect(page.frameLocator("iframe#app").locator("#title")).toBeVisible();
   await expect(
     page.frameLocator("iframe#app").locator("#page2-title"),
   ).toHaveCount(0);
+  await expect(page).toHaveURL(startUrl);
+
+  // Forward returns to page 2, in the iframe and in the address bar. A
+  // restore that navigated the iframe with a new history entry would have
+  // cut the forward entry off, so this also pins that the restore replaces.
+  await page.goForward();
+  await expect(
+    page.frameLocator("iframe#app").locator("#page2-title"),
+  ).toBeVisible();
+  await expect(page).toHaveURL(new URL("page2.html", startUrl).href);
+
+  // And Back once more lands on index again, not on a stale extra entry.
+  await page.goBack();
+  await expect(page.frameLocator("iframe#app").locator("#title")).toBeVisible();
+  await expect(page).toHaveURL(startUrl);
+});
+
+test("an in-place hop keeps the link's query in the address bar, without the shell's routing params (#6550)", async ({
+  page,
+}) => {
+  await page.goto(shellUrl!);
+  const frame = await fixtureFrame(page);
+  // A same-contract link carrying an app query, plus the routing params the
+  // node strips (`__sandbox`, `authToken`) and the shell's own recovery stamp
+  // (`_freload`), which must not reach the address bar either.
+  await frame.locator("body").evaluate((body) => {
+    const a = document.createElement("a");
+    a.id = "query-link";
+    a.href = "page2.html?room=abc&__sandbox=1&authToken=x&_freload=1&n=2#sec";
+    a.textContent = "page 2 with a query";
+    body.appendChild(a);
+  });
+  await frame.locator("#query-link").click();
+  await expect(
+    page.frameLocator("iframe#app").locator("#page2-title"),
+  ).toBeVisible();
+  await expect(page).toHaveURL(/\/page2\.html\?room=abc&n=2#sec$/);
+
+  // A reload of that address bar serves the same page with the same query.
+  await page.reload();
+  await expect(
+    page.frameLocator("iframe#app").locator("#page2-title"),
+  ).toBeVisible();
+  await expect(page).toHaveURL(/\/page2\.html\?room=abc&n=2#sec$/);
+  const frameSearch = await page
+    .frameLocator("iframe#app")
+    .locator("body")
+    .evaluate(() => location.search);
+  expect(frameSearch).toContain("room=abc");
+  expect(frameSearch).toContain("n=2");
+
+  // Back and Forward across a hop whose entry carries a query: the popstate
+  // restore compares the frame URL with history.state.iframePath, query
+  // included, so this is the case that would reload the wrong page.
+  await page.goto(shellUrl!);
+  const frame2 = await fixtureFrame(page);
+  const indexUrl = page.url();
+  await frame2.locator("body").evaluate((body) => {
+    const a = document.createElement("a");
+    a.id = "query-link";
+    a.href = "page2.html?room=abc&n=2#sec";
+    a.textContent = "page 2 with a query";
+    body.appendChild(a);
+  });
+  await frame2.locator("#query-link").click();
+  await expect(
+    page.frameLocator("iframe#app").locator("#page2-title"),
+  ).toBeVisible();
+  const queryUrl = new URL("page2.html?room=abc&n=2#sec", indexUrl).href;
+  await expect(page).toHaveURL(queryUrl);
+  await page.goBack();
+  await expect(page.frameLocator("iframe#app").locator("#title")).toBeVisible();
+  await expect(page).toHaveURL(indexUrl);
+  await page.goForward();
+  await expect(
+    page.frameLocator("iframe#app").locator("#page2-title"),
+  ).toBeVisible();
+  await expect(page).toHaveURL(queryUrl);
+  expect(
+    await page
+      .frameLocator("iframe#app")
+      .locator("body")
+      .evaluate(() => location.search),
+  ).toContain("room=abc");
+});
+
+test("Back onto an entry whose fragment the app set keeps the app's sockets open (#6550)", async ({
+  page,
+}) => {
+  await page.goto(shellUrl!);
+  await fixtureFrame(page);
+  const base = page.url().split("#")[0];
+  const appFrame = page.frames().find((f) => f !== page.mainFrame())!;
+  const u = new URL(shellUrl!);
+  const wsUrl = `ws://${u.host}/v1/contract/command?encodingProtocol=native`;
+
+  // An app socket, which the shell proxies (`WebSocket` in the frame is the
+  // injected shim). The popstate restore closes every proxied socket before
+  // it navigates the frame, so a restore that should have been a no-op is
+  // visible as a close here.
+  const opened = await appFrame.evaluate(
+    (url: string) =>
+      new Promise<string>((resolve) => {
+        const w = window as any;
+        w.__closed = false;
+        const ws = new WebSocket(url);
+        w.__ws = ws;
+        const timer = setTimeout(() => resolve("timeout"), 15_000);
+        ws.onopen = () => {
+          clearTimeout(timer);
+          resolve("open");
+        };
+        ws.onerror = () => {
+          clearTimeout(timer);
+          resolve("failed");
+        };
+        ws.onclose = () => {
+          w.__closed = true;
+        };
+      }),
+    wsUrl,
+  );
+  expect(opened).toBe("open");
+
+  // The app reports its fragment through the bridge's `hash` message. The
+  // shell writes it into the current entry (address bar and
+  // history.state.iframePath) and must record that the frame is on it, or a
+  // later popstate onto this entry is taken for a different page.
+  await appFrame.evaluate(() => {
+    parent.postMessage(
+      { __freenet_shell__: true, type: "hash", hash: "#x" },
+      "*",
+    );
+  });
+  await expect(page).toHaveURL(`${base}#x`);
+
+  // A new top-level entry with no shell state (a fragment typed in the
+  // address bar), then Back onto the entry the app's fragment was written to.
+  await page.evaluate(() => {
+    location.hash = "#z";
+  });
+  await expect(page).toHaveURL(`${base}#z`);
+  await page.goBack();
+  await expect(page).toHaveURL(`${base}#x`);
+  // A wrong restore closes the socket from the popstate handler, and the
+  // close reaches the frame within a few hundred ms against a local node.
+  // This wait only serves the negative assertion below; the mutation check
+  // (drop the iframeUrl update in the hash handler) makes it fail.
+  await page.waitForTimeout(1500);
+  expect(await appFrame.evaluate(() => (window as any).__closed)).toBe(false);
+  expect(await appFrame.evaluate(() => (window as any).__ws.readyState)).toBe(1);
+});
+
+test("Back and Forward across two in-place hops keep the address bar on the page shown (#6550)", async ({
+  page,
+}) => {
+  await page.goto(shellUrl!);
+  const frame = await fixtureFrame(page);
+  const a = page.url();
+  const b = new URL("page2.html", a).href;
+  const c = new URL("no-title.html", a).href;
+
+  await frame.locator("#same-origin-link").click();
+  await expect(
+    page.frameLocator("iframe#app").locator("#page2-title"),
+  ).toBeVisible();
+  await expect(page).toHaveURL(b);
+  // page 2 has no link to page 3, so add one.
+  await page
+    .frameLocator("iframe#app")
+    .locator("body")
+    .evaluate((body) => {
+      const l = document.createElement("a");
+      l.id = "to-c";
+      l.href = "no-title.html";
+      l.textContent = "page 3";
+      body.appendChild(l);
+    });
+  await page.frameLocator("iframe#app").locator("#to-c").click();
+  await expect(
+    page.frameLocator("iframe#app").locator("#no-title-page"),
+  ).toBeVisible();
+  await expect(page).toHaveURL(c);
+
+  await page.goBack();
+  await expect(
+    page.frameLocator("iframe#app").locator("#page2-title"),
+  ).toBeVisible();
+  await expect(page).toHaveURL(b);
+  await page.goBack();
+  await expect(page.frameLocator("iframe#app").locator("#title")).toBeVisible();
+  await expect(page).toHaveURL(a);
+  await page.goForward();
+  await expect(
+    page.frameLocator("iframe#app").locator("#page2-title"),
+  ).toBeVisible();
+  await expect(page).toHaveURL(b);
 });
 
 test("browser tab title reflects the contract's own <title>, with no bespoke sender required", async ({
@@ -880,4 +1073,70 @@ test("navigating to a page with no <title> at all leaves the tab on the previous
   // The iframe has genuinely navigated to the titleless page (confirmed
   // above), but the tab title must be UNCHANGED from before the hop.
   await expect(page).toHaveTitle("Freenet shell smoke-test fixture");
+});
+
+// #6629: an app that saves a file the ordinary way (`<a download>` on a blob:
+// URL) got nothing in Firefox and WebKit, which check that navigation against
+// the SHELL's frame-src. Only fails there; Chromium never enforced it.
+test("a blob: download started in the app frame reaches the user", async ({
+  page,
+}) => {
+  await page.goto(shellUrl!);
+  const frame = await fixtureFrame(page);
+  const download = page.waitForEvent("download", { timeout: 15_000 });
+  await frame.locator("#title").evaluate(() => {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(
+      new Blob(['{"ok":true}'], { type: "application/json" }),
+    );
+    a.download = "backup.json";
+    document.body.appendChild(a);
+    a.click();
+  });
+  expect((await download).suggestedFilename()).toBe("backup.json");
+});
+
+// The other side of allowing blob: in the shell's frame-src: the app can now
+// load a blob: document into its own frame. It must stay as confined as the
+// app itself: an opaque origin, no way into the shell, and no shared cookies or
+// storage. Cookies are checked by effect, not by exception: WebKit returns an
+// empty document.cookie for the blob: document where the others throw.
+test("a blob: document in the app frame stays sandboxed", async ({ page }) => {
+  await page.goto(shellUrl!);
+  const frame = await fixtureFrame(page);
+  await page.evaluate(() => {
+    document.cookie = "shellcanary=1";
+    addEventListener("message", (e) => {
+      if (e.data?.blobProbe) (window as any).__blobProbe = e.data.blobProbe;
+    });
+  });
+  const probe = `(() => {
+    const attempt = (f) => { try { return "got:" + f(); } catch (e) { return e.name; } };
+    return {
+      origin: self.origin,
+      parentDocument: attempt(() => parent.document.title),
+      storage: attempt(() => localStorage.length),
+      cookie: attempt(() => { document.cookie = "blobcanary=1"; return document.cookie; }),
+    };
+  })()`;
+  await frame.locator("#title").evaluate((_, p) => {
+    const html =
+      `<script>parent.postMessage({ blobProbe: { ...${p}, ` +
+      `protocol: location.protocol } }, "*");</` +
+      `script>`;
+    location.href = URL.createObjectURL(
+      new Blob([html], { type: "text/html" }),
+    );
+  }, probe);
+  await page.waitForFunction(() => (window as any).__blobProbe);
+  const blob = await page.evaluate(() => (window as any).__blobProbe);
+
+  expect(blob.protocol).toBe("blob:");
+  expect(blob.origin).toBe("null");
+  expect(blob.parentDocument).toBe("SecurityError");
+  expect(blob.storage).toBe("SecurityError");
+  expect(blob.cookie).not.toContain("shellcanary");
+  const shellCookie = await page.evaluate(() => document.cookie);
+  expect(shellCookie).toContain("shellcanary");
+  expect(shellCookie).not.toContain("blobcanary");
 });

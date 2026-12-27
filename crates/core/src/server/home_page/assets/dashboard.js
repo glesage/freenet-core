@@ -10,9 +10,11 @@
  * off `[data-theme='light']` directly, with hardcoded colours rather than
  * those variables — every warning banner, NAT diagnostic, health banner and
  * verdict badge among them. An OS-light operator therefore got light page
- * chrome with dark-locked components on top: `.warning` rendering #fbbf24
- * amber on a #f7f5f2 background, which is harder to read than either theme
- * done properly.
+ * chrome with dark-locked components on top: `.warning` rendering a bright
+ * amber on a pale background, which is harder to read than either theme
+ * done properly. (Those per-component light rules have since been folded
+ * into theme-aware colour tokens in style.css; stamping still matters for
+ * anything keyed on the attribute.)
  *
  * Stamping the RESOLVED value fixes all 24 at once, because they were already
  * written correctly — they were simply never reached. The preference stays in
@@ -46,7 +48,67 @@
     'data-theme',
     resolveTheme(pref, prefersLight),
   );
+  var storedDashTab = null;
+  try {
+    storedDashTab = sessionStorage.getItem('activeDashTab');
+  } catch (e) {
+    /* sessionStorage unavailable — resolve from hash or default */
+  }
+  document.documentElement.setAttribute(
+    'data-dash-tab',
+    resolveDashboardTab(window.location.hash, storedDashTab),
+  );
 })();
+
+var dashTabMemory = null;
+
+function dashTabGet() {
+  if (dashTabMemory !== null) return dashTabMemory;
+  try {
+    return sessionStorage.getItem('activeDashTab');
+  } catch (e) {
+    return null;
+  }
+}
+
+function dashTabSet(value) {
+  dashTabMemory = value;
+  try {
+    sessionStorage.setItem('activeDashTab', value);
+  } catch (e) {
+    /* memory copy above is the fallback */
+  }
+}
+
+/* dash-tab:BEGIN
+ *
+ * Resolves the top-level dashboard view ('apps' or 'diagnostics'). Extracted
+ * verbatim by `dashboard_tabs.test.mjs`. A recognised URL hash always wins
+ * over stored session state so deep links like `/#diagnostics` open directly. */
+function normalizeDashboardTab(value) {
+  if (value === 'diagnostics') return 'diagnostics';
+  if (value === 'apps') return 'apps';
+  return null;
+}
+
+/* A hash names a tab, or a card inside the Diagnostics tab ('#diag-peers'),
+ * which has to open that tab or the link would scroll to something hidden. */
+function dashboardTabFromHash(hash) {
+  if (typeof hash !== 'string') return null;
+  var raw = hash.replace(/^#/, '').toLowerCase();
+  if (raw.indexOf('diag-') === 0) return 'diagnostics';
+  return normalizeDashboardTab(raw);
+}
+
+function resolveDashboardTab(hash, storedTab) {
+  var fromHash = dashboardTabFromHash(hash);
+  if (fromHash) return fromHash;
+  var fromStore = normalizeDashboardTab(
+    typeof storedTab === 'string' ? storedTab.toLowerCase() : '',
+  );
+  return fromStore || 'apps';
+}
+/* dash-tab:END */
 
 /* The theme preference, with an in-memory fallback.
  *
@@ -174,7 +236,7 @@ function toggleTheme() {
 }
 
 /* ── Toast notifications ── */
-function showToast(msg, opts) {
+function toastContainer() {
   var container = document.getElementById('toast-container');
   if (!container) {
     container = document.createElement('div');
@@ -182,6 +244,11 @@ function showToast(msg, opts) {
     container.className = 'toast-container';
     document.body.appendChild(container);
   }
+  return container;
+}
+
+function showToast(msg, opts) {
+  var container = toastContainer();
   var t = document.createElement('div');
   t.className = 'toast' + (opts && opts.error ? ' toast-error' : '');
   t.textContent = msg;
@@ -257,8 +324,10 @@ function applySort(table, colIndex, dir) {
   });
   ths.forEach(function (h) {
     h.classList.remove('sort-asc', 'sort-desc');
+    h.removeAttribute('aria-sort');
   });
   th.classList.add(dir === 'desc' ? 'sort-desc' : 'sort-asc');
+  th.setAttribute('aria-sort', dir === 'desc' ? 'descending' : 'ascending');
 }
 
 function sortKey(table) {
@@ -500,9 +569,10 @@ function restoreTableFilters(focusState) {
          filtered and then scrolled down to read the matches was thrown back
          every five seconds. Measured: scrollY 3000 -> 231.
 
-         Suppressing that scroll turned out not to be portable. `preventScroll`
-         is honoured by Chromium and Firefox but not WebKit, and neither a
-         synchronous scroll reassignment nor one on the next animation frame
+         Suppressing that scroll turned out not to be portable for a text
+         field. (For links and buttons it is: see restoreMainFocus.)
+         `preventScroll` is honoured by Chromium and Firefox, but WebKit still
+         scrolls to the caret, and neither a synchronous scroll reassignment nor one on the next animation frame
          beat WebKit's deferred scroll-into-view — it still landed on 1341,
          deterministically, once the test stopped racing it.
 
@@ -536,8 +606,8 @@ function restoreTableFilters(focusState) {
  * Containment, not intersection, and the difference is the whole point. The
  * browser scrolls a focused element into view unless it is ENTIRELY visible,
  * so a box with only its top half on screen still gets scrolled — and WebKit
- * ignores `preventScroll`, so nothing stops it there. An intersection test
- * (`bottom > 0 && top < h`) would call that box "visible", let the focus
+ * ignores `preventScroll` for a text field, so nothing stops it there. An
+ * intersection test (`bottom > 0 && top < h`) would call that box "visible", let the focus
  * through, and reintroduce the jump for the partial-visibility band. It would
  * also make the claim at the focus() call ("focusing it cannot scroll
  * anywhere") false, which is how the bug would survive review: the comment
@@ -585,6 +655,199 @@ function captureFilterFocus() {
        and the replacement occupies the same position. */
     visible: isInViewport(el),
   };
+}
+
+/* ── Keeping the reader's place across a refresh ──
+   The refresh replaces every element in <main>, so focus is kept by describing
+   the focused element, then focusing the element in the new content that fits
+   the same description. Filter boxes are handled above, because they also
+   have a caret. */
+
+/* What stays the same about an element from one refresh to the next: its tag,
+   the nearest named container, and the value it acts on. Something that acts
+   on no value (a column header, the import button) is described by its
+   classes, without the ones that only show its current state. */
+function focusKey(el) {
+  var scope =
+    el.parentElement &&
+    el.parentElement.closest(
+      '[id], [data-table-id], [data-filter-for], .diag-jump, .counter-notes',
+    );
+  var parts = [
+    el.localName,
+    scope
+      ? scope.id ||
+        scope.getAttribute('data-table-id') ||
+        scope.getAttribute('data-filter-for') ||
+        scope.className
+      : '',
+  ];
+  var named = [
+    'id',
+    'href',
+    'data-copy',
+    'data-addr',
+    'data-bw-cap',
+    'data-telemetry-choice',
+  ].filter(function (name) {
+    return el.hasAttribute(name);
+  });
+  if (named.length > 0) {
+    named.forEach(function (name) {
+      parts.push(name + '=' + el.getAttribute(name));
+    });
+  } else {
+    el.classList.forEach(function (name) {
+      if (name !== 'copied' && name !== 'bw-preset-active') parts.push(name);
+    });
+  }
+  return parts.join('\n');
+}
+
+function elementsWithFocusKey(tag, key) {
+  return Array.prototype.filter.call(
+    document.querySelectorAll('main ' + tag),
+    function (el) {
+      return focusKey(el) === key;
+    },
+  );
+}
+
+/* Describe the focused element, or return null if it is not in <main>. Two
+   elements can share a description (the two column headers of one table), so
+   the position among those is part of it. */
+function captureMainFocus() {
+  var el = document.activeElement;
+  if (!el || !el.closest('main *') || el.classList.contains('tf-input')) {
+    return null;
+  }
+  var key = focusKey(el);
+  return {
+    tag: el.localName,
+    key: key,
+    index: elementsWithFocusKey(el.localName, key).indexOf(el),
+  };
+}
+
+/* Focus stays lost if the element is gone or hidden, for example the row of a
+   peer that disconnected or fell out of a collapsed table: moving to a
+   neighbour would put a different action under the reader's Enter key. */
+function restoreMainFocus(saved) {
+  if (!saved) return;
+  var el = elementsWithFocusKey(saved.tag, saved.key)[saved.index];
+  if (!el) return;
+  /* Reading its size makes the browser lay out the new content. Firefox lets a
+     wide table's scroll area take focus only once it knows that it scrolls. */
+  el.getBoundingClientRect();
+  el.focus({ preventScroll: true });
+}
+
+/* Is any text selected that the reader can see in `root`? Text stays selected
+   when a tab, a row or a <details> hides it, and must not hold up the refresh
+   then. A selection can also cross a hidden panel on its way to the edge of a
+   visible one, or cover only blank space. So look for a selected character in
+   text that is on screen. The first check is for a closed <details>, whose
+   content can still have a size. */
+function hasVisibleSelection(root) {
+  var sel = window.getSelection();
+  if (!sel || sel.isCollapsed || sel.toString().trim() === '') return false;
+  for (var i = 0; i < sel.rangeCount; i++) {
+    var range = sel.getRangeAt(i);
+    var texts = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    while (texts.nextNode()) {
+      var text = texts.currentNode;
+      if (!range.intersectsNode(text)) continue;
+      var from = text === range.startContainer ? range.startOffset : 0;
+      var to = text === range.endContainer ? range.endOffset : text.length;
+      if (
+        text.data.slice(from, to).trim() !== '' &&
+        text.parentElement.getClientRects().length > 0
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/* While text is selected the page stops updating, so say so. The status region
+   is added empty when the page loads, because screen readers announce text that
+   appears in a region they already know. */
+function addPausedRegion() {
+  var region = document.createElement('div');
+  region.id = 'refresh-paused';
+  region.setAttribute('role', 'status');
+  toastContainer().appendChild(region);
+}
+
+function setPausedNotice(paused) {
+  var region = document.getElementById('refresh-paused');
+  if (!region || paused === region.hasChildNodes()) return;
+  region.textContent = '';
+  if (!paused) return;
+  var notice = document.createElement('div');
+  notice.className = 'toast';
+  notice.textContent = 'Updates paused while text is selected';
+  region.appendChild(notice);
+}
+
+/* How far each wide table is scrolled sideways. The refresh puts it back to
+   zero, which on a phone would leave a focused column header off screen. */
+function captureTableScroll() {
+  var saved = {};
+  document.querySelectorAll('main .table-wrap').forEach(function (wrap) {
+    var table = wrap.querySelector('table[data-table-id]');
+    if (table) saved[table.getAttribute('data-table-id')] = wrap.scrollLeft;
+  });
+  return saved;
+}
+
+function restoreTableScroll(saved) {
+  document.querySelectorAll('main .table-wrap').forEach(function (wrap) {
+    var table = wrap.querySelector('table[data-table-id]');
+    var left = table && saved[table.getAttribute('data-table-id')];
+    if (left) wrap.scrollLeft = left;
+  });
+}
+
+/* ── Dialogs ── */
+
+/* Keep Tab inside the open dialog. Every step is made here and none is left to
+   the browser: Safari on macOS skips buttons by default, so its own next step
+   can leave the dialog from a control that is not the last. Focus can also be
+   on nothing, after a click on the dialog's text; Tab then starts at an end. */
+function trapTab(ev, modal) {
+  ev.preventDefault();
+  var controls = Array.prototype.filter.call(
+    modal.querySelectorAll('a[href], button, input, select, textarea'),
+    function (el) {
+      return !el.disabled && el.getClientRects().length > 0;
+    },
+  );
+  if (controls.length === 0) return;
+  var at = controls.indexOf(document.activeElement);
+  var next = ev.shiftKey ? (at === -1 ? 0 : at) - 1 : at + 1;
+  controls[(next + controls.length) % controls.length].focus();
+}
+
+/* Enable a dialog button again after its request failed. Disabling it dropped
+   its focus, so give that back unless the reader has moved on. */
+function enableAgain(button) {
+  if (!button) return;
+  button.disabled = false;
+  var active = document.activeElement;
+  if (!active || active === document.body) button.focus();
+}
+
+/* Hide a dialog and return focus to the button that opened it. The button is
+   looked up now, because a refresh may have replaced the one that was used. A
+   dialog that is already hidden must not take focus: an import can finish
+   after the reader closed its dialog and moved on. */
+function hideDialog(modal, openerSelector) {
+  if (!modal || modal.hidden) return;
+  modal.hidden = true;
+  var opener = document.querySelector(openerSelector);
+  if (opener) opener.focus({ preventScroll: true });
 }
 
 function handleFilterInput(input) {
@@ -865,7 +1128,7 @@ function openImportModal() {
 function closeImportModal() {
   var modal = document.getElementById('import-modal');
   if (!modal) return;
-  modal.hidden = true;
+  hideDialog(modal, '.import-open-btn');
   /* Clear the secret key (and the rest of the form) from the DOM on close. */
   var key = document.getElementById('import-key');
   if (key) key.value = '';
@@ -916,7 +1179,7 @@ function runImport() {
       });
     })
     .then(function (res) {
-      if (submit) submit.disabled = false;
+      enableAgain(submit);
       if (res.ok) {
         var imported = 0;
         var skipped = 0;
@@ -943,7 +1206,7 @@ function runImport() {
       }
     })
     .catch(function (e) {
-      if (submit) submit.disabled = false;
+      enableAgain(submit);
       setImportStatus(
         'Import failed: ' + (e && e.message ? e.message : 'network error'),
         true,
@@ -967,7 +1230,11 @@ function runImport() {
      can never silently no-op against an already-spent timer id;
    - hidden tabs poll at HIDDEN_REFRESH_MS, visible tabs at
      VISIBLE_REFRESH_MS (#3353), and becoming visible refreshes immediately
-     unless a refresh is already running (then it just reschedules). */
+     unless a refresh is already running (then it just reschedules);
+   - a hidden tab whose last refresh failed retries at VISIBLE_REFRESH_MS
+     until the outage is confirmed or over, so that its title and icon change
+     sooner (browsers may still slow the timers of a long-hidden tab).
+     createConnectionMonitor limits this to two quick retries per outage. */
 /* refresh-scheduler:BEGIN */
 function createRefreshScheduler(deps) {
   var VISIBLE_REFRESH_MS = 5000;
@@ -982,7 +1249,9 @@ function createRefreshScheduler(deps) {
   var refreshQueued = false;
 
   function currentRefreshInterval() {
-    return deps.isHidden() ? HIDDEN_REFRESH_MS : VISIBLE_REFRESH_MS;
+    return deps.isHidden() && !deps.isConfirmingOutage()
+      ? HIDDEN_REFRESH_MS
+      : VISIBLE_REFRESH_MS;
   }
 
   function refreshDashboard() {
@@ -1062,6 +1331,117 @@ function createRefreshScheduler(deps) {
 }
 /* refresh-scheduler:END */
 
+/* Decides when the node counts as not answering. Self-contained, with its
+   dependencies injected, so connection_monitor.test.mjs can extract and drive
+   it under Node.
+
+   One failed refresh means little (a busy node, a laptop waking up, a quick
+   restart), so the loss is reported on the third in a row. In a visible tab
+   that is about 15 seconds after a crash and 45 after a hang, or sooner if the
+   reader keeps switching to the tab, which refreshes it each time. onLost gets the time of the last
+   answer, and of the answer whose numbers are on screen: they differ when
+   selected text held back the swap. It and onRecovered each run once per outage,
+   which is what keeps a screen reader from hearing the banner again on every
+   retry. */
+/* connection-monitor:BEGIN */
+function createConnectionMonitor(deps) {
+  var FAILURES_BEFORE_LOST = 3;
+  var failures = 0;
+  /* The page itself came from the node, so loading it was an answer. */
+  var lastAnswerAt = deps.now();
+  var shownAnswerAt = lastAnswerAt;
+
+  return {
+    failed: function () {
+      failures += 1;
+      if (failures === FAILURES_BEFORE_LOST) {
+        deps.onLost(lastAnswerAt, shownAnswerAt);
+      }
+    },
+    answered: function () {
+      var wasLost = failures >= FAILURES_BEFORE_LOST;
+      failures = 0;
+      lastAnswerAt = deps.now();
+      if (wasLost) deps.onRecovered();
+    },
+    /* The last answer is now on screen. */
+    shown: function () {
+      shownAnswerAt = lastAnswerAt;
+    },
+    isConfirming: function () {
+      return failures > 0 && failures < FAILURES_BEFORE_LOST;
+    },
+  };
+}
+/* connection-monitor:END */
+
+/* A white cross on a red disc: told apart from the status rabbit by shape, not
+   only by colour. */
+var LOST_ICON =
+  "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'>" +
+  "<circle cx='16' cy='16' r='16' fill='%23c62828'/>" +
+  "<path d='M10 10L22 22M22 10L10 22' stroke='white' stroke-width='4' stroke-linecap='round'/></svg>";
+
+/* The "cannot reach the node" banner. Built here rather than in the HTML
+   templates because every dashboard page (home, routing, peer, contract and
+   their not-found pages) refreshes itself with this script. It goes in at load,
+   empty: a screen reader announces text that arrives in a live region it
+   already knows. So it is never `hidden`, which would remove it from the
+   accessibility tree; style.css collapses it while it is empty. */
+function createConnectionBanner() {
+  var banner = document.createElement('div');
+  banner.id = 'connection-banner';
+  banner.className = 'connection-banner';
+  banner.setAttribute('role', 'alert');
+  var header = document.querySelector('header');
+  if (header) header.insertAdjacentElement('afterend', banner);
+  return banner;
+}
+
+function setTabIcon(href) {
+  var icon = document.querySelector('link[rel="icon"]');
+  if (!icon) {
+    icon = document.createElement('link');
+    icon.rel = 'icon';
+    document.head.appendChild(icon);
+  }
+  icon.setAttribute('href', href);
+}
+
+/* With the date: the page may sit open for days. */
+function formatAnswerTime(ms) {
+  return new Date(ms).toLocaleString([], {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
+function showNodeLost(banner, lastAnswerAt, shownAnswerAt) {
+  var since = formatAnswerTime(lastAnswerAt);
+  var shown = formatAnswerTime(shownAnswerAt);
+  banner.textContent =
+    'This page cannot reach the Freenet node. The node last answered ' +
+    since +
+    ', and the numbers below are from ' +
+    (shown === since ? 'then' : shown) +
+    '. This page will update by itself when the node answers again.';
+  document.title = '\u26A0 Node not responding';
+  setTabIcon(LOST_ICON);
+  /* "Up 23s" sits above the banner, so "the numbers below" does not cover it. */
+  var uptime = document.querySelector('.uptime');
+  if (uptime) uptime.textContent = 'Not responding';
+}
+
+/* The title, icon and uptime come back with the refresh that ended the outage.
+   Only the home page declares an icon, so elsewhere put back a blank one:
+   browsers disagree on whether removing the link resets the tab. */
+function clearNodeLost(banner) {
+  banner.textContent = '';
+  setTabIcon('data:,');
+}
+
 /* bandwidth-control:BEGIN */
 var BW_MIN_BYTES_PER_SEC = 10000;
 var BW_MAX_BYTES_PER_SEC = 10000000000;
@@ -1114,6 +1494,153 @@ document.addEventListener('DOMContentLoaded', function () {
   updateThemeIcon();
   watchOsTheme();
 
+  /* Top-level dashboard tab switching (Apps default, Diagnostics secondary).
+     Lives on `/` only; subpages (/routing, /peer, /contract) lack #dash-panel-apps
+     and are untouched. */
+  function applyDashboardTab(tab, options) {
+    var appsPanel = document.getElementById('dash-panel-apps');
+    var diagPanel = document.getElementById('dash-panel-diagnostics');
+    if (!appsPanel || !diagPanel) return;
+    var prev = document.documentElement.getAttribute('data-dash-tab');
+    var resolved = normalizeDashboardTab(tab) || 'apps';
+    document.documentElement.setAttribute('data-dash-tab', resolved);
+    appsPanel.hidden = resolved !== 'apps';
+    diagPanel.hidden = resolved !== 'diagnostics';
+    document
+      .querySelectorAll('.dash-tab[data-dash-tab]')
+      .forEach(function (btn) {
+        var active = btn.getAttribute('data-dash-tab') === resolved;
+        btn.classList.toggle('dash-tab-active', active);
+        btn.setAttribute('aria-selected', active ? 'true' : 'false');
+        btn.setAttribute('tabindex', active ? '0' : '-1');
+      });
+    if (options && options.persist) {
+      dashTabSet(resolved);
+    }
+    if (options && options.updateHash && prev !== resolved) {
+      var targetHash = '#' + resolved;
+      if (window.location.hash !== targetHash && window.history) {
+        try {
+          window.history.pushState({ dashTab: resolved }, '', targetHash);
+        } catch (e) {
+          window.location.hash = targetHash;
+        }
+      }
+    }
+  }
+
+  function restoreDashboardTab() {
+    var tab = resolveDashboardTab(window.location.hash, dashTabGet());
+    applyDashboardTab(tab, { persist: false, updateHash: false });
+  }
+
+  var initialHashTab = dashboardTabFromHash(window.location.hash);
+  var initialDashTab = resolveDashboardTab(window.location.hash, dashTabGet());
+  applyDashboardTab(initialDashTab, {
+    persist: initialHashTab !== null,
+    updateHash: false,
+  });
+  if (
+    document.getElementById('dash-panel-apps') &&
+    window.history &&
+    typeof window.history.replaceState === 'function'
+  ) {
+    try {
+      window.history.replaceState(
+        { dashTab: initialDashTab },
+        '',
+        window.location.href,
+      );
+    } catch (e) {
+      /* ignore restricted history environments */
+    }
+  }
+
+  /* A link to the More counters card also opens it: jumping to a closed
+     section would show the reader nothing. */
+  function openCountersFor(hash) {
+    if (hash.toLowerCase() !== '#diag-counters') return;
+    var details = document.getElementById('more-counters');
+    if (details) details.open = true;
+  }
+  openCountersFor(window.location.hash);
+
+  window.addEventListener('hashchange', function () {
+    openCountersFor(window.location.hash);
+    var raw = window.location.hash.replace(/^#/, '').toLowerCase();
+    var fromHash = dashboardTabFromHash(raw);
+    if (fromHash) {
+      applyDashboardTab(fromHash, { persist: true, updateHash: false });
+    } else if (raw === '') {
+      var fromState =
+        window.history && window.history.state && window.history.state.dashTab
+          ? normalizeDashboardTab(window.history.state.dashTab)
+          : null;
+      applyDashboardTab(fromState || 'apps', {
+        persist: true,
+        updateHash: false,
+      });
+    } else {
+      restoreDashboardTab();
+    }
+  });
+
+  window.addEventListener('popstate', function (ev) {
+    var fromState =
+      ev.state && ev.state.dashTab
+        ? normalizeDashboardTab(ev.state.dashTab)
+        : null;
+    if (fromState) {
+      applyDashboardTab(fromState, { persist: true, updateHash: false });
+      return;
+    }
+    var raw = window.location.hash.replace(/^#/, '').toLowerCase();
+    var fromHash = dashboardTabFromHash(raw);
+    if (fromHash) {
+      applyDashboardTab(fromHash, { persist: true, updateHash: false });
+    } else if (raw === '') {
+      applyDashboardTab('apps', { persist: true, updateHash: false });
+    } else {
+      restoreDashboardTab();
+    }
+  });
+
+  var dashNav = document.querySelector('.dash-nav');
+  if (dashNav) {
+    dashNav.addEventListener('keydown', function (ev) {
+      if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+      if (
+        ev.key !== 'ArrowLeft' &&
+        ev.key !== 'ArrowRight' &&
+        ev.key !== 'Home' &&
+        ev.key !== 'End'
+      ) {
+        return;
+      }
+      var tabs = Array.prototype.slice.call(
+        dashNav.querySelectorAll('.dash-tab[data-dash-tab]'),
+      );
+      var idx = tabs.indexOf(document.activeElement);
+      if (idx === -1 || tabs.length === 0) return;
+      ev.preventDefault();
+      var next;
+      if (ev.key === 'Home') {
+        next = tabs[0];
+      } else if (ev.key === 'End') {
+        next = tabs[tabs.length - 1];
+      } else if (ev.key === 'ArrowRight') {
+        next = tabs[(idx + 1) % tabs.length];
+      } else {
+        next = tabs[(idx - 1 + tabs.length) % tabs.length];
+      }
+      next.focus();
+      applyDashboardTab(next.getAttribute('data-dash-tab'), {
+        persist: true,
+        updateHash: true,
+      });
+    });
+  }
+
   /* Restore active tab after page load / auto-refresh */
   function restoreTab() {
     try {
@@ -1131,6 +1658,7 @@ document.addEventListener('DOMContentLoaded', function () {
   restoreTableFilters();
   checkForUpdate();
   checkVersionMismatch();
+  addPausedRegion();
 
   /* Import modal controls. These elements live OUTSIDE <main> (see home.html),
      so they are stable across auto-refresh and can be bound directly, once. */
@@ -1181,6 +1709,90 @@ document.addEventListener('DOMContentLoaded', function () {
     }
   }
 
+  /* Refresh after the reader changed a setting, so the page shows it. Selected
+     text would hold the refresh up, so drop the selection. */
+  function showSavedSetting() {
+    var main = document.querySelector('main');
+    if (main && hasVisibleSelection(main)) {
+      window.getSelection().removeAllRanges();
+    }
+    return refreshScheduler.refreshNow();
+  }
+
+  /* The setting buttons are disabled while a change is saved, which drops
+     focus from the one just pressed. Give it back unless focus has moved. */
+  function returnFocusAfterSave(saved) {
+    var active = document.activeElement;
+    if (
+      (!active || active === document.body) &&
+      !document.querySelector('.modal-overlay:not([hidden])')
+    ) {
+      restoreMainFocus(saved);
+    }
+  }
+
+  var telemetryUpdateInFlight = false;
+
+  function setTelemetryButtonsDisabled(disabled) {
+    document
+      .querySelectorAll('[data-telemetry-choice]')
+      .forEach(function (btn) {
+        btn.disabled = disabled;
+      });
+  }
+
+  function setTelemetryInlineStatus(msg, isError) {
+    ['telemetry-prompt-status', 'telemetry-card-status'].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (!el) return;
+      el.textContent = msg;
+      el.classList.toggle('bw-cap-status-error', Boolean(isError));
+    });
+  }
+
+  function applyTelemetryChoice(enabled) {
+    if (telemetryUpdateInFlight) return;
+    telemetryUpdateInFlight = true;
+    var focusBeforeSave = captureMainFocus();
+    setTelemetryButtonsDisabled(true);
+    setTelemetryInlineStatus('Saving...', false);
+    fetch('/v1/config/telemetry', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: enabled }),
+    })
+      .then(function (resp) {
+        if (resp.ok) return resp.json();
+        return resp.text().then(function (msg) {
+          throw new Error(msg || 'Failed to save telemetry setting');
+        });
+      })
+      .then(function (state) {
+        setTelemetryInlineStatus('', false);
+        if (state && state.restart_required) {
+          showToast(
+            state.saved_enabled
+              ? 'Telemetry enabled. Restart Freenet to apply.'
+              : 'Telemetry disabled. Restart Freenet to apply.',
+          );
+        } else {
+          showToast(enabled ? 'Telemetry is On' : 'Telemetry kept off');
+        }
+        return showSavedSetting();
+      })
+      .catch(function (err) {
+        setTelemetryInlineStatus(err.message || 'Save failed', true);
+        showToast(err.message || 'Failed to save telemetry setting', {
+          error: true,
+        });
+      })
+      .finally(function () {
+        telemetryUpdateInFlight = false;
+        setTelemetryButtonsDisabled(false);
+        returnFocusAfterSave(focusBeforeSave);
+      });
+  }
+
   function setBwPresetsDisabled(disabled) {
     document.querySelectorAll('.bw-preset').forEach(function (btn) {
       btn.disabled = disabled;
@@ -1206,6 +1818,7 @@ document.addEventListener('DOMContentLoaded', function () {
     if (bwUpdateInFlight) return;
     bwUpdateInFlight = true;
     bwPostInFlight = true;
+    var focusBeforeSave = captureMainFocus();
     setBwPresetsDisabled(true);
     setBwInlineStatus('Saving...', false);
     postBandwidthLimit(bytesPerSec)
@@ -1215,7 +1828,7 @@ document.addEventListener('DOMContentLoaded', function () {
         showToast(
           bytesPerSec === 0 ? 'Upload limit removed' : 'Upload limit updated',
         );
-        return refreshScheduler.refreshNow();
+        return showSavedSetting();
       })
       .catch(function (err) {
         bwPostInFlight = false;
@@ -1228,6 +1841,7 @@ document.addEventListener('DOMContentLoaded', function () {
         bwPostInFlight = false;
         bwUpdateInFlight = false;
         setBwPresetsDisabled(false);
+        returnFocusAfterSave(focusBeforeSave);
       });
   }
 
@@ -1246,10 +1860,10 @@ document.addEventListener('DOMContentLoaded', function () {
 
   function closeBwCustomModal() {
     if (bwUpdateInFlight) return;
-    var modal = document.getElementById('bw-custom-modal');
-    if (modal) modal.hidden = true;
-    var trigger = document.querySelector('.bw-custom-open-btn');
-    if (trigger && typeof trigger.focus === 'function') trigger.focus();
+    hideDialog(
+      document.getElementById('bw-custom-modal'),
+      '.bw-custom-open-btn',
+    );
   }
 
   function submitBwCustomModal() {
@@ -1273,14 +1887,14 @@ document.addEventListener('DOMContentLoaded', function () {
         bwUpdateInFlight = false;
         closeBwCustomModal();
         showToast('Upload limit updated');
-        return refreshScheduler.refreshNow();
+        return showSavedSetting();
       })
       .catch(function (err) {
         setBwModalStatus(err.message || 'Update failed', true);
       })
       .finally(function () {
         bwUpdateInFlight = false;
-        if (submitBtn) submitBtn.disabled = false;
+        enableAgain(submitBtn);
         if (cancelBtn) cancelBtn.disabled = false;
       });
   }
@@ -1310,7 +1924,20 @@ document.addEventListener('DOMContentLoaded', function () {
   }
 
   document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Tab') {
+      var open = document.querySelector('.modal-overlay:not([hidden])');
+      if (open) trapTab(ev, open);
+      return;
+    }
     if (ev.key !== 'Escape') return;
+    /* The only way to resume updates from the keyboard after Ctrl+A. */
+    if (!document.querySelector('.modal-overlay:not([hidden])')) {
+      var main = document.querySelector('main');
+      if (main && hasVisibleSelection(main)) {
+        window.getSelection().removeAllRanges();
+      }
+      return;
+    }
     var modal = document.getElementById('import-modal');
     if (modal && !modal.hidden) closeImportModal();
     var bwModal = document.getElementById('bw-custom-modal');
@@ -1325,6 +1952,25 @@ document.addEventListener('DOMContentLoaded', function () {
   });
 
   document.addEventListener('click', function (ev) {
+    /* `hashchange` does not fire when the address already ends in this hash,
+       so a second click on the same link is handled here. The browser still
+       does the scrolling. */
+    var countersLink =
+      ev.target.closest && ev.target.closest('a[href="#diag-counters"]');
+    if (countersLink) {
+      openCountersFor('#diag-counters');
+      return;
+    }
+    var dashTab =
+      ev.target.closest && ev.target.closest('.dash-tab[data-dash-tab]');
+    if (dashTab) {
+      ev.preventDefault();
+      applyDashboardTab(dashTab.getAttribute('data-dash-tab'), {
+        persist: true,
+        updateHash: true,
+      });
+      return;
+    }
     /* The open button is inside <main>, which auto-refresh re-renders, so it
        must be handled via delegation to survive innerHTML swaps. */
     var importOpen = ev.target.closest && ev.target.closest('.import-open-btn');
@@ -1339,6 +1985,15 @@ document.addEventListener('DOMContentLoaded', function () {
       ev.preventDefault();
       var currentAttr = Number(bwCustomOpen.getAttribute('data-bw-current'));
       openBwCustomModal(Number.isFinite(currentAttr) ? currentAttr : 0);
+      return;
+    }
+    var telemetryBtn =
+      ev.target.closest && ev.target.closest('[data-telemetry-choice]');
+    if (telemetryBtn) {
+      ev.preventDefault();
+      applyTelemetryChoice(
+        telemetryBtn.getAttribute('data-telemetry-choice') === 'true',
+      );
       return;
     }
     var bwPreset =
@@ -1385,6 +2040,112 @@ document.addEventListener('DOMContentLoaded', function () {
     }
   });
 
+  /* Copy a header key (peer ID, public key) and its copy button from a freshly
+     fetched page. A page loaded before the node knows its identity shows "?"
+     with no button, and the header is outside the <main> swap (#4860). The
+     text is written only when it changed, so a selection in it survives. */
+  function refreshHeaderKey(doc, id) {
+    var next = doc.getElementById(id);
+    var shown = document.getElementById(id);
+    if (!next || !shown) return;
+    if (shown.textContent !== next.textContent)
+      shown.textContent = next.textContent;
+    var nextBtn = next.nextElementSibling;
+    var shownBtn = shown.nextElementSibling;
+    var hasNext = !!nextBtn && nextBtn.classList.contains('copy-btn');
+    var hasShown = !!shownBtn && shownBtn.classList.contains('copy-btn');
+    if (hasNext && !hasShown)
+      shown.insertAdjacentHTML('afterend', nextBtn.outerHTML);
+    else if (!hasNext && hasShown) shownBtn.remove();
+  }
+
+  var connectionBanner = createConnectionBanner();
+  var connectionMonitor = createConnectionMonitor({
+    now: function () {
+      return Date.now();
+    },
+    onLost: function (lastAnswerAt, shownAnswerAt) {
+      showNodeLost(connectionBanner, lastAnswerAt, shownAnswerAt);
+    },
+    onRecovered: function () {
+      clearNodeLost(connectionBanner);
+    },
+  });
+
+  /* A hung node accepts the request and never replies, and the scheduler waits
+     for one refresh before starting the next, so without a limit the page would
+     stop refreshing for good. A live node starts its reply well within ten
+     seconds. Once it has, the rest gets longer, because a slow link to a remote
+     node can need it. */
+  var REPLY_TIMEOUT_MS = 10000;
+  var DOWNLOAD_TIMEOUT_MS = 60000;
+
+  /* Fetch this page again and tell the monitor how it went. Rejects unless the
+     dashboard itself came back (always a 200 with a <main>): a proxy in front of
+     a stopped node replies 502 or 504, or with a login page. The monitor hears about it here, not after the swap,
+     so that an error in the swap is never mistaken for a silent node. */
+  function fetchDashboard() {
+    var controller = new AbortController();
+    var timer = null;
+    function giveUpAfter(ms) {
+      clearTimeout(timer);
+      timer = setTimeout(function () {
+        controller.abort();
+      }, ms);
+    }
+    giveUpAfter(REPLY_TIMEOUT_MS);
+    return fetch(window.location.href, {
+      cache: 'no-store',
+      signal: controller.signal,
+    })
+      .then(function (r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        giveUpAfter(DOWNLOAD_TIMEOUT_MS);
+        return r.text();
+      })
+      .finally(function () {
+        clearTimeout(timer);
+      })
+      .then(function (html) {
+        var doc = new DOMParser().parseFromString(html, 'text/html');
+        if (!doc.querySelector('main')) throw new Error('not a dashboard page');
+        return doc;
+      })
+      .then(
+        function (doc) {
+          connectionMonitor.answered();
+          return doc;
+        },
+        function (e) {
+          connectionMonitor.failed();
+          throw e;
+        },
+      );
+  }
+
+  function refreshHeader(doc) {
+    /* Update the tab title (connection state + count, #3509) so a
+       backgrounded tab still surfaces the current status at a glance. */
+    if (doc.title) document.title = doc.title;
+    /* Update header elements (outside <main>) */
+    var newUp = doc.querySelector('.uptime');
+    var oldUp = document.querySelector('.uptime');
+    if (newUp && oldUp) oldUp.textContent = newUp.textContent;
+    refreshHeaderKey(doc, 'peer-id');
+    refreshHeaderKey(doc, 'pub-key');
+    var newBadge = doc.querySelector('#version-badge');
+    var oldBadge = document.getElementById('version-badge');
+    if (newBadge && oldBadge) {
+      oldBadge.textContent = newBadge.textContent;
+      var nv = newBadge.getAttribute('data-version');
+      if (nv) oldBadge.setAttribute('data-version', nv);
+    }
+    var newIcon = doc.querySelector('link[rel="icon"]');
+    var oldIcon = document.querySelector('link[rel="icon"]');
+    if (newIcon && oldIcon)
+      oldIcon.setAttribute('href', newIcon.getAttribute('href'));
+  }
+
   /* Auto-refresh: fetch the page and swap dynamic content without a full reload.
        Uses setTimeout chaining (not setInterval) so slow responses don't overlap.
 
@@ -1400,18 +2161,24 @@ document.addEventListener('DOMContentLoaded', function () {
        dependencies: the fetch + DOM-swap refresh, real timers, and
        document.hidden. */
   function fetchAndSwapDashboard() {
-    return fetch(window.location.href)
-      .then(function (r) {
-        return r.text();
-      })
-      .then(function (html) {
-        var parser = new DOMParser();
-        var doc = parser.parseFromString(html, 'text/html');
+    return fetchDashboard()
+      .then(function (doc) {
         var newMain = doc.querySelector('main');
         var oldMain = document.querySelector('main');
+        refreshHeader(doc);
+        /* Replacing <main> would drop the reader's selection, often in the
+           middle of copying an address. Leave it until the next refresh. */
+        var paused = !!oldMain && hasVisibleSelection(oldMain);
+        setPausedNotice(paused);
+        if (paused) {
+          checkVersionMismatch();
+          return;
+        }
         /* Read the caret position BEFORE the innerHTML write on the next line
            destroys the element holding it. */
         var focusBeforeSwap = captureFilterFocus();
+        var mainFocusBeforeSwap = captureMainFocus();
+        var tableScroll = captureTableScroll();
         /* Which collapsible sections the reader has opened. The swap rebuilds
            them closed, so without this an opened <details> (the /routing
            diagnostics) snapped shut every five seconds. Keyed by id. */
@@ -1443,34 +2210,18 @@ document.addEventListener('DOMContentLoaded', function () {
           if (active && typeof active.blur === 'function') active.blur();
         }
         if (newMain && oldMain) oldMain.innerHTML = newMain.innerHTML;
+        connectionMonitor.shown();
         openDetails.forEach(function (id) {
           var d = document.getElementById(id);
           if (d) d.open = true;
         });
-        /* Update the tab title (connection state + count, #3509) so a
-           backgrounded tab still surfaces the current status at a glance. */
-        if (doc.title) document.title = doc.title;
-        /* Update header elements (outside <main>) */
-        var newUp = doc.querySelector('.uptime');
-        var oldUp = document.querySelector('.uptime');
-        if (newUp && oldUp) oldUp.textContent = newUp.textContent;
-        var newBadge = doc.querySelector('#version-badge');
-        var oldBadge = document.getElementById('version-badge');
-        if (newBadge && oldBadge) {
-          oldBadge.textContent = newBadge.textContent;
-          var nv = newBadge.getAttribute('data-version');
-          if (nv) oldBadge.setAttribute('data-version', nv);
-        }
-        var newIcon = doc.querySelector('link[rel="icon"]');
-        var oldIcon = document.querySelector('link[rel="icon"]');
-        if (newIcon && oldIcon)
-          oldIcon.setAttribute('href', newIcon.getAttribute('href'));
         /* Restore tab selection, table sort and table filters after the
            content swap. The filter restore is NOT optional here: the swap
            destroys the input element, so without this the box empties and the
            table re-expands roughly every five seconds — which browser
            validation caught and no Rust test could, since they never execute
            this file. */
+        restoreDashboardTab();
         restoreTab();
         restoreSort();
         restoreTableFilters(focusBeforeSwap);
@@ -1478,6 +2229,12 @@ document.addEventListener('DOMContentLoaded', function () {
           setBwPresetsDisabled(true);
           setBwInlineStatus('Saving...', false);
         }
+        restoreTableScroll(tableScroll);
+        /* Last. An element that is still hidden or disabled cannot take focus,
+           and focus() forces a layout: doing it while the tables were still
+           expanded moved the page by about 1000px in Chromium despite
+           preventScroll. */
+        restoreMainFocus(mainFocusBeforeSwap);
         /* Re-check the live runtime version so the stale-assets banner
                  appears (or clears) if the serving process changes while the
                  page stays open. The banner's data-asset-version stays anchored
@@ -1501,6 +2258,11 @@ document.addEventListener('DOMContentLoaded', function () {
     isHidden: function () {
       return document.hidden;
     },
+    isConfirmingOutage: connectionMonitor.isConfirming,
+  });
+
+  document.addEventListener('selectionchange', function () {
+    if (window.getSelection().isCollapsed) setPausedNotice(false);
   });
 
   document.addEventListener(

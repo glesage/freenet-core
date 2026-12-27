@@ -35,10 +35,15 @@ use crate::contract::storages::Storage;
 use super::super::RuntimeResult;
 use super::super::secret_snapshots::{
     RestoreError, RetentionPolicy, SNAPSHOTS_DIR, SnapshotMetadata, list_snapshots,
-    restore_snapshot_file, snapshot_active_value, snapshot_dir_for, thin_snapshots,
+    reclaimable_snapshots, restore_snapshot_file, snapshot_active_value, snapshot_dir_for,
+    snapshot_dir_for_encoded, thin_snapshots,
 };
 
-use super::quota::{QuotaCommit, USER_QUOTA_TRACKER, apply_signed_delta};
+use super::kek_check::{self, BlobCensus, CheckAction, CheckFile, KekCheckState};
+use super::quota::{
+    DEFAULT_LOCAL_DELEGATE_SECRET_QUOTA_BYTES, LOCAL_QUOTA_TRACKER, QuotaCommit,
+    USER_QUOTA_TRACKER, apply_signed_delta, local_file_charge,
+};
 use super::read_failures;
 #[cfg(test)]
 use super::sweep::USERS_DIR;
@@ -48,6 +53,21 @@ use super::sweep::{
 #[cfg(test)]
 use super::user::UserSecretContext;
 use super::user::{SecretScope, UserId};
+
+/// `tracing::warn!` for a diagnostic a guest's writes and reads can trigger
+/// repeatedly (a full key registry, a disk or registry fault). Each call site
+/// logs on its 1st, 2nd, 4th, 8th, ... occurrence since process start, with the
+/// running count in the `occurrences` field, so a guest looping on the
+/// condition cannot flood the log.
+macro_rules! warn_throttled {
+    ($($arg:tt)+) => {{
+        static OCCURRENCES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let total = OCCURRENCES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if total.is_power_of_two() {
+            tracing::warn!(occurrences = total, $($arg)+);
+        }
+    }};
+}
 
 /// Environment variable that disables snapshot-on-write for delegate secrets.
 /// Snapshots are on by default; this is only for ops who explicitly want the
@@ -90,7 +110,7 @@ type SecretKey = [u8; 32];
 /// SAME scope DEK as the secret values — raw keys never sit in plaintext at
 /// rest, preserving the pre-existing privacy posture (only hashes were ever
 /// plaintext, in the ReDb index).
-const KEY_REGISTRY_FILE: &str = ".keys";
+use super::kek_check::KEY_REGISTRY_FILE;
 
 /// Maximum number of raw keys retained per scope in the enumeration registry.
 /// This bounds the registry's memory and on-disk size against a delegate that
@@ -102,7 +122,40 @@ const KEY_REGISTRY_FILE: &str = ".keys";
 /// families (River rooms, per-contact records) enumerate fully.
 const MAX_REGISTERED_KEYS_PER_SCOPE: usize = 4096;
 
-#[derive(Debug, thiserror::Error)]
+/// Largest secret key (the raw `SecretsId` bytes) a delegate may store through
+/// the `set_secret` host function. Real keys are short (River uses
+/// `room:<owner_vk>`, about 50 bytes); the bound keeps the `.keys` enumeration
+/// registry, which holds every raw key, small enough to read in one piece.
+pub(crate) const MAX_SECRET_KEY_BYTES: usize = 1024;
+
+/// Largest secret value a delegate may store through the `set_secret` host
+/// function.
+pub(crate) const MAX_SECRET_VALUE_BYTES: usize = 16 * 1024 * 1024;
+
+/// An upper bound on the `.keys` registry file this code writes. The registry
+/// holds at most [`MAX_REGISTERED_KEYS_PER_SCOPE`] keys of at most
+/// [`MAX_SECRET_KEY_BYTES`] each (longer keys are not registered), plus a
+/// 4-byte length per entry and the blob header and tag: about 4.2 MiB. Nothing
+/// reads this constant at run time; it pins the assertion below, which fails
+/// the build if the caps above are raised past it. The size a reader accepts is
+/// [`MAX_LEGACY_KEY_REGISTRY_FILE_BYTES`].
+const MAX_KEY_REGISTRY_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Largest `.keys` registry file `read_key_registry` will load. Releases before
+/// [`MAX_SECRET_KEY_BYTES`] capped the number of registered keys but not their
+/// length, so a registry they wrote can exceed [`MAX_KEY_REGISTRY_FILE_BYTES`]
+/// legitimately. Such a registry is loaded up to this bound with its keys over
+/// [`MAX_SECRET_KEY_BYTES`] dropped from enumeration (their values stay
+/// readable), and the next registry write stores the shorter list. A file past
+/// this bound is reported as malformed instead of being allocated in full.
+const MAX_LEGACY_KEY_REGISTRY_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+const _: () = assert!(
+    (HEADER_LEN + TAG_LEN + MAX_REGISTERED_KEYS_PER_SCOPE * (4 + MAX_SECRET_KEY_BYTES)) as u64
+        <= MAX_KEY_REGISTRY_FILE_BYTES
+);
+
+#[derive(thiserror::Error)]
 pub enum SecretStoreError {
     #[error("encryption error: {0}")]
     Encryption(EncryptionError),
@@ -112,6 +165,24 @@ pub enum SecretStoreError {
     MissingCipher,
     #[error("missing secret: {0}")]
     MissingSecret(SecretsId),
+    /// A write was REFUSED because a blob already exists at the key and does
+    /// not authenticate (corruption, or a KEK or key mismatch), or could not
+    /// be read to find out (#6323). Reads of such a blob report the secret as
+    /// absent, so a delegate that initialises state on "absent" would
+    /// otherwise replace data that may still be recoverable. `remove_secret`
+    /// is the recovery path and is never refused for this reason.
+    #[error("refusing to overwrite an existing secret that does not authenticate: {0}")]
+    ExistingBlobUnauthenticated(SecretsId),
+    /// A Local-scope write or remove was REFUSED because the node KEK does not
+    /// match `secrets_dir/kek_check` (#6368): the secrets on disk were written
+    /// under a different KEK. Restore the right KEK, or run
+    /// `freenet secrets kek-reset` with the node stopped.
+    #[error(
+        "refusing to change Local-scope secrets: the node KEK does not match the one that wrote \
+         them (kek_check). Restore the right KEK, or run `freenet secrets kek-reset` with the \
+         node stopped"
+    )]
+    KekMismatch,
     /// No snapshot file matched the requested `timestamp_ms` in the
     /// secret's `.snapshots/{secret_id}/` directory. Distinct from
     /// `IO`/`MissingSecret` so the CLI (issue #4036) can surface a
@@ -149,6 +220,65 @@ pub enum SecretStoreError {
         limit: u64,
         attempted: u64,
     },
+    /// A Local-scope write was REJECTED because it would grow the delegate's
+    /// Local footprint (value blobs, `.keys` and `.snapshots/` under its
+    /// directory, excluding `users/`) past the per-delegate quota. Only growth
+    /// is refused: a delegate already over the quota keeps its data, can read
+    /// it, and can overwrite with values that do not grow the footprint.
+    /// Nothing is evicted. The numbers are byte counts in the quota's
+    /// per-file charge units.
+    #[error(
+        "delegate secret quota exceeded: used {used} bytes, limit {limit} bytes, attempted {attempted} more bytes"
+    )]
+    DelegateQuotaExceeded {
+        used: u64,
+        limit: u64,
+        attempted: u64,
+    },
+}
+
+impl std::fmt::Debug for SecretStoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Encryption(err) => f.debug_tuple("Encryption").field(err).finish(),
+            Self::IO(err) => f.debug_tuple("IO").field(err).finish(),
+            Self::MissingCipher => f.write_str("MissingCipher"),
+            Self::MissingSecret(id) => f
+                .debug_tuple("MissingSecret")
+                .field(&format_args!("{id}"))
+                .finish(),
+            Self::ExistingBlobUnauthenticated(id) => f
+                .debug_tuple("ExistingBlobUnauthenticated")
+                .field(&format_args!("{id}"))
+                .finish(),
+            Self::KekMismatch => f.write_str("KekMismatch"),
+            Self::SnapshotNotFound { key, timestamp_ms } => f
+                .debug_struct("SnapshotNotFound")
+                .field("key", &format_args!("{key}"))
+                .field("timestamp_ms", timestamp_ms)
+                .finish(),
+            Self::QuotaExceeded {
+                used,
+                limit,
+                attempted,
+            } => f
+                .debug_struct("QuotaExceeded")
+                .field("used", used)
+                .field("limit", limit)
+                .field("attempted", attempted)
+                .finish(),
+            Self::DelegateQuotaExceeded {
+                used,
+                limit,
+                attempted,
+            } => f
+                .debug_struct("DelegateQuotaExceeded")
+                .field("used", used)
+                .field("limit", limit)
+                .field("attempted", attempted)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -193,6 +323,12 @@ pub struct SecretsStore {
     /// `secrets_dir/kek_backend` so transient outages of a stronger
     /// backend cannot silently demote the node to a weaker one.
     kek_backend: KekBackendKind,
+    /// Result of checking [`Self::kek`] against `secrets_dir/kek_check` at
+    /// startup (#6368). In [`KekCheckState::Mismatch`] every Local-scope
+    /// write and remove is refused: the blobs on disk were written under a
+    /// different KEK, and writing or deleting under this one would destroy
+    /// data that becomes readable again once the right KEK is restored.
+    kek_check: KekCheckState,
     /// Per-delegate encryption keys. Every entry is the DEK derived
     /// from the node KEK via HKDF-SHA256 ([`Self::derive_delegate_dek`]);
     /// there is no second source. Since #4140 / #4146 a client-supplied
@@ -261,6 +397,12 @@ pub struct SecretsStore {
     /// config so they all carry the same limit, while the per-user *counters*
     /// they enforce it against live in the process-global [`QuotaTracker`].
     user_quota_limit_bytes: u64,
+    /// Per-delegate quota for [`SecretScope::Local`] storage, in bytes; `0`
+    /// disables it. Defaults to [`DEFAULT_LOCAL_DELEGATE_SECRET_QUOTA_BYTES`]
+    /// so every store, including the CLI's, enforces it; production passes the
+    /// operator value via [`Self::with_local_delegate_quota`]. Counters live
+    /// in the process-global [`LOCAL_QUOTA_TRACKER`].
+    local_quota_limit_bytes: u64,
 }
 
 /// HKDF info string for per-delegate DEK derivation. Versioned (`v1`)
@@ -309,11 +451,17 @@ impl SecretsStore {
             std::io::Error::other(format!("KEK load failed: {e}"))
         })?;
 
+        let kek_check = establish_kek_check(&secrets_dir, &kek, &secrets);
+        kek_check::note_state(kek_check);
+
         // Load index from ReDb
-        let key_to_secret_part = Arc::new(DashMap::new());
+        let key_to_secret_part = Arc::new(crate::util::compact_dashmap());
         match db.load_all_secrets_index() {
             Ok(entries) => {
                 for (delegate_key, secret_keys) in entries {
+                    if secret_keys.is_empty() {
+                        continue;
+                    }
                     let secret_set: HashSet<SecretKey> = secret_keys.into_iter().collect();
                     key_to_secret_part.insert(delegate_key, secret_set);
                 }
@@ -331,10 +479,13 @@ impl SecretsStore {
         // database simply has no rows here (redb creates the table empty on
         // first open), so old nodes load an empty user index — the Local
         // index above is untouched.
-        let user_key_to_secret_part = Arc::new(DashMap::new());
+        let user_key_to_secret_part = Arc::new(crate::util::compact_dashmap());
         match db.load_all_user_secrets_index() {
             Ok(entries) => {
                 for ((delegate_key, user_bytes), secret_keys) in entries {
+                    if secret_keys.is_empty() {
+                        continue;
+                    }
                     let secret_set: HashSet<SecretKey> = secret_keys.into_iter().collect();
                     user_key_to_secret_part
                         .insert((delegate_key, UserId::new(user_bytes)), secret_set);
@@ -366,6 +517,7 @@ impl SecretsStore {
             base_path: secrets_dir,
             kek,
             kek_backend,
+            kek_check,
             ciphers: std::collections::HashMap::new(),
             key_to_secret_part,
             user_key_to_secret_part,
@@ -388,7 +540,15 @@ impl SecretsStore {
             // the export harness) keeps enforcement disabled, so the Local
             // single-user path is byte-for-byte unchanged.
             user_quota_limit_bytes: 0,
+            local_quota_limit_bytes: DEFAULT_LOCAL_DELEGATE_SECRET_QUOTA_BYTES,
         })
+    }
+
+    /// Set the per-delegate Local-scope secret quota in bytes (`0` disables)
+    /// and return the store.
+    pub fn with_local_delegate_quota(mut self, limit_bytes: u64) -> Self {
+        self.local_quota_limit_bytes = limit_bytes;
+        self
     }
 
     /// Set the per-user on-disk secret-byte quota (#4561, P5 of #4381) and
@@ -406,6 +566,26 @@ impl SecretsStore {
     /// running with the strong (keyring/systemd) or weak (file) backend.
     pub fn kek_backend(&self) -> KekBackendKind {
         self.kek_backend
+    }
+
+    /// Whether the node KEK matched `secrets_dir/kek_check` at startup (#6368).
+    pub fn kek_check_state(&self) -> KekCheckState {
+        self.kek_check
+    }
+
+    /// Refuse a Local-scope mutation while the KEK is known to be mismatched
+    /// (#6368). User-scope secrets are keyed by the user's token, not the
+    /// node KEK, so they are never refused here.
+    fn refuse_if_kek_mismatched(
+        &self,
+        delegate: &DelegateKey,
+        scope: &SecretScope<'_>,
+    ) -> Result<(), SecretStoreError> {
+        if self.kek_check == KekCheckState::Mismatch && matches!(scope, SecretScope::Local) {
+            note_refused_under_kek_mismatch(delegate);
+            return Err(SecretStoreError::KekMismatch);
+        }
+        Ok(())
     }
 
     /// Derive the per-delegate DEK from the node KEK via HKDF-SHA256.
@@ -430,22 +610,7 @@ impl SecretsStore {
     /// secrets stay readable across restart without a separate
     /// per-delegate cipher store.
     fn derive_delegate_dek(&self, delegate: &DelegateKey) -> Encryption {
-        let salt = delegate.encode();
-        let hk = Hkdf::<Sha256>::new(Some(salt.as_bytes()), self.kek.as_slice());
-        let mut okm = Zeroizing::new([0u8; KEK_SIZE]);
-        hk.expand(DEK_HKDF_INFO, okm.as_mut_slice())
-            .expect("HKDF expand with 32-byte OKM never fails for SHA-256");
-        Encryption {
-            cipher: XChaCha20Poly1305::new(okm.as_slice().into()),
-            // Per-write random nonces are the production path; the
-            // `legacy_nonce` field is only consulted by the legacy
-            // decrypt fallback in `decrypt_secret_blob`. For derived
-            // DEKs we have no legacy on-disk files written under a
-            // shared nonce, so the value here is irrelevant — pin to
-            // zeros for determinism (so two stores constructed against
-            // the same KEK produce byte-identical `Encryption` values).
-            legacy_nonce: chacha20poly1305::XNonce::from_slice(&[0u8; 24]).to_owned(),
-        }
+        dek_from_kek(&self.kek, &delegate.encode())
     }
 
     /// Derive the per-user DEK for a `(delegate, dek_secret)` pair via
@@ -572,6 +737,53 @@ impl SecretsStore {
         self.max_registered_keys_per_scope = cap;
     }
 
+    /// The per-delegate Local quota limit this store enforces (bytes; `0` =
+    /// disabled). Test/diagnostic accessor.
+    #[cfg(test)]
+    pub(crate) fn local_delegate_quota_limit_bytes(&self) -> u64 {
+        self.local_quota_limit_bytes
+    }
+
+    /// Change the per-delegate Local quota of an existing store.
+    #[cfg(test)]
+    pub(crate) fn set_local_delegate_quota_for_test(&mut self, limit_bytes: u64) {
+        self.local_quota_limit_bytes = limit_bytes;
+    }
+
+    /// Write a `len`-byte value at `key` in the pre-header format (raw AEAD
+    /// under the delegate's derived key and legacy nonce), bypassing the quota
+    /// and indexes. The first plaintext byte is chosen, from the cipher's
+    /// keystream, so the blob's first byte is `VERSION_V1` when `v1_prefix` is
+    /// set and is not otherwise: the 1-in-256 ambiguity as a fixed case.
+    #[cfg(test)]
+    pub(crate) fn write_legacy_blob_for_test(
+        &self,
+        delegate: &DelegateKey,
+        key: &SecretsId,
+        len: usize,
+        v1_prefix: bool,
+    ) {
+        let dek = self.derive_delegate_dek(delegate);
+        let target = if v1_prefix { VERSION_V1 } else { 0x02 };
+        let mut plaintext = vec![2u8; len];
+        plaintext[0] = 0;
+        let probe = dek
+            .cipher
+            .encrypt(&dek.legacy_nonce, plaintext.as_slice())
+            .expect("legacy encrypt");
+        // A stream cipher: the first ciphertext byte is the plaintext byte XOR
+        // the first keystream byte.
+        plaintext[0] = probe[0] ^ target;
+        let blob = dek
+            .cipher
+            .encrypt(&dek.legacy_nonce, plaintext.as_slice())
+            .expect("legacy encrypt");
+        assert_eq!(blob[0], target);
+        let dir = self.scope_dir(delegate, &SecretScope::Local);
+        fs::create_dir_all(&dir).expect("create delegate dir");
+        fs::write(dir.join(key.encode()), blob).expect("write legacy blob");
+    }
+
     /// The per-user quota limit this store enforces (bytes; `0` = disabled).
     /// Test/diagnostic accessor.
     #[cfg(test)]
@@ -611,10 +823,17 @@ impl SecretsStore {
         Ok(())
     }
 
-    /// Remove a delegate's cipher entry. Used to rollback `register_delegate`
-    /// when a subsequent operation (e.g., storing the delegate) fails.
+    /// Remove a delegate's cached in-memory DEK entry. Used on
+    /// `unregister_delegate` and to roll back `register_delegate` when a
+    /// subsequent operation (e.g., storing the delegate) fails. On-disk
+    /// secrets remain untouched and re-derive the same DEK from the node KEK.
     pub fn remove_delegate_cipher(&mut self, delegate: &DelegateKey) {
         self.ciphers.remove(delegate);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_delegate_cipher(&self, delegate: &DelegateKey) -> bool {
+        self.ciphers.contains_key(delegate)
     }
 
     /// Store a secret under the given `scope`.
@@ -624,6 +843,14 @@ impl SecretsStore {
     /// `secrets_index` table, blob layout). `SecretScope::User` writes under
     /// `…/users/<user_id>/`, encrypts with a DEK derived solely from the
     /// caller's `dek_secret`, and tracks the index in a SEPARATE ReDb table.
+    ///
+    /// # Errors
+    ///
+    /// Besides I/O, quota and index errors: [`SecretStoreError::KekMismatch`]
+    /// for any Local write while the node KEK is mismatched (#6368), and
+    /// [`SecretStoreError::ExistingBlobUnauthenticated`] when a blob already at
+    /// the key cannot be read or does not authenticate (#6323). Neither touches
+    /// the disk.
     pub fn store_secret(
         &mut self,
         delegate: &DelegateKey,
@@ -631,6 +858,25 @@ impl SecretsStore {
         scope: SecretScope<'_>,
         plaintext: Zeroizing<Vec<u8>>,
     ) -> RuntimeResult<()> {
+        self.store_secret_inner(delegate, key, scope, plaintext, false)
+    }
+
+    /// [`store_secret`](Self::store_secret) with the per-delegate Local quota
+    /// refusal optionally waived. `quota_exempt` is passed only by the node's
+    /// own copy-forward completion-marker write; a guest write, whatever its
+    /// key looks like, always goes through `store_secret` and is enforced.
+    fn store_secret_inner(
+        &mut self,
+        delegate: &DelegateKey,
+        key: &SecretsId,
+        scope: SecretScope<'_>,
+        plaintext: Zeroizing<Vec<u8>>,
+        quota_exempt: bool,
+    ) -> RuntimeResult<()> {
+        // #6368: refuse every Local write while the KEK is mismatched, before
+        // anything else is read, written or counted.
+        self.refuse_if_kek_mismatched(delegate, &scope)?;
+
         // #4117 P2a: the `\0freenet-migrate/` namespace is RESERVED for protocol
         // coordination markers. Reject any reserved-namespace key that is not a
         // legal marker shape (`pred-done:`/`pred-wip:` + a 32-byte key), so a
@@ -649,6 +895,22 @@ impl SecretsStore {
         let scope_path = self.scope_dir(delegate, &scope);
         let secret_file_path = scope_path.join(key.encode());
         let secret_key = *key.hash();
+
+        // #6323: never replace a blob we cannot authenticate. A read of it
+        // reports "absent", so the writer may be acting on a belief the disk
+        // contradicts. Enforced here, per key and statelessly, so it holds even
+        // when the key was never read in this call. Checked before anything is
+        // written, snapshotted or counted. Only a file that does not exist is
+        // free to create; an unreadable one is refused too, since its contents
+        // are unknown. `remove_secret` is the way out.
+        match self.get_secret_in(delegate, key, &scope) {
+            Ok(_) | Err(SecretStoreError::MissingSecret(_)) => {}
+            Err(e) => {
+                note_refused_unauthenticated_overwrite(delegate, key, &e);
+                return Err(SecretStoreError::ExistingBlobUnauthenticated(key.clone()).into());
+            }
+        }
+
         // DEK selection. Local: `cipher_for` derives via HKDF from the node
         // KEK and caches on first call (a prior `register_delegate` has already
         // pre-warmed the cache with that same derived DEK — never with the
@@ -748,13 +1010,7 @@ impl SecretsStore {
                 let attempted = new_blob_size
                     .saturating_sub(old_blob_size)
                     .saturating_add(projected_keys_size.saturating_sub(old_keys_size));
-                tracing::warn!(
-                    user_id = %id.encode(),
-                    used = current_total,
-                    limit,
-                    attempted,
-                    "rejecting per-user secret write: would exceed quota (total footprint)"
-                );
+                note_refused_over_user_quota(&id.encode(), current_total, limit, attempted);
                 return Err(SecretStoreError::QuotaExceeded {
                     used: current_total,
                     limit,
@@ -770,15 +1026,6 @@ impl SecretsStore {
             });
         }
 
-        fs::create_dir_all(&scope_path)?;
-        // Tighten EVERY segment from base_path down to the leaf, not just the
-        // leaf: `create_dir_all` makes the intermediate `users/<id>` (and
-        // `<delegate>` on a delegate's first write) under the umask. For Local
-        // the leaf IS `<delegate>`, so this is the same single chmod as before.
-        if let Err(e) = ensure_owner_only_tree(&self.base_path, &scope_path) {
-            tracing::warn!(path = %scope_path.display(), error = %e, "chmod scope dir tree failed");
-        }
-
         // Per-user secret-value snapshots are DISABLED (#4561): snapshots are an
         // overwrite/rollback HISTORY feature (a buggy/accidental overwrite can
         // be undone), NOT crash-recovery — crash-atomicity comes entirely from
@@ -791,6 +1038,57 @@ impl SecretsStore {
         // blobs + `.keys` to charge. `SecretScope::Local` is unchanged.
         let take_snapshots = self.snapshots_enabled && !matches!(scope, SecretScope::User { .. });
 
+        // A write that does not CHANGE the plaintext is not snapshotted
+        // (`active_plaintext_matches`): the snapshot would be a second,
+        // differently-nonced ciphertext for a value we already hold, so it
+        // buys no recovery and cannot be deduped away later. The check is
+        // fail-safe — any doubt about what is on disk means we snapshot. (A
+        // blob that does not authenticate or cannot be read never reaches here:
+        // the guard at the top refuses the write, #6323.)
+        let mut needs_snapshot = take_snapshots
+            && secret_file_path.exists()
+            && !self.active_plaintext_matches(&encryption, &secret_file_path, plaintext.as_slice());
+
+        // PER-DELEGATE LOCAL QUOTA. Checked before anything is written. A write
+        // that does not fit first reclaims the delegate's oldest snapshot
+        // history (never the newest snapshot of a key); if it still does not
+        // fit only because of the snapshot it would take, it is admitted
+        // WITHOUT that snapshot; a write that grows the footprint past the
+        // limit even with all reclaimable history gone is refused. The guard
+        // re-seeds the counter from disk if this call fails part-way.
+        let mut local_guard: Option<LocalQuotaGuard> = None;
+        if matches!(scope, SecretScope::Local) && self.local_quota_limit_bytes > 0 {
+            let admission = self
+                .admit_local_write(
+                    delegate,
+                    key,
+                    &scope_path,
+                    &secret_file_path,
+                    ciphertext.len() as u64,
+                    needs_snapshot,
+                    !quota_exempt,
+                )
+                .inspect_err(|e| {
+                    if matches!(e, SecretStoreError::IO(_)) {
+                        note_local_quota_io_failure(delegate, &scope_path, e);
+                    }
+                })?;
+            if needs_snapshot && !admission.keep_snapshot {
+                note_dropped_snapshot(delegate);
+                needs_snapshot = false;
+            }
+            local_guard = Some(admission.guard);
+        }
+
+        fs::create_dir_all(&scope_path)?;
+        // Tighten EVERY segment from base_path down to the leaf, not just the
+        // leaf: `create_dir_all` makes the intermediate `users/<id>` (and
+        // `<delegate>` on a delegate's first write) under the umask. For Local
+        // the leaf IS `<delegate>`, so this is the same single chmod as before.
+        if let Err(e) = ensure_owner_only_tree(&self.base_path, &scope_path) {
+            warn_throttled!(path = %scope_path.display(), error = %e, "chmod scope dir tree failed");
+        }
+
         // CRITICAL ORDER: hard-link prior value into snapshot history, write
         // new ciphertext to a tmp path, fsync, then atomically rename
         // tmp → active. This way:
@@ -801,22 +1099,13 @@ impl SecretsStore {
         //     inode and only `rename` makes it visible at the active path,
         //   - update index AFTER the active rename so a crash between rename
         //     and index-update still gives `get_secret` the new value.
-        //
-        // A write that does not CHANGE the plaintext is skipped entirely
-        // (`active_plaintext_matches`): the snapshot would be a second,
-        // differently-nonced ciphertext for a value we already hold, so it
-        // buys no recovery and cannot be deduped away later. The check is
-        // fail-safe — any doubt about what is on disk means we snapshot.
-        let needs_snapshot = take_snapshots
-            && secret_file_path.exists()
-            && !self.active_plaintext_matches(&encryption, &secret_file_path, plaintext.as_slice());
         if needs_snapshot
             && let Err(e) = self.snapshot_prior_value(&scope_path, key, &secret_file_path)
         {
             // Snapshotting is best-effort. A failure here must not block the
             // primary write — the user's data still gets through. Log so
             // disk problems surface in monitoring.
-            tracing::warn!(
+            warn_throttled!(
                 "failed to snapshot prior secret value for delegate {}: {e}",
                 delegate.encode()
             );
@@ -850,7 +1139,7 @@ impl SecretsStore {
             && key.key().starts_with(MIGRATE_RESERVED_NAMESPACE_PREFIX)
             && let Err(e) = self.db.add_reserved_marker_hash(delegate, key.hash())
         {
-            tracing::warn!(
+            warn_throttled!(
                 delegate = %delegate.encode(),
                 error = %e,
                 "failed to durably record reserved-marker hash; copy-forward exclusion falls back to the .keys registry"
@@ -886,6 +1175,9 @@ impl SecretsStore {
                 &commit.user_id,
                 commit.new_blob_size as i128 - commit.old_blob_size as i128,
             );
+        }
+        if let Some(guard) = &local_guard {
+            guard.apply(local_file_charge(ciphertext.len() as u64), guard.old_blob);
         }
 
         // Update index in ReDb and in-memory only after the active path has
@@ -925,7 +1217,288 @@ impl SecretsStore {
             }
         }
 
+        // Charge the real `.keys` and snapshot-history deltas this write
+        // produced (after `register_key` and thinning), then disarm the guard.
+        if let Some(guard) = local_guard.take() {
+            let keys_now = self.local_keys_charge(delegate);
+            guard.apply(keys_now, guard.old_keys);
+            match local_tree_charge(&snapshot_dir_for(&scope_path, key)) {
+                Ok(snaps_now) => {
+                    guard.apply(snaps_now, guard.old_snaps);
+                    guard.disarm();
+                }
+                // Leave the guard armed: it drops the counter, which then
+                // re-seeds from disk on the next write.
+                Err(e) => tracing::debug!(error = %e, "re-measuring snapshot history failed"),
+            }
+        }
+
         Ok(())
+    }
+
+    /// Admission check for a [`SecretScope::Local`] write against the
+    /// per-delegate quota. Measures the parts of the footprint this write
+    /// changes (value blob, `.keys`), seeds the delegate's counter from disk
+    /// on first touch, and decides whether the write fits with its snapshot,
+    /// fits only without it, or must be refused.
+    ///
+    /// When the write does not fit, the delegate's oldest snapshot history is
+    /// reclaimed first: oldest first across all its keys, always keeping the
+    /// newest snapshot of each key, and only as much as needed: enough for the
+    /// write with its snapshot if the history can provide that, else (for a
+    /// write that grows the footprint) enough for the data alone. Nothing is
+    /// deleted for a write that would be refused or cannot benefit. If the
+    /// write still does not fit with its own snapshot, it goes without the
+    /// snapshot. It is refused only when it grows the footprint and the live
+    /// data (value blobs and `.keys`, with the history that must stay) would
+    /// exceed the limit. History deleted for a write is not restored if a later
+    /// step of that write fails.
+    ///
+    /// A write that does not grow the footprint is always admitted, so a
+    /// delegate already over the quota can still overwrite with a value that
+    /// is not larger. With `enforce` false the write is never refused, never
+    /// reclaims history and takes no snapshot, but its charges are still
+    /// tracked.
+    #[allow(clippy::too_many_arguments)]
+    fn admit_local_write(
+        &self,
+        delegate: &DelegateKey,
+        key: &SecretsId,
+        scope_path: &Path,
+        secret_file_path: &Path,
+        new_blob_len: u64,
+        snapshot_wanted: bool,
+        enforce: bool,
+    ) -> Result<LocalAdmission, SecretStoreError> {
+        let limit = self.local_quota_limit_bytes;
+        let old_blob = match fs::symlink_metadata(secret_file_path) {
+            Ok(md) => local_file_charge(md.len()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(SecretStoreError::IO(e)),
+        };
+        let new_blob = local_file_charge(new_blob_len);
+        let old_keys = self.local_keys_charge(delegate);
+        let projected_keys =
+            match self.projected_keys_size_after_add(delegate, &SecretScope::Local, key) {
+                0 => 0,
+                len => local_file_charge(len),
+            };
+        let grows = new_blob.saturating_add(projected_keys) > old_blob.saturating_add(old_keys);
+
+        let mut current = self.local_counter(delegate)?;
+        // What the footprint would be with the write but no new snapshot.
+        let without_snapshot = |current: u64| {
+            current
+                .saturating_sub(old_blob)
+                .saturating_add(new_blob)
+                .saturating_sub(old_keys)
+                .saturating_add(projected_keys)
+        };
+        // A snapshot keeps the replaced blob's inode alive (it is hard-linked
+        // into the history), so it costs what the old blob cost.
+        let snapshot_cost = if snapshot_wanted { old_blob } else { 0 };
+        let fits = |current: u64| without_snapshot(current).saturating_add(snapshot_cost) <= limit;
+
+        if enforce && !fits(current) {
+            let candidates = match reclaimable_snapshots(scope_path) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::debug!(error = %e, "listing reclaimable snapshots failed");
+                    Vec::new()
+                }
+            };
+            let reclaimable: u64 = candidates
+                .iter()
+                .map(|c| local_file_charge(c.size_bytes))
+                .fold(0, u64::saturating_add);
+            // Refuse before deleting anything if the data cannot fit even with
+            // all reclaimable history gone.
+            if grows && without_snapshot(current).saturating_sub(reclaimable) > limit {
+                let attempted = without_snapshot(current).saturating_sub(current);
+                note_refused_over_delegate_quota(delegate, current, limit, attempted);
+                return Err(SecretStoreError::DelegateQuotaExceeded {
+                    used: current,
+                    limit,
+                    attempted,
+                });
+            }
+            // Pick what to reclaim for: the write with its snapshot if the
+            // history can make that fit; else, for a write that grows the
+            // footprint, only enough for the data; else nothing (history that
+            // cannot make the write fit is not worth deleting).
+            let with_snapshot_reachable = without_snapshot(current)
+                .saturating_add(snapshot_cost)
+                .saturating_sub(reclaimable)
+                <= limit;
+            let done = |cur: u64| {
+                if with_snapshot_reachable {
+                    fits(cur)
+                } else {
+                    without_snapshot(cur) <= limit
+                }
+            };
+            let mut freed: u64 = 0;
+            let mut files: u64 = 0;
+            let mut anomaly = false;
+            for c in &candidates {
+                if (!with_snapshot_reachable && !grows) || done(current.saturating_sub(freed)) {
+                    break;
+                }
+                match fs::remove_file(&c.path) {
+                    Ok(()) => {
+                        freed = freed.saturating_add(local_file_charge(c.size_bytes));
+                        files += 1;
+                    }
+                    Err(e) => {
+                        // A concurrent sweep or an I/O error: stop, and let the
+                        // counter re-seed from what is actually on disk.
+                        tracing::debug!(path = %c.path.display(), error = %e,
+                            "reclaiming snapshot history failed");
+                        anomaly = true;
+                        break;
+                    }
+                }
+            }
+            if files > 0 {
+                note_reclaimed_snapshots(delegate, files, freed);
+            }
+            if anomaly {
+                LOCAL_QUOTA_TRACKER.invalidate(&self.base_path, delegate);
+            } else {
+                LOCAL_QUOTA_TRACKER.sub_saturating(&self.base_path, delegate, freed);
+            }
+            current = self.local_counter(delegate)?;
+        }
+
+        let keep_snapshot = snapshot_wanted && enforce && fits(current);
+        if enforce && without_snapshot(current) > limit && grows {
+            let attempted = without_snapshot(current).saturating_sub(current);
+            note_refused_over_delegate_quota(delegate, current, limit, attempted);
+            return Err(SecretStoreError::DelegateQuotaExceeded {
+                used: current,
+                limit,
+                attempted,
+            });
+        }
+        // Measured last, after the counter is seeded and history reclaimed, so
+        // it is the history the counter currently includes.
+        let old_snaps = local_tree_charge(&snapshot_dir_for(scope_path, key))?;
+        Ok(LocalAdmission {
+            keep_snapshot,
+            guard: LocalQuotaGuard {
+                base_path: self.base_path.clone(),
+                delegate: delegate.clone(),
+                old_blob,
+                old_keys,
+                old_snaps,
+                armed: true,
+            },
+        })
+    }
+
+    /// The delegate's Local footprint counter, seeded from disk if absent.
+    fn local_counter(&self, delegate: &DelegateKey) -> Result<u64, SecretStoreError> {
+        self.local_counter_with_hook(delegate, &mut || {})
+    }
+
+    /// [`local_counter`](Self::local_counter) with `after_walk` run between the
+    /// disk walk and the insert, so a test can place an invalidation there. A
+    /// walk that an invalidation overtook is not inserted (it may count files
+    /// the invalidating sweep has since deleted); the walk is repeated, and
+    /// after a few attempts the walked value is used for this call only.
+    fn local_counter_with_hook(
+        &self,
+        delegate: &DelegateKey,
+        after_walk: &mut dyn FnMut(),
+    ) -> Result<u64, SecretStoreError> {
+        let mut seeded = 0;
+        for _ in 0..3 {
+            if let Some(t) = LOCAL_QUOTA_TRACKER.get(&self.base_path, delegate) {
+                return Ok(t);
+            }
+            let generation = LOCAL_QUOTA_TRACKER.generation();
+            seeded = self.seeded_local_total(delegate)?;
+            after_walk();
+            if LOCAL_QUOTA_TRACKER.seed_if_unchanged(
+                &self.base_path,
+                delegate.clone(),
+                seeded,
+                generation,
+            ) {
+                return Ok(LOCAL_QUOTA_TRACKER
+                    .get(&self.base_path, delegate)
+                    .unwrap_or(seeded));
+            }
+        }
+        Ok(seeded)
+    }
+
+    /// The size of the plaintext currently stored at `key` under `scope`, or
+    /// `None` if nothing is stored. Read from the file length and the first
+    /// byte, without decrypting: a blob starting with `VERSION_V1` carries the
+    /// version byte and nonce ([`HEADER_LEN`]) plus the tag; a legacy blob
+    /// (before the header existed) carries only the tag. The first byte of a
+    /// legacy blob is random, so about 1 in 256 of them are read as the current
+    /// format and reported 25 bytes too small; this is an allowance for
+    /// rewriting a value, not a security bound, so that is accepted.
+    pub(crate) fn stored_plaintext_len(
+        &self,
+        delegate: &DelegateKey,
+        key: &SecretsId,
+        scope: &SecretScope<'_>,
+    ) -> Option<u64> {
+        use std::io::Read;
+        let path = self.scope_dir(delegate, scope).join(key.encode());
+        let md = fs::symlink_metadata(&path).ok()?;
+        let mut first = [0u8; 1];
+        fs::File::open(&path).ok()?.read_exact(&mut first).ok()?;
+        let overhead = if first[0] == VERSION_V1 {
+            HEADER_LEN + TAG_LEN
+        } else {
+            TAG_LEN
+        };
+        Some(md.len().saturating_sub(overhead as u64))
+    }
+
+    /// Quota charge of the delegate's Local value blob for `key`, or `0` if
+    /// absent.
+    fn local_blob_charge(&self, delegate: &DelegateKey, key: &SecretsId) -> u64 {
+        let path = self
+            .scope_dir(delegate, &SecretScope::Local)
+            .join(key.encode());
+        match fs::symlink_metadata(path) {
+            Ok(md) => local_file_charge(md.len()),
+            Err(_) => 0,
+        }
+    }
+
+    /// Quota charge of the delegate's Local `.keys` registry, or `0` if absent.
+    fn local_keys_charge(&self, delegate: &DelegateKey) -> u64 {
+        match fs::symlink_metadata(self.key_registry_path(delegate, &SecretScope::Local)) {
+            Ok(md) => local_file_charge(md.len()),
+            Err(_) => 0,
+        }
+    }
+
+    /// The delegate's whole Local footprint as the quota charges it: every file
+    /// under its directory except the hosted `users/` tree. The counter's lazy
+    /// seed, so a restart rebuilds it from what is on disk.
+    fn seeded_local_total(&self, delegate: &DelegateKey) -> Result<u64, SecretStoreError> {
+        let dir = self.scope_dir(delegate, &SecretScope::Local);
+        let entries = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(SecretStoreError::IO(e)),
+        };
+        let mut total: u64 = 0;
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_name() == "users" {
+                continue;
+            }
+            total = total.saturating_add(local_tree_charge(&entry.path())?);
+        }
+        Ok(total)
     }
 
     /// Add `secret_key` to the index for `(delegate, scope)`, persisting to
@@ -1091,6 +1664,11 @@ impl SecretsStore {
         key: &SecretsId,
         scope: SecretScope<'_>,
     ) -> Result<(), SecretStoreError> {
+        // #6368: under a KEK mismatch a remove would destroy data that becomes
+        // readable again once the right KEK is restored. (#6323's per-blob
+        // refusal deliberately allows remove; that is for one damaged blob,
+        // not for every blob written under another KEK.)
+        self.refuse_if_kek_mismatched(delegate, &scope)?;
         let scope_path = self.scope_dir(delegate, &scope);
         let secret_path = scope_path.join(key.encode());
         let snap_dir = snapshot_dir_for(&scope_path, key);
@@ -1106,12 +1684,25 @@ impl SecretsStore {
             SecretScope::User { .. } => self.on_disk_blob_size(delegate, key, &scope),
             SecretScope::Local => 0,
         };
+        // PER-DELEGATE LOCAL QUOTA: measure what this removal frees, the same
+        // way the store path charges it. Only an already-seeded counter is
+        // adjusted; an unseeded one picks the removal up from disk.
+        let local_guard = (matches!(scope, SecretScope::Local)
+            && LOCAL_QUOTA_TRACKER.get(&self.base_path, delegate).is_some())
+        .then(|| LocalQuotaGuard {
+            base_path: self.base_path.clone(),
+            delegate: delegate.clone(),
+            old_blob: self.local_blob_charge(delegate, key),
+            old_keys: self.local_keys_charge(delegate),
+            old_snaps: local_tree_charge(&snap_dir).unwrap_or(u64::MAX),
+            armed: true,
+        });
 
         // Best-effort delete of the snapshot history. Removing a secret means
         // the user no longer wants any version of that value retained.
         if snap_dir.exists() {
             if let Err(e) = fs::remove_dir_all(&snap_dir) {
-                tracing::warn!(
+                warn_throttled!(
                     "failed to remove snapshots for {} / {key}: {e}",
                     delegate.encode()
                 );
@@ -1149,13 +1740,20 @@ impl SecretsStore {
                     .map(|e| e.value().iter().copied().collect())
                     .unwrap_or_default();
                 current.retain(|k| k != &secret_key);
-                self.db
-                    .store_secrets_index(delegate, &current)
-                    .map_err(|e| {
+                if current.is_empty() {
+                    self.db.remove_secrets_index(delegate).map_err(|e| {
                         std::io::Error::other(format!("Failed to update secrets index: {e}"))
                     })?;
-                let secret_set: HashSet<SecretKey> = current.into_iter().collect();
-                self.key_to_secret_part.insert(delegate.clone(), secret_set);
+                    self.key_to_secret_part.remove(delegate);
+                } else {
+                    self.db
+                        .store_secrets_index(delegate, &current)
+                        .map_err(|e| {
+                            std::io::Error::other(format!("Failed to update secrets index: {e}"))
+                        })?;
+                    let secret_set: HashSet<SecretKey> = current.into_iter().collect();
+                    self.key_to_secret_part.insert(delegate.clone(), secret_set);
+                }
             }
             SecretScope::User { id, .. } => {
                 let map_key = (delegate.clone(), **id);
@@ -1165,13 +1763,26 @@ impl SecretsStore {
                     .map(|e| e.value().iter().copied().collect())
                     .unwrap_or_default();
                 current.retain(|k| k != &secret_key);
-                self.db
-                    .store_user_secrets_index(delegate, id.as_bytes(), &current)
-                    .map_err(|e| {
-                        std::io::Error::other(format!("Failed to update user secrets index: {e}"))
-                    })?;
-                let secret_set: HashSet<SecretKey> = current.into_iter().collect();
-                self.user_key_to_secret_part.insert(map_key, secret_set);
+                if current.is_empty() {
+                    self.db
+                        .remove_user_secrets_index(delegate, id.as_bytes())
+                        .map_err(|e| {
+                            std::io::Error::other(format!(
+                                "Failed to update user secrets index: {e}"
+                            ))
+                        })?;
+                    self.user_key_to_secret_part.remove(&map_key);
+                } else {
+                    self.db
+                        .store_user_secrets_index(delegate, id.as_bytes(), &current)
+                        .map_err(|e| {
+                            std::io::Error::other(format!(
+                                "Failed to update user secrets index: {e}"
+                            ))
+                        })?;
+                    let secret_set: HashSet<SecretKey> = current.into_iter().collect();
+                    self.user_key_to_secret_part.insert(map_key, secret_set);
+                }
             }
         }
 
@@ -1194,6 +1805,18 @@ impl SecretsStore {
                     id,
                     keys_size_before - keys_size_after,
                 );
+            }
+        }
+        if let Some(guard) = local_guard {
+            // `old_snaps == u64::MAX` means the history could not be measured
+            // beforehand; leave the guard armed so the counter re-seeds.
+            if guard.old_snaps != u64::MAX
+                && let Ok(snaps_now) = local_tree_charge(&snap_dir)
+            {
+                guard.apply(self.local_blob_charge(delegate, key), guard.old_blob);
+                guard.apply(self.local_keys_charge(delegate), guard.old_keys);
+                guard.apply(snaps_now, guard.old_snaps);
+                guard.disarm();
             }
         }
 
@@ -1232,7 +1855,18 @@ impl SecretsStore {
         key: &SecretsId,
         scope: SecretScope<'_>,
     ) -> Result<Zeroizing<Vec<u8>>, SecretStoreError> {
-        let secret_path = self.scope_dir(delegate, &scope).join(key.encode());
+        self.get_secret_in(delegate, key, &scope)
+    }
+
+    /// [`get_secret`](Self::get_secret) over a borrowed scope, so a caller that
+    /// still needs the scope afterwards (`store_secret`) can read first.
+    fn get_secret_in(
+        &self,
+        delegate: &DelegateKey,
+        key: &SecretsId,
+        scope: &SecretScope<'_>,
+    ) -> Result<Zeroizing<Vec<u8>>, SecretStoreError> {
+        let secret_path = self.scope_dir(delegate, scope).join(key.encode());
         // Only a file that does not exist is a missing secret. Any other read
         // failure (EIO, EACCES, EMFILE) must not look like absence: a delegate
         // that acts on "missing" can overwrite real data after a transient
@@ -1243,7 +1877,7 @@ impl SecretsStore {
             _ => SecretStoreError::IO(e),
         })?;
 
-        match &scope {
+        match scope {
             SecretScope::Local => {
                 // Read path derives DEK on demand without caching (requires
                 // &self). Cold reads pay one HKDF-SHA256 expand call (~µs).
@@ -1324,11 +1958,24 @@ impl SecretsStore {
         scope: &SecretScope<'_>,
     ) -> std::io::Result<Vec<Vec<u8>>> {
         let path = self.key_registry_path(delegate, scope);
-        let blob = match fs::read(&path) {
-            Ok(b) => b,
+        let blob = match read_bounded(&path, MAX_LEGACY_KEY_REGISTRY_FILE_BYTES) {
+            Ok(Some(b)) => b,
+            Ok(None) => {
+                warn_throttled!(
+                    path = %path.display(),
+                    max = MAX_LEGACY_KEY_REGISTRY_FILE_BYTES,
+                    "key registry larger than any registry a release has written; not loading \
+                     it (treated as malformed: left on disk, enumeration returns empty for this \
+                     scope; secret VALUES unaffected)"
+                );
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "key registry blob too large",
+                ));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => {
-                tracing::warn!(
+                warn_throttled!(
                     path = %path.display(),
                     error = %e,
                     "key registry UNREADABLE (transient IO error); preserving on-disk registry \
@@ -1338,7 +1985,7 @@ impl SecretsStore {
             }
         };
         if blob.len() < HEADER_LEN || blob.first().copied() != Some(VERSION_V1) {
-            tracing::warn!(
+            warn_throttled!(
                 path = %path.display(),
                 "key registry blob MALFORMED; preserving it on disk and refusing to overwrite \
                  from empty so a recoverable/legacy blob is not destroyed (enumeration returns \
@@ -1352,9 +1999,26 @@ impl SecretsStore {
         let encryption = self.encryption_for_scope_read(delegate, scope);
         let nonce = XNonce::from_slice(&blob[1..HEADER_LEN]);
         match encryption.cipher.decrypt(nonce, &blob[HEADER_LEN..]) {
-            Ok(plaintext) => Ok(decode_secret_key_list(&plaintext)),
+            Ok(plaintext) => {
+                let mut keys = decode_secret_key_list(&plaintext);
+                // A registry written before key lengths were bounded may hold
+                // keys this code no longer registers; drop them so the list,
+                // and the next write of it, stays within the current bound.
+                let before = keys.len();
+                keys.retain(|k| k.len() <= MAX_SECRET_KEY_BYTES);
+                if keys.len() != before {
+                    tracing::info!(
+                        path = %path.display(),
+                        dropped = before - keys.len(),
+                        max_key_bytes = MAX_SECRET_KEY_BYTES,
+                        "key registry holds keys longer than the current bound; dropping them \
+                         from enumeration (their values stay readable)"
+                    );
+                }
+                Ok(keys)
+            }
             Err(_) => {
-                tracing::warn!(
+                warn_throttled!(
                     path = %path.display(),
                     "key registry decrypt FAILED; preserving the blob on disk and refusing to \
                      overwrite from empty (enumeration returns empty for this scope until the \
@@ -1386,6 +2050,11 @@ impl SecretsStore {
         encryption: &Encryption,
         keys: &[Vec<u8>],
     ) -> std::io::Result<()> {
+        // #6368: every caller is gated already; this is the backstop for one
+        // that is not (the registry is under the same DEK as the blobs).
+        if let Err(e) = self.refuse_if_kek_mismatched(delegate, scope) {
+            return Err(std::io::Error::other(e.to_string()));
+        }
         let scope_path = self.scope_dir(delegate, scope);
         let path = scope_path.join(KEY_REGISTRY_FILE);
 
@@ -1398,7 +2067,7 @@ impl SecretsStore {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
-                    tracing::warn!(path = %path.display(), error = %e, "failed to clear key registry")
+                    warn_throttled!(path = %path.display(), error = %e, "failed to clear key registry")
                 }
             }
             return Ok(());
@@ -1409,7 +2078,7 @@ impl SecretsStore {
         let aead = match encryption.cipher.encrypt(&nonce, plaintext.as_slice()) {
             Ok(a) => a,
             Err(e) => {
-                tracing::warn!(error = %e, "failed to encrypt key registry");
+                warn_throttled!(error = %e, "failed to encrypt key registry");
                 return Err(std::io::Error::other(format!("encrypt key registry: {e}")));
             }
         };
@@ -1419,11 +2088,11 @@ impl SecretsStore {
         blob.extend_from_slice(&aead);
 
         if let Err(e) = fs::create_dir_all(&scope_path) {
-            tracing::warn!(path = %scope_path.display(), error = %e, "failed to create scope dir for key registry");
+            warn_throttled!(path = %scope_path.display(), error = %e, "failed to create scope dir for key registry");
             return Err(e);
         }
         if let Err(e) = ensure_owner_only_tree(&self.base_path, &scope_path) {
-            tracing::warn!(path = %scope_path.display(), error = %e, "chmod scope dir tree failed (key registry)");
+            warn_throttled!(path = %scope_path.display(), error = %e, "chmod scope dir tree failed (key registry)");
         }
         // `.with_extension(...)` is wrong for the `.keys` dotfile: a
         // leading-dot filename is all stem with no extension, so
@@ -1446,7 +2115,7 @@ impl SecretsStore {
             fs::rename(&tmp_path, &path)
         })();
         if let Err(e) = write_res {
-            tracing::warn!(path = %path.display(), error = %e, "failed to persist key registry");
+            warn_throttled!(path = %path.display(), error = %e, "failed to persist key registry");
             // Best-effort cleanup of the orphaned tmp file; a leftover tmp is
             // harmless (the next write unlinks it via `create_owner_only`) so
             // a failure to remove it here is intentionally ignored.
@@ -1488,7 +2157,7 @@ impl SecretsStore {
             Err(e) => {
                 // Fail-safe: the existing registry's contents are unknown, so
                 // do NOT clobber it. The value write already committed.
-                tracing::warn!(
+                warn_throttled!(
                     delegate = %delegate.encode(),
                     error = %e,
                     "skipping key-registry update on unreadable registry; on-disk registry left \
@@ -1500,8 +2169,20 @@ impl SecretsStore {
         if keys.iter().any(|k| k.as_slice() == key.key()) {
             return;
         }
+        // A key longer than the host function accepts can still arrive through
+        // import or the CLI. It is stored but not registered, like a key past
+        // the cap, so the registry stays under `MAX_KEY_REGISTRY_FILE_BYTES`.
+        if key.key().len() > MAX_SECRET_KEY_BYTES {
+            warn_throttled!(
+                delegate = %delegate.encode(),
+                key_len = key.key().len(),
+                max = MAX_SECRET_KEY_BYTES,
+                "secret key too long to register for enumeration (value still stored)"
+            );
+            return;
+        }
         if keys.len() >= self.max_registered_keys_per_scope {
-            tracing::warn!(
+            warn_throttled!(
                 delegate = %delegate.encode(),
                 cap = self.max_registered_keys_per_scope,
                 "key enumeration registry at capacity; new key not enumerable (value still stored)"
@@ -1529,7 +2210,7 @@ impl SecretsStore {
         let mut keys = match self.read_key_registry(delegate, scope) {
             Ok(keys) => keys,
             Err(e) => {
-                tracing::warn!(
+                warn_throttled!(
                     delegate = %delegate.encode(),
                     error = %e,
                     "skipping key-registry deregister on unreadable registry; on-disk registry \
@@ -1676,7 +2357,19 @@ impl SecretsStore {
         scope: SecretScope<'_>,
         timestamp_ms: u64,
     ) -> Result<(), SecretStoreError> {
+        // #6368: a restore also thins snapshot history, which deletes.
+        self.refuse_if_kek_mismatched(delegate, &scope)?;
         let scope_path = self.scope_dir(delegate, &scope);
+        // A restore changes the Local footprint without maintaining the quota
+        // counter; drop it on every exit so the next write re-seeds from disk.
+        let _local_quota = matches!(scope, SecretScope::Local).then(|| LocalQuotaGuard {
+            base_path: self.base_path.clone(),
+            delegate: delegate.clone(),
+            old_blob: 0,
+            old_keys: 0,
+            old_snaps: 0,
+            armed: true,
+        });
 
         // Byte-level restore: find the snapshot, reversibly snapshot the
         // current active value, atomic tmp+fsync+rename onto the active
@@ -1688,6 +2381,7 @@ impl SecretsStore {
         // on the encoded secret id rather than the typed `key`. Thinning
         // is deliberately NOT part of the core — we thin below, after the
         // index repair, to preserve the pre-extraction order.
+        let take_snapshot = self.snapshots_enabled && matches!(scope, SecretScope::Local);
         match restore_snapshot_file(
             &scope_path,
             &key.encode(),
@@ -1695,7 +2389,7 @@ impl SecretsStore {
             // The runtime API selects by timestamp only (unsuffixed-wins);
             // explicit collision-suffix selection is a CLI affordance.
             None,
-            self.snapshots_enabled,
+            take_snapshot,
         ) {
             Ok(()) => {}
             Err(RestoreError::NotFound(timestamp_ms)) => {
@@ -1784,7 +2478,7 @@ impl SecretsStore {
         // apply, so nothing is exempt indefinitely, and the next ordinary
         // `store_secret` enforces the budget in full. See
         // `RetentionPolicy::without_byte_budget`.
-        if self.snapshots_enabled {
+        if take_snapshot {
             let snap_dir = snapshot_dir_for(&scope_path, key);
             if snap_dir.exists() {
                 thin_snapshots(
@@ -2210,8 +2904,10 @@ impl SecretsStore {
         if existing.iter().any(|k| k.as_slice() == key.key()) {
             return current; // already registered → no growth
         }
-        if existing.len() >= self.max_registered_keys_per_scope {
-            return current; // at cap → register_key won't add it
+        if existing.len() >= self.max_registered_keys_per_scope
+            || key.key().len() > MAX_SECRET_KEY_BYTES
+        {
+            return current; // at cap or key too long → register_key won't add it
         }
         let entry_len = 4u64.saturating_add(key.key().len() as u64);
         if current == 0 {
@@ -2250,7 +2946,7 @@ impl SecretsStore {
     /// the export enumeration only ever recovers the hash, never a `SecretsId`.
     /// Decrypt logic (cipher selection + legacy-fallback chain) is identical to
     /// `get_secret`.
-    fn read_secret_by_hash(
+    pub(in crate::wasm_runtime) fn read_secret_by_hash(
         &self,
         delegate: &DelegateKey,
         secret_hash: &SecretKey,
@@ -2489,6 +3185,18 @@ impl SecretsStore {
         plaintext: Zeroizing<Vec<u8>>,
         overwrite: bool,
     ) -> RuntimeResult<bool> {
+        self.refuse_if_kek_mismatched(delegate, &scope)?;
+        // Imports are not quota-checked (refusing one mid-restore would lose
+        // data the user legitimately held) and do not maintain the counter;
+        // drop it on every exit so the next write re-seeds from disk.
+        let _local_quota = matches!(scope, SecretScope::Local).then(|| LocalQuotaGuard {
+            base_path: self.base_path.clone(),
+            delegate: delegate.clone(),
+            old_blob: 0,
+            old_keys: 0,
+            old_snaps: 0,
+            armed: true,
+        });
         let encoded = bs58::encode(secret_hash)
             .with_alphabet(bs58::Alphabet::BITCOIN)
             .into_string();
@@ -2544,10 +3252,11 @@ impl SecretsStore {
             tracing::warn!(path = %scope_path.display(), error = %e, "chmod scope dir tree failed");
         }
 
-        // Snapshot the prior value before an overwrite, mirroring
-        // `store_secret`'s durability discipline so an import that clobbers an
-        // existing secret stays reversible.
-        if self.snapshots_enabled
+        // Snapshot the prior value before an overwrite for Local scope only,
+        // mirroring `store_secret` (hosted per-user scope does not keep
+        // snapshots so user writes stay within the per-user quota).
+        let take_snapshots = self.snapshots_enabled && matches!(scope, SecretScope::Local);
+        if take_snapshots
             && secret_file_path.exists()
             && let Err(e) = snapshot_active_value(&scope_path, &encoded, &secret_file_path)
         {
@@ -2573,6 +3282,13 @@ impl SecretsStore {
         }
 
         self.add_to_index(delegate, &scope, *secret_hash)?;
+
+        if take_snapshots {
+            let snap_dir = snapshot_dir_for_encoded(&scope_path, &encoded);
+            if snap_dir.exists() {
+                thin_snapshots(&snap_dir, &self.retention, SystemTime::now());
+            }
+        }
         Ok(true)
     }
 
@@ -2667,6 +3383,15 @@ impl SecretsStore {
     /// write discipline of `store_secret` / the live bundle import. The work is
     /// bounded by the predecessors' own on-disk secret count.
     ///
+    /// QUOTA: the copied value blobs and the copied enumeration registry are
+    /// written without an admission check against the successor's Local quota,
+    /// so a migration is never left partial for lack of room; the successor's
+    /// counter is dropped afterwards and re-seeded from disk. Only the
+    /// completion marker goes through `store_secret`, and that write is exempt
+    /// from refusal (it is tiny and bounded by the number of predecessors), so
+    /// an over-quota successor is still sealed. A guest write of a marker-shaped
+    /// key is quota-checked like any other.
+    ///
     /// HAS NO CALLER as of GHSA-824h-7x5x-wfmf: the H1 gate above is sound only
     /// if `origin_contract` is trustworthy, and it isn't — any HTTP client can
     /// forge an `origin_contract` value for an arbitrary public contract key
@@ -2687,6 +3412,16 @@ impl SecretsStore {
         let mut report = MigrationReport {
             successor: successor.clone(),
             per_predecessor: Vec::with_capacity(predecessors.len()),
+        };
+        // Copy-forward writes the successor's Local tree directly; drop its
+        // quota counter afterwards so the next write re-seeds from disk.
+        let _local_quota = LocalQuotaGuard {
+            base_path: self.base_path.clone(),
+            delegate: successor.clone(),
+            old_blob: 0,
+            old_keys: 0,
+            old_snaps: 0,
+            armed: true,
         };
 
         for predecessor in predecessors {
@@ -3051,11 +3786,15 @@ impl SecretsStore {
                 // so an all-collided predecessor (had data, nothing newly written)
                 // must still read as data-bearing, not as empty.
                 let marker_value = pred_done_marker_value(pm.copied + pm.skipped_existing > 0);
-                let marker_written = match self.store_secret(
+                // The node's own completion marker is exempt from the quota:
+                // it is tiny, bounded by the number of predecessors, and
+                // refusing it would leave the pair unsealed for good.
+                let marker_written = match self.store_secret_inner(
                     successor,
                     &marker_id,
                     SecretScope::Local,
                     Zeroizing::new(marker_value.to_vec()),
+                    true,
                 ) {
                     Ok(()) => {
                         // Durably verify it reads back before sealing the redb row.
@@ -3323,6 +4062,10 @@ impl SecretsStore {
     /// registry returns `Err` (enumeration degraded), never touching the
     /// already-migrated values; a fail-safe `read_key_registry` refuses to
     /// clobber an unreadable successor registry from empty.
+    ///
+    /// The registry write is not checked against the successor's Local quota:
+    /// copied bytes are exempt by policy (see `migrate_secrets`), and the
+    /// registry is bounded by the per-scope key cap and key length.
     fn copy_enumeration_registry_forward(
         &self,
         predecessor: &DelegateKey,
@@ -3707,6 +4450,626 @@ pub enum ExportScopeError {
     CountTooLarge { actual: usize, limit: usize },
 }
 
+/// Read `path` whole if it is at most `max` bytes. `Ok(None)` if it is larger;
+/// at most `max + 1` bytes are ever allocated, even if the file grows during
+/// the read.
+fn read_bounded(path: &Path, max: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let file = fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max {
+        return Ok(None);
+    }
+    Ok(Some(buf))
+}
+
+/// Result of [`SecretsStore::admit_local_write`].
+struct LocalAdmission {
+    /// Whether the write may take its snapshot of the value it replaces.
+    keep_snapshot: bool,
+    guard: LocalQuotaGuard,
+}
+
+/// Carries the pre-write charges of a Local write or remove and keeps the
+/// delegate's quota counter honest: deltas are applied as each part commits,
+/// and if the operation stops part-way (an early `?` return) the guard drops
+/// the counter on `Drop`, so the next write re-seeds it from disk instead of
+/// trusting a value that no longer matches it.
+struct LocalQuotaGuard {
+    base_path: PathBuf,
+    delegate: DelegateKey,
+    old_blob: u64,
+    old_keys: u64,
+    old_snaps: u64,
+    armed: bool,
+}
+
+impl LocalQuotaGuard {
+    /// Move the counter from the `before` charge of one part to its `now`
+    /// charge.
+    fn apply(&self, now: u64, before: u64) {
+        LOCAL_QUOTA_TRACKER.apply_signed(
+            &self.base_path,
+            &self.delegate,
+            now as i128 - before as i128,
+        );
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for LocalQuotaGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            LOCAL_QUOTA_TRACKER.invalidate(&self.base_path, &self.delegate);
+        }
+    }
+}
+
+/// Quota charge of everything at `path`: one file's charge, or the sum over a
+/// directory tree. `0` if absent. Symlinks are charged as files and not
+/// followed.
+fn local_tree_charge(path: &Path) -> std::io::Result<u64> {
+    let md = match fs::symlink_metadata(path) {
+        Ok(md) => md,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    if !md.is_dir() {
+        return Ok(local_file_charge(md.len()));
+    }
+    local_dir_charge(path)
+}
+
+/// Quota charge of the directory tree at `path`; `0` if it is gone. Split from
+/// [`local_tree_charge`] so the directory vanishing between its `stat` and the
+/// listing can be tested directly.
+fn local_dir_charge(path: &Path) -> std::io::Result<u64> {
+    let entries = match fs::read_dir(path) {
+        Ok(rd) => rd,
+        // Removed since the `symlink_metadata` above.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let mut total: u64 = 0;
+    for entry in entries {
+        match entry {
+            Ok(entry) => total = total.saturating_add(local_tree_charge(&entry.path())?),
+            // An entry removed while the directory was being read.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
+/// Local-scope writes refused by the per-delegate quota since process start.
+static REFUSED_OVER_DELEGATE_QUOTA: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Count a refused over-quota write and log it at `warn!` on the 1st, 2nd, 4th,
+/// 8th, ... refusal, so a delegate retrying in a loop cannot flood the log.
+fn note_refused_over_delegate_quota(delegate: &DelegateKey, used: u64, limit: u64, attempted: u64) {
+    let total = REFUSED_OVER_DELEGATE_QUOTA.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if !total.is_power_of_two() {
+        return;
+    }
+    tracing::warn!(
+        delegate = %delegate.encode(),
+        used,
+        limit,
+        attempted,
+        refused_total = total,
+        "rejecting delegate secret write: it would exceed the per-delegate secret quota \
+         (local-delegate-secret-quota)"
+    );
+}
+
+/// Per-user writes refused by the user quota since process start.
+static REFUSED_OVER_USER_QUOTA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Count a refused over-quota per-user write and log it at `warn!` on the 1st,
+/// 2nd, 4th, 8th, ... refusal, so a guest retrying in a loop cannot flood the
+/// log.
+fn note_refused_over_user_quota(user_id: &str, used: u64, limit: u64, attempted: u64) {
+    let total = REFUSED_OVER_USER_QUOTA.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if !total.is_power_of_two() {
+        return;
+    }
+    tracing::warn!(
+        user_id,
+        used,
+        limit,
+        attempted,
+        refused_total = total,
+        "rejecting per-user secret write: would exceed quota (total footprint)"
+    );
+}
+
+/// Local writes that failed on an I/O error while the per-delegate quota was
+/// being measured, since process start.
+static LOCAL_QUOTA_IO_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Count a write that failed measuring the delegate's footprint and log it at
+/// `warn!` on the 1st, 2nd, 4th, 8th, ... failure.
+fn note_local_quota_io_failure(delegate: &DelegateKey, path: &Path, err: &SecretStoreError) {
+    let total = LOCAL_QUOTA_IO_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if !total.is_power_of_two() {
+        return;
+    }
+    tracing::warn!(
+        delegate = %delegate.encode(),
+        path = %path.display(),
+        error = %err,
+        failures_total = total,
+        "delegate secret write failed: could not measure the delegate's secret footprint \
+         for the per-delegate quota"
+    );
+}
+
+/// Snapshots a Local write went without because they would not fit the
+/// per-delegate quota, since process start.
+static DROPPED_SNAPSHOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Count a snapshot dropped to fit the per-delegate quota and log it at `warn!`
+/// on the 1st, 2nd, 4th, 8th, ... occurrence.
+fn note_dropped_snapshot(delegate: &DelegateKey) {
+    let total = DROPPED_SNAPSHOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if !total.is_power_of_two() {
+        return;
+    }
+    tracing::warn!(
+        delegate = %delegate.encode(),
+        dropped_total = total,
+        "delegate secret write went without a snapshot of the value it replaced: \
+         the snapshot would exceed the per-delegate secret quota (local-delegate-secret-quota)"
+    );
+}
+
+/// Snapshot files deleted to make room under the per-delegate quota, and the
+/// number of times that happened, since process start.
+static RECLAIMED_SNAPSHOT_FILES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static RECLAIM_EVENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Count snapshot history deleted for a write and log it at `warn!` on the 1st,
+/// 2nd, 4th, 8th, ... reclaim.
+fn note_reclaimed_snapshots(delegate: &DelegateKey, files: u64, charge: u64) {
+    RECLAIMED_SNAPSHOT_FILES.fetch_add(files, std::sync::atomic::Ordering::Relaxed);
+    let events = RECLAIM_EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if !events.is_power_of_two() {
+        return;
+    }
+    tracing::warn!(
+        delegate = %delegate.encode(),
+        files,
+        charge,
+        reclaims_total = events,
+        "deleted the oldest snapshot history of a delegate to fit a secret write under the \
+         per-delegate secret quota (local-delegate-secret-quota)"
+    );
+}
+
+/// Writes refused because an existing blob did not authenticate (#6323),
+/// since process start. Read via [`refused_unauthenticated_overwrites`].
+static REFUSED_UNAUTHENTICATED_OVERWRITES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Number of `store_secret` calls refused since process start because the
+/// existing blob did not authenticate (#6323).
+/// Reported in `resource_utilization`.
+pub fn refused_unauthenticated_overwrites() -> u64 {
+    REFUSED_UNAUTHENTICATED_OVERWRITES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Count a refused overwrite and log it at `warn!` (kept in release builds) on
+/// the 1st, 2nd, 4th, 8th, ... refusal, so a delegate retrying a refused write
+/// in a loop cannot flood the log. Rate-limited by count, not by a clock (the
+/// banned-pattern lint, and determinism); the counter counts every refusal.
+fn note_refused_unauthenticated_overwrite(
+    delegate: &DelegateKey,
+    key: &SecretsId,
+    cause: &SecretStoreError,
+) {
+    let total =
+        REFUSED_UNAUTHENTICATED_OVERWRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if !total.is_power_of_two() {
+        return;
+    }
+    tracing::warn!(
+        delegate = %delegate.encode(),
+        secret = %key.encode(),
+        cause = %cause,
+        refused_total = total,
+        "refused to overwrite an existing secret that does not authenticate; the data \
+         is left on disk and reads report it absent. Check the node KEK first \
+         (`freenet secrets kek-status`): if the KEK is right, remove_secret clears the \
+         damaged secret"
+    );
+}
+
+/// The Local-scope DEK for the delegate whose `encode()` is `salt`; see
+/// [`SecretsStore::derive_delegate_dek`]. A free function so the startup KEK
+/// check can derive it from an on-disk delegate directory name before the
+/// store exists.
+fn dek_from_kek(kek: &[u8; KEK_SIZE], salt: &str) -> Encryption {
+    let hk = Hkdf::<Sha256>::new(Some(salt.as_bytes()), kek.as_slice());
+    let mut okm = Zeroizing::new([0u8; KEK_SIZE]);
+    hk.expand(DEK_HKDF_INFO, okm.as_mut_slice())
+        .expect("HKDF expand with 32-byte OKM never fails for SHA-256");
+    Encryption {
+        cipher: XChaCha20Poly1305::new(okm.as_slice().into()),
+        // Per-write random nonces are the production path; the
+        // `legacy_nonce` field is only consulted by the legacy
+        // decrypt fallback in `decrypt_secret_blob`. For derived
+        // DEKs we have no legacy on-disk files written under a
+        // shared nonce, so the value here is irrelevant — pin to
+        // zeros for determinism (so two stores constructed against
+        // the same KEK produce byte-identical `Encryption` values).
+        legacy_nonce: chacha20poly1305::XNonce::from_slice(&[0u8; 24]).to_owned(),
+    }
+}
+
+/// How one Local-scope entry decrypts under a KEK.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryClass {
+    Kek,
+    Legacy,
+    Undecryptable,
+    Unreadable,
+}
+
+/// The ciphers a Local blob may be readable under without the KEK: the node's
+/// persisted `delegate_cipher` and the world-known pre-#4143 constants. Built
+/// the same way `SecretsStore::new` builds `default_encryption` and
+/// `legacy_migration_encryption`.
+fn legacy_ciphers(secrets: &Secrets) -> (Encryption, Encryption) {
+    use crate::config::{LEGACY_DEFAULT_CIPHER, LEGACY_DEFAULT_NONCE};
+    (
+        Encryption {
+            cipher: secrets.cipher(),
+            legacy_nonce: secrets.nonce(),
+        },
+        Encryption {
+            cipher: XChaCha20Poly1305::new((&LEGACY_DEFAULT_CIPHER).into()),
+            legacy_nonce: LEGACY_DEFAULT_NONCE.into(),
+        },
+    )
+}
+
+/// Classify one entry. Entries are read one at a time, so memory is bounded by
+/// the largest single entry, never by how many there are.
+fn classify_entry(
+    kek: &[u8; KEK_SIZE],
+    legacy: &(Encryption, Encryption),
+    delegate: &str,
+    path: &std::path::Path,
+) -> EntryClass {
+    let Ok(blob) = fs::read(path) else {
+        return EntryClass::Unreadable;
+    };
+    let dek = dek_from_kek(kek, delegate);
+    if decrypt_secret_blob(&dek, &[], None, &blob, "kek-check").is_ok() {
+        return EntryClass::Kek;
+    }
+    if decrypt_secret_blob(&legacy.0, &[], Some(&legacy.1), &blob, "kek-check").is_ok() {
+        return EntryClass::Legacy;
+    }
+    EntryClass::Undecryptable
+}
+
+/// Classify every Local-scope blob and key registry under `kek`. Runs only when
+/// the check does not verify (startup) or on operator request (CLI).
+fn take_census(
+    secrets_dir: &std::path::Path,
+    kek: &[u8; KEK_SIZE],
+    secrets: &Secrets,
+) -> BlobCensus {
+    let legacy = legacy_ciphers(secrets);
+    let (entries, io_errors) = kek_check::local_entries(secrets_dir);
+    let mut c = BlobCensus {
+        io_errors,
+        ..BlobCensus::default()
+    };
+    for (delegate, path) in &entries {
+        match classify_entry(kek, &legacy, delegate, path) {
+            EntryClass::Kek => c.kek += 1,
+            EntryClass::Legacy => c.legacy += 1,
+            EntryClass::Undecryptable => c.undecryptable += 1,
+            EntryClass::Unreadable => c.io_errors += 1,
+        }
+    }
+    c
+}
+
+/// Check the node KEK against `secrets_dir/kek_check` at startup (#6368) and
+/// record or repair the check when [`kek_check::decide`] says so. Never fails:
+/// a startup must not be stopped by this check, so an I/O error is logged and
+/// the state falls back to what was established without the write.
+pub(crate) fn establish_kek_check(
+    secrets_dir: &std::path::Path,
+    kek: &[u8; KEK_SIZE],
+    secrets: &Secrets,
+) -> KekCheckState {
+    let file = kek_check::read_check(secrets_dir, kek);
+    if file == CheckFile::Verifies {
+        return KekCheckState::Verified;
+    }
+    let census = take_census(secrets_dir, kek, secrets);
+    let (state, action) = kek_check::decide(file, &census);
+    if action == CheckAction::Write {
+        match kek_check::write_check(secrets_dir, kek) {
+            Ok(()) if file == CheckFile::Fails => tracing::warn!(
+                ?census,
+                "The KEK check value did not verify, but nothing on disk contradicts the node \
+                 KEK, so the check file was damaged; it has been rewritten"
+            ),
+            Ok(()) => tracing::info!(?census, "Recorded the node KEK check value"),
+            Err(e) => {
+                tracing::error!(error = %e, "failed to record the node KEK check value");
+                return KekCheckState::Unverified;
+            }
+        }
+    }
+    match state {
+        KekCheckState::Verified => {}
+        KekCheckState::Unverified => tracing::info!(
+            ?census,
+            "The node KEK could not be confirmed against its delegate secrets (no check \
+             value, or some entries unreadable or undecryptable alongside ones that decrypt); \
+             no check is recorded, nothing is refused, and mismatch protection is off until it \
+             settles. `freenet secrets kek-status` shows the census"
+        ),
+        KekCheckState::Mismatch => tracing::error!(
+            secrets_dir = %secrets_dir.display(),
+            ?census,
+            "The node KEK does not match the one that wrote this node's delegate secrets: \
+             secrets that depend on it do not decrypt, and the KEK check value does not vouch \
+             for it. Those secrets read as absent, and every change to delegate secrets is \
+             refused so they are not overwritten. Restore the right KEK (the kek_backend \
+             marker, node_kek file, keyring entry or systemd credential it was created with). \
+             If it is lost, stop the node and run `freenet secrets kek-reset`, which moves the \
+             undecryptable secrets aside without deleting them"
+        ),
+    }
+    state
+}
+
+/// Read-only view of what the KEK check would conclude, for
+/// `freenet secrets kek-status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KekCheckInspection {
+    /// `Some(true)`: kek_check verifies; `Some(false)`: present, does not
+    /// verify (or unreadable); `None`: absent.
+    pub check_verifies: Option<bool>,
+    /// The Local-scope census, or `None` when the check verifies (not taken).
+    pub census: Option<BlobCensus>,
+    /// The state the node reaches on its next start.
+    pub state: KekCheckState,
+}
+
+/// Inspect the KEK check without writing anything: the same
+/// [`kek_check::decide`] that startup applies.
+pub fn inspect_kek_check(
+    secrets_dir: &std::path::Path,
+    kek: &[u8; KEK_SIZE],
+    secrets: &Secrets,
+) -> KekCheckInspection {
+    let file = kek_check::read_check(secrets_dir, kek);
+    let check_verifies = match file {
+        CheckFile::Verifies => Some(true),
+        CheckFile::Fails | CheckFile::Unreadable => Some(false),
+        CheckFile::Absent => None,
+    };
+    if file == CheckFile::Verifies {
+        return KekCheckInspection {
+            check_verifies,
+            census: None,
+            state: KekCheckState::Verified,
+        };
+    }
+    let census = take_census(secrets_dir, kek, secrets);
+    KekCheckInspection {
+        check_verifies,
+        census: Some(census),
+        state: kek_check::decide(file, &census).0,
+    }
+}
+
+/// What [`kek_reset`] moved aside.
+#[derive(Debug)]
+pub struct KekResetReport {
+    /// The directory the entries were moved into, if any were.
+    pub quarantine_dir: Option<std::path::PathBuf>,
+    /// Delegates with entries moved.
+    pub delegates: usize,
+    /// Entries moved: undecryptable blobs (with their snapshot histories) and
+    /// key registries.
+    pub entries: usize,
+    /// Local index rows pruned or removed because their blob is no longer in
+    /// the live directory.
+    pub index_rows_changed: usize,
+}
+
+/// Why [`kek_reset`] refused or failed.
+#[derive(Debug, thiserror::Error)]
+pub enum KekResetError {
+    #[error(
+        "kek-reset runs only on a KEK mismatch; this node's state is {0:?}, so nothing was \
+         changed"
+    )]
+    NotMismatched(KekCheckState),
+    #[error("{0} already exists; wait a second and run the reset again")]
+    QuarantineExists(std::path::PathBuf),
+    #[error(
+        "{0} Local secret entries cannot be read, so it cannot be told which ones still \
+         decrypt; fix their permissions or the disk first. Nothing was changed"
+    )]
+    UnreadableEntries(usize),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("secrets index error: {0}")]
+    Index(String),
+}
+
+/// Recover a node whose KEK does not match the one that wrote its Local-scope
+/// secrets (#6368), when the right KEK is lost. The node MUST be stopped: the
+/// caller holds `db` open, which a running node's lock prevents.
+///
+/// Refuses unless [`kek_check::decide`] says Mismatch. Deletes nothing and
+/// leaves every entry that still decrypts (under the KEK or a legacy cipher)
+/// in place: each undecryptable blob, its `.snapshots/<id>` history, and an
+/// undecryptable `.keys` registry are MOVED into
+/// `secrets_dir/quarantine-<label>/<delegate>/`. `users/` is never touched.
+/// Then every Local index row is pruned to the blobs still in the live
+/// directory (so a re-run after a partial reset also cleans up), and the check
+/// is recorded for `kek`. With the old KEK restored, moving the files back
+/// recovers the data.
+pub fn kek_reset(
+    secrets_dir: &std::path::Path,
+    db: &Storage,
+    kek: &[u8; KEK_SIZE],
+    secrets: &Secrets,
+    label: &str,
+) -> Result<KekResetReport, KekResetError> {
+    let inspection = inspect_kek_check(secrets_dir, kek, secrets);
+    if inspection.state != KekCheckState::Mismatch {
+        return Err(KekResetError::NotMismatched(inspection.state));
+    }
+    // Every entry must be classified, or one left live could be under the old
+    // KEK when the check is recorded for the new one.
+    if let Some(c) = inspection.census
+        && c.io_errors > 0
+    {
+        return Err(KekResetError::UnreadableEntries(c.io_errors));
+    }
+    let quarantine = secrets_dir.join(format!("{}{label}", kek_check::QUARANTINE_PREFIX));
+    if quarantine.exists() {
+        return Err(KekResetError::QuarantineExists(quarantine));
+    }
+
+    let legacy = legacy_ciphers(secrets);
+    let (entries, _) = kek_check::local_entries(secrets_dir);
+    let mut moved_delegates: HashSet<String> = HashSet::new();
+    let mut moved = 0usize;
+    for (delegate, path) in &entries {
+        if classify_entry(kek, &legacy, delegate, path) != EntryClass::Undecryptable {
+            continue;
+        }
+        let target = quarantine.join(delegate);
+        if !quarantine.exists() {
+            fs::create_dir(&quarantine)?;
+            ensure_owner_only_dir(&quarantine)?;
+        }
+        fs::create_dir_all(&target)?;
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        // The snapshot history of an undecryptable secret is under the same
+        // key; it goes with it, and BEFORE the blob. If a reset stops in
+        // between, the blob is still live and undecryptable, so the node is
+        // still in a mismatch and a re-run moves it; the other order could
+        // leave the history live after the blob had gone, where later writes
+        // would thin it.
+        let snaps = secrets_dir
+            .join(delegate)
+            .join(crate::wasm_runtime::secret_snapshots::SNAPSHOTS_DIR)
+            .join(name);
+        if snaps.is_dir() {
+            let snap_target = target.join(crate::wasm_runtime::secret_snapshots::SNAPSHOTS_DIR);
+            fs::create_dir_all(&snap_target)?;
+            fs::rename(&snaps, snap_target.join(name))?;
+        }
+        fs::rename(path, target.join(name))?;
+        moved += 1;
+        moved_delegates.insert(delegate.clone());
+    }
+
+    // Prune every Local index row to the blobs still in the live directory.
+    // Derived from the disk, not from what this run moved, so it is idempotent
+    // and also repairs a reset that stopped between the moves and here.
+    let rows = db
+        .load_all_secrets_index()
+        .map_err(|e| KekResetError::Index(e.to_string()))?;
+    let mut index_rows_changed = 0;
+    for (delegate, hashes) in rows {
+        let dir = secrets_dir.join(delegate.encode());
+        let live: Vec<[u8; 32]> = hashes
+            .iter()
+            .copied()
+            .filter(|h| {
+                // Only a file that is definitely gone loses its row; any other
+                // error (permissions) keeps it.
+                let path = dir.join(
+                    bs58::encode(h)
+                        .with_alphabet(bs58::Alphabet::BITCOIN)
+                        .into_string(),
+                );
+                !matches!(
+                    fs::symlink_metadata(&path),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                )
+            })
+            .collect();
+        if live.len() == hashes.len() {
+            continue;
+        }
+        index_rows_changed += 1;
+        let res = if live.is_empty() {
+            db.remove_secrets_index(&delegate)
+        } else {
+            db.store_secrets_index(&delegate, &live)
+        };
+        res.map_err(|e| KekResetError::Index(e.to_string()))?;
+    }
+
+    kek_check::write_check(secrets_dir, kek)?;
+    tracing::warn!(
+        quarantine = %quarantine.display(),
+        delegates = moved_delegates.len(),
+        entries = moved,
+        index_rows_changed,
+        "KEK reset: moved Local-scope delegate secrets that do not decrypt aside and recorded \
+         the current KEK"
+    );
+    Ok(KekResetReport {
+        quarantine_dir: (moved > 0).then_some(quarantine),
+        delegates: moved_delegates.len(),
+        entries: moved,
+        index_rows_changed,
+    })
+}
+
+/// Changes refused under a KEK mismatch since process start (#6368).
+static REFUSED_UNDER_KEK_MISMATCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Number of Local-scope secret changes refused under a KEK mismatch since
+/// process start (#6368). Reported in `resource_utilization`.
+pub fn refused_under_kek_mismatch() -> u64 {
+    REFUSED_UNDER_KEK_MISMATCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Count a refusal and log it at ERROR for the 1st, 2nd, 4th, 8th, ... refusal,
+/// so a delegate retrying in a loop cannot flood the log. Rate-limited by count,
+/// not by a clock.
+fn note_refused_under_kek_mismatch(delegate: &DelegateKey) {
+    let total = REFUSED_UNDER_KEK_MISMATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if !total.is_power_of_two() {
+        return;
+    }
+    tracing::error!(
+        delegate = %delegate.encode(),
+        refused_total = total,
+        "refused a delegate secret change: the node KEK does not match the one that wrote this \
+         node's secrets. Restore the right KEK, or stop the node and run `freenet secrets \
+         kek-reset`"
+    );
+}
+
 /// Decrypt an on-disk secret blob, transparently supporting every
 /// historical on-disk format freenet-core has written for delegate
 /// secrets. Tries paths in order; later paths log progressively louder
@@ -3834,7 +5197,13 @@ fn note_read_failure(
         | SecretStoreError::MissingCipher
         | SecretStoreError::MissingSecret(_)
         | SecretStoreError::SnapshotNotFound { .. }
-        | SecretStoreError::QuotaExceeded { .. } => return,
+        // A refused write (#6323), never produced by a read; the refusal has its
+        // own counter.
+        | SecretStoreError::ExistingBlobUnauthenticated(_)
+        // A refused write (#6368), never produced by a read.
+        | SecretStoreError::KekMismatch
+        | SecretStoreError::QuotaExceeded { .. }
+        | SecretStoreError::DelegateQuotaExceeded { .. } => return,
     };
     // Only now that a failure is being recorded is the hash worth computing.
     read_failures::record_failure(&delegate.to_string(), &blob_hash(), kind);
@@ -4093,6 +5462,41 @@ mod test {
                 .expect("enumerate keys"),
             vec![b"user-only".to_vec()]
         );
+        Ok(())
+    }
+
+    /// Overwriting a key while the registry is full is guest-triggerable on
+    /// every call, so its warning is throttled (powers of two), not per call.
+    #[tokio::test]
+    async fn registry_full_warning_is_throttled() -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        std::fs::create_dir_all(&secrets_dir)?;
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir, Default::default(), db)?;
+        store.set_max_registered_keys_per_scope(1);
+        let delegate = Delegate::from((&vec![11].into(), &vec![].into()));
+        let mut put = |name: &[u8]| {
+            store.store_secret(
+                delegate.key(),
+                &SecretsId::new(name.to_vec()),
+                SecretScope::Local,
+                Zeroizing::new(b"v".to_vec()),
+            )
+        };
+        put(b"first")?;
+        let (logs, guard) = crate::util::test_log_capture::install();
+        for _ in 0..100 {
+            put(b"overflow")?;
+        }
+        drop(guard);
+        let n = logs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains("key enumeration registry at capacity"))
+            .count();
+        assert!(n <= 7, "{n} warnings for 100 overwrites");
         Ok(())
     }
 
@@ -4733,6 +6137,160 @@ mod test {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn remove_secret_drops_empty_index_map_entries_for_local_and_user_scopes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("secrets-store-empty-drop");
+        std::fs::create_dir_all(&secrets_dir)?;
+
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db.clone())?;
+
+        let delegate = Delegate::from((&vec![77].into(), &vec![].into()));
+        let (cipher, nonce) = fresh_cipher();
+        store.register_delegate(delegate.key().clone(), cipher, nonce)?;
+
+        let secret_id = SecretsId::new(vec![19]);
+        let secret_id_2 = SecretsId::new(vec![20]);
+        store.store_secret(
+            delegate.key(),
+            &secret_id,
+            SecretScope::Local,
+            Zeroizing::new(b"local-val-1".to_vec()),
+        )?;
+        store.store_secret(
+            delegate.key(),
+            &secret_id_2,
+            SecretScope::Local,
+            Zeroizing::new(b"local-val-2".to_vec()),
+        )?;
+        assert!(store.key_to_secret_part.contains_key(delegate.key()));
+        // Removing one of two local secrets must keep the remaining secret indexed.
+        store.remove_secret(delegate.key(), &secret_id, SecretScope::Local)?;
+        assert_eq!(
+            store.key_to_secret_part.get(delegate.key()).map(|e| e
+                .value()
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()),
+            Some(vec![*secret_id_2.hash()]),
+            "removing one of two local secrets must retain the remaining secret in memory"
+        );
+        assert_eq!(
+            store.db.get_secrets_index(delegate.key())?,
+            Some(vec![*secret_id_2.hash()]),
+            "removing one of two local secrets must retain the remaining secret in ReDb"
+        );
+        // Removing the last local secret must delete both the map entry and the ReDb row.
+        store.remove_secret(delegate.key(), &secret_id_2, SecretScope::Local)?;
+        assert!(
+            !store.key_to_secret_part.contains_key(delegate.key()),
+            "removing the last local secret must remove the map entry rather than keeping an empty HashSet"
+        );
+        assert!(
+            store.db.get_secrets_index(delegate.key())?.is_none(),
+            "removing the last local secret must remove the ReDb index row"
+        );
+
+        let user_id = UserId::new([0x5Au8; 32]);
+        let dek = Zeroizing::new([0x3Cu8; 32]);
+        store.store_secret(
+            delegate.key(),
+            &secret_id,
+            SecretScope::User {
+                id: &user_id,
+                dek_secret: &dek,
+            },
+            Zeroizing::new(b"user-val-1".to_vec()),
+        )?;
+        store.store_secret(
+            delegate.key(),
+            &secret_id_2,
+            SecretScope::User {
+                id: &user_id,
+                dek_secret: &dek,
+            },
+            Zeroizing::new(b"user-val-2".to_vec()),
+        )?;
+        let map_key = (delegate.key().clone(), user_id);
+        assert!(store.user_key_to_secret_part.contains_key(&map_key));
+        // Removing one of two user secrets must keep the remaining secret indexed.
+        store.remove_secret(
+            delegate.key(),
+            &secret_id,
+            SecretScope::User {
+                id: &user_id,
+                dek_secret: &dek,
+            },
+        )?;
+        assert_eq!(
+            store.user_key_to_secret_part.get(&map_key).map(|e| e
+                .value()
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()),
+            Some(vec![*secret_id_2.hash()]),
+            "removing one of two user secrets must retain the remaining secret in memory"
+        );
+        assert_eq!(
+            store
+                .db
+                .get_user_secrets_index(delegate.key(), user_id.as_bytes())?,
+            Some(vec![*secret_id_2.hash()]),
+            "removing one of two user secrets must retain the remaining secret in ReDb"
+        );
+        // Removing the last user secret must delete both the map entry and the ReDb row.
+        store.remove_secret(
+            delegate.key(),
+            &secret_id_2,
+            SecretScope::User {
+                id: &user_id,
+                dek_secret: &dek,
+            },
+        )?;
+        assert!(
+            !store.user_key_to_secret_part.contains_key(&map_key),
+            "removing the last user secret must remove the map entry rather than keeping an empty HashSet"
+        );
+        assert!(
+            store
+                .db
+                .get_user_secrets_index(delegate.key(), user_id.as_bytes())?
+                .is_none(),
+            "removing the last user secret must remove the ReDb user index row"
+        );
+
+        // Pre-existing empty rows on disk (from older versions) must also be skipped on reopen.
+        let legacy_delegate = Delegate::from((&vec![78].into(), &vec![].into()));
+        db.store_secrets_index(legacy_delegate.key(), &[])?;
+        db.store_user_secrets_index(legacy_delegate.key(), user_id.as_bytes(), &[])?;
+        let legacy_map_key = (legacy_delegate.key().clone(), user_id);
+
+        let reopened = SecretsStore::new(secrets_dir, Default::default(), db)?;
+        assert!(
+            !reopened.key_to_secret_part.contains_key(delegate.key()),
+            "reopened SecretsStore must not hydrate removed local index rows"
+        );
+        assert!(
+            !reopened.user_key_to_secret_part.contains_key(&map_key),
+            "reopened SecretsStore must not hydrate removed user index rows"
+        );
+        assert!(
+            !reopened
+                .key_to_secret_part
+                .contains_key(legacy_delegate.key()),
+            "reopened SecretsStore must skip legacy empty local index rows"
+        );
+        assert!(
+            !reopened
+                .user_key_to_secret_part
+                .contains_key(&legacy_map_key),
+            "reopened SecretsStore must skip legacy empty user index rows"
+        );
+        Ok(())
+    }
+
     /// Removing a never-written secret must be a no-op success and must
     /// leave the index in a sane state (empty, not containing a phantom).
     #[tokio::test]
@@ -5114,11 +6672,11 @@ mod test {
         Ok(())
     }
 
-    /// Fail-safe: when the active blob cannot be decrypted (corruption, a
-    /// foreign cipher, a legacy format), we must NOT conclude "unchanged".
-    /// The unreadable value is exactly the one most worth preserving.
+    /// When the active blob cannot be decrypted (corruption, a foreign cipher),
+    /// a write is refused and the blob is left exactly as it was (#6323).
+    /// `remove_secret` is the recovery path.
     #[tokio::test]
-    async fn store_secret_snapshots_when_active_blob_is_undecryptable()
+    async fn store_secret_refuses_when_active_blob_is_undecryptable()
     -> Result<(), Box<dyn std::error::Error>> {
         let temp_dir = tempfile::tempdir()?;
         let secrets_dir = temp_dir.path().join("secrets-store-test");
@@ -5151,27 +6709,45 @@ mod test {
         std::fs::write(&secret_path, &blob)?;
 
         // Write the same plaintext again: the on-disk blob is the right size
-        // but does not decrypt, so it must be snapshotted, not skipped.
+        // but does not decrypt, so it is not "unchanged". Since #6323 the
+        // write is refused outright and the corrupt bytes stay in place.
+        let res = store.store_secret(
+            delegate.key(),
+            &secret_id,
+            SecretScope::Local,
+            Zeroizing::new(body.clone()),
+        );
+        assert!(
+            matches!(
+                res.as_ref().map_err(|e| e.deref()),
+                Err(RuntimeInnerError::SecretStoreError(
+                    SecretStoreError::ExistingBlobUnauthenticated(_)
+                ))
+            ),
+            "overwriting an undecryptable blob must be refused, got {res:?}"
+        );
+        assert_eq!(std::fs::read(&secret_path)?.len(), len_before);
+        assert_eq!(std::fs::read(&secret_path)?, blob, "bytes untouched");
+        assert_eq!(
+            snapshot_count(&secrets_dir, delegate.key(), &secret_id),
+            0,
+            "a refused write must not snapshot anything"
+        );
+
+        // Explicit delete is the recovery path, after which a write succeeds.
+        store.remove_secret(delegate.key(), &secret_id, SecretScope::Local)?;
         store.store_secret(
             delegate.key(),
             &secret_id,
             SecretScope::Local,
-            Zeroizing::new(body),
+            Zeroizing::new(body.clone()),
         )?;
-
         assert_eq!(
-            snapshot_count(&secrets_dir, delegate.key(), &secret_id),
-            1,
-            "an undecryptable active blob must be preserved before overwrite"
+            store
+                .get_secret(delegate.key(), &secret_id, SecretScope::Local)?
+                .to_vec(),
+            body
         );
-        // The preserved bytes are the corrupt blob itself (forensics), which
-        // is only meaningful if it really was the same size as a valid one.
-        let snap_dir = secrets_dir
-            .join(delegate.key().encode())
-            .join(SNAPSHOTS_DIR)
-            .join(secret_id.encode());
-        let snaps = list_snapshots(&snap_dir)?;
-        assert_eq!(snaps[0].size_bytes, len_before as u64);
         Ok(())
     }
 
@@ -5506,7 +7082,10 @@ mod test {
             | SecretStoreError::IO(_)
             | SecretStoreError::MissingCipher
             | SecretStoreError::MissingSecret(_)
-            | SecretStoreError::QuotaExceeded { .. } => {
+            | SecretStoreError::ExistingBlobUnauthenticated(_)
+            | SecretStoreError::KekMismatch
+            | SecretStoreError::QuotaExceeded { .. }
+            | SecretStoreError::DelegateQuotaExceeded { .. } => {
                 panic!("expected SnapshotNotFound, got {err:?}");
             }
         }
@@ -8707,10 +10286,11 @@ mod test {
         Ok(())
     }
 
-    /// INVARIANT: `SecretScope::Local` is NEVER quota-checked. A Local write far
-    /// past the configured limit succeeds, and the user tracker is untouched.
+    /// The per-user quota never applies to `SecretScope::Local`: a Local write
+    /// far past a 1-byte user quota succeeds (Local has its own per-delegate
+    /// quota, 64 MiB by default, tested below).
     #[tokio::test]
-    async fn local_scope_never_quota_checked() -> Result<(), Box<dyn std::error::Error>> {
+    async fn user_quota_does_not_apply_to_local_scope() -> Result<(), Box<dyn std::error::Error>> {
         let temp_dir = tempfile::tempdir()?;
         let secrets_dir = temp_dir.path().join("s");
         std::fs::create_dir_all(&secrets_dir)?;
@@ -8731,7 +10311,1180 @@ mod test {
         assert_eq!(
             got.len(),
             10_000,
-            "Local write must succeed regardless of quota"
+            "Local write must not be checked against the per-user quota"
+        );
+        Ok(())
+    }
+
+    /// One per-file charge unit of the Local quota.
+    const U: u64 = super::super::quota::LOCAL_QUOTA_FILE_CHARGE_UNIT;
+
+    /// `(used, limit, attempted)` of the `DelegateQuotaExceeded` refusal `r`
+    /// must be.
+    fn local_store_err(r: RuntimeResult<()>) -> (u64, u64, u64) {
+        let err = r.expect_err("write must be refused");
+        let RuntimeInnerError::SecretStoreError(SecretStoreError::DelegateQuotaExceeded {
+            used,
+            limit,
+            attempted,
+        }) = err.deref()
+        else {
+            panic!("expected DelegateQuotaExceeded, got {:?}", err.deref());
+        };
+        (*used, *limit, *attempted)
+    }
+
+    fn put_local(
+        store: &mut SecretsStore,
+        delegate: &DelegateKey,
+        key: &[u8],
+        value: Vec<u8>,
+    ) -> RuntimeResult<()> {
+        store.store_secret(
+            delegate,
+            &SecretsId::new(key.to_vec()),
+            SecretScope::Local,
+            Zeroizing::new(value),
+        )
+    }
+
+    /// The per-delegate Local quota refuses a write that would grow the
+    /// footprint past it, writes nothing for it, and frees room on remove.
+    /// Footprint here: one unit per value blob plus one for `.keys`.
+    #[tokio::test]
+    async fn local_quota_rejects_growth_past_limit() -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?
+            .with_local_delegate_quota(4 * U);
+        store.set_snapshots_enabled(false);
+        let delegate = Delegate::from((&vec![0x41].into(), &vec![].into()));
+        let dk = delegate.key();
+
+        for k in [b"k1", b"k2", b"k3"] {
+            put_local(&mut store, dk, k, vec![7u8; 10])?;
+        }
+        assert_eq!(
+            local_store_err(put_local(&mut store, dk, b"k4", vec![7u8; 10])),
+            (4 * U, 4 * U, U)
+        );
+        assert!(matches!(
+            store.get_secret(dk, &SecretsId::new(b"k4".to_vec()), SecretScope::Local),
+            Err(SecretStoreError::MissingSecret(_))
+        ));
+        assert_eq!(
+            store.list_secret_keys(dk, SecretScope::Local, b"")?.len(),
+            3,
+            "a refused write must not register its key"
+        );
+
+        store.remove_secret(dk, &SecretsId::new(b"k1".to_vec()), SecretScope::Local)?;
+        put_local(&mut store, dk, b"k4", vec![7u8; 10])?;
+        Ok(())
+    }
+
+    /// The counter maintained by store/overwrite/remove always equals a fresh
+    /// walk of the disk, snapshots included, so it never drifts from what the
+    /// delegate actually holds.
+    #[tokio::test]
+    async fn local_quota_counter_matches_disk() -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?;
+        let delegate = Delegate::from((&vec![0x42].into(), &vec![].into()));
+        let dk = delegate.key();
+        let check = |store: &SecretsStore, step: &str| {
+            let tracked = super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk)
+                .expect("seeded");
+            assert_eq!(
+                tracked,
+                store.seeded_local_total(dk).unwrap(),
+                "counter != disk after {step}"
+            );
+        };
+
+        put_local(&mut store, dk, b"a", vec![1u8; 100])?;
+        check(&store, "first write");
+        put_local(&mut store, dk, b"a", vec![2u8; 5000])?;
+        check(&store, "overwrite with snapshot");
+        assert!(
+            !store
+                .list_snapshots(dk, &SecretsId::new(b"a".to_vec()), SecretScope::Local)?
+                .is_empty(),
+            "the overwrite must have taken a snapshot for this test to mean anything"
+        );
+        put_local(&mut store, dk, b"a", vec![3u8; 9000])?;
+        check(&store, "second overwrite");
+        put_local(&mut store, dk, b"b", vec![4u8; 20_000])?;
+        check(&store, "second key");
+        store.remove_secret(dk, &SecretsId::new(b"a".to_vec()), SecretScope::Local)?;
+        check(&store, "remove with snapshots");
+        Ok(())
+    }
+
+    /// After a restart the counter is rebuilt from disk: data written before
+    /// the restart still counts against the quota.
+    #[tokio::test]
+    async fn local_quota_counter_rebuilt_after_restart() -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let delegate = Delegate::from((&vec![0x43].into(), &vec![].into()));
+        let dk = delegate.key();
+        let before;
+        {
+            let db = create_test_db(temp_dir.path()).await;
+            let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?
+                .with_local_delegate_quota(4 * U);
+            store.set_snapshots_enabled(false);
+            for k in [b"k1", b"k2", b"k3"] {
+                put_local(&mut store, dk, k, vec![7u8; 10])?;
+            }
+            before = super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk);
+        }
+        assert_eq!(before, Some(4 * U));
+        // The counter is in-memory only; a new process starts without it.
+        super::super::quota::local_quota_reset_for_test(&secrets_dir, dk);
+
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?
+            .with_local_delegate_quota(4 * U);
+        store.set_snapshots_enabled(false);
+        let (used, _, _) = local_store_err(put_local(&mut store, dk, b"k4", vec![7u8; 10]));
+        assert_eq!(used, 4 * U, "re-seeded from the data already on disk");
+        Ok(())
+    }
+
+    /// A delegate already over the quota (data written before the quota
+    /// existed) keeps its data: it can read it, overwrite with values that do
+    /// not grow the footprint (taking no snapshot for them), and remove. Only
+    /// growth is refused.
+    #[tokio::test]
+    async fn local_quota_existing_over_quota_delegate_keeps_working()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let delegate = Delegate::from((&vec![0x44].into(), &vec![].into()));
+        let dk = delegate.key();
+        let k1 = SecretsId::new(b"k1".to_vec());
+        let big = 3 * U as usize; // a 4-unit blob with the header and tag
+        {
+            let db = create_test_db(temp_dir.path()).await;
+            let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?
+                .with_local_delegate_quota(0);
+            put_local(&mut store, dk, b"k1", vec![1u8; big])?;
+            put_local(&mut store, dk, b"k2", vec![1u8; big])?;
+        }
+        super::super::quota::local_quota_reset_for_test(&secrets_dir, dk);
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?
+            .with_local_delegate_quota(2 * U);
+        assert_eq!(store.seeded_local_total(dk)?, 9 * U);
+
+        assert_eq!(
+            store.get_secret(dk, &k1, SecretScope::Local)?.len(),
+            big,
+            "reads keep working"
+        );
+        put_local(&mut store, dk, b"k1", vec![2u8; big])?;
+        assert_eq!(
+            store.get_secret(dk, &k1, SecretScope::Local)?.as_slice(),
+            vec![2u8; big].as_slice(),
+            "an equal-size overwrite goes through"
+        );
+        assert!(
+            store
+                .list_snapshots(dk, &k1, SecretScope::Local)?
+                .is_empty(),
+            "an over-quota overwrite takes no snapshot (it would grow the footprint)"
+        );
+        put_local(&mut store, dk, b"k1", vec![3u8; 10])?;
+        assert_eq!(store.get_secret(dk, &k1, SecretScope::Local)?.len(), 10);
+        // k1 is now one unit; growing it back is growth past the quota.
+        local_store_err(put_local(&mut store, dk, b"k1", vec![4u8; big]));
+        local_store_err(put_local(&mut store, dk, b"k3", vec![4u8; 1]));
+        store.remove_secret(dk, &SecretsId::new(b"k2".to_vec()), SecretScope::Local)?;
+        assert_eq!(
+            super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk),
+            Some(store.seeded_local_total(dk)?)
+        );
+        Ok(())
+    }
+
+    /// When the write fits but its snapshot of the replaced value would not,
+    /// and there is no older history to reclaim, the write goes through
+    /// without the snapshot the footprint stays within the quota.
+    #[tokio::test]
+    async fn local_quota_skips_snapshot_that_would_not_fit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?
+            .with_local_delegate_quota(2 * U);
+        let delegate = Delegate::from((&vec![0x45].into(), &vec![].into()));
+        let dk = delegate.key();
+        let id = SecretsId::new(b"a".to_vec());
+
+        put_local(&mut store, dk, b"a", vec![1u8; 10])?;
+        put_local(&mut store, dk, b"a", vec![2u8; 10])?;
+        assert_eq!(
+            store.get_secret(dk, &id, SecretScope::Local)?.as_slice(),
+            &[2u8; 10]
+        );
+        assert!(
+            store
+                .list_snapshots(dk, &id, SecretScope::Local)?
+                .is_empty()
+        );
+        assert!(store.seeded_local_total(dk)? <= 2 * U);
+        Ok(())
+    }
+
+    /// Replace every `.snapshots` file of `files` (oldest first) with one named
+    /// for the matching stamp, so a test controls their age order across keys.
+    fn restamp(files: &[PathBuf], stamps: &[u64]) {
+        for (f, stamp) in files.iter().zip(stamps) {
+            std::fs::rename(f, f.with_file_name(format!("{stamp:020}"))).unwrap();
+        }
+    }
+
+    /// The snapshot files of `key` under delegate `dk`, oldest first.
+    fn snap_files(secrets_dir: &Path, dk: &DelegateKey, key: &[u8]) -> Vec<PathBuf> {
+        let dir = snapshot_dir_for(
+            &secrets_dir.join(dk.encode()),
+            &SecretsId::new(key.to_vec()),
+        );
+        list_snapshots(&dir)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.path)
+            .collect()
+    }
+
+    fn keep_all_history(store: &mut SecretsStore) {
+        store.retention = RetentionPolicy {
+            keep_last: 100,
+            buckets: vec![],
+            max_age: None,
+            max_total_bytes: None,
+        };
+    }
+
+    /// Write `key` `n` times with different one-unit values (so `n - 1`
+    /// snapshots of one unit each), with the quota off.
+    fn write_history(store: &mut SecretsStore, dk: &DelegateKey, key: &[u8], n: u8) {
+        for i in 0..n {
+            put_local(store, dk, key, vec![i; 10]).unwrap();
+        }
+    }
+
+    /// A delegate whose quota is full of old snapshot history can still write
+    /// new data: the oldest history is reclaimed, nothing else is touched, and
+    /// the counter matches the disk afterwards. Fails if the reclaim step is
+    /// removed (the write is refused).
+    #[tokio::test]
+    async fn local_quota_reclaims_old_history_for_new_data()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?
+            .with_local_delegate_quota(0);
+        keep_all_history(&mut store);
+        let delegate = Delegate::from((&vec![0x50].into(), &vec![].into()));
+        let dk = delegate.key();
+
+        write_history(&mut store, dk, b"a", 6);
+        let before = snap_files(&secrets_dir, dk, b"a");
+        assert_eq!(before.len(), 5);
+        // One blob, five snapshots and `.keys`.
+        assert_eq!(store.seeded_local_total(dk)?, 7 * U);
+
+        store = store.with_local_delegate_quota(7 * U);
+        super::super::quota::local_quota_reset_for_test(&secrets_dir, dk);
+        put_local(&mut store, dk, b"b", vec![9u8; 10])?;
+
+        assert_eq!(
+            store
+                .get_secret(dk, &SecretsId::new(b"b".to_vec()), SecretScope::Local)?
+                .as_slice(),
+            &[9u8; 10]
+        );
+        assert_eq!(
+            snap_files(&secrets_dir, dk, b"a"),
+            before[1..].to_vec(),
+            "exactly the oldest snapshot was reclaimed"
+        );
+        assert_eq!(store.seeded_local_total(dk)?, 7 * U);
+        assert_eq!(
+            super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk),
+            Some(7 * U),
+            "counter equals the disk after the reclaim"
+        );
+        Ok(())
+    }
+
+    /// Reclaim goes oldest first across keys, and the newest snapshot of each
+    /// key stays: once only those are left a write that grows the live data is
+    /// refused. Fails if the order is reversed or the newest is not kept.
+    #[tokio::test]
+    async fn local_quota_reclaims_oldest_first_across_keys_and_keeps_newest()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?
+            .with_local_delegate_quota(0);
+        keep_all_history(&mut store);
+        let delegate = Delegate::from((&vec![0x51].into(), &vec![].into()));
+        let dk = delegate.key();
+
+        write_history(&mut store, dk, b"a", 4);
+        write_history(&mut store, dk, b"b", 4);
+        restamp(&snap_files(&secrets_dir, dk, b"a"), &[10, 30, 50]);
+        restamp(&snap_files(&secrets_dir, dk, b"b"), &[20, 40, 60]);
+        let stamps = |key: &[u8]| -> Vec<String> {
+            snap_files(&secrets_dir, dk, key)
+                .iter()
+                .map(|p| {
+                    p.file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .trim_start_matches('0')
+                        .to_string()
+                })
+                .collect()
+        };
+        // Two blobs, six snapshots and `.keys`.
+        assert_eq!(store.seeded_local_total(dk)?, 9 * U);
+        store = store.with_local_delegate_quota(9 * U);
+        super::super::quota::local_quota_reset_for_test(&secrets_dir, dk);
+
+        for (key, a, b) in [
+            (b"c", vec!["30", "50"], vec!["20", "40", "60"]),
+            (b"d", vec!["30", "50"], vec!["40", "60"]),
+            (b"e", vec!["50"], vec!["40", "60"]),
+            (b"f", vec!["50"], vec!["60"]),
+        ] {
+            put_local(&mut store, dk, key, vec![7u8; 10])?;
+            assert_eq!(
+                (stamps(b"a"), stamps(b"b")),
+                (
+                    a.into_iter().map(String::from).collect::<Vec<_>>(),
+                    b.into_iter().map(String::from).collect::<Vec<_>>()
+                ),
+                "after writing {key:?}"
+            );
+        }
+        let (used, limit, attempted) =
+            local_store_err(put_local(&mut store, dk, b"g", vec![7u8; 10]));
+        assert_eq!((used, limit, attempted), (9 * U, 9 * U, U));
+        assert_eq!(
+            (stamps(b"a"), stamps(b"b")),
+            (vec!["50".to_string()], vec!["60".to_string()]),
+            "the newest snapshot of each key is never reclaimed"
+        );
+        Ok(())
+    }
+
+    /// A delegate whose live data alone exceeds the limit is refused, and the
+    /// refused write deletes none of its history. A write that does not grow
+    /// the footprint is still admitted, takes no snapshot, and leaves history
+    /// alone.
+    #[tokio::test]
+    async fn local_quota_refuses_when_live_data_exceeds_limit_and_deletes_nothing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?
+            .with_local_delegate_quota(0);
+        keep_all_history(&mut store);
+        let delegate = Delegate::from((&vec![0x52].into(), &vec![].into()));
+        let dk = delegate.key();
+        write_history(&mut store, dk, b"a", 4);
+        let before = snap_files(&secrets_dir, dk, b"a");
+        assert_eq!(before.len(), 3);
+
+        // Live data is the blob and `.keys`: exactly 2 units.
+        store = store.with_local_delegate_quota(2 * U);
+        super::super::quota::local_quota_reset_for_test(&secrets_dir, dk);
+        assert_eq!(
+            local_store_err(put_local(&mut store, dk, b"b", vec![1u8; 10])),
+            (5 * U, 2 * U, U)
+        );
+        assert_eq!(
+            snap_files(&secrets_dir, dk, b"a"),
+            before,
+            "a refused write reclaims nothing"
+        );
+
+        put_local(&mut store, dk, b"a", vec![9u8; 10])?;
+        assert_eq!(
+            snap_files(&secrets_dir, dk, b"a"),
+            before,
+            "a write that does not grow is admitted, without a new snapshot and without deleting history that cannot make it fit"
+        );
+        Ok(())
+    }
+
+    /// The boundary of the snapshot-fit test: a snapshot is kept when the write
+    /// plus the snapshot come to exactly the limit, and dropped one byte over.
+    /// Fails if the comparison is made strict or off by one.
+    #[tokio::test]
+    async fn local_quota_snapshot_fit_boundary() -> Result<(), Box<dyn std::error::Error>> {
+        for (limit, kept, tag) in [(3 * U, true, 0x53u8), (3 * U - 1, false, 0x54u8)] {
+            let temp_dir = tempfile::tempdir()?;
+            let secrets_dir = temp_dir.path().join("s");
+            let db = create_test_db(temp_dir.path()).await;
+            let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?
+                .with_local_delegate_quota(limit);
+            let delegate = Delegate::from((&vec![tag].into(), &vec![].into()));
+            let dk = delegate.key();
+            // Blob and `.keys`: 2 units; the overwrite plus its snapshot: 3.
+            put_local(&mut store, dk, b"a", vec![1u8; 10])?;
+            put_local(&mut store, dk, b"a", vec![2u8; 10])?;
+            assert_eq!(
+                snap_files(&secrets_dir, dk, b"a").len(),
+                usize::from(kept),
+                "limit {limit}"
+            );
+        }
+        Ok(())
+    }
+
+    /// `local_file_charge` rounds up to whole units, one unit minimum.
+    #[test]
+    fn local_file_charge_rounds_to_units() {
+        use super::super::quota::local_file_charge;
+        assert_eq!(local_file_charge(0), U);
+        assert_eq!(local_file_charge(1), U);
+        assert_eq!(local_file_charge(U), U);
+        assert_eq!(local_file_charge(U + 1), 2 * U);
+    }
+
+    /// After a restart the counter is rebuilt from disk with snapshots on:
+    /// the total it reports is the hand-computed footprint (blob, one snapshot
+    /// and `.keys`), not whatever the walk code returns.
+    #[tokio::test]
+    async fn local_quota_restart_reseed_counts_snapshots() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let delegate = Delegate::from((&vec![0x55].into(), &vec![].into()));
+        let dk = delegate.key();
+        {
+            let db = create_test_db(temp_dir.path()).await;
+            let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?
+                .with_local_delegate_quota(0);
+            keep_all_history(&mut store);
+            write_history(&mut store, dk, b"a", 2);
+        }
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?
+            .with_local_delegate_quota(3 * U);
+        super::super::quota::local_quota_reset_for_test(&secrets_dir, dk);
+        // 1 unit blob + 1 unit snapshot + 1 unit `.keys`, and a new key is one
+        // more.
+        assert_eq!(
+            local_store_err(put_local(&mut store, dk, b"b", vec![1u8; 10])),
+            (3 * U, 3 * U, U)
+        );
+        Ok(())
+    }
+
+    /// A write that fails after admission leaves no stale counter: the guard
+    /// drops it, so the next write re-seeds from disk. The failure is a
+    /// directory squatting on the write's temporary path. Fails if the guard's
+    /// `Drop` does not invalidate.
+    #[tokio::test]
+    async fn local_quota_failed_write_invalidates_counter() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?;
+        let delegate = Delegate::from((&vec![0x56].into(), &vec![].into()));
+        let dk = delegate.key();
+        let id = SecretsId::new(b"a".to_vec());
+        put_local(&mut store, dk, b"a", vec![1u8; 10])?;
+        assert!(super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk).is_some());
+
+        let tmp = store
+            .scope_dir(dk, &SecretScope::Local)
+            .join(id.encode())
+            .with_extension("tmp");
+        std::fs::create_dir_all(&tmp)?;
+        assert!(put_local(&mut store, dk, b"a", vec![2u8; 10]).is_err());
+        assert_eq!(
+            super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk),
+            None,
+            "the counter must be dropped after a write that failed part-way"
+        );
+        Ok(())
+    }
+
+    /// A restore changes a Local footprint without maintaining the counter and
+    /// leaves it dropped. Fails if the restore's guard stops invalidating.
+    #[tokio::test]
+    async fn local_quota_counter_dropped_by_restore() -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?;
+        let delegate = Delegate::from((&vec![0x57].into(), &vec![].into()));
+        let dk = delegate.key();
+        let id = SecretsId::new(b"a".to_vec());
+        put_local(&mut store, dk, b"a", vec![1u8; 10])?;
+        put_local(&mut store, dk, b"a", vec![2u8; 10])?;
+        let ts = store
+            .list_snapshots(dk, &id, SecretScope::Local)?
+            .first()
+            .expect("a snapshot")
+            .timestamp_ms;
+        assert!(super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk).is_some());
+        store.restore_snapshot(dk, &id, SecretScope::Local, ts)?;
+        assert_eq!(
+            super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk),
+            None
+        );
+        Ok(())
+    }
+
+    /// An import leaves the counter dropped. Fails if the import's guard stops
+    /// invalidating.
+    #[tokio::test]
+    async fn local_quota_counter_dropped_by_import() -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?;
+        let delegate = Delegate::from((&vec![0x57].into(), &vec![1].into()));
+        let dk = delegate.key();
+        put_local(&mut store, dk, b"b", vec![1u8; 10])?;
+        assert!(super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk).is_some());
+        store.import_secret_by_hash(
+            dk,
+            SecretsId::new(b"b".to_vec()).hash(),
+            SecretScope::Local,
+            Zeroizing::new(vec![5u8; 10]),
+            true,
+        )?;
+        assert_eq!(
+            super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk),
+            None
+        );
+        Ok(())
+    }
+
+    /// A migration into a successor leaves the successor's counter dropped.
+    /// Fails if the migration's guard stops invalidating.
+    #[tokio::test]
+    async fn local_quota_counter_dropped_by_migrate() -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        std::fs::create_dir_all(&secrets_dir)?;
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?;
+        let pred = Delegate::from((&vec![0x58].into(), &vec![1].into()));
+        let succ = Delegate::from((&vec![0x58].into(), &vec![2].into()));
+        put_local(&mut store, pred.key(), b"p", vec![1u8; 10])?;
+        put_local(&mut store, succ.key(), b"q", vec![1u8; 10])?;
+        assert!(
+            super::super::quota::local_quota_tracked_for_test(&secrets_dir, succ.key()).is_some()
+        );
+        store
+            .record_delegate_registration_origin(pred.key(), Some(TEST_ORIGIN))
+            .unwrap();
+        let report = store.migrate_secrets(
+            std::slice::from_ref(pred.key()),
+            succ.key(),
+            Some(TEST_ORIGIN),
+        );
+        assert_eq!(report.total_errors(), 0);
+        assert_eq!(
+            super::super::quota::local_quota_tracked_for_test(&secrets_dir, succ.key()),
+            None
+        );
+        Ok(())
+    }
+
+    /// Migrating into a successor whose quota is far too small copies every
+    /// value and still writes the completion marker, so the pair is sealed.
+    /// Fails if the marker write is subject to the quota.
+    #[tokio::test]
+    async fn migrate_seals_pair_when_successor_is_over_quota()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        std::fs::create_dir_all(&secrets_dir)?;
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store =
+            SecretsStore::new(secrets_dir, Default::default(), db)?.with_local_delegate_quota(0);
+        let pred = Delegate::from((&vec![0x59].into(), &vec![1].into()));
+        let succ = Delegate::from((&vec![0x59].into(), &vec![2].into()));
+        for k in [b"k1", b"k2", b"k3"] {
+            put_local(&mut store, pred.key(), k, vec![3u8; 10])?;
+        }
+        store
+            .record_delegate_registration_origin(pred.key(), Some(TEST_ORIGIN))
+            .unwrap();
+        store = store.with_local_delegate_quota(U);
+
+        let report = store.migrate_secrets(
+            std::slice::from_ref(pred.key()),
+            succ.key(),
+            Some(TEST_ORIGIN),
+        );
+        assert_eq!(report.total_errors(), 0, "{:?}", report.per_predecessor);
+        assert_eq!(report.total_copied(), 3);
+        for k in [b"k1", b"k2", b"k3"] {
+            assert_eq!(
+                store
+                    .get_secret(succ.key(), &SecretsId::new(k.to_vec()), SecretScope::Local)?
+                    .as_slice(),
+                &[3u8; 10]
+            );
+        }
+        let marker_id = pred_done_marker_secret_id(pred.key());
+        store.get_secret(succ.key(), &marker_id, SecretScope::Local)?;
+        let again = store.migrate_secrets(
+            std::slice::from_ref(pred.key()),
+            succ.key(),
+            Some(TEST_ORIGIN),
+        );
+        assert!(
+            again.per_predecessor[0].already_migrated,
+            "the pair is sealed"
+        );
+        Ok(())
+    }
+
+    /// A directory that disappears before it is listed costs nothing, rather
+    /// than failing the measurement. Fails if the `NotFound` arm is removed.
+    #[test]
+    fn local_dir_charge_of_a_vanished_directory_is_zero() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(local_dir_charge(&temp.path().join("gone")).unwrap(), 0);
+        assert_eq!(local_tree_charge(&temp.path().join("gone")).unwrap(), 0);
+    }
+
+    /// The snapshot sweep leaves no stale counter on any exit after it has
+    /// thinned history: not when the global cap is off, and not when the total
+    /// is already under it. Fails if the invalidation is skipped on an early
+    /// return.
+    #[tokio::test]
+    async fn sweep_invalidates_counters_on_early_return() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use crate::wasm_runtime::secret_snapshots::sweep_secret_snapshots;
+        for cap in [None, Some(u64::MAX)] {
+            let temp_dir = tempfile::tempdir()?;
+            let secrets_dir = temp_dir.path().join("s");
+            let db = create_test_db(temp_dir.path()).await;
+            let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?;
+            keep_all_history(&mut store);
+            let delegate = Delegate::from((&vec![0x5a].into(), &vec![].into()));
+            let dk = delegate.key();
+            write_history(&mut store, dk, b"a", 5);
+            assert!(super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk).is_some());
+
+            let policy = RetentionPolicy {
+                keep_last: 1,
+                buckets: vec![],
+                max_age: None,
+                max_total_bytes: None,
+            };
+            sweep_secret_snapshots(&secrets_dir, &policy, cap, None, SystemTime::now());
+            assert_eq!(
+                snap_files(&secrets_dir, dk, b"a").len(),
+                1,
+                "the sweep thinned"
+            );
+            let tracked = super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk);
+            assert!(
+                tracked.is_none() || tracked == Some(store.seeded_local_total(dk)?),
+                "stale counter {tracked:?} after a sweep with cap {cap:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Build a delegate's history with the quota off: `n` writes of `key`.
+    async fn history_store(temp: &Path, secrets_dir: &Path) -> SecretsStore {
+        let db = create_test_db(temp).await;
+        let mut store = SecretsStore::new(secrets_dir.to_path_buf(), Default::default(), db)
+            .unwrap()
+            .with_local_delegate_quota(0);
+        keep_all_history(&mut store);
+        store
+    }
+
+    fn set_limit(store: &mut SecretsStore, secrets_dir: &Path, dk: &DelegateKey, limit: u64) {
+        store.set_local_delegate_quota_for_test(limit);
+        super::super::quota::local_quota_reset_for_test(secrets_dir, dk);
+    }
+
+    /// A delegate over the limit by live data alone, with history, overwrites a
+    /// value at the same size: nothing it deletes could help, so its history is
+    /// left alone. Fails if reclaim runs for a write it cannot help.
+    #[tokio::test]
+    async fn local_quota_same_size_overwrite_over_limit_keeps_history()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let mut store = history_store(temp_dir.path(), &secrets_dir).await;
+        let delegate = Delegate::from((&vec![0x60].into(), &vec![].into()));
+        let dk = delegate.key();
+        write_history(&mut store, dk, b"a", 4);
+        write_history(&mut store, dk, b"b", 1);
+        let before = snap_files(&secrets_dir, dk, b"a");
+        assert_eq!(before.len(), 3);
+        // Live: two blobs and `.keys` = 3 units, over a 2-unit limit.
+        set_limit(&mut store, &secrets_dir, dk, 2 * U);
+        put_local(&mut store, dk, b"b", vec![9u8; 10])?;
+        assert_eq!(
+            snap_files(&secrets_dir, dk, b"a"),
+            before,
+            "history that cannot make the write fit is not deleted"
+        );
+        Ok(())
+    }
+
+    /// A write that grows the footprint, where only the no-snapshot fit is
+    /// reachable, deletes just enough history for the data. Fails if it deletes
+    /// more than needed or none.
+    #[tokio::test]
+    async fn local_quota_growing_write_reclaims_only_what_data_needs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let mut store = history_store(temp_dir.path(), &secrets_dir).await;
+        let delegate = Delegate::from((&vec![0x61].into(), &vec![].into()));
+        let dk = delegate.key();
+        write_history(&mut store, dk, b"a", 4);
+        write_history(&mut store, dk, b"b", 2);
+        // a: blob + 3 snaps; b: blob + 1 snap; `.keys`: 4 + 2 + 1 = 7 units.
+        assert_eq!(store.seeded_local_total(dk)?, 7 * U);
+        let a_before = snap_files(&secrets_dir, dk, b"a");
+        let b_before = snap_files(&secrets_dir, dk, b"b");
+        restamp(&a_before, &[10, 20, 30]);
+        restamp(&b_before, &[40]);
+        // A new key whose blob is 2 units grows the footprint to 9; with the
+        // limit at 8, one unit of history must go (it has no snapshot to keep).
+        set_limit(&mut store, &secrets_dir, dk, 8 * U);
+        put_local(&mut store, dk, b"c", vec![1u8; (U as usize) + 100])?;
+        let a_now = snap_files(&secrets_dir, dk, b"a");
+        assert_eq!(a_now.len(), 2, "exactly one snapshot reclaimed, the oldest");
+        assert!(a_now[0].ends_with("00000000000000000020"));
+        assert_eq!(snap_files(&secrets_dir, dk, b"b").len(), 1);
+        assert_eq!(store.seeded_local_total(dk)?, 8 * U);
+        Ok(())
+    }
+
+    /// The previous value of a key with history is still snapshotted, and
+    /// restorable, when reclaim runs for its overwrite.
+    #[tokio::test]
+    async fn local_quota_overwrite_during_reclaim_keeps_restorable_snapshot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let mut store = history_store(temp_dir.path(), &secrets_dir).await;
+        let delegate = Delegate::from((&vec![0x62].into(), &vec![].into()));
+        let dk = delegate.key();
+        let id = SecretsId::new(b"a".to_vec());
+        write_history(&mut store, dk, b"a", 4); // values 0..=3
+        // blob + 3 snaps + keys = 5 units: exactly full.
+        set_limit(&mut store, &secrets_dir, dk, 5 * U);
+        put_local(&mut store, dk, b"a", vec![50u8; 10])?;
+        let snaps = snap_files(&secrets_dir, dk, b"a");
+        assert_eq!(snaps.len(), 3, "one reclaimed, one taken");
+        let newest = store.list_snapshots(dk, &id, SecretScope::Local)?;
+        let ts = newest.last().expect("snapshots").timestamp_ms;
+        store.restore_snapshot(dk, &id, SecretScope::Local, ts)?;
+        assert_eq!(
+            store.get_secret(dk, &id, SecretScope::Local)?.as_slice(),
+            &[3u8; 10],
+            "the value the overwrite replaced is the restorable one"
+        );
+        Ok(())
+    }
+
+    /// Reclaim and seeding are scoped to the writing delegate's Local tree:
+    /// another delegate's history and this delegate's hosted `users/` tree are
+    /// untouched and uncounted, and a User-scope write does not move the Local
+    /// counter.
+    #[tokio::test]
+    async fn local_quota_is_scoped_to_one_delegates_local_tree()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let mut store = history_store(temp_dir.path(), &secrets_dir).await;
+        let da = Delegate::from((&vec![0x63].into(), &vec![].into()));
+        let db_ = Delegate::from((&vec![0x64].into(), &vec![].into()));
+        let (a, b) = (da.key(), db_.key());
+        write_history(&mut store, a, b"a", 4);
+        write_history(&mut store, b, b"b", 4);
+        let ctx = UserSecretContext::from_token(b"scope-user");
+        store.store_secret(
+            a,
+            &SecretsId::new(b"u".to_vec()),
+            ctx.scope(),
+            Zeroizing::new(vec![1u8; 3 * U as usize]),
+        )?;
+        let users_dir = secrets_dir.join(a.encode()).join("users");
+        let users_before = std::fs::read_dir(&users_dir)?.count();
+        // a: blob + 3 snaps + keys; the user's file is not counted.
+        assert_eq!(store.seeded_local_total(a)?, 5 * U);
+        let b_before = snap_files(&secrets_dir, b, b"b");
+
+        set_limit(&mut store, &secrets_dir, a, 5 * U);
+        put_local(&mut store, a, b"c", vec![1u8; 10])?;
+        assert_eq!(snap_files(&secrets_dir, b, b"b"), b_before);
+        assert_eq!(snap_files(&secrets_dir, a, b"a").len(), 2);
+        assert_eq!(std::fs::read_dir(&users_dir)?.count(), users_before);
+        let tracked = super::super::quota::local_quota_tracked_for_test(&secrets_dir, a);
+        assert_eq!(tracked, Some(5 * U));
+
+        store.store_secret(
+            a,
+            &SecretsId::new(b"u2".to_vec()),
+            ctx.scope(),
+            Zeroizing::new(vec![1u8; 3 * U as usize]),
+        )?;
+        assert_eq!(
+            super::super::quota::local_quota_tracked_for_test(&secrets_dir, a),
+            tracked,
+            "a User-scope write leaves the Local counter alone"
+        );
+        Ok(())
+    }
+
+    /// A reclaim that deletes some history and then fails on one file leaves
+    /// the counter equal to the disk: the walk is redone, not guessed. The
+    /// failure is a snapshot directory with no write permission.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_quota_partial_reclaim_failure_leaves_counter_exact()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let mut store = history_store(temp_dir.path(), &secrets_dir).await;
+        let delegate = Delegate::from((&vec![0x65].into(), &vec![].into()));
+        let dk = delegate.key();
+        write_history(&mut store, dk, b"a", 4);
+        write_history(&mut store, dk, b"b", 4);
+        restamp(&snap_files(&secrets_dir, dk, b"a"), &[20, 40, 60]);
+        restamp(&snap_files(&secrets_dir, dk, b"b"), &[10, 30, 50]);
+        // 2 blobs + 6 snapshots + `.keys` = 9 units; limit 9.
+        set_limit(&mut store, &secrets_dir, dk, 8 * U);
+        let a_dir = snap_files(&secrets_dir, dk, b"a")[0]
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        std::fs::set_permissions(&a_dir, std::fs::Permissions::from_mode(0o555))?;
+        if std::fs::File::create(a_dir.join("probe")).is_ok() {
+            // Running as a user that ignores permissions (root): the failure
+            // cannot be injected here.
+            std::fs::remove_file(a_dir.join("probe"))?;
+            std::fs::set_permissions(&a_dir, std::fs::Permissions::from_mode(0o755))?;
+            return Ok(());
+        }
+        // Writing c needs 2 units freed: b@10 is reclaimed, then a@20 cannot be.
+        let result = put_local(&mut store, dk, b"c", vec![1u8; 10]);
+        std::fs::set_permissions(&a_dir, std::fs::Permissions::from_mode(0o755))?;
+        assert!(result.is_err(), "the data still does not fit");
+        // 9 units minus the one reclaimed.
+        assert_eq!(store.seeded_local_total(dk)?, 8 * U);
+        assert_eq!(
+            super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk),
+            Some(8 * U),
+            "the counter was re-seeded from the disk after the failure"
+        );
+        assert_eq!(snap_files(&secrets_dir, dk, b"b").len(), 2);
+        assert_eq!(snap_files(&secrets_dir, dk, b"a").len(), 3);
+        Ok(())
+    }
+
+    /// A seeding walk that an invalidation overtakes is not inserted: the sweep
+    /// deletes files after the walk counted them and invalidates, and the
+    /// stale total must not land afterwards. Fails if the generation check is
+    /// removed.
+    #[tokio::test]
+    async fn local_quota_seed_does_not_outlive_an_invalidation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let mut store = history_store(temp_dir.path(), &secrets_dir).await;
+        let delegate = Delegate::from((&vec![0x66].into(), &vec![].into()));
+        let dk = delegate.key();
+        write_history(&mut store, dk, b"a", 4);
+        super::super::quota::local_quota_reset_for_test(&secrets_dir, dk);
+        assert_eq!(store.seeded_local_total(dk)?, 5 * U);
+
+        let snaps = snap_files(&secrets_dir, dk, b"a");
+        let mut fired = false;
+        let total = store.local_counter_with_hook(dk, &mut || {
+            if !fired {
+                fired = true;
+                // The sweep: delete history after the walk, then invalidate.
+                for f in &snaps {
+                    std::fs::remove_file(f).unwrap();
+                }
+                super::super::quota::invalidate_local_quota_counters(&secrets_dir);
+            }
+        })?;
+        assert_eq!(total, 2 * U, "the walk was repeated after the invalidation");
+        assert_eq!(
+            super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk),
+            Some(2 * U)
+        );
+        Ok(())
+    }
+
+    /// `stored_plaintext_len` is exact for both on-disk formats.
+    #[tokio::test]
+    async fn stored_plaintext_len_is_exact_for_both_formats()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let mut store = history_store(temp_dir.path(), &secrets_dir).await;
+        let delegate = Delegate::from((&vec![0x67].into(), &vec![].into()));
+        let dk = delegate.key();
+        let cur = SecretsId::new(b"cur".to_vec());
+        let old = SecretsId::new(b"old".to_vec());
+        put_local(&mut store, dk, b"cur", vec![1u8; 1000])?;
+        let v1 = SecretsId::new(b"v1prefix".to_vec());
+        store.write_legacy_blob_for_test(dk, &old, 1000, false);
+        store.write_legacy_blob_for_test(dk, &v1, 1000, true);
+        assert_eq!(
+            store.stored_plaintext_len(dk, &cur, &SecretScope::Local),
+            Some(1000)
+        );
+        assert_eq!(
+            store.stored_plaintext_len(dk, &old, &SecretScope::Local),
+            Some(1000),
+            "a legacy blob that does not start with the version byte is exact"
+        );
+        assert_eq!(
+            store.stored_plaintext_len(dk, &v1, &SecretScope::Local),
+            Some(1000 - 25),
+            "a legacy blob that starts with the version byte reads 25 bytes small"
+        );
+        assert_eq!(
+            store.stored_plaintext_len(dk, &SecretsId::new(b"none".to_vec()), &SecretScope::Local),
+            None
+        );
+        Ok(())
+    }
+
+    /// A sweep that deletes through its global cap invalidates the counters of
+    /// the tree it swept and no others: a second store's counter survives.
+    #[tokio::test]
+    async fn sweep_phase_two_invalidates_only_its_own_base_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::wasm_runtime::secret_snapshots::sweep_secret_snapshots;
+        let temp_dir = tempfile::tempdir()?;
+        let dir1 = temp_dir.path().join("s1");
+        let dir2 = temp_dir.path().join("s2");
+        let (t1, t2) = (temp_dir.path().join("t1"), temp_dir.path().join("t2"));
+        std::fs::create_dir_all(&t1)?;
+        std::fs::create_dir_all(&t2)?;
+        let mut s1 = history_store(&t1, &dir1).await;
+        let mut s2 = history_store(&t2, &dir2).await;
+        let delegate = Delegate::from((&vec![0x68].into(), &vec![].into()));
+        let dk = delegate.key();
+        for st in [&mut s1, &mut s2] {
+            st.set_local_delegate_quota_for_test(64 * 1024 * 1024);
+        }
+        write_history(&mut s1, dk, b"a", 5);
+        write_history(&mut s2, dk, b"a", 2);
+        let tracked = |d: &Path| super::super::quota::local_quota_tracked_for_test(d, dk);
+        assert!(tracked(&dir1).is_some() && tracked(&dir2).is_some());
+
+        let policy = RetentionPolicy {
+            keep_last: 100,
+            buckets: vec![],
+            max_age: None,
+            max_total_bytes: None,
+        };
+        let out = sweep_secret_snapshots(&dir1, &policy, Some(1), None, SystemTime::now());
+        assert!(out.global_evicted_files > 0, "phase 2 deleted files");
+        assert_eq!(snap_files(&dir1, dk, b"a").len(), 1, "newest kept");
+        assert!(tracked(&dir1).is_none(), "swept tree's counter dropped");
+        assert!(tracked(&dir2).is_some(), "another tree's counter survives");
+        Ok(())
+    }
+
+    /// Two keys that differ only in code hash name one directory and share one
+    /// counter, so a caller cannot address a second counter for it. Fails if
+    /// the counter is keyed by the whole `DelegateKey`.
+    #[tokio::test]
+    async fn local_quota_counter_is_shared_across_code_hashes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?;
+        let delegate = Delegate::from((&vec![0x69].into(), &vec![].into()));
+        let dk = delegate.key();
+        let mut bytes = [0u8; 32];
+        bytes.copy_from_slice(dk.bytes());
+        let other = DelegateKey::new(bytes, CodeHash::new([0xaa; 32]));
+        assert_ne!(dk, &other);
+        put_local(&mut store, dk, b"a", vec![1u8; 10])?;
+        let tracked = super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk);
+        assert!(tracked.is_some());
+        assert_eq!(
+            super::super::quota::local_quota_tracked_for_test(&secrets_dir, &other),
+            tracked
+        );
+        Ok(())
+    }
+
+    /// A write whose quota measurement hits an I/O error fails with that error
+    /// and leaves no counter. The error is an unreadable directory among the
+    /// delegate's files.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_quota_measurement_io_error_fails_the_write()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?;
+        let delegate = Delegate::from((&vec![0x6a].into(), &vec![].into()));
+        let dk = delegate.key();
+        let bad = secrets_dir.join(dk.encode()).join("unreadable");
+        std::fs::create_dir_all(&bad)?;
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o000))?;
+        let readable = std::fs::read_dir(&bad).is_ok();
+        let result = put_local(&mut store, dk, b"a", vec![1u8; 10]);
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755))?;
+        if readable {
+            // Permissions are not enforced for this user (root).
+            return Ok(());
+        }
+        let err = result.expect_err("must fail");
+        assert!(
+            matches!(
+                err.deref(),
+                RuntimeInnerError::SecretStoreError(SecretStoreError::IO(_))
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            super::super::quota::local_quota_tracked_for_test(&secrets_dir, dk),
+            None
+        );
+        Ok(())
+    }
+
+    /// A `.keys` registry written before key lengths were bounded can exceed
+    /// what this code writes. It is still loaded: its short keys enumerate,
+    /// its long keys are dropped from enumeration, and the next registry write
+    /// stores only the short ones.
+    #[tokio::test]
+    async fn legacy_oversized_key_registry_keeps_its_short_keys()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?;
+        let delegate = Delegate::from((&vec![0x46].into(), &vec![].into()));
+        let dk = delegate.key();
+        put_local(&mut store, dk, b"seed", vec![1])?;
+
+        // A validly encrypted registry past the written bound: 9 keys of
+        // 1 MiB plus two short keys.
+        let mut keys: Vec<Vec<u8>> = (0u8..9).map(|i| vec![i; 1024 * 1024]).collect();
+        keys.push(b"seed".to_vec());
+        keys.push(b"short".to_vec());
+        let enc = store.encryption_for_scope_read(dk, &SecretScope::Local);
+        store.write_key_registry(dk, &SecretScope::Local, &enc, &keys)?;
+        let path = store.key_registry_path(dk, &SecretScope::Local);
+        assert!(std::fs::metadata(&path)?.len() > MAX_KEY_REGISTRY_FILE_BYTES);
+
+        let mut listed = store.list_secret_keys(dk, SecretScope::Local, b"")?;
+        listed.sort();
+        assert_eq!(listed, vec![b"seed".to_vec(), b"short".to_vec()]);
+
+        put_local(&mut store, dk, b"other", vec![1])?;
+        assert!(
+            std::fs::metadata(&path)?.len() <= MAX_KEY_REGISTRY_FILE_BYTES,
+            "the next registry write stores only the short keys"
+        );
+        let mut listed = store.list_secret_keys(dk, SecretScope::Local, b"")?;
+        listed.sort();
+        assert_eq!(
+            listed,
+            vec![b"other".to_vec(), b"seed".to_vec(), b"short".to_vec()]
+        );
+        Ok(())
+    }
+
+    /// A `.keys` registry larger than any release has written is not loaded:
+    /// it enumerates as empty (the corrupt-registry policy) and stays on disk.
+    #[tokio::test]
+    async fn oversized_key_registry_is_not_loaded() -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let db = create_test_db(temp_dir.path()).await;
+        // The Local quota is off: the registry alone is past it, which is not
+        // what this test is about.
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?
+            .with_local_delegate_quota(0);
+        let delegate = Delegate::from((&vec![0x46].into(), &vec![].into()));
+        let dk = delegate.key();
+        put_local(&mut store, dk, b"seed", vec![1])?;
+
+        // A validly encrypted registry past the load bound (65 keys of 1 MiB).
+        let keys: Vec<Vec<u8>> = (0u8..65).map(|i| vec![i; 1024 * 1024]).collect();
+        let enc = store.encryption_for_scope_read(dk, &SecretScope::Local);
+        store.write_key_registry(dk, &SecretScope::Local, &enc, &keys)?;
+        let path = store.key_registry_path(dk, &SecretScope::Local);
+        let on_disk = std::fs::read(&path)?;
+        assert!(on_disk.len() as u64 > MAX_LEGACY_KEY_REGISTRY_FILE_BYTES);
+
+        assert!(
+            store
+                .list_secret_keys(dk, SecretScope::Local, b"")?
+                .is_empty()
+        );
+        // A registry write must not overwrite it.
+        put_local(&mut store, dk, b"other", vec![1])?;
+        assert_eq!(std::fs::read(&path)?, on_disk, "registry left untouched");
+        Ok(())
+    }
+
+    /// A key longer than `MAX_SECRET_KEY_BYTES` (possible through import or the
+    /// CLI, which do not go through the host function) is stored and readable
+    /// but not registered for enumeration, so the registry stays bounded.
+    #[tokio::test]
+    async fn overlong_key_is_stored_but_not_registered() -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?;
+        let delegate = Delegate::from((&vec![0x47].into(), &vec![].into()));
+        let dk = delegate.key();
+        let long = vec![b'x'; MAX_SECRET_KEY_BYTES + 1];
+        let at_max = vec![b'y'; MAX_SECRET_KEY_BYTES];
+        put_local(&mut store, dk, &long, vec![1])?;
+        put_local(&mut store, dk, &at_max, vec![2])?;
+        assert_eq!(
+            store
+                .get_secret(dk, &SecretsId::new(long.clone()), SecretScope::Local)?
+                .as_slice(),
+            &[1]
+        );
+        assert_eq!(
+            store.list_secret_keys(dk, SecretScope::Local, b"")?,
+            vec![at_max]
         );
         Ok(())
     }
@@ -9492,8 +12245,8 @@ mod test {
         Ok(())
     }
 
-    /// A user with NO readable marker is left alone (conservative): "no activity
-    /// record" must never be read as "definitely inactive".
+    /// A user with NO marker yet is seeded with `.last_seen = now` on discovery
+    /// and granted a full TTL grace period instead of immediate reclaim.
     #[tokio::test]
     async fn user_without_marker_is_not_reclaimed() -> Result<(), Box<dyn std::error::Error>> {
         let temp_dir = tempfile::tempdir()?;
@@ -9512,12 +12265,14 @@ mod test {
             &SecretsId::new(vec![1]),
             b"x",
         );
-        // No stamp at all. enumerate_marked_users only finds users with a
-        // `<base>/users/<id>/` dir, so this user (secrets but no marker) is not
-        // even a candidate.
+        // No marker yet: discovery seeds `.last_seen = now`, granting a full
+        // `ttl` grace period so this user is not reclaimed on discovery.
         let now = 3_000_000_000u64;
         let reclaimed = reclaim_all(&secrets_dir, &db, now, 30 * 86_400);
-        assert_eq!(reclaimed, 0, "a user without a marker is never reclaimed");
+        assert_eq!(
+            reclaimed, 0,
+            "an unmarked user is granted a full TTL grace period instead of immediate reclaim"
+        );
         assert!(
             scope_user_dir(&secrets_dir, delegate.key(), &id).exists(),
             "their data must survive"
@@ -10004,6 +12759,383 @@ mod test {
         let out2 =
             reclaim_inactive_users(&secrets_dir, &db, normal_now, ttl, Some(prev), max_gap, 256);
         assert!(!out2.skipped_gap, "a normal interval gap does not skip");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unmarked_hosted_user_gets_grace_period_and_legacy_snapshots_cleaned()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        std::fs::create_dir_all(&secrets_dir)?;
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db.clone())?;
+
+        let delegate = Delegate::from((&vec![81].into(), &vec![].into()));
+        let (unmarked_id, unmarked_dek) = fresh_user(&secrets_dir, 0x81);
+        let (corrupt_id, corrupt_dek) = fresh_user(&secrets_dir, 0x82);
+        let secret_id = SecretsId::new(vec![83]);
+
+        store_one_user_secret(
+            &mut store,
+            delegate.key(),
+            &unmarked_id,
+            &unmarked_dek,
+            &secret_id,
+            b"legacy-user-val",
+        );
+        store_one_user_secret(
+            &mut store,
+            delegate.key(),
+            &corrupt_id,
+            &corrupt_dek,
+            &secret_id,
+            b"corrupt-marker-val",
+        );
+
+        // Plant a legacy `<delegate>/users/<uid>/.snapshots/` dir under the unmarked user.
+        let legacy_snaps = scope_user_dir(&secrets_dir, delegate.key(), &unmarked_id)
+            .join(crate::wasm_runtime::secret_snapshots::SNAPSHOTS_DIR)
+            .join(secret_id.encode());
+        std::fs::create_dir_all(&legacy_snaps)?;
+        std::fs::write(legacy_snaps.join("00000000000000001000"), b"old-user-snap")?;
+
+        // Plant a corrupt `.last_seen` for `corrupt_id`.
+        let corrupt_marker_dir = user_activity_dir(&secrets_dir, &corrupt_id);
+        std::fs::create_dir_all(&corrupt_marker_dir)?;
+        std::fs::write(corrupt_marker_dir.join(LAST_SEEN_FILE), b"not-a-timestamp")?;
+
+        let t0 = 7_000_000_000u64;
+        let ttl = 30 * 86_400;
+
+        // Pass 1: unmarked user gets `.last_seen = t0` (spared with full TTL grace),
+        // legacy user `.snapshots/` is removed while active secret survives, and
+        // corrupt marker is NOT overwritten.
+        let reclaimed_1 = reclaim_all(&secrets_dir, &db, t0, ttl);
+        assert_eq!(reclaimed_1, 0);
+        assert_eq!(read_user_last_seen(&secrets_dir, &unmarked_id), Some(t0));
+        assert!(
+            !legacy_snaps.parent().unwrap().exists(),
+            "legacy per-user .snapshots/ must be removed"
+        );
+        assert!(
+            scope_user_dir(&secrets_dir, delegate.key(), &unmarked_id)
+                .join(secret_id.encode())
+                .exists(),
+            "active secret of unmarked user must survive grace period"
+        );
+        assert_eq!(
+            std::fs::read_to_string(corrupt_marker_dir.join(LAST_SEEN_FILE))?,
+            "not-a-timestamp",
+            "corrupt marker must never be overwritten"
+        );
+
+        // Pass 2 after TTL expires: unmarked user (still inactive) is reclaimed,
+        // while corrupt-marker user stays conservatively spared.
+        let reclaimed_2 = reclaim_all(&secrets_dir, &db, t0 + ttl + 1, ttl);
+        assert_eq!(reclaimed_2, 1);
+        assert!(!scope_user_dir(&secrets_dir, delegate.key(), &unmarked_id).exists());
+        assert!(scope_user_dir(&secrets_dir, delegate.key(), &corrupt_id).exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn import_secret_by_hash_skips_user_snapshots_and_thins_local_snapshots()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        std::fs::create_dir_all(&secrets_dir)?;
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?;
+        store.retention = RetentionPolicy {
+            keep_last: 2,
+            buckets: vec![],
+            max_age: None,
+            max_total_bytes: None,
+        };
+
+        let delegate = Delegate::from((&vec![84].into(), &vec![].into()));
+        let (cipher, nonce) = fresh_cipher();
+        store.register_delegate(delegate.key().clone(), cipher, nonce)?;
+
+        // User scope: overwrite via import_secret_by_hash must NOT create `.snapshots/`.
+        let ctx = UserSecretContext::from_token(b"import-user-no-snaps");
+        let secret_id = SecretsId::new(vec![85]);
+        let secret_hash = *secret_id.hash();
+        store.import_secret_by_hash(
+            delegate.key(),
+            &secret_hash,
+            ctx.scope(),
+            Zeroizing::new(b"v1".to_vec()),
+            true,
+        )?;
+        store.import_secret_by_hash(
+            delegate.key(),
+            &secret_hash,
+            ctx.scope(),
+            Zeroizing::new(b"v2".to_vec()),
+            true,
+        )?;
+        let user_snaps = scope_user_dir(&secrets_dir, delegate.key(), ctx.user_id())
+            .join(crate::wasm_runtime::secret_snapshots::SNAPSHOTS_DIR);
+        assert!(
+            !user_snaps.exists(),
+            "import_secret_by_hash must not create snapshots under SecretScope::User"
+        );
+
+        // Local scope: repeated overwrites snapshot and thin down to keep_last = 2.
+        for v in [b"a", b"b", b"c", b"d", b"e"] {
+            store.import_secret_by_hash(
+                delegate.key(),
+                &secret_hash,
+                SecretScope::Local,
+                Zeroizing::new(v.to_vec()),
+                true,
+            )?;
+        }
+        let local_snap_dir = snapshot_dir_for_encoded(
+            &secrets_dir.join(delegate.key().encode()),
+            &bs58::encode(secret_hash)
+                .with_alphabet(bs58::Alphabet::BITCOIN)
+                .into_string(),
+        );
+        let kept = crate::wasm_runtime::secret_snapshots::list_snapshots(&local_snap_dir)?;
+        assert_eq!(
+            kept.len(),
+            2,
+            "Local import_secret_by_hash must thin snapshots according to retention policy"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discover_and_clean_legacy_snapshots_skips_symlinks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let outside_dir = temp_dir.path().join("outside");
+        std::fs::create_dir_all(&secrets_dir)?;
+        std::fs::create_dir_all(&outside_dir)?;
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db.clone())?;
+
+        // 1. Symlink at `<delegate>/users/<uid>/.snapshots`
+        let d1 = Delegate::from((&vec![91].into(), &vec![].into()));
+        let (u1, u1_dek) = fresh_user(&secrets_dir, 0x91);
+        store_one_user_secret(
+            &mut store,
+            d1.key(),
+            &u1,
+            &u1_dek,
+            &SecretsId::new(vec![1]),
+            b"v",
+        );
+        let outside_leaf = outside_dir.join("leaf-target");
+        std::fs::create_dir_all(&outside_leaf)?;
+        let leaf_sentinel = outside_leaf.join("keep-leaf");
+        std::fs::write(&leaf_sentinel, b"do-not-delete")?;
+        let leaf_link = scope_user_dir(&secrets_dir, d1.key(), &u1)
+            .join(crate::wasm_runtime::secret_snapshots::SNAPSHOTS_DIR);
+        symlink(&outside_leaf, &leaf_link)?;
+
+        // 2. Symlink at `<delegate>/users`
+        let d2 = Delegate::from((&vec![92].into(), &vec![].into()));
+        let (u2, _) = fresh_user(&secrets_dir, 0x92);
+        let outside_users = outside_dir.join("users-target");
+        let outside_u2_snaps = outside_users
+            .join(u2.encode())
+            .join(crate::wasm_runtime::secret_snapshots::SNAPSHOTS_DIR);
+        std::fs::create_dir_all(&outside_u2_snaps)?;
+        let users_sentinel = outside_u2_snaps.join("keep-users");
+        std::fs::write(&users_sentinel, b"do-not-delete")?;
+        let d2_dir = secrets_dir.join(d2.key().encode());
+        std::fs::create_dir_all(&d2_dir)?;
+        symlink(&outside_users, d2_dir.join(USERS_DIR))?;
+
+        // 3. Symlink at `<base>/<delegate>`
+        let d3 = Delegate::from((&vec![93].into(), &vec![].into()));
+        let (u3, _) = fresh_user(&secrets_dir, 0x93);
+        let outside_delegate = outside_dir.join("delegate-target");
+        let outside_u3_snaps = outside_delegate
+            .join(USERS_DIR)
+            .join(u3.encode())
+            .join(crate::wasm_runtime::secret_snapshots::SNAPSHOTS_DIR);
+        std::fs::create_dir_all(&outside_u3_snaps)?;
+        let delegate_sentinel = outside_u3_snaps.join("keep-delegate");
+        std::fs::write(&delegate_sentinel, b"do-not-delete")?;
+        symlink(&outside_delegate, secrets_dir.join(d3.key().encode()))?;
+
+        let reclaimed = reclaim_all(&secrets_dir, &db, 8_000_000_000, 30 * 86_400);
+        assert_eq!(reclaimed, 0);
+        assert!(leaf_link.symlink_metadata().is_ok());
+        assert!(
+            leaf_sentinel.exists(),
+            "symlinked .snapshots target must not be deleted"
+        );
+        assert!(
+            users_sentinel.exists(),
+            "symlinked <delegate>/users target must not be traversed"
+        );
+        assert!(
+            delegate_sentinel.exists(),
+            "symlinked <base>/<delegate> target must not be traversed"
+        );
+        assert_eq!(
+            read_user_last_seen(&secrets_dir, &u2),
+            None,
+            "users behind symlinked <delegate>/users must not be discovered"
+        );
+        assert_eq!(
+            read_user_last_seen(&secrets_dir, &u3),
+            None,
+            "users behind symlinked <base>/<delegate> must not be discovered"
+        );
+
+        // 4. Expired marked user reclaim must NOT traverse symlinked `<delegate>/users`.
+        let (u4, u4_dek) = fresh_user(&secrets_dir, 0x94);
+        store_one_user_secret(
+            &mut store,
+            d1.key(),
+            &u4,
+            &u4_dek,
+            &SecretsId::new(vec![4]),
+            b"real-secret",
+        );
+        // Also plant a target dir matching `u4` inside `outside_users` (pointed to by `d2/users`).
+        let outside_u4 = outside_users.join(u4.encode());
+        std::fs::create_dir_all(&outside_u4)?;
+        let outside_u4_sentinel = outside_u4.join("keep-u4");
+        std::fs::write(&outside_u4_sentinel, b"do-not-delete")?;
+        let t_old = 1_000_000u64;
+        stamp_user_last_seen(&secrets_dir, &u4, t_old, 0);
+        let reclaimed_u4 = reclaim_all(&secrets_dir, &db, t_old + 30 * 86_400 + 1, 30 * 86_400);
+        assert_eq!(reclaimed_u4, 1);
+        assert!(
+            !scope_user_dir(&secrets_dir, d1.key(), &u4).exists(),
+            "real user dir under d1 must be reclaimed"
+        );
+        assert!(
+            outside_u4_sentinel.exists(),
+            "reclaim must never follow symlinked <delegate>/users outside secrets_dir"
+        );
+
+        // 5. Symlinked `<base>/users` must not be traversed for enumeration, stamping, or reclaim.
+        let secrets_dir_sym = temp_dir.path().join("s_sym_users");
+        std::fs::create_dir_all(&secrets_dir_sym)?;
+        let outside_markers = outside_dir.join("markers-target");
+        let outside_m_user = outside_markers.join(u4.encode());
+        std::fs::create_dir_all(&outside_m_user)?;
+        let outside_m_file = outside_m_user.join(LAST_SEEN_FILE);
+        std::fs::write(&outside_m_file, b"1000")?;
+        symlink(&outside_markers, secrets_dir_sym.join(USERS_DIR))?;
+        // Plant an unmarked user under a real delegate dir in `secrets_dir_sym` too.
+        let real_d_user = secrets_dir_sym
+            .join(d1.key().encode())
+            .join(USERS_DIR)
+            .join(u1.encode());
+        std::fs::create_dir_all(&real_d_user)?;
+        let reclaimed_sym = reclaim_all(&secrets_dir_sym, &db, 9_000_000_000, 30 * 86_400);
+        assert_eq!(reclaimed_sym, 0);
+        assert!(
+            outside_m_file.exists(),
+            "symlinked <base>/users marker target must not be deleted"
+        );
+        assert!(
+            !outside_markers.join(u1.encode()).exists(),
+            "discovery must not stamp markers through a symlinked <base>/users"
+        );
+
+        // 6. Symlinked `.last_seen` must not be read (no false reclaim), and
+        // symlinked `.last_seen.tmp` must not be written through on stamp.
+        let (u5, u5_dek) = fresh_user(&secrets_dir, 0x95);
+        store_one_user_secret(
+            &mut store,
+            d1.key(),
+            &u5,
+            &u5_dek,
+            &SecretsId::new(vec![5]),
+            b"u5-secret",
+        );
+        let outside_old_ts = outside_dir.join("old-timestamp");
+        std::fs::write(&outside_old_ts, b"1000")?;
+        let u5_marker_dir = user_activity_dir(&secrets_dir, &u5);
+        std::fs::create_dir_all(&u5_marker_dir)?;
+        symlink(&outside_old_ts, u5_marker_dir.join(LAST_SEEN_FILE))?;
+        assert_eq!(
+            read_user_last_seen(&secrets_dir, &u5),
+            None,
+            "symlinked .last_seen must be ignored conservatively"
+        );
+        let reclaimed_u5 = reclaim_all(&secrets_dir, &db, 8_000_000_000, 30 * 86_400);
+        assert_eq!(reclaimed_u5, 0);
+        assert!(scope_user_dir(&secrets_dir, d1.key(), &u5).exists());
+
+        let (u6, _) = fresh_user(&secrets_dir, 0x96);
+        let outside_tmp_target = outside_dir.join("tmp-target");
+        std::fs::write(&outside_tmp_target, b"untouched")?;
+        let u6_marker_dir = user_activity_dir(&secrets_dir, &u6);
+        std::fs::create_dir_all(&u6_marker_dir)?;
+        symlink(
+            &outside_tmp_target,
+            u6_marker_dir.join(format!("{LAST_SEEN_FILE}.tmp")),
+        )?;
+        assert!(stamp_user_last_seen(&secrets_dir, &u6, 9_000_000_000, 0));
+        assert_eq!(
+            std::fs::read(&outside_tmp_target)?,
+            b"untouched",
+            "stamp_user_last_seen must never write through a symlinked .last_seen.tmp"
+        );
+        assert_eq!(
+            read_user_last_seen(&secrets_dir, &u6),
+            Some(9_000_000_000),
+            "stamped .last_seen must be a real file holding the new timestamp"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ttl_zero_and_gap_skip_do_not_clean_legacy_snapshots_or_seed_markers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        std::fs::create_dir_all(&secrets_dir)?;
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db.clone())?;
+
+        let delegate = Delegate::from((&vec![94].into(), &vec![].into()));
+        let (uid, dek) = fresh_user(&secrets_dir, 0x94);
+        let secret_id = SecretsId::new(vec![95]);
+        store_one_user_secret(&mut store, delegate.key(), &uid, &dek, &secret_id, b"val");
+        let legacy_snaps = scope_user_dir(&secrets_dir, delegate.key(), &uid)
+            .join(crate::wasm_runtime::secret_snapshots::SNAPSHOTS_DIR)
+            .join(secret_id.encode());
+        std::fs::create_dir_all(&legacy_snaps)?;
+        std::fs::write(legacy_snaps.join("00000000000000001000"), b"legacy")?;
+
+        let now = 8_500_000_000u64;
+        // 1. ttl == 0 must be a complete no-op: no marker seeded, no legacy snaps removed.
+        let out_zero = reclaim_inactive_users(&secrets_dir, &db, now, 0, None, 0, usize::MAX);
+        assert_eq!(out_zero.reclaimed, 0);
+        assert_eq!(read_user_last_seen(&secrets_dir, &uid), None);
+        assert!(legacy_snaps.exists());
+
+        // 2. Forward clock jump (skipped_gap == true) must also skip discovery/cleanup.
+        let out_gap = reclaim_inactive_users(
+            &secrets_dir,
+            &db,
+            now + 10_000,
+            30 * 86_400,
+            Some(now),
+            100,
+            usize::MAX,
+        );
+        assert!(out_gap.skipped_gap);
+        assert_eq!(out_gap.reclaimed, 0);
+        assert_eq!(read_user_last_seen(&secrets_dir, &uid), None);
+        assert!(legacy_snaps.exists());
         Ok(())
     }
 
@@ -11521,5 +14653,511 @@ mod test {
 
         assert_eq!(pred_done_marker_value(true), b"1");
         assert_eq!(pred_done_marker_value(false), b"0");
+    }
+}
+
+/// #6368: the node KEK check value, the refusal under a mismatch, and
+/// `kek_reset`.
+#[cfg(test)]
+mod kek_check_tests {
+    use super::*;
+    use crate::wasm_runtime::RuntimeInnerError;
+
+    const KEK_A: [u8; KEK_SIZE] = [0xA1; KEK_SIZE];
+    const KEK_B: [u8; KEK_SIZE] = [0xB2; KEK_SIZE];
+
+    struct Node {
+        _tmp: tempfile::TempDir,
+        secrets_dir: PathBuf,
+        db_dir: PathBuf,
+    }
+
+    impl Node {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let secrets_dir = tmp.path().join("secrets");
+            let db_dir = tmp.path().join("db");
+            fs::create_dir_all(&secrets_dir).unwrap();
+            fs::create_dir_all(&db_dir).unwrap();
+            Self {
+                _tmp: tmp,
+                secrets_dir,
+                db_dir,
+            }
+        }
+
+        /// Put `kek` in the file backend, as an operator swapping `node_kek`
+        /// (or a regenerated KEK) would.
+        fn set_kek(&self, kek: &[u8; KEK_SIZE]) {
+            fs::write(self.secrets_dir.join("node_kek"), kek).unwrap();
+            fs::write(self.secrets_dir.join("kek_backend"), "file").unwrap();
+        }
+
+        async fn db(&self) -> Storage {
+            Storage::new(&self.db_dir).await.unwrap()
+        }
+
+        async fn open(&self) -> SecretsStore {
+            SecretsStore::new(
+                self.secrets_dir.clone(),
+                Default::default(),
+                self.db().await,
+            )
+            .unwrap()
+        }
+    }
+
+    fn delegate(n: u8) -> DelegateKey {
+        Delegate::from((&vec![n].into(), &vec![].into()))
+            .key()
+            .clone()
+    }
+
+    fn put(store: &mut SecretsStore, d: &DelegateKey, id: &[u8], v: &[u8]) -> RuntimeResult<()> {
+        store.store_secret(
+            d,
+            &SecretsId::new(id.to_vec()),
+            SecretScope::Local,
+            Zeroizing::new(v.to_vec()),
+        )
+    }
+
+    fn is_kek_mismatch(e: &crate::wasm_runtime::ContractError) -> bool {
+        matches!(
+            e.deref(),
+            RuntimeInnerError::SecretStoreError(SecretStoreError::KekMismatch)
+        )
+    }
+
+    /// A node with Local secrets written under KEK A, now started under KEK B.
+    async fn mismatched_node() -> (Node, DelegateKey, PathBuf, Vec<u8>) {
+        let node = Node::new();
+        node.set_kek(&KEK_A);
+        let d = delegate(1);
+        let blob_path;
+        {
+            let mut store = node.open().await;
+            assert_eq!(store.kek_check_state(), KekCheckState::Verified);
+            put(&mut store, &d, b"vault-index", b"real data").unwrap();
+            blob_path = store
+                .scope_dir(&d, &SecretScope::Local)
+                .join(SecretsId::new(b"vault-index".to_vec()).encode());
+        }
+        let bytes = fs::read(&blob_path).unwrap();
+        node.set_kek(&KEK_B);
+        (node, d, blob_path, bytes)
+    }
+
+    #[tokio::test]
+    async fn a_fresh_store_records_the_check_and_verifies_on_restart() {
+        let node = Node::new();
+        node.set_kek(&KEK_A);
+        assert_eq!(node.open().await.kek_check_state(), KekCheckState::Verified);
+        assert!(
+            node.secrets_dir
+                .join(kek_check::KEK_CHECK_FILENAME)
+                .exists()
+        );
+        assert_eq!(node.open().await.kek_check_state(), KekCheckState::Verified);
+    }
+
+    #[tokio::test]
+    async fn a_swapped_kek_is_a_mismatch_that_refuses_writes_and_removes() {
+        let (node, d, blob_path, bytes) = mismatched_node().await;
+        let mut store = node.open().await;
+        assert_eq!(store.kek_check_state(), KekCheckState::Mismatch);
+        assert!(kek_check::kek_mismatch_detected());
+
+        let before = refused_under_kek_mismatch();
+        // An overwrite of the existing key, a brand-new key, and a remove are
+        // all refused, before anything touches the disk.
+        let e = put(&mut store, &d, b"vault-index", b"fresh empty index").unwrap_err();
+        assert!(is_kek_mismatch(&e), "{e:?}");
+        let e = put(&mut store, &d, b"new-key", b"x").unwrap_err();
+        assert!(is_kek_mismatch(&e), "{e:?}");
+        let e = store
+            .remove_secret(
+                &d,
+                &SecretsId::new(b"vault-index".to_vec()),
+                SecretScope::Local,
+            )
+            .unwrap_err();
+        assert!(matches!(e, SecretStoreError::KekMismatch), "{e:?}");
+        let e = store
+            .import_secret_by_hash(
+                &d,
+                SecretsId::new(b"vault-index".to_vec()).hash(),
+                SecretScope::Local,
+                Zeroizing::new(b"y".to_vec()),
+                true,
+            )
+            .unwrap_err();
+        assert!(is_kek_mismatch(&e), "{e:?}");
+        assert!(refused_under_kek_mismatch() >= before + 4);
+
+        assert_eq!(fs::read(&blob_path).unwrap(), bytes, "blob untouched");
+        let new_key = store
+            .scope_dir(&d, &SecretScope::Local)
+            .join(SecretsId::new(b"new-key".to_vec()).encode());
+        assert!(!new_key.exists(), "no new blob under the wrong KEK");
+    }
+
+    #[tokio::test]
+    async fn user_scope_writes_are_not_refused_under_a_mismatch() {
+        use super::super::user::{user_dek_secret, user_id};
+        let (node, d, _, _) = mismatched_node().await;
+        let mut store = node.open().await;
+        assert_eq!(store.kek_check_state(), KekCheckState::Mismatch);
+        let id = user_id(b"token");
+        let dek = user_dek_secret(b"token");
+        store
+            .store_secret(
+                &d,
+                &SecretsId::new(b"k".to_vec()),
+                SecretScope::User {
+                    id: &id,
+                    dek_secret: &dek,
+                },
+                Zeroizing::new(b"v".to_vec()),
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn restoring_the_right_kek_ends_the_mismatch_and_the_data_reads() {
+        let (node, d, _, _) = mismatched_node().await;
+        assert_eq!(node.open().await.kek_check_state(), KekCheckState::Mismatch);
+        node.set_kek(&KEK_A);
+        let store = node.open().await;
+        assert_eq!(store.kek_check_state(), KekCheckState::Verified);
+        assert_eq!(
+            store
+                .get_secret(
+                    &d,
+                    &SecretsId::new(b"vault-index".to_vec()),
+                    SecretScope::Local
+                )
+                .unwrap()
+                .to_vec(),
+            b"real data".to_vec()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_damaged_check_file_is_rewritten_when_secrets_prove_the_kek() {
+        let node = Node::new();
+        node.set_kek(&KEK_A);
+        {
+            let mut store = node.open().await;
+            put(&mut store, &delegate(1), b"k", b"v").unwrap();
+        }
+        let check = node.secrets_dir.join(kek_check::KEK_CHECK_FILENAME);
+        let mut bytes = fs::read(&check).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&check, &bytes).unwrap();
+        assert_eq!(node.open().await.kek_check_state(), KekCheckState::Verified);
+        assert_ne!(fs::read(&check).unwrap(), bytes, "rewritten");
+        assert_eq!(
+            kek_check::read_check(&node.secrets_dir, &KEK_A),
+            CheckFile::Verifies
+        );
+    }
+
+    /// A node from before #6368: secrets on disk and no check file. Recorded on
+    /// the first start when a secret proves the KEK; not when none does (blobs
+    /// from before the KEK-derived keys), so a mismatch there is never baked in.
+    /// Write a Local blob sealed under the world-known pre-#4143 cipher, which
+    /// decrypts under any KEK (a legacy blob).
+    fn put_legacy_blob(node: &Node, d: &DelegateKey, id: &[u8], v: &[u8]) -> PathBuf {
+        let (_, world) = legacy_ciphers(&Secrets::default());
+        let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+        let mut blob = vec![VERSION_V1];
+        blob.extend_from_slice(&nonce);
+        blob.extend_from_slice(&world.cipher.encrypt(&nonce, v).unwrap());
+        let dir = node.secrets_dir.join(d.encode());
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(SecretsId::new(id.to_vec()).encode());
+        fs::write(&path, blob).unwrap();
+        path
+    }
+
+    fn check_path(node: &Node) -> PathBuf {
+        node.secrets_dir.join(kek_check::KEK_CHECK_FILENAME)
+    }
+
+    /// Upgrading a node that is ALREADY on the wrong KEK (no check yet): its
+    /// KEK-derived blobs do not decrypt and none proves the KEK, so it is a
+    /// mismatch, and no check is recorded for the wrong KEK.
+    #[tokio::test]
+    async fn an_upgrade_onto_the_wrong_kek_is_a_mismatch() {
+        let (node, _, _, _) = mismatched_node().await;
+        fs::remove_file(check_path(&node)).unwrap();
+        assert_eq!(node.open().await.kek_check_state(), KekCheckState::Mismatch);
+        assert!(!check_path(&node).exists());
+        // With the right KEK the check is recorded.
+        node.set_kek(&KEK_A);
+        assert_eq!(node.open().await.kek_check_state(), KekCheckState::Verified);
+        assert!(check_path(&node).exists());
+    }
+
+    /// Legacy blobs do not depend on the KEK: with no check they prove nothing
+    /// (unverified, no check written), and with a failing check they show it
+    /// was damaged, not that the KEK is wrong, so it is rewritten and a reset
+    /// is refused.
+    #[tokio::test]
+    async fn legacy_blobs_neither_prove_nor_disprove_the_kek() {
+        let node = Node::new();
+        node.set_kek(&KEK_A);
+        let blob = put_legacy_blob(&node, &delegate(1), b"old", b"legacy value");
+        assert_eq!(
+            node.open().await.kek_check_state(),
+            KekCheckState::Unverified
+        );
+        assert!(!check_path(&node).exists());
+
+        fs::write(check_path(&node), b"\x01damaged").unwrap();
+        let db = node.db().await;
+        assert!(matches!(
+            kek_reset(&node.secrets_dir, &db, &KEK_A, &Secrets::default(), "x"),
+            Err(KekResetError::NotMismatched(KekCheckState::Verified))
+        ));
+        drop(db);
+        assert_eq!(node.open().await.kek_check_state(), KekCheckState::Verified);
+        assert_eq!(
+            kek_check::read_check(&node.secrets_dir, &KEK_A),
+            CheckFile::Verifies
+        );
+        assert!(blob.exists(), "a legacy blob is never moved");
+    }
+
+    #[tokio::test]
+    async fn inspect_agrees_with_startup() {
+        let (node, _, _, _) = mismatched_node().await;
+        let i = inspect_kek_check(&node.secrets_dir, &KEK_B, &Secrets::default());
+        assert_eq!(i.state, KekCheckState::Mismatch);
+        assert_eq!(i.check_verifies, Some(false));
+        let c = i.census.expect("census taken when the check fails");
+        assert!(c.undecryptable >= 1 && c.kek == 0, "{c:?}");
+        assert_eq!(node.open().await.kek_check_state(), i.state);
+        let i = inspect_kek_check(&node.secrets_dir, &KEK_A, &Secrets::default());
+        assert_eq!(i.state, KekCheckState::Verified);
+        assert_eq!(i.check_verifies, Some(true));
+        assert!(i.census.is_none());
+    }
+
+    #[tokio::test]
+    async fn kek_reset_moves_only_undecryptable_local_data_and_keeps_users() {
+        use super::super::user::{user_dek_secret, user_id};
+        let node = Node::new();
+        node.set_kek(&KEK_A);
+        let d = delegate(1);
+        let id = user_id(b"token");
+        let dek = user_dek_secret(b"token");
+        {
+            let mut store = node.open().await;
+            put(&mut store, &d, b"k", b"v1").unwrap();
+            put(&mut store, &d, b"k", b"v2").unwrap(); // makes a snapshot
+            store
+                .store_secret(
+                    &d,
+                    &SecretsId::new(b"u".to_vec()),
+                    SecretScope::User {
+                        id: &id,
+                        dek_secret: &dek,
+                    },
+                    Zeroizing::new(b"user".to_vec()),
+                )
+                .unwrap();
+        }
+        let legacy = put_legacy_blob(&node, &d, b"old", b"legacy value");
+        let delegate_dir = node.secrets_dir.join(d.encode());
+        let blob = SecretsId::new(b"k".to_vec()).encode();
+        let snaps = delegate_dir.join(SNAPSHOTS_DIR).join(&blob);
+        assert!(snaps.is_dir(), "a snapshot history exists");
+        assert!(delegate_dir.join(KEY_REGISTRY_FILE).exists());
+        node.set_kek(&KEK_B);
+
+        let db = node.db().await;
+        let report = kek_reset(&node.secrets_dir, &db, &KEK_B, &Secrets::default(), "t").unwrap();
+        assert_eq!(report.delegates, 1);
+        assert_eq!(report.entries, 2, "the blob and the registry");
+        let moved = report
+            .quarantine_dir
+            .expect("something moved")
+            .join(d.encode());
+        assert!(moved.join(&blob).is_file());
+        assert!(moved.join(KEY_REGISTRY_FILE).is_file());
+        assert!(
+            moved.join(SNAPSHOTS_DIR).join(&blob).is_dir(),
+            "history moved"
+        );
+        assert!(!delegate_dir.join(&blob).exists());
+        assert!(!snaps.exists());
+        assert!(legacy.exists(), "a blob that still decrypts stays");
+        assert!(
+            delegate_dir.join(USERS_DIR).exists(),
+            "users/ left in place"
+        );
+        assert!(
+            db.get_secrets_index(&d).unwrap().is_none(),
+            "local index row removed"
+        );
+        drop(db);
+
+        // The node now runs normally under KEK B, Local writes work, and the
+        // user's secret is still readable.
+        let mut store = node.open().await;
+        assert_eq!(store.kek_check_state(), KekCheckState::Verified);
+        put(&mut store, &d, b"k2", b"fresh").unwrap();
+        assert_eq!(
+            store
+                .get_secret(
+                    &d,
+                    &SecretsId::new(b"u".to_vec()),
+                    SecretScope::User {
+                        id: &id,
+                        dek_secret: &dek,
+                    },
+                )
+                .unwrap()
+                .to_vec(),
+            b"user".to_vec()
+        );
+        drop(store);
+
+        // Recoverable: restore KEK A first, then move the blob back.
+        node.set_kek(&KEK_A);
+        fs::remove_file(check_path(&node)).unwrap();
+        fs::rename(moved.join(&blob), delegate_dir.join(&blob)).unwrap();
+        let store = node.open().await;
+        assert_eq!(
+            store
+                .get_secret(&d, &SecretsId::new(b"k".to_vec()), SecretScope::Local)
+                .unwrap()
+                .to_vec(),
+            b"v2".to_vec()
+        );
+    }
+
+    /// A reset that stopped after moving files but before pruning the index is
+    /// finished by running it again: the index is pruned from the disk, not
+    /// from what one run moved.
+    #[tokio::test]
+    async fn a_rerun_reset_prunes_the_index_of_an_interrupted_one() {
+        let (node, d, blob_path, _) = mismatched_node().await;
+        let parked = node.secrets_dir.join("parked-by-a-crashed-reset");
+        fs::rename(&blob_path, &parked).unwrap();
+        let db = node.db().await;
+        assert!(db.get_secrets_index(&d).unwrap().is_some());
+        let report = kek_reset(&node.secrets_dir, &db, &KEK_B, &Secrets::default(), "r").unwrap();
+        assert_eq!(report.index_rows_changed, 1);
+        assert!(db.get_secrets_index(&d).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn kek_reset_refuses_unless_there_is_a_mismatch() {
+        let node = Node::new();
+        node.set_kek(&KEK_A);
+        {
+            let mut store = node.open().await;
+            put(&mut store, &delegate(1), b"k", b"v").unwrap();
+        }
+        let db = node.db().await;
+        let reset = |label: &str, kek: &[u8; KEK_SIZE]| {
+            kek_reset(&node.secrets_dir, &db, kek, &Secrets::default(), label)
+        };
+        // The right KEK.
+        assert!(matches!(
+            reset("a", &KEK_A),
+            Err(KekResetError::NotMismatched(KekCheckState::Verified))
+        ));
+        // A damaged check, but a secret proves the KEK.
+        fs::write(check_path(&node), b"\x01damaged").unwrap();
+        assert!(matches!(
+            reset("b", &KEK_A),
+            Err(KekResetError::NotMismatched(KekCheckState::Verified))
+        ));
+        let quarantines = fs::read_dir(&node.secrets_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(kek_check::QUARANTINE_PREFIX)
+            })
+            .count();
+        assert_eq!(quarantines, 0, "a refused reset moves nothing");
+    }
+
+    /// A store opened concurrently by the executor pool: every one records or
+    /// verifies the same check, none fails.
+    #[tokio::test]
+    async fn concurrent_stores_agree_on_a_fresh_check() {
+        let node = Node::new();
+        node.set_kek(&KEK_A);
+        let dir = node.secrets_dir.clone();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let dir = dir.clone();
+                std::thread::spawn(move || establish_kek_check(&dir, &KEK_A, &Secrets::default()))
+            })
+            .collect();
+        for h in handles {
+            assert_eq!(h.join().unwrap(), KekCheckState::Verified);
+        }
+        assert_eq!(kek_check::read_check(&dir, &KEK_A), CheckFile::Verifies);
+    }
+
+    /// A check that cannot be written never stops the store: the state falls
+    /// back to unverified (nothing refused, nothing recorded).
+    #[cfg(unix)]
+    #[test]
+    fn a_check_that_cannot_be_written_is_unverified_not_fatal() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("secrets");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        if fs::write(dir.join("probe"), b"x").is_ok() {
+            // Running as root: permissions do not stop the write.
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let state = establish_kek_check(&dir, &KEK_A, &Secrets::default());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(state, KekCheckState::Unverified);
+    }
+
+    /// A reset with entries it cannot read refuses and moves nothing: one of
+    /// them could be under the old KEK, and recording the new KEK would stop
+    /// the next startup from looking.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kek_reset_refuses_when_entries_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let (node, d, blob_path, _) = mismatched_node().await;
+        fs::set_permissions(&blob_path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&blob_path).is_ok() {
+            // Running as root: permissions do not stop the read.
+            return;
+        }
+        let db = node.db().await;
+        let res = kek_reset(&node.secrets_dir, &db, &KEK_B, &Secrets::default(), "u");
+        fs::set_permissions(&blob_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            matches!(res, Err(KekResetError::UnreadableEntries(1))),
+            "{res:?}"
+        );
+        assert!(blob_path.exists());
+        assert!(
+            node.secrets_dir
+                .join(d.encode())
+                .join(KEY_REGISTRY_FILE)
+                .exists()
+        );
+        assert!(
+            kek_check::read_check(&node.secrets_dir, &KEK_B) != CheckFile::Verifies,
+            "the new KEK is not recorded"
+        );
     }
 }

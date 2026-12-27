@@ -16,7 +16,9 @@ use freenet_stdlib::client_api::{
 use freenet_stdlib::prelude::*;
 use tokio::sync::mpsc;
 
-use super::{ClientId, ConnectionScope, Error, HostResult, OpenRequest, process_open_request};
+use super::{
+    ClientId, ConnectionScope, Error, HostNotification, OpenRequest, process_open_request,
+};
 use crate::config::{ConfigArgs, GlobalExecutor};
 use crate::contract::OperationMode;
 use crate::contract::delegate_app_registry;
@@ -109,10 +111,31 @@ impl Node {
         client_id: ClientId,
         req: DelegateRequest<'static>,
         scope: ConnectionScope,
-        notification: Option<mpsc::Sender<HostResult>>,
+        notification: Option<mpsc::Sender<HostNotification>>,
     ) -> Result<(), Error> {
         self.send_as(client_id, req, scope, notification, None)
             .await
+    }
+
+    /// [`Self::send`] from a local connection attested as web app `app`.
+    async fn send_from_app(
+        &self,
+        client_id: ClientId,
+        req: DelegateRequest<'static>,
+        app: ContractInstanceId,
+        notification: Option<mpsc::Sender<HostNotification>>,
+    ) -> Result<(), Error> {
+        let mut open = OpenRequest::new(client_id, Box::new(ClientRequest::DelegateOp(req)))
+            .with_connection_scope(ConnectionScope::Local)
+            .with_origin_contract(Some(app));
+        if let Some(tx) = notification {
+            open = open.with_notification(tx);
+        }
+        let fut = process_open_request(open, self.op_manager.clone(), None).await;
+        tokio::time::timeout(Duration::from_secs(60), fut)
+            .await
+            .expect("the request is answered")
+            .map(drop)
     }
 
     /// [`Self::send`] from a hosted user's connection.
@@ -121,7 +144,7 @@ impl Node {
         client_id: ClientId,
         req: DelegateRequest<'static>,
         scope: ConnectionScope,
-        notification: Option<mpsc::Sender<HostResult>>,
+        notification: Option<mpsc::Sender<HostNotification>>,
         user: Option<UserSecretContext>,
     ) -> Result<(), Error> {
         let mut open = OpenRequest::new(client_id, Box::new(ClientRequest::DelegateOp(req)))
@@ -144,7 +167,7 @@ struct Registered {
     key: DelegateKey,
     params: Vec<u8>,
     app: ClientId,
-    app_rx: mpsc::Receiver<HostResult>,
+    app_rx: mpsc::Receiver<HostNotification>,
 }
 
 async fn register_delegate_and_app(node: &Node, params: &[u8]) -> Registered {
@@ -200,7 +223,8 @@ async fn register_delegate_and_app_as(
     .await
     .expect("the delegate answers");
     // That request's own reply arrives on the channel; drain it.
-    let reply = app_rx.recv().await.expect("the reply").expect("a success");
+    let reply = app_rx.recv().await.expect("the reply");
+    let reply = reply.as_result().as_ref().expect("a success");
     assert!(
         matches!(reply, HostResponse::DelegateResponse { .. }),
         "got {reply:?}"
@@ -232,7 +256,10 @@ fn assert_push_delivered(r: &mut Registered, after: &str) {
         "{after}: the app's push registration must still deliver"
     );
     let pushed = r.app_rx.try_recv().expect("the push reached the app");
-    assert!(matches!(pushed, Ok(HostResponse::Ok)), "got {pushed:?}");
+    assert!(
+        matches!(pushed.as_result(), Ok(HostResponse::Ok)),
+        "got {pushed:?}"
+    );
 }
 
 /// A non-local `UnregisterDelegate` sent through the client dispatch is
@@ -371,7 +398,7 @@ async fn register_app_as(
     key: &DelegateKey,
     params: &[u8],
     user: &UserSecretContext,
-) -> (ClientId, mpsc::Receiver<HostResult>) {
+) -> (ClientId, mpsc::Receiver<HostNotification>) {
     let client = ClientId::next();
     let (tx, mut rx) = mpsc::channel(16);
     node.send_as(
@@ -383,7 +410,8 @@ async fn register_app_as(
     )
     .await
     .expect("the delegate answers");
-    let reply = rx.recv().await.expect("the reply").expect("a success");
+    let reply = rx.recv().await.expect("the reply");
+    let reply = reply.as_result().as_ref().expect("a success");
     assert!(
         matches!(reply, HostResponse::DelegateResponse { .. }),
         "got {reply:?}"
@@ -434,12 +462,18 @@ async fn a_hosted_users_unregister_leaves_other_users_registration_and_delegate(
         "the other two users still receive pushes"
     );
     let pushed = b_rx.try_recv().expect("the push reached the other user");
-    assert!(matches!(pushed, Ok(HostResponse::Ok)), "got {pushed:?}");
+    assert!(
+        matches!(pushed.as_result(), Ok(HostResponse::Ok)),
+        "got {pushed:?}"
+    );
     let pushed = r
         .app_rx
         .try_recv()
         .expect("the push reached the third user");
-    assert!(matches!(pushed, Ok(HostResponse::Ok)), "got {pushed:?}");
+    assert!(
+        matches!(pushed.as_result(), Ok(HostResponse::Ok)),
+        "got {pushed:?}"
+    );
     node.send_as(
         ClientId::next(),
         ask(&r.key, PARAMS),
@@ -558,4 +592,85 @@ async fn a_hosted_run_without_a_user_is_refused_through_dispatch() {
     .await
     .expect("the same request with a user runs");
     delegate_app_registry::remove_client(r.app);
+}
+
+/// A local app's `UnregisterDelegate` removes
+/// only that app's own push registration: the tokenless client's registration
+/// survives and still receives pushes, and the delegate still runs. Before
+/// this rule the app's request removed the delegate and every registration.
+///
+/// FALSIFY by clearing every registration after an app's `Ok`
+/// (`remove_delegate` for the `(None, Some(app))` arm in
+/// `process_open_request`): the registration count assertion fails. FALSIFY
+/// by making the executor remove the delegate for an attested app: the delegate is removed and
+/// the follow-up request fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_apps_unregister_removes_only_its_own_registration() {
+    const PARAMS: &[u8] = b"unregister-dispatch-other-app";
+    let node = Node::start("unregister-dispatch-other-app").await;
+    let mut r = register_delegate_and_app(&node, PARAMS).await;
+    let app = ContractInstanceId::new([0x5A; 32]);
+
+    let app_client = ClientId::next();
+    let (tx, mut app_rx) = mpsc::channel(16);
+    node.send_from_app(app_client, ask(&r.key, PARAMS), app, Some(tx))
+        .await
+        .expect("the delegate answers the app");
+    let reply = app_rx.recv().await.expect("the reply");
+    let reply = reply.as_result().as_ref().expect("a success");
+    assert!(
+        matches!(reply, HostResponse::DelegateResponse { .. }),
+        "got {reply:?}"
+    );
+    assert_eq!(delegate_app_registry::registration_count(&r.key), 2);
+
+    node.send_from_app(
+        app_client,
+        DelegateRequest::UnregisterDelegate(r.key.clone()),
+        app,
+        None,
+    )
+    .await
+    .expect("the app's unregister is answered");
+
+    assert_eq!(
+        delegate_app_registry::registration_count(&r.key),
+        1,
+        "only the unregistering app's registration goes"
+    );
+    assert_push_delivered(&mut r, "after another app's unregister");
+    node.send(
+        ClientId::next(),
+        ask(&r.key, PARAMS),
+        ConnectionScope::Local,
+        None,
+    )
+    .await
+    .expect("the delegate is still registered");
+
+    // A tokenless client's unregister removes the delegate and EVERY app's
+    // registration for it, the attested app's included.
+    let app_client2 = ClientId::next();
+    let (tx2, _app_rx2) = mpsc::channel(16);
+    node.send_from_app(app_client2, ask(&r.key, PARAMS), app, Some(tx2))
+        .await
+        .expect("the delegate answers the app again");
+    assert_eq!(delegate_app_registry::registration_count(&r.key), 2);
+    node.send(
+        ClientId::next(),
+        DelegateRequest::UnregisterDelegate(r.key.clone()),
+        ConnectionScope::Local,
+        None,
+    )
+    .await
+    .expect("a tokenless unregister succeeds");
+    assert_eq!(
+        delegate_app_registry::registration_count(&r.key),
+        0,
+        "a tokenless unregister clears every app's registration"
+    );
+
+    delegate_app_registry::remove_client(r.app);
+    delegate_app_registry::remove_client(app_client);
+    delegate_app_registry::remove_client(app_client2);
 }

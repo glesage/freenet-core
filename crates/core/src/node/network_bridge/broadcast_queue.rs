@@ -669,7 +669,7 @@ pub(super) async fn get_contract_snapshot(
         Ok(other) => {
             tracing::warn!(
                 contract = %key,
-                response = ?other,
+                response = %other,
                 "Unexpected response to GetStateAndSummaryQuery"
             );
             None
@@ -913,7 +913,9 @@ mod queue {
     use crate::operations::update::propagation_stats::{PropagationEvent, PropagationSink};
     use crate::ring::{PeerKey, PeerKeyLocation};
 
-    use super::super::broadcast_budget::{BroadcastBudget, BudgetCheck, BudgetDecision};
+    use super::super::broadcast_budget::{
+        BroadcastBudget, BudgetCheck, BudgetDecision, SMALL_LEG_BYTES,
+    };
     use super::super::broadcast_spacing::BroadcastSpacing;
     use super::super::p2p_protoc::P2pBridge;
     use super::FanoutTargets;
@@ -928,8 +930,28 @@ mod queue {
     /// Large payloads (full state) are rate-limited to avoid uplink saturation.
     pub(super) const DEFAULT_LARGE_PAYLOAD_CONCURRENCY: usize = 2;
 
-    /// Maximum entries in the queue before oldest are dropped.
+    /// Minimum (and regular-node default) queue depth before oldest entries are dropped.
     const DEFAULT_MAX_QUEUE_DEPTH: usize = 256;
+
+    /// Upper bound on connection-scaled queue depth so an unusually large
+    /// `max_connections` configuration cannot grow the queue unboundedly.
+    const MAX_SCALED_QUEUE_DEPTH: usize = 2048;
+
+    /// Derive queue depth from `max_connections`: four full-neighborhood
+    /// fan-outs fit without capacity eviction (`64 * 4 = 256` for regular
+    /// peers, `200 * 4 = 800` for default gateways), floored at
+    /// [`DEFAULT_MAX_QUEUE_DEPTH`] (256) and capped at
+    /// [`MAX_SCALED_QUEUE_DEPTH`] (2048).
+    pub(crate) const fn max_queue_depth_for_connections(max_connections: usize) -> usize {
+        let scaled = max_connections.saturating_mul(4);
+        if scaled < DEFAULT_MAX_QUEUE_DEPTH {
+            DEFAULT_MAX_QUEUE_DEPTH
+        } else if scaled > MAX_SCALED_QUEUE_DEPTH {
+            MAX_SCALED_QUEUE_DEPTH
+        } else {
+            scaled
+        }
+    }
 
     /// Key for deduplicating broadcast entries: (contract, peer identity).
     type DedupeKey = (ContractKey, PeerKeyLocation);
@@ -1275,8 +1297,10 @@ mod queue {
             let mut ready: Option<u64> = None;
             let mut newly_paced = Vec::new();
             // Maps a budget-blocked contract to the minimum `state_size` known
-            // to be blocked during this scan (`0` for `Deferred`, so every
-            // entry for that contract is skipped without re-hitting DashMap).
+            // to be blocked during this scan, so entries of that contract at
+            // least that size are skipped without re-hitting DashMap. A
+            // deferred large leg blocks only legs above `SMALL_LEG_BYTES`
+            // (smaller ones may take the #6841 fast path).
             let mut skipped_contracts: Option<HashMap<ContractInstanceId, usize>> = None;
             for (seq, key) in order {
                 if self.active.contains_key(key) {
@@ -1319,14 +1343,31 @@ mod queue {
                         if first_in_episode {
                             newly_paced.push(*key.0.id());
                         }
-                        skipped_contracts
+                        // A deferred large leg still leaves the small-leg fast
+                        // path (#6841) open for this contract's smaller legs; a
+                        // deferred small leg blocks every leg at least its size.
+                        let min_blocked = if estimated_bytes > SMALL_LEG_BYTES {
+                            SMALL_LEG_BYTES + 1
+                        } else {
+                            estimated_bytes
+                        };
+                        let entry_min = skipped_contracts
                             .get_or_insert_with(HashMap::new)
-                            .insert(*key.0.id(), 0);
+                            .entry(*key.0.id())
+                            .or_insert(min_blocked);
+                        *entry_min = (*entry_min).min(min_blocked);
                         continue;
                     }
                     BudgetCheck::InFlightSerialized => {
                         // Woken when the probing leg's BudgetClaim commits or drops.
                         blocked = true;
+                        if estimated_bytes <= SMALL_LEG_BYTES {
+                            // Possibly a small leg serialized behind a #6841
+                            // fast-path leg: do not let it hide the contract's
+                            // larger legs, which must still be checked (and
+                            // get their own debt wake timer) in this scan.
+                            continue;
+                        }
                         let entry_min = skipped_contracts
                             .get_or_insert_with(HashMap::new)
                             .entry(*key.0.id())
@@ -1724,14 +1765,19 @@ mod queue {
             )
         }
 
-        /// The same queue holding at most `depth` entries, for tests that
-        /// need capacity eviction without filling the default depth.
-        #[cfg(test)]
+        /// Configure the maximum number of entries held in the queue before
+        /// oldest entries are evicted. Production nodes derive this from
+        /// `max_connections` via [`max_queue_depth_for_connections`].
         pub(crate) fn with_max_queue_depth(self, depth: usize) -> Self {
             Self {
                 max_queue_depth: depth,
                 ..self
             }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn max_queue_depth(&self) -> usize {
+            self.max_queue_depth
         }
 
         /// Whether a leg for (`key`, `peer`) is queued, waiting for a permit or
@@ -3270,6 +3316,10 @@ mod queue {
                 max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
             };
 
+            // Both heavy legs are just over the small-leg fast path (#6841),
+            // so main-bucket pacing applies to them.
+            const O1: usize = SMALL_LEG_BYTES + 1024;
+            const O2: usize = SMALL_LEG_BYTES + 2048;
             let heavy = contract(0xA1);
             let healthy = contract(0xB2);
             let distinct = |port: u16| {
@@ -3323,7 +3373,7 @@ mod queue {
                     QueuedPayloadClass::Small,
                     heavy,
                     p2.clone(),
-                    WrappedState::new(vec![2u8; 1024]),
+                    WrappedState::new(vec![2u8; O1]),
                     super::super::no_fanout(),
                 )
                 .await;
@@ -3339,7 +3389,7 @@ mod queue {
                     QueuedPayloadClass::Small,
                     heavy,
                     p2.clone(),
-                    WrappedState::new(vec![3u8; 2048]),
+                    WrappedState::new(vec![3u8; O2]),
                     super::super::no_fanout(),
                 )
                 .await;
@@ -3374,12 +3424,12 @@ mod queue {
             );
 
             // At t >= 3s, heavy wakes via timer and sends ONLY the coalesced
-            // latest state (2048 B), not the superseded 1024 B state.
+            // latest state (O2), not the superseded O1 state.
             let third = tokio::time::timeout(Duration::from_secs(3), rx.recv())
                 .await
                 .expect("heavy contract must wake and deliver coalesced state on refill")
                 .expect("channel open");
-            assert_eq!(third, (heavy, p2.clone(), 2048));
+            assert_eq!(third, (heavy, p2.clone(), O2));
             assert_eq!(
                 stats
                     .events_for_test(heavy.id())
@@ -3405,6 +3455,9 @@ mod queue {
         #[tokio::test(start_paused = true)]
         #[serial_test::serial(broadcast_queue_depth_gauge)]
         async fn in_flight_serialized_wakes_and_arms_refill_timer_when_probe_commits_into_debt() {
+            // Leg 2 is just over the small-leg fast path (#6841), so it is
+            // paced by the main bucket.
+            const LEG2: usize = SMALL_LEG_BYTES + 1024;
             let spacing = test_spacing();
             let budget = Arc::new(BroadcastBudget::with_limits(
                 Arc::new(crate::util::time_source::InstantTimeSrc::new()),
@@ -3494,7 +3547,7 @@ mod queue {
                     QueuedPayloadClass::Small,
                     heavy,
                     p2.clone(),
-                    WrappedState::new(vec![2u8; 1024]),
+                    WrappedState::new(vec![2u8; LEG2]),
                     super::super::no_fanout(),
                 )
                 .await;
@@ -3518,7 +3571,7 @@ mod queue {
                 .await
                 .expect("leg 2 must wake on refill timer even while leg 1 stays open")
                 .expect("channel open");
-            assert_eq!(second, (p2, 1024));
+            assert_eq!(second, (p2, LEG2));
             assert_eq!(
                 stats
                     .events_for_test(heavy.id())
@@ -4009,6 +4062,406 @@ mod queue {
                 group.shutdown();
                 w_large.await.expect("large worker stopped");
             }
+        }
+
+        /// #6695 / #6592 / #6841: after a relay commits a maximum-size leg into
+        /// `-50 MiB` debt on a default 1 MB/s peer, a queued large-lane update is
+        /// deferred and then superseded in place by an 8-byte tombstone (re-laned
+        /// to Small). The tombstone takes the small-leg fast path and is
+        /// delivered at once; before #6841 it waited out the debt (~2,621 s at
+        /// 20,000 B/s). The superseded large update is never sent. (The
+        /// 20,000 B/s debt-clearing time itself is pinned by
+        /// `a_maximum_size_relay_debt_clears_in_the_expected_time`.)
+        /// FALSIFY: set `SMALL_LEG_BYTES` to 0 and the tombstone is not
+        /// delivered within 1 s.
+        #[tokio::test(start_paused = true)]
+        #[serial_test::serial(broadcast_queue_depth_gauge)]
+        async fn tombstone_supersedes_queued_large_update_and_skips_50mib_debt() {
+            use crate::node::network_bridge::broadcast_budget::DEFAULT_CONTRACT_BURST_BYTES;
+            use crate::transport::global_bandwidth::GlobalBandwidthManager;
+
+            let spacing = test_spacing();
+            let budget = Arc::new(BroadcastBudget::new(Arc::new(
+                crate::util::time_source::InstantTimeSrc::new(),
+            )));
+            let mgr = Arc::new(GlobalBandwidthManager::new(
+                crate::config::DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT,
+                None,
+            ));
+            budget.attach_global_bandwidth(Arc::clone(&mgr));
+            let queue =
+                BroadcastQueue::with_spacing_and_budget(Arc::clone(&spacing), Arc::clone(&budget));
+            let group = LaneGroup {
+                small_pool: Arc::new(Semaphore::new(4)),
+                large_pool: Arc::new(Semaphore::new(2)),
+                upgrade_slots: Arc::new(Semaphore::new(super::super::MAX_PARKED_LANE_UPGRADES)),
+                small_notify: queue.small_notify.clone(),
+                large_notify: queue.large_notify.clone(),
+                spacing,
+                budget: Arc::clone(&budget),
+                propagation_sink: None,
+                max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
+            };
+
+            let cid_key = contract(0x95);
+            let peer = PeerKeyLocation::new(
+                crate::transport::TransportKeypair::new().public().clone(),
+                std::net::SocketAddr::from(([127, 0, 0, 1], 47695)),
+            );
+
+            // Spend the full 64 MiB burst plus a 50 MiB max-size leg so the
+            // contract sits at the -50 MiB debt floor.
+            let max_debt: usize = 50 * 1024 * 1024;
+            match budget.try_acquire(
+                cid_key.id(),
+                max_debt,
+                &group.small_notify,
+                &group.large_notify,
+            ) {
+                BudgetDecision::Ready(claim) => {
+                    claim.commit_wire_bytes(DEFAULT_CONTRACT_BURST_BYTES as usize + max_debt);
+                }
+                BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                    panic!("full bucket must admit initial max-size leg")
+                }
+            }
+            assert!(budget.is_deferred(cid_key.id()));
+
+            let (tx, mut rx) =
+                tokio::sync::mpsc::unbounded_channel::<(QueuedPayloadClass, usize)>();
+            let tx_large = tx.clone();
+            let w_large = tokio::spawn(drain_lane(
+                QueuedPayloadClass::Large,
+                queue.queue.clone(),
+                group.clone(),
+                move |entry: BroadcastEntry, scheduling: QueueScheduling| {
+                    let tx = tx_large.clone();
+                    async move {
+                        scheduling.budget_claim.commit_wire_bytes(entry.state_size);
+                        let _ignored = tx.send((QueuedPayloadClass::Large, entry.state_size));
+                    }
+                },
+            ));
+            let w_small = tokio::spawn(drain_lane(
+                QueuedPayloadClass::Small,
+                queue.queue.clone(),
+                group.clone(),
+                move |entry: BroadcastEntry, scheduling: QueueScheduling| {
+                    let tx = tx.clone();
+                    async move {
+                        scheduling.budget_claim.commit_wire_bytes(entry.state_size);
+                        let _ignored = tx.send((QueuedPayloadClass::Small, entry.state_size));
+                    }
+                },
+            ));
+
+            // 1. Enqueue a Large-lane update while in -50 MiB debt and let the
+            //    worker scan and defer it.
+            let large_enq = queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Large,
+                    cid_key,
+                    peer.clone(),
+                    WrappedState::new(vec![1u8; 64 * 1024]),
+                    super::super::no_fanout(),
+                )
+                .await;
+            assert!(!large_enq.superseded);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert!(
+                rx.try_recv().is_err(),
+                "large update must remain deferred while in -50 MiB debt"
+            );
+
+            // 2. An 8-byte tombstone supersedes the queued large update in place
+            //    and re-lanes it into Small.
+            let tomb_enq = queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Small,
+                    cid_key,
+                    peer.clone(),
+                    WrappedState::new(vec![0u8; 8]),
+                    super::super::no_fanout(),
+                )
+                .await;
+            assert!(
+                tomb_enq.superseded,
+                "tombstone must supersede the deferred large update"
+            );
+
+            // 3. #6841: the 8-byte tombstone takes the small-leg fast path and
+            //    goes out at once instead of waiting out the 50 MiB debt
+            //    (2621.44 s at 20,000 B/s before the fast path).
+            let delivered = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("tombstone must take the small-leg fast path despite 50 MiB debt")
+                .expect("channel open");
+            assert_eq!(delivered, (QueuedPayloadClass::Small, 8));
+
+            // 4. The superseded large update never goes out, even after the
+            //    debt has cleared.
+            tokio::time::sleep(Duration::from_secs(2700)).await;
+            assert!(
+                rx.try_recv().is_err(),
+                "the superseded large update must never be sent"
+            );
+
+            group.shutdown();
+            w_large.await.expect("large worker stopped");
+            w_small.await.expect("small worker stopped");
+        }
+
+        /// #6841: `pop_ready` must not let a deferred LARGE entry of a contract
+        /// block a SMALL entry of the same contract for another peer in the same
+        /// scan (the skip map blocks only sizes above `SMALL_LEG_BYTES`), while
+        /// the large entry stays paced until the debt clears. FALSIFY: store `0`
+        /// in the skip map for every `Deferred` (the pre-#6841 behaviour) and the
+        /// small leg is not delivered within 1 s.
+        #[tokio::test(start_paused = true)]
+        #[serial_test::serial(broadcast_queue_depth_gauge)]
+        async fn deferred_large_leg_does_not_block_small_leg_of_same_contract_to_other_peer() {
+            let spacing = test_spacing();
+            // 8 KiB burst at 4096 B/s: one 16 KiB leg leaves 8 KiB of debt (2 s).
+            let budget = Arc::new(BroadcastBudget::with_limits(
+                Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+                4096.0,
+                8192.0,
+            ));
+            let queue =
+                BroadcastQueue::with_spacing_and_budget(Arc::clone(&spacing), Arc::clone(&budget));
+            let group = LaneGroup {
+                small_pool: Arc::new(Semaphore::new(4)),
+                large_pool: Arc::new(Semaphore::new(2)),
+                upgrade_slots: Arc::new(Semaphore::new(super::super::MAX_PARKED_LANE_UPGRADES)),
+                small_notify: queue.small_notify.clone(),
+                large_notify: queue.large_notify.clone(),
+                spacing,
+                budget: Arc::clone(&budget),
+                propagation_sink: None,
+                max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
+            };
+            let c = contract(0x97);
+            let peer = |port: u16| {
+                PeerKeyLocation::new(
+                    crate::transport::TransportKeypair::new().public().clone(),
+                    std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                )
+            };
+            let (p0, pa, pb) = (peer(47697), peer(47698), peer(47699));
+            const BIG: usize = 16 * 1024;
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(PeerKeyLocation, usize)>();
+            let worker = tokio::spawn(drain_lane(
+                QueuedPayloadClass::Small,
+                queue.queue.clone(),
+                group.clone(),
+                move |entry: BroadcastEntry, scheduling: QueueScheduling| {
+                    let tx = tx.clone();
+                    async move {
+                        scheduling.budget_claim.commit_wire_bytes(entry.state_size);
+                        drop(tx.send((entry.target, entry.state_size)));
+                    }
+                },
+            ));
+
+            // Put the contract 8 KiB in debt.
+            queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Small,
+                    c,
+                    p0.clone(),
+                    WrappedState::new(vec![1u8; BIG]),
+                    super::super::no_fanout(),
+                )
+                .await;
+            let first = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("first leg goes out on the full bucket")
+                .expect("channel open");
+            assert_eq!(first, (p0, BIG));
+            assert!(budget.is_deferred(c.id()));
+
+            // Large entry to peer A queued FIRST (older in scan order), then a
+            // small entry to peer B. Same contract, same lane.
+            queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Small,
+                    c,
+                    pa.clone(),
+                    WrappedState::new(vec![2u8; BIG]),
+                    super::super::no_fanout(),
+                )
+                .await;
+            queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Small,
+                    c,
+                    pb.clone(),
+                    WrappedState::new(vec![0xffu8; 8]),
+                    super::super::no_fanout(),
+                )
+                .await;
+
+            let second = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("small leg must not be blocked by the deferred large leg")
+                .expect("channel open");
+            assert_eq!(second, (pb, 8));
+            assert!(
+                rx.try_recv().is_err(),
+                "large leg must still be paced while the contract is in debt"
+            );
+
+            // The large leg goes out once the 8 KiB debt clears (2 s, plus up to
+            // MAX_WAKE_POLL_INTERVAL for the lane's wake timer).
+            let third = tokio::time::timeout(Duration::from_secs(8), rx.recv())
+                .await
+                .expect("large leg must be delivered once the debt clears")
+                .expect("channel open");
+            assert_eq!(third, (pa, BIG));
+
+            group.shutdown();
+            worker.await.expect("worker stopped cleanly");
+        }
+
+        /// #6841 regression: a tiny update behind ONE 5 MB leg on a relay with
+        /// a 100 KB/s upload cap. Per-contract rate = max(2% x cap, 4 KiB/s
+        /// floor) = 4096 B/s, burst = max(100 s x cap, 512 s x rate) = 10 MB. A
+        /// relay that fanned a 5 MB state out to two co-hosts (10 MB, the whole
+        /// burst) and then sent one more 5 MB leg sits 5,000,040 B in debt.
+        /// Before the small-leg fast path, a later 8-byte tombstone waited out
+        /// that debt: 5,000,040 / 4096 = ~1221 s (~20 min). Now it supersedes
+        /// the queued stale state and goes out at once, and the stale state is
+        /// never sent. FALSIFY: set `SMALL_LEG_BYTES` to 0 and the tombstone is
+        /// still held after 1 s.
+        #[tokio::test(start_paused = true)]
+        #[serial_test::serial(broadcast_queue_depth_gauge)]
+        async fn tombstone_behind_5mb_debt_takes_small_leg_fast_path_on_100kbps_relay() {
+            use crate::transport::global_bandwidth::GlobalBandwidthManager;
+
+            const CAP: usize = 100_000;
+            const BURST: usize = 10_000_000; // 100 s x CAP
+            const LEG: usize = 5_000_040; // 5 MB state + 8-byte version header framing
+            const RATE: f64 = 4096.0; // floor binds: 2% x CAP = 2000 B/s
+
+            let spacing = test_spacing();
+            let budget = Arc::new(BroadcastBudget::new(Arc::new(
+                crate::util::time_source::InstantTimeSrc::new(),
+            )));
+            let mgr = Arc::new(GlobalBandwidthManager::new(CAP, None));
+            budget.attach_global_bandwidth(Arc::clone(&mgr));
+            assert_eq!(budget.effective_limits(), (RATE, BURST as f64));
+            let queue =
+                BroadcastQueue::with_spacing_and_budget(Arc::clone(&spacing), Arc::clone(&budget));
+            let group = LaneGroup {
+                small_pool: Arc::new(Semaphore::new(4)),
+                large_pool: Arc::new(Semaphore::new(2)),
+                upgrade_slots: Arc::new(Semaphore::new(super::super::MAX_PARKED_LANE_UPGRADES)),
+                small_notify: queue.small_notify.clone(),
+                large_notify: queue.large_notify.clone(),
+                spacing,
+                budget: Arc::clone(&budget),
+                propagation_sink: None,
+                max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
+            };
+
+            let cid_key = contract(0x96);
+            let peer = PeerKeyLocation::new(
+                crate::transport::TransportKeypair::new().public().clone(),
+                std::net::SocketAddr::from(([127, 0, 0, 1], 47696)),
+            );
+
+            // Two 5 MB legs spent the 10 MB burst; a third 5 MB leg went out on
+            // the last of it and left the contract LEG bytes in debt.
+            match budget.try_acquire(cid_key.id(), LEG, &group.small_notify, &group.large_notify) {
+                BudgetDecision::Ready(claim) => claim.commit_wire_bytes(BURST + LEG),
+                BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                    panic!("full bucket must admit the first leg")
+                }
+            }
+            assert!(budget.is_deferred(cid_key.id()));
+
+            let (tx, mut rx) =
+                tokio::sync::mpsc::unbounded_channel::<(QueuedPayloadClass, usize)>();
+            let tx_large = tx.clone();
+            let w_large = tokio::spawn(drain_lane(
+                QueuedPayloadClass::Large,
+                queue.queue.clone(),
+                group.clone(),
+                move |entry: BroadcastEntry, scheduling: QueueScheduling| {
+                    let tx = tx_large.clone();
+                    async move {
+                        scheduling.budget_claim.commit_wire_bytes(entry.state_size);
+                        let _ignored = tx.send((QueuedPayloadClass::Large, entry.state_size));
+                    }
+                },
+            ));
+            let w_small = tokio::spawn(drain_lane(
+                QueuedPayloadClass::Small,
+                queue.queue.clone(),
+                group.clone(),
+                move |entry: BroadcastEntry, scheduling: QueueScheduling| {
+                    let tx = tx.clone();
+                    async move {
+                        scheduling.budget_claim.commit_wire_bytes(entry.state_size);
+                        let _ignored = tx.send((QueuedPayloadClass::Small, entry.state_size));
+                    }
+                },
+            ));
+
+            // A newer large state for the same peer is queued and deferred.
+            let large_enq = queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Large,
+                    cid_key,
+                    peer.clone(),
+                    WrappedState::new(vec![3u8; 64 * 1024]),
+                    super::super::no_fanout(),
+                )
+                .await;
+            assert!(!large_enq.superseded);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert!(
+                rx.try_recv().is_err(),
+                "large state must be deferred while in debt"
+            );
+
+            // The tombstone REPLACES the queued stale state (only one leg will go)...
+            let tomb_enq = queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Small,
+                    cid_key,
+                    peer.clone(),
+                    WrappedState::new(vec![0xffu8; 8]),
+                    super::super::no_fanout(),
+                )
+                .await;
+            assert!(
+                tomb_enq.superseded,
+                "tombstone must supersede the deferred state"
+            );
+
+            // ...and goes out at once through the small-leg fast path.
+            let delivered = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("tombstone must not wait out the 5 MB debt")
+                .expect("channel open");
+            assert_eq!(delivered, (QueuedPayloadClass::Small, 8));
+
+            // The fast path did not touch the main bucket: still in debt.
+            assert!(budget.is_deferred(cid_key.id()));
+
+            // The superseded large state never goes out, not even after the
+            // debt (5,000,040 / 4096 = ~1221 s) has cleared.
+            tokio::time::sleep(Duration::from_secs_f64(LEG as f64 / RATE + 60.0)).await;
+            assert!(
+                rx.try_recv().is_err(),
+                "the superseded large state must never be sent"
+            );
+
+            group.shutdown();
+            w_large.await.expect("large worker stopped");
+            w_small.await.expect("small worker stopped");
         }
 
         /// #5057: under queue capacity pressure, non-active entries belonging to
@@ -4962,6 +5415,79 @@ mod queue {
             assert_eq!(q.small_queued, 0, "and the small-lane count follows it");
         }
 
+        #[test]
+        fn max_queue_depth_scales_proportionally_and_clamps() {
+            assert_eq!(max_queue_depth_for_connections(0), DEFAULT_MAX_QUEUE_DEPTH);
+            assert_eq!(max_queue_depth_for_connections(16), DEFAULT_MAX_QUEUE_DEPTH);
+            assert_eq!(max_queue_depth_for_connections(64), DEFAULT_MAX_QUEUE_DEPTH);
+            assert_eq!(max_queue_depth_for_connections(200), 800);
+            assert_eq!(max_queue_depth_for_connections(512), MAX_SCALED_QUEUE_DEPTH);
+            assert_eq!(
+                max_queue_depth_for_connections(10_000),
+                MAX_SCALED_QUEUE_DEPTH
+            );
+            assert_eq!(
+                max_queue_depth_for_connections(usize::MAX),
+                MAX_SCALED_QUEUE_DEPTH
+            );
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(broadcast_queue_depth_gauge)]
+        async fn gateway_scaled_queue_holds_multi_contract_fanout_without_eviction() {
+            let queue =
+                BroadcastQueue::new().with_max_queue_depth(max_queue_depth_for_connections(200));
+            let mut total_evicted = 0usize;
+            for i in 0..300u16 {
+                let mut id = [0u8; 32];
+                id[..2].copy_from_slice(&i.to_le_bytes());
+                let key = ContractKey::from_id_and_code(
+                    ContractInstanceId::new(id),
+                    freenet_stdlib::prelude::CodeHash::new([1u8; 32]),
+                );
+                let outcome = queue
+                    .enqueue_in_lane(
+                        QueuedPayloadClass::Small,
+                        key,
+                        PeerKeyLocation::random(),
+                        state(16),
+                        crate::node::network_bridge::broadcast_queue::no_fanout(),
+                    )
+                    .await;
+                total_evicted += outcome.evicted.len();
+            }
+            assert_eq!(
+                total_evicted, 0,
+                "gateway-scaled queue (depth 800) must hold 300 entries with zero evictions"
+            );
+            assert_eq!(queue.queue.lock().await.entries.len(), 300);
+
+            // Enqueue past the 800 cap and confirm capacity eviction enforces 800.
+            for i in 300..805u16 {
+                let mut id = [0u8; 32];
+                id[..2].copy_from_slice(&i.to_le_bytes());
+                let key = ContractKey::from_id_and_code(
+                    ContractInstanceId::new(id),
+                    freenet_stdlib::prelude::CodeHash::new([1u8; 32]),
+                );
+                let outcome = queue
+                    .enqueue_in_lane(
+                        QueuedPayloadClass::Small,
+                        key,
+                        PeerKeyLocation::random(),
+                        state(16),
+                        crate::node::network_bridge::broadcast_queue::no_fanout(),
+                    )
+                    .await;
+                total_evicted += outcome.evicted.len();
+            }
+            assert_eq!(
+                total_evicted, 5,
+                "enqueuing 805 distinct entries into an 800-deep gateway queue must evict 5"
+            );
+            assert_eq!(queue.queue.lock().await.entries.len(), 800);
+        }
+
         /// Each lane has its OWN `Notify`. With one shared `Notify` and
         /// `notify_one`, an enqueue can wake the idle lane and leave its own
         /// entry sitting until something else happens to wake the right worker.
@@ -5608,7 +6134,7 @@ mod queue {
 } // end `mod queue` (cfg-gated)
 
 #[cfg(not(feature = "simulation_tests"))]
-pub(crate) use queue::BroadcastQueue;
+pub(crate) use queue::{BroadcastQueue, max_queue_depth_for_connections};
 
 /// The large lane's permit count, for the fan-out memory test in
 /// `p2p_protoc`, which derives its bound from it.
@@ -5632,8 +6158,8 @@ pub(super) const LARGE_LANE_PERMITS: usize = queue::DEFAULT_LARGE_PAYLOAD_CONCUR
 /// The argument is the result of `timeout(.., completion_rx).await`:
 /// - `Ok(Ok(Delivered))` → delivered.
 /// - `Ok(Ok(Dropped))`   → dropped (an explicit drop path signaled the permit).
-/// - `Ok(Err(_))`        → dropped (oneshot dropped without a signal, e.g. the
-///   cwnd-wait early return in `outbound_stream.rs`).
+/// - `Ok(Err(_))`        → dropped (oneshot dropped without a signal, e.g. a
+///   stream task torn down with its connection).
 /// - `Err(_)`            → dropped (we timed out waiting for completion).
 fn streaming_completion_delivered(completion: StreamCompletionResult) -> bool {
     matches!(completion, Ok(Ok(StreamSendOutcome::Delivered)))
@@ -5718,6 +6244,8 @@ fn record_delivery_to_interest<T: crate::util::time_source::TimeSource + Sync>(
     payload_size: usize,
 ) {
     // Track delta vs full state sends for testing (PR #2763)
+    #[cfg(any(test, feature = "testing"))]
+    crate::node::stale_peer_heal_observations::record_state_send(key);
     if sent_delta {
         interest_manager.record_delta_send(state_size, payload_size);
         crate::config::GlobalTestMetrics::record_delta_send(payload_size);
@@ -6922,6 +7450,14 @@ pub(super) async fn broadcast_to_single_peer(
                             PropagationEvent::VerifyForcedDelivered,
                         );
                     }
+                    // #6574: a pending anti-entropy repair on this edge is
+                    // judged only once our state actually reached the peer. A
+                    // stream that failed or timed out gave the peer nothing to
+                    // converge on, so it must not make the next stale
+                    // comparison count as a futile repair.
+                    op_manager
+                        .interest_manager
+                        .record_state_delivered(&key, &peer_key);
                     if let Some(guard) = missing_attempt_guard.as_mut() {
                         guard.mark_delivered(payload_size);
                     }
@@ -6949,6 +7485,13 @@ pub(super) async fn broadcast_to_single_peer(
                         "Broadcast stream completed successfully"
                     );
                 } else {
+                    // #6574: the leg spent the contract's byte budget and did
+                    // not arrive. Enough of these on one edge let a pending
+                    // repair be judged without a delivery, so a peer whose
+                    // streams never complete is still quarantined.
+                    op_manager
+                        .interest_manager
+                        .record_state_delivery_failed(&key, &peer_key);
                     tracing::debug!(
                         tx = %update_tx,
                         peer = %peer_addr,
@@ -7027,6 +7570,11 @@ pub(super) async fn broadcast_to_single_peer(
             if let Some(claim) = budget_claim.take() {
                 claim.commit_wire_bytes(inline_wire_bytes);
             }
+            // #6574: the inline path has no separate transfer phase, so a
+            // successful send is the delivery signal (see the stream branch).
+            op_manager
+                .interest_manager
+                .record_state_delivered(&key, &peer_key);
             record_propagation_event(
                 op_manager,
                 key.id(),
@@ -7485,9 +8033,9 @@ mod tests {
         PeerKey(TransportKeypair::new().public().clone())
     }
 
-    /// A `RecvError` modeling the oneshot being dropped without a signal — the
-    /// path `outbound_stream.rs` takes on a cwnd-wait early return. Awaiting a
-    /// oneshot whose sender was dropped resolves to `Err(RecvError)`.
+    /// A `RecvError` modeling the oneshot being dropped without a signal (a
+    /// stream task torn down with its connection). Awaiting a oneshot whose
+    /// sender was dropped resolves to `Err(RecvError)`.
     async fn dropped_oneshot() -> Result<StreamSendOutcome, tokio::sync::oneshot::error::RecvError>
     {
         let (tx, rx) = tokio::sync::oneshot::channel::<StreamSendOutcome>();
@@ -7530,8 +8078,7 @@ mod tests {
             "an explicit Dropped outcome must NOT be treated as a delivery (#4235)"
         );
 
-        // Oneshot dropped without a signal (cwnd-wait early return) →
-        // NOT a delivery.
+        // Oneshot dropped without a signal → NOT a delivery.
         assert!(
             !streaming_completion_delivered(Ok(dropped_oneshot().await)),
             "a dropped completion oneshot must NOT be treated as a delivery (#4235)"
@@ -8055,6 +8602,91 @@ mod tests {
                 "{method} must sit directly inside an unclosed `if sent_delta {{` guard"
             );
         }
+    }
+
+    /// #6574: the futile-repair detector judges an anti-entropy repair only
+    /// once a leg carrying our state was delivered, so the production delivery
+    /// hooks are its only input. If the delivery hook is dropped, every edge
+    /// on that path stays "undelivered" and quarantine silently stops working
+    /// until `UNDELIVERED_GRACE`; if the failure hook is dropped, a peer whose
+    /// streams never complete escapes quarantine just as long (either failure
+    /// looks exactly like the guard working),
+    /// and the detector's unit tests stay green because they call the hook
+    /// directly. So pin each call, in its branch, at statement position:
+    ///
+    /// * streamed leg: inside the `if delivered {` arm, right after the forced
+    ///   leg's report (which `verify_soon`'s own pin keeps first), so a failed
+    ///   or timed-out stream never counts;
+    /// * inline leg: right after the budget commit in the `if res.is_ok() {`
+    ///   arm, never in the error arm;
+    /// * failed streamed leg: first statement of the `else` arm of
+    ///   `if delivered {`;
+    /// * simulation fan-out (`p2p_protoc/broadcast.rs`): first statement after
+    ///   `send_success += 1;` in the success arm. The simulation's stream send
+    ///   has no completion signal, so there "delivered" means "send accepted".
+    ///
+    /// Comments and literals are stripped first, so a commented-out call does
+    /// not satisfy the pin. FALSIFY: delete or comment out any one of the
+    /// three calls, or move the stream call above `if delivered {`.
+    #[test]
+    fn futile_repair_delivery_hooks_sit_in_the_delivered_branches_pin() {
+        fn compact_production(src: &str) -> String {
+            let production = src
+                .split("\n#[cfg(test)]\nmod ")
+                .next()
+                .expect("split yields a part");
+            crate::contract::source_pin_util::strip_comments_and_literals(production)
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect()
+        }
+        const HOOK: &str = "op_manager.interest_manager.record_state_delivered(&key,&peer_key);";
+
+        let queue = compact_production(include_str!("broadcast_queue.rs"));
+        assert_eq!(
+            queue.matches(HOOK).count(),
+            2,
+            "broadcast_to_single_peer must call the delivery hook exactly twice \
+             (stream delivered arm, inline success arm)"
+        );
+        assert!(
+            queue.contains(&format!(
+                "ifdelivered{{ifforced_leg.take().is_some_and(|leg|leg.delivered()){{\
+                 record_propagation_event(op_manager,key.id(),\
+                 PropagationEvent::VerifyForcedDelivered,);}}{HOOK}"
+            )),
+            "the stream hook must follow the forced-leg report in `if delivered {{`"
+        );
+        assert!(
+            queue.contains(&format!(
+                "ifres.is_ok(){{ifletSome(claim)=budget_claim.take(){{\
+                 claim.commit_wire_bytes(inline_wire_bytes);}}{HOOK}"
+            )),
+            "the inline hook must follow the budget commit in `if res.is_ok() {{`"
+        );
+
+        const FAIL_HOOK: &str =
+            "op_manager.interest_manager.record_state_delivery_failed(&key,&peer_key);";
+        assert_eq!(
+            queue.matches(FAIL_HOOK).count(),
+            1,
+            "broadcast_to_single_peer must call the failure hook exactly once"
+        );
+        assert!(
+            queue.contains(&format!("}}else{{{FAIL_HOOK}tracing::debug!(tx=%update_tx,peer=%peer_addr,timeout_secs=completion_timeout")),
+            "the failure hook must be the first statement of the failed-stream arm"
+        );
+
+        let sim = compact_production(include_str!("p2p_protoc/broadcast.rs"));
+        assert_eq!(
+            sim.matches(HOOK).count(),
+            1,
+            "the simulation fan-out must call the delivery hook exactly once"
+        );
+        assert!(
+            sim.contains(&format!("}}else{{send_success+=1;{HOOK}")),
+            "the simulation hook must be the first statement of the success arm"
+        );
     }
 
     /// Source-scrape pin: the streaming branch of `broadcast_to_single_peer`
@@ -11397,19 +12029,20 @@ mod tests {
             let small_pool = Arc::new(Semaphore::new(1));
             let notify_small = Arc::new(Notify::new());
             let notify_large = Arc::new(Notify::new());
-            let budget_claim = match op_manager.broadcast_budget.try_acquire(
-                node.key.id(),
-                1024,
-                &notify_small,
-                &notify_large,
-            ) {
-                BudgetDecision::Ready(claim) => claim,
-                BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
-                    panic!("fresh contract budget must admit first leg")
-                }
-            };
-            let tokens_before = op_manager
-                .broadcast_budget
+            let mock_clock = crate::util::time_source::SharedMockTimeSource::new();
+            let mock_budget = Arc::new(
+                crate::node::network_bridge::broadcast_budget::BroadcastBudget::new(Arc::new(
+                    mock_clock,
+                )),
+            );
+            let budget_claim =
+                match mock_budget.try_acquire(node.key.id(), 1024, &notify_small, &notify_large) {
+                    BudgetDecision::Ready(claim) => claim,
+                    BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                        panic!("fresh contract budget must admit first leg")
+                    }
+                };
+            let tokens_before = mock_budget
                 .tokens_for_test(node.key.id())
                 .expect("bucket allocated");
             let scheduling = super::QueueScheduling {
@@ -11505,13 +12138,12 @@ mod tests {
             .expect("medium-state post-floor streamed delta completed");
 
             assert!(stream_len > 128 * 1024);
-            let tokens_after = op_manager
-                .broadcast_budget
+            let tokens_after = mock_budget
                 .tokens_for_test(node.key.id())
                 .expect("bucket exists");
             let debited = tokens_before - tokens_after;
-            assert!(
-                debited >= (128 * 1024) as f64 * 0.9 && debited <= stream_len as f64 + 1024.0,
+            assert_eq!(
+                debited, stream_len as f64,
                 "BroadcastBudget must debit streamed delta wire bytes: before={tokens_before}, after={tokens_after}, stream_len={stream_len}"
             );
             assert_eq!(
@@ -11747,19 +12379,20 @@ mod tests {
             let small_pool = Arc::new(Semaphore::new(1));
             let notify_small = Arc::new(Notify::new());
             let notify_large = Arc::new(Notify::new());
-            let budget_claim = match op_manager.broadcast_budget.try_acquire(
-                node.key.id(),
-                1024,
-                &notify_small,
-                &notify_large,
-            ) {
-                BudgetDecision::Ready(claim) => claim,
-                BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
-                    panic!("fresh contract budget must admit first leg")
-                }
-            };
-            let tokens_before = op_manager
-                .broadcast_budget
+            let mock_clock = crate::util::time_source::SharedMockTimeSource::new();
+            let mock_budget = Arc::new(
+                crate::node::network_bridge::broadcast_budget::BroadcastBudget::new(Arc::new(
+                    mock_clock,
+                )),
+            );
+            let budget_claim =
+                match mock_budget.try_acquire(node.key.id(), 1024, &notify_small, &notify_large) {
+                    BudgetDecision::Ready(claim) => claim,
+                    BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                        panic!("fresh contract budget must admit first leg")
+                    }
+                };
+            let tokens_before = mock_budget
                 .tokens_for_test(node.key.id())
                 .expect("bucket allocated");
             let scheduling = super::QueueScheduling {
@@ -11821,12 +12454,11 @@ mod tests {
                 rx.try_recv().is_err(),
                 "mid-leg downgrade must fail closed without emitting index 10 or inline delta"
             );
-            let tokens_after = op_manager
-                .broadcast_budget
+            let tokens_after = mock_budget
                 .tokens_for_test(node.key.id())
                 .expect("bucket exists");
-            assert!(
-                tokens_after >= tokens_before,
+            assert_eq!(
+                tokens_after, tokens_before,
                 "fail-closed mid-leg downgrade must not debit BroadcastBudget"
             );
             let evs = op_manager

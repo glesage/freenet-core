@@ -16,6 +16,32 @@ use freenet::dev_tool::SimNetwork;
 use std::collections::HashMap;
 use std::time::Duration;
 
+/// The simulation hooks (fault-delivery callback, NAT model and the rest) are
+/// compiled only with the library's `testing` feature. A `simulation_tests`
+/// build without it runs every fault-injection test against a fault-free
+/// network, so `simulation_tests` must imply `testing`. Checked at compile
+/// time: a build without it fails here instead of running fault-free.
+const _: () = assert!(
+    freenet::TESTING_FEATURE,
+    "simulation_tests was built without the `testing` feature"
+);
+
+/// CI always passes `simulation_tests,testing`, so the compile-time check above
+/// cannot see the implication being dropped from the manifest. Pin it there.
+#[test]
+fn simulation_tests_feature_implies_testing_in_the_manifest() {
+    let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+        .expect("read crates/core/Cargo.toml");
+    let manifest: toml::Table = manifest.parse().expect("parse crates/core/Cargo.toml");
+    let implied = manifest["features"]["simulation_tests"]
+        .as_array()
+        .expect("the simulation_tests feature is an array");
+    assert!(
+        implied.iter().any(|f| f.as_str() == Some("testing")),
+        "simulation_tests must list \"testing\": {implied:?}"
+    );
+}
+
 /// Helper to let tokio tasks run and process network messages.
 ///
 /// SimulationSocket uses VirtualTime internally for message delivery scheduling.
@@ -530,6 +556,19 @@ async fn test_fault_injection_bridge() {
         lossy_report.anomalies.len()
     );
 
+    // Read the injector's counters BEFORE clearing: `clear_fault_injection`
+    // replaces the injector and its stats. The loss must have been applied,
+    // not merely configured (#6496).
+    let lossy_stats = freenet::dev_tool::get_fault_injector("fault-bridge-lossy")
+        .expect("the lossy network has a fault injector")
+        .lock()
+        .unwrap()
+        .stats
+        .clone();
+    assert!(
+        lossy_stats.messages_dropped_loss > 0,
+        "50% loss must drop datagrams on the manual start path: {lossy_stats:?}"
+    );
     sim_lossy.clear_fault_injection();
 
     tracing::info!("Lossy run (50% loss) completed: {} events", lossy_total);
@@ -569,27 +608,61 @@ async fn test_partition_injection_bridge() {
     let pre_total: usize = pre_partition.values().sum();
     tracing::info!("Pre-partition: {} events", pre_total);
 
-    // Get actual node addresses from the simulation
+    // Cut the gateway off from both nodes, chosen by label so the split is
+    // the same in every process (`all_node_addresses` is a HashMap, whose
+    // order is not). Each node joined through the gateway and they have no
+    // link to each other, so the gateway's traffic crosses the cut whichever
+    // node it goes to.
     let all_addrs = sim.all_node_addresses();
-    assert!(
-        all_addrs.len() >= 2,
-        "Need at least 2 nodes for partition test"
-    );
-
-    // Create a partition using real addresses
-    let addrs: Vec<_> = all_addrs.values().copied().collect();
-    let mid = addrs.len() / 2;
-
-    let side_a: HashSet<_> = addrs[..mid].iter().copied().collect();
-    let side_b: HashSet<_> = addrs[mid..].iter().copied().collect();
+    let gateway = freenet::dev_tool::NodeLabel::gateway("partition-test", 0);
+    let side_a: HashSet<_> = [all_addrs[&gateway]].into();
+    let side_b: HashSet<_> = all_addrs
+        .iter()
+        .filter(|(label, _)| **label != gateway)
+        .map(|(_, addr)| *addr)
+        .collect();
+    assert_eq!(side_b.len(), 2, "test setup: two nodes beside the gateway");
 
     let partition = Partition::new(side_a, side_b).permanent(0);
     let fault_config = FaultConfig::builder().partition(partition).build();
     sim.with_fault_injection(fault_config);
 
-    // Let tokio tasks run during partition
-    let_network_run(&mut sim, Duration::from_secs(2)).await;
-
+    // Run until the partition has dropped a datagram, bounded by REAL time.
+    // Once formed, this network is silent on VirtualTime: the transport
+    // sends no keepalive (`VirtualTime::supports_keepalive`), and this
+    // manual path has no way to trigger a chosen operation (the event
+    // generator's operations are random). The first datagram after the
+    // handshakes is the gateway's connection-maintenance tick, a
+    // ConnectRequest routed through a node (measured at 15.4 s and 15.7 s
+    // of virtual time on a loaded machine). That task runs on tokio's clock,
+    // which this test does not pause, so it is bounded in real time, not
+    // virtual: it starts 2 s after the node, and its next tick follows
+    // within 6 s (5 s +-20%) below `min_connections` or 60 s at or above
+    // it. 90 s of real time covers the first two ticks either way, however
+    // fast virtual time runs. The partition was installed after start, by
+    // replacing the injector; it must drop datagrams across the cut, not
+    // merely be recorded (#6496). Read before clearing, which resets the
+    // counters.
+    let read_stats = || {
+        freenet::dev_tool::get_fault_injector("partition-test")
+            .expect("the network has a fault injector")
+            .lock()
+            .unwrap()
+            .stats
+            .clone()
+    };
+    let real_start = std::time::Instant::now();
+    let limit = Duration::from_secs(90);
+    while read_stats().messages_dropped_partition == 0 && real_start.elapsed() < limit {
+        let_network_run(&mut sim, Duration::from_secs(1)).await;
+    }
+    let ran = real_start.elapsed();
+    let stats = read_stats();
+    assert!(
+        stats.messages_dropped_partition > 0,
+        "the partition must drop datagrams between its sides within {ran:?} of real \
+         time: {stats:?}"
+    );
     sim.clear_fault_injection();
 
     tracing::info!("Partition injection bridge test passed");
@@ -638,6 +711,23 @@ async fn test_latency_injection() {
 
     let slow_events = sim_slow.get_event_counts().await;
     let slow_total: usize = slow_events.values().sum();
+    // The latency must have been applied to datagrams, not merely configured
+    // (#6496). Read before clearing, which resets the counters.
+    let slow_stats = freenet::dev_tool::get_fault_injector("latency-injected")
+        .expect("the network has a fault injector")
+        .lock()
+        .unwrap()
+        .stats
+        .clone();
+    assert!(
+        slow_stats.messages_queued > 0,
+        "100-200 ms latency must delay datagrams: {slow_stats:?}"
+    );
+    let mean = slow_stats.average_latency();
+    assert!(
+        mean >= Duration::from_millis(100) && mean < Duration::from_millis(200),
+        "mean applied latency {mean:?} is outside the configured 100-200 ms"
+    );
     sim_slow.clear_fault_injection();
 
     tracing::info!(

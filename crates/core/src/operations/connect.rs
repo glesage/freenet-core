@@ -62,12 +62,33 @@
 //! request routes uphill, bounded by `uphill_budget`, and a peer farther from the target
 //! may accept instead.
 //!
-//! **Algorithm** (`RelayState::step`):
+//! **Algorithm** (`RelayState::handle_request`):
 //! 1. First, check if we can forward to a closer peer via `select_next_hop()`
 //! 2. If we CAN forward: forward. If we are within `NEAR_TERMINUS_DISTANCE` of the target,
 //!    also accept with a probability that grows as we get closer, if `should_accept()` allows
 //! 3. If we CAN'T forward (terminus): accept if `should_accept()` allows, otherwise route
 //!    uphill. A relay that has already forwarded never also accepts at terminus.
+//!
+//! Without UDP (`breaker::udp_fallback()` false), a node that would decide `Native` but
+//! cannot admit the native setup also counts as unable to accept, in both steps 2 and 3
+//! (`RelayState::plan_acceptance`, #6615): a `Udp` decision could not be dialled.
+//!
+//! Address scope (#6378, `ScopeFilter`), applied by every relay that has learned a public
+//! address, home nodes included. A peer such a relay sees on a private address is behind
+//! its own NAT and reaches it through hairpin NAT; the address works from this relay alone.
+//! So the relay:
+//! - forwards (and routes uphill) a public joiner only to neighbours it sees on public
+//!   addresses (`crosses_address_scope`);
+//! - never forwards a joiner it sees on a private address: it accepts it itself if
+//!   `should_accept` allows, otherwise rejects with `JoinerOutOfScope`;
+//! - refuses with `JoinerOutOfScope`, before routing, a private joiner address filled in
+//!   by an upstream relay it sees on a public address (a host on that relay's LAN).
+//!
+//! `JoinerOutOfScope` marks a rejected private joiner only, so telemetry can count the
+//! #6378 case. A public joiner whose only hops the rule removed gets the ordinary
+//! topology reason. "Public address" is this relay's own socket address as the ring
+//! knows it (observed, configured or the listener's), classified by
+//! `is_non_global_observed_ip`.
 //!
 //! `should_accept()` (`ConnectionManager::should_accept`) applies capacity limits and the
 //! Kleinberg gap score (see the `topology` module docs):
@@ -140,7 +161,10 @@ use crate::message::{InnerMessage, NodeEvent, Transaction};
 use crate::node::OpManager;
 use crate::node::network_status::StartupRoundOutcome;
 use crate::operations::OpError;
-use crate::ring::{KnownPeerKeyLocation, PeerAddr, PeerKeyLocation};
+use crate::ring::{
+    FirstHopFallbackCause, KnownPeerKeyLocation, PeerAddr, PeerKeyLocation,
+    UNREACHABLE_JOINER_MIN_REPORTS,
+};
 use crate::router::{EstimatorType, IsotonicEstimator, IsotonicEvent};
 use crate::transport::TransportKeypair;
 use crate::util::{Contains, IterExt};
@@ -317,6 +341,138 @@ impl fmt::Display for ConnectMsg {
 /// 8 candidates give P(at least one success) ≈ 1 - 0.84^8 ≈ 72%.
 pub(crate) const DEFAULT_UPHILL_BUDGET: u8 = 8;
 
+/// Maximum number of retries a single relay may attempt after receiving
+/// downstream `ConnectMsg::Rejected` for one CONNECT transaction (1 initial
+/// forward + up to 2 retries = 3 forwards). Bounds DFS branching factor per
+/// relay so dead-end joiner transactions cannot explode combinatorially across
+/// the ring (#6512).
+pub(crate) const MAX_RELAY_REJECT_RETRIES: usize = 2;
+
+/// Maximum number of re-routes a single relay may attempt after receiving
+/// `ConnectMsg::ConnectFailed` (hole-punch failure) for one CONNECT
+/// transaction. Kept separate from [`MAX_RELAY_REJECT_RETRIES`] so synchronous
+/// rejections cannot starve NAT hole-punch recovery, which is already
+/// naturally paced by the joiner's dial timeouts.
+pub(crate) const MAX_RELAY_CONNECT_FAILED_RETRIES: usize = DEFAULT_UPHILL_BUDGET as usize;
+
+/// Whether forwarding a CONNECT for a joiner at `joiner` to `candidate` would
+/// put the two in different address scopes, as seen by a relay at `own` (#6378).
+///
+/// A relay fills in the joiner's address from the packet source, and the
+/// acceptor's address the same way on the way back, so the two ends learn each
+/// other's addresses as the relays next to them see them. When a relay has a
+/// public address but sees a peer on a non-global one (RFC 1918, loopback,
+/// link-local, ULA, CGNAT; see [`crate::ring::is_non_global_observed_ip`]),
+/// that peer sits behind the relay's own NAT and reaches it through hairpin
+/// NAT, so the address works from the relay alone. A peer on the public
+/// internet given it punches toward a private address of its own network and
+/// the connection never forms: every handshake attempt goes unanswered
+/// (`max connection attempts reached`, `failed_sends=0`). A peer behind the
+/// same home router as a gateway could join through that gateway only by the
+/// gateway accepting it itself, and the gateway could not offer it to anyone
+/// as an acceptor.
+///
+/// So a relay with a public address pairs only same-scope ends: a public
+/// joiner goes only to public neighbours. A non-global joiner is not
+/// forwarded at all (see [`ScopeFilter`]), so this function decides only the
+/// public-joiner case in practice. A relay whose own address is not public (an
+/// all-LAN or loopback network, every simulation) applies no rule, and neither
+/// does one missing any of the three addresses.
+///
+/// The rule applies to every hop, not only acceptors: a relay cannot tell
+/// whether a neighbour will accept or forward, and a neighbour that accepts is
+/// reported to the joiner at the address this relay sees it at. A neighbour
+/// reachable only on a private address is therefore not used as a hop for a
+/// public joiner even when it would have forwarded on to a public acceptor.
+fn crosses_address_scope(
+    own: Option<SocketAddr>,
+    joiner: Option<SocketAddr>,
+    candidate: Option<SocketAddr>,
+) -> bool {
+    use crate::ring::is_non_global_observed_ip;
+    let (Some(own), Some(joiner), Some(candidate)) = (own, joiner, candidate) else {
+        return false;
+    };
+    if is_non_global_observed_ip(&own.ip()) {
+        return false;
+    }
+    is_non_global_observed_ip(&joiner.ip()) != is_non_global_observed_ip(&candidate.ip())
+}
+
+/// The address-scope rule (#6378) for one relay decision, handed to hop
+/// selection so that out-of-scope neighbours never enter the candidate pool
+/// (and so never take part in scoring or the low-score filter).
+pub(crate) struct ScopeFilter {
+    own: Option<SocketAddr>,
+    joiner: Option<SocketAddr>,
+    /// The joiner's address is non-global, while this relay and the upstream
+    /// it got the request from both sit on the public side as this relay
+    /// sees them. The address was then filled in by a relay across the
+    /// internet from its own packet source and names a host on THAT relay's
+    /// LAN, which neither this relay nor any neighbour of it can reach: the
+    /// relay refuses before routing (`JoinerOutOfScope`).
+    ///
+    /// An upstream this relay sees on a non-global address shares a network
+    /// with it (an all-LAN relay with no public address forwarding to this
+    /// one), so the joiner may be reachable here and is not refused; it is
+    /// still not forwarded (`joiner_private`). A joiner this relay observed
+    /// itself is its own upstream, non-global too, so it is never refused here.
+    joiner_unreachable: bool,
+    /// The joiner's address is non-global and this relay's own is public. No
+    /// neighbour is a usable hop: under hairpin NAT this relay sees the joiner
+    /// at the router's LAN address with a port only this relay's own flow
+    /// maps, so even a LAN neighbour cannot reach it there (and that
+    /// neighbour, which reaches this relay by its public address, would refuse
+    /// the joiner as foreign). The relay accepts the joiner itself or rejects.
+    joiner_private: bool,
+    /// Set when the filter turned a candidate away (whether or not another
+    /// filter would also have), for the per-decision log line
+    /// (`RelayState::log_scope_exclusions`). Selection is synchronous; do not
+    /// hold a `ScopeFilter` across an `.await` (`Cell` is not `Sync`).
+    excluded_any: std::cell::Cell<bool>,
+}
+
+impl ScopeFilter {
+    fn new(own: Option<SocketAddr>, joiner: Option<SocketAddr>, upstream: SocketAddr) -> Self {
+        use crate::ring::is_non_global_observed_ip;
+        let joiner_private = match (own, joiner) {
+            (Some(own), Some(joiner)) => {
+                !is_non_global_observed_ip(&own.ip()) && is_non_global_observed_ip(&joiner.ip())
+            }
+            _ => false,
+        };
+        let joiner_unreachable = joiner_private && !is_non_global_observed_ip(&upstream.ip());
+        Self {
+            own,
+            joiner,
+            joiner_unreachable,
+            joiner_private,
+            excluded_any: std::cell::Cell::new(false),
+        }
+    }
+
+    /// Whether `candidate` must not be this decision's next hop.
+    pub(crate) fn excludes(&self, candidate: &PeerKeyLocation) -> bool {
+        let excluded = self.joiner_private
+            || crosses_address_scope(self.own, self.joiner, candidate.socket_addr());
+        if excluded {
+            self.excluded_any.set(true);
+        }
+        excluded
+    }
+}
+
+/// Minimum retention window for remembering recently relayed CONNECT
+/// transaction IDs (`OpManager::recent_relay_connect_requests`). Matches
+/// `OPERATION_TTL` (60 s); entries live 1 to 2 generations (60 to 120 s) so
+/// late DFS sibling branches never re-enter an already-exhausted relay (#6512).
+pub(crate) const CONNECT_RECENT_TX_RETENTION: Duration = Duration::from_secs(60);
+
+/// Maximum transaction IDs per generation in `recent_relay_connect_requests`.
+/// Two generations hold at most 32,768 `Transaction` IDs (~3.2 MiB with hash
+/// table overhead), covering bursts far above normal fleet CONNECT rates.
+pub(crate) const CONNECT_RECENT_TX_GENERATION_CAP: usize = 16_384;
+
 /// Two-message request payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ConnectRequest {
@@ -403,6 +559,14 @@ pub(crate) struct RelayState {
     /// Prevents false "uphill route timed out" logging in GC, and preserves
     /// `forwarded_to` for ConnectFailed downstream propagation.
     pub response_forwarded: bool,
+    /// Number of downstream `Rejected` replies already handled by this relay
+    /// for this transaction. Capped at [`MAX_RELAY_REJECT_RETRIES`] (#6512).
+    pub reject_retries: usize,
+    /// Number of downstream `ConnectFailed` re-routes already handled by this
+    /// relay for this transaction. Capped separately at
+    /// [`MAX_RELAY_CONNECT_FAILED_RETRIES`] so hole-punch recovery is not
+    /// starved by synchronous rejections (#6512).
+    pub connect_failed_retries: usize,
 }
 
 /// Abstractions required to evaluate an inbound connect request at an
@@ -417,22 +581,45 @@ pub(crate) trait RelayContext {
     /// address must be known before acceptance decisions can be made.
     fn should_accept(&self, joiner: &KnownPeerKeyLocation) -> bool;
 
-    /// Choose the next hop for the request, avoiding peers already visited.
+    /// Cause-tagged first-hop fallback admission check for a joiner this node
+    /// reaches directly after repeated failed-acceptor reports
+    /// (`ConnectFailed`, #6247) or downstream rejections (`Rejected`, #6735)
+    /// ([`RelayState::accept_unreachable_joiner`] /
+    /// [`RelayState::accept_rejected_joiner`]). Skips the topology filter
+    /// of [`Self::should_accept`] and keeps its hard limits; see
+    /// `ConnectionManager::should_accept_first_hop_fallback`.
+    fn should_accept_first_hop_fallback(
+        &self,
+        joiner: &KnownPeerKeyLocation,
+        cause: FirstHopFallbackCause,
+    ) -> bool;
+
+    /// Records a first-hop fallback failure report (`ConnectFailed` or
+    /// `Rejected`) for the joiner at `joiner_addr` and returns its reports in
+    /// the current window, kept across the joiner's transactions (#6247,
+    /// #6735); see `ConnectionManager::record_unreachable_joiner_report`.
+    fn record_unreachable_joiner_report(&self, joiner_addr: SocketAddr) -> u32;
+
+    /// Choose the next hop for the request, avoiding peers already visited
+    /// and peers `scope` excludes (#6378).
     fn select_next_hop(
         &self,
         desired_location: Location,
         visited: &VisitedPeers,
+        scope: &ScopeFilter,
         recency: &HashMap<PeerKeyLocation, Instant>,
         estimator: &ConnectForwardEstimator,
     ) -> Option<PeerKeyLocation>;
 
     /// Choose an uphill hop for the request when at terminus but cannot accept.
     /// "Uphill" means routing AWAY from the target (farther from desired_location),
-    /// which gives peers farther from the target a chance to accept.
+    /// which gives peers farther from the target a chance to accept. Peers
+    /// `scope` excludes are never chosen (#6378).
     fn select_uphill_hop(
         &self,
         desired_location: Location,
         visited: &VisitedPeers,
+        scope: &ScopeFilter,
         recency: &HashMap<PeerKeyLocation, Instant>,
     ) -> Option<PeerKeyLocation>;
 
@@ -446,8 +633,10 @@ pub(crate) trait RelayContext {
     fn holds_transport_to(&self, joiner: &PeerKeyLocation) -> bool;
 
     /// Admits a native setup with the joiner before this node, as acceptor,
-    /// decides `Native` (`NativeConnectState::admit_acceptor_setup`); a
-    /// refusal makes the decision `Udp`. The ticket rides in the
+    /// decides `Native` (`NativeConnectState::admit_acceptor_setup`). A refusal
+    /// decides `Udp` while UDP exists, and without UDP the node asks before
+    /// it commits to accepting and declines the joiner on a refusal
+    /// ([`RelayState::plan_acceptance`], #6615). The ticket rides in the
     /// `AcceptOutcome` and is dropped at the acceptor's native dial deadline.
     fn admit_native_setup(
         &self,
@@ -488,16 +677,20 @@ pub(crate) struct AcceptOutcome {
     pub native_admission: Option<native::SetupTicket>,
 }
 
-/// Why a relay at terminus could not accept and rejected the request.
+/// Why a relay could not accept/forward and rejected the request.
 ///
-/// Three diagnostically different conditions that must stay distinguishable
+/// Five diagnostically different conditions that must stay distinguishable
 /// downstream: [`NoUphillPeers`](Self::NoUphillPeers) is a
 /// topology/connectivity condition (nothing unvisited left to route to),
+/// [`JoinerOutOfScope`](Self::JoinerOutOfScope) is the address-scope rule
+/// leaving no hop for this joiner (#6378),
 /// [`UphillBudgetExhausted`](Self::UphillBudgetExhausted) is the
-/// amplification bound working as designed, and
+/// amplification bound working as designed,
 /// [`TtlExhausted`](Self::TtlExhausted) is the request running out of network
-/// reach. The latter two have different remedies, which is why they are
-/// separate variants rather than one.
+/// reach, and [`RetryLimitReached`](Self::RetryLimitReached) is the per-relay
+/// backtracking retry cap bounding DFS fan-out (#6512). The budget and TTL
+/// bounds have different remedies, which is why they are separate variants
+/// rather than one.
 ///
 /// Carried *inside* [`RelayActions::rejected`] rather than as a second field
 /// beside a bool, so that a call site cannot consume the fact of a rejection
@@ -518,6 +711,19 @@ pub(crate) enum RejectReason {
     /// At terminus, cannot accept, and the TTL is spent. The request ran
     /// out of network reach; the knob is `max_hops_to_live`.
     TtlExhausted,
+    /// This relay already exhausted its per-transaction retry limit
+    /// ([`MAX_RELAY_REJECT_RETRIES`] or [`MAX_RELAY_CONNECT_FAILED_RETRIES`])
+    /// and stopped backtracking (#6512).
+    RetryLimitReached,
+    /// The joiner's address is private as this relay sees it, and this relay
+    /// has a public address (`ScopeFilter`, #6378): either the address was
+    /// filled in by a relay across the internet (refused before any routing),
+    /// or it came from this relay's packet source or a non-global upstream,
+    /// may not be forwarded and could not be accepted. A policy refusal, not
+    /// a topology condition. A PUBLIC joiner whose only hops were removed by
+    /// the rule gets the ordinary topology reason, so this one marks private
+    /// joiners only.
+    JoinerOutOfScope,
 }
 
 impl RejectReason {
@@ -544,6 +750,8 @@ impl RejectReason {
             Self::NoUphillPeers => "no uphill peers available",
             Self::UphillBudgetExhausted => "uphill budget exhausted",
             Self::TtlExhausted => "TTL exhausted",
+            Self::RetryLimitReached => "relay retry limit reached",
+            Self::JoinerOutOfScope => "joiner address out of relay scope",
         }
     }
 }
@@ -650,60 +858,222 @@ impl ConnectForwardEstimator {
         )
     }
 }
+/// The acceptor's QUIC-native verdict on one request, read once
+/// ([`RelayState::plan_native`]). A `Native` decision needs a native setup
+/// slot, so the slot is taken here. The ticket is held by this value: a plan
+/// that is dropped because the node does not accept releases its slot.
+pub(crate) struct NativePlan {
+    /// `None`: the request carried no offer, so nothing is decided.
+    verdict: Option<NativeVerdict>,
+}
+
+struct NativeVerdict {
+    /// The pair's bucket is below the offered percent and the acceptor holds
+    /// no transport to the joiner (the sim trace's `in_slice`).
+    in_slice: bool,
+    decision: native::NativeDecision,
+    arm: Option<crate::transport::ConnectArm>,
+    /// For a `Native` decision: the admitted setup, or why it was refused.
+    admission: Option<Result<native::SetupTicket, native::SetupAdmissionRefusal>>,
+    #[cfg(any(test, feature = "testing"))]
+    arm_cause: &'static str,
+}
+
+impl NativePlan {
+    /// The refusal of a `Native` decision's setup, for which this node,
+    /// without UDP, declines the joiner so the CONNECT can find another
+    /// acceptor ([`RelayState::plan_acceptance`]): no room (`Full`) or the
+    /// joiner's source holds its share here (`SourceFull`), both this node's
+    /// own state, so another acceptor may admit. `NoAddress` declines too,
+    /// since without UDP there is no other answer; it does not occur in
+    /// practice, as a node plans only once the joiner's address is known.
+    fn declined(&self) -> Option<native::SetupAdmissionRefusal> {
+        match self.verdict.as_ref()?.admission.as_ref()? {
+            Err(refusal) => Some(*refusal),
+            Ok(_) => None,
+        }
+    }
+}
+
+/// What a node that could accept a joiner does with it
+/// ([`RelayState::plan_acceptance`]).
+enum AcceptancePlan {
+    /// Accept, deciding from this plan.
+    Accept(NativePlan),
+    /// Decline for lack of room for the native setup, so the CONNECT goes on
+    /// to another acceptor (#6615). Only once UDP is removed.
+    Decline(native::SetupAdmissionRefusal),
+    /// `should_accept` said no.
+    Refuse,
+}
+
 impl RelayState {
-    /// The QUIC-native decision for the response this node is about to send
-    /// as acceptor: `None` when the request carried no offer, else the
-    /// acceptor's decision (`native::decide_native`), counted. Whether this
-    /// node holds a transport to the joiner is read now, not when the request
-    /// first arrived: a re-routed request can be accepted here long after, and
-    /// the joiner may have connected in between.
-    fn native_decision<C: RelayContext>(
+    /// Whether this node accepts the joiner, and its native plan if so.
+    ///
+    /// While UDP is there to fall back to (`breaker::udp_fallback()`):
+    /// `should_accept`, then the native plan, and a
+    /// setup it cannot admit is decided `Udp` ([`Self::native_decision`]), so
+    /// the joiner dials UDP at once to the acceptor nearest its target.
+    ///
+    /// Without UDP a `Udp` decision cannot be dialled, so the plan is read
+    /// FIRST and a [`NativePlan::declined`] refusal declines the joiner as a
+    /// node that cannot accept does: the CONNECT goes on to an acceptor with
+    /// room, or is rejected and the joiner retries (#6615). The plan is read
+    /// before `should_accept` because that reserves a connection slot a
+    /// decline would have to give back; an admitted plan that `should_accept`
+    /// then refuses is dropped, which releases its setup slot.
+    fn plan_acceptance<C: RelayContext>(
+        &self,
+        ctx: &C,
+        joiner: &KnownPeerKeyLocation,
+    ) -> AcceptancePlan {
+        let own_key = ctx.self_location().pub_key();
+        if crate::transport::quic::breaker::udp_fallback() {
+            return if ctx.should_accept(joiner) {
+                AcceptancePlan::Accept(self.plan_native(ctx, own_key))
+            } else {
+                AcceptancePlan::Refuse
+            };
+        }
+        let plan = self.plan_native(ctx, own_key);
+        if let Some(refusal) = plan.declined() {
+            AcceptancePlan::Decline(refusal)
+        } else if ctx.should_accept(joiner) {
+            AcceptancePlan::Accept(plan)
+        } else {
+            AcceptancePlan::Refuse
+        }
+    }
+
+    /// The acceptor's QUIC-native verdict for the response this node may be
+    /// about to send ([`NativePlan`]): the decision (`native::decide_native`)
+    /// and, for a `Native` one, the admitted setup or its refusal
+    /// ([`Self::plan_acceptance`] decides when). Whether this node holds a
+    /// transport to the joiner is read now, not when the request first
+    /// arrived: a re-routed request can be accepted here long after, and the
+    /// joiner may have connected in between.
+    fn plan_native<C: RelayContext>(
         &self,
         ctx: &C,
         own_key: &crate::transport::TransportPublicKey,
+    ) -> NativePlan {
+        let Some(offer) = self.request.native_offer else {
+            return NativePlan { verdict: None };
+        };
+        let bucket = native::native_bucket(own_key, self.request.joiner.pub_key());
+        let readiness = ctx.native_readiness();
+        let holds = ctx.holds_transport_to(&self.request.joiner);
+        let decision = native::decide_native(Some(offer), readiness, bucket, holds);
+        let arm = native::acceptor_arm(Some(offer), readiness, bucket, holds);
+        #[cfg(any(test, feature = "testing"))]
+        let arm_cause = native::acceptor_verdict(Some(offer), readiness, bucket, holds)
+            .map_or("no_offer", |(_, cause)| cause.label());
+        // A `Native` decision holds a native setup slot and an allow-set slot
+        // here for up to the server's window, so it is admitted first.
+        let admission = (decision == native::NativeDecision::Native)
+            .then(|| ctx.admit_native_setup(&self.request.joiner));
+        NativePlan {
+            verdict: Some(NativeVerdict {
+                in_slice: !holds && bucket < offer.effective_percent(),
+                decision,
+                arm,
+                admission,
+                #[cfg(any(test, feature = "testing"))]
+                arm_cause,
+            }),
+        }
+    }
+
+    /// Counts a native setup this node declined as acceptor
+    /// ([`NativePlan::declined`], only without UDP): the CONNECT goes on to
+    /// another acceptor or is rejected, rather than being decided `Udp` here
+    /// (#6615). Counted per decline, so a joiner declined again on a retried
+    /// request counts again, and a joiner this node would also have refused
+    /// for another reason (`should_accept`, not asked) counts too.
+    fn record_native_declined<C: RelayContext>(
+        &self,
+        #[cfg_attr(not(any(test, feature = "testing")), allow(unused_variables))] ctx: &C,
+        refusal: native::SetupAdmissionRefusal,
+        #[cfg_attr(not(any(test, feature = "testing")), allow(unused_variables))]
+        outcome: &'static str,
+    ) {
+        crate::transport::metrics::TRANSPORT_METRICS.record_connect_native_setup_declined();
+        tracing::debug!(
+            joiner_addr = ?self.request.joiner.socket_addr(),
+            ?refusal,
+            "connect: native setup not admitted here; declining the joiner (routed uphill or rejected)"
+        );
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(own) = ctx.self_location().socket_addr() {
+            native_wire_trace::record_at(
+                own,
+                native_wire_trace::NativeWireEvent::SetupDeclined {
+                    own,
+                    refusal: refusal.label(),
+                    joiner: self.request.joiner.socket_addr(),
+                    outcome,
+                },
+            );
+        }
+    }
+
+    /// The decision this node sends as acceptor, from its [`NativePlan`]:
+    /// `None` when the request carried no offer, else the decision, counted.
+    ///
+    /// A `Native` decision whose setup was refused is decided `Udp`, so the
+    /// joiner dials UDP at once instead of waiting out the fallback. A refusal
+    /// reaches here only while UDP is there to fall back to; without it the
+    /// node declines instead ([`Self::plan_acceptance`], #6615). The pair is
+    /// then in neither arm: it
+    /// left the treated arm for a reason other than the slice, and a control
+    /// pair at an acceptor with no room leaves the control arm the same way.
+    fn native_decision<C: RelayContext>(
+        &self,
+        ctx: &C,
+        plan: NativePlan,
     ) -> (
         Option<native::NativeDecision>,
         Option<crate::transport::ConnectArm>,
         Option<native::SetupTicket>,
     ) {
-        let Some(offer) = self.request.native_offer else {
+        let Some(NativeVerdict {
+            in_slice,
+            mut decision,
+            mut arm,
+            admission: planned,
+            #[cfg(any(test, feature = "testing"))]
+            arm_cause,
+        }) = plan.verdict
+        else {
             return (None, None, None);
         };
-        let bucket = native::native_bucket(own_key, self.request.joiner.pub_key());
-        let readiness = ctx.native_readiness();
-        let holds = ctx.holds_transport_to(&self.request.joiner);
-        let mut decision = native::decide_native(Some(offer), readiness, bucket, holds);
-        let mut arm = native::acceptor_arm(Some(offer), readiness, bucket, holds);
-        #[cfg(any(test, feature = "testing"))]
-        let arm_cause = native::acceptor_verdict(Some(offer), readiness, bucket, holds)
-            .map_or("no_offer", |(_, cause)| cause.label());
-        // A `Native` decision holds a native setup slot and an allow-set slot
-        // here for up to the server's window. Admit it first; with no room
-        // (or too many pending from the joiner's source) decide `Udp`, so the
-        // joiner dials UDP at once instead of waiting out the fallback. The
-        // pair is then in neither arm: it left the treated arm for a reason
-        // other than the slice, and a control pair at an acceptor with no room
-        // leaves the control arm the same way.
+        #[cfg(not(any(test, feature = "testing")))]
+        let _ = in_slice;
         let mut admission = None;
         #[cfg(any(test, feature = "testing"))]
-        let mut setup_refused = false;
-        if decision == native::NativeDecision::Native {
-            match ctx.admit_native_setup(&self.request.joiner) {
-                Ok(ticket) => admission = Some(ticket),
-                Err(_) => {
-                    #[cfg(any(test, feature = "testing"))]
-                    {
-                        setup_refused = true;
-                    }
-                    decision = native::NativeDecision::Udp;
+        let mut setup_refused: Option<&'static str> = None;
+        match planned {
+            Some(Ok(ticket)) => admission = Some(ticket),
+            #[cfg_attr(not(any(test, feature = "testing")), allow(unused_variables))]
+            Some(Err(refusal)) => {
+                #[cfg(any(test, feature = "testing"))]
+                {
+                    setup_refused = Some(refusal.label());
+                }
+                crate::transport::metrics::TRANSPORT_METRICS
+                    .record_connect_native_refused_decided_udp();
+                decision = native::NativeDecision::Udp;
+                arm = None;
+            }
+            None => {
+                if arm == Some(crate::transport::ConnectArm::Control)
+                    && ctx.native_setup_room(&self.request.joiner).is_err()
+                {
                     arm = None;
+                    crate::transport::metrics::TRANSPORT_METRICS
+                        .record_connect_native_control_dropped();
                 }
             }
-        } else if arm == Some(crate::transport::ConnectArm::Control)
-            && ctx.native_setup_room(&self.request.joiner).is_err()
-        {
-            arm = None;
-            crate::transport::metrics::TRANSPORT_METRICS.record_connect_native_control_dropped();
         }
         crate::transport::metrics::TRANSPORT_METRICS.record_connect_native_decided(decision);
         #[cfg(any(test, feature = "testing"))]
@@ -713,16 +1083,133 @@ impl RelayState {
                 native_wire_trace::NativeWireEvent::Decided {
                     own,
                     native: decision == native::NativeDecision::Native,
-                    in_slice: !holds && bucket < offer.effective_percent(),
-                    cause: if setup_refused {
+                    in_slice,
+                    cause: if setup_refused.is_some() {
                         "setup_refused"
                     } else {
                         arm_cause
                     },
+                    refusal: setup_refused,
+                    joiner: self.request.joiner.socket_addr(),
                 },
             );
         }
         (Some(decision), arm, admission)
+    }
+
+    /// Record a downstream `ConnectMsg::Rejected` before re-running
+    /// [`Self::handle_request`] (#6512).
+    pub(crate) fn record_downstream_rejected(&mut self) {
+        self.reject_retries = self.reject_retries.saturating_add(1);
+    }
+
+    /// The first hop's fallback for a joiner that cannot reach an acceptor
+    /// (#6247) or whose downstream relays repeatedly reject it (#6735).
+    ///
+    /// A first hop that is not the CONNECT's terminus (a gateway, usually,
+    /// for a joiner targeting a location away from it) forwards the request
+    /// and re-routes it after each `ConnectFailed` or `Rejected`, and never
+    /// accepts the joiner itself. A joiner behind a NAT that drops every
+    /// peer's hole punch, or a late joiner arriving into a saturated ring
+    /// where every relay is full, then ends with no ring connection even
+    /// though this node, which it reaches directly, has room. So each backed
+    /// failure (`ConnectFailed` for an acceptor whose answer this relay passed
+    /// upstream, or a failed transaction that saw a real downstream `Rejected`
+    /// with non-degenerate routing budgets and no relayed `Response`) is
+    /// recorded against the joiner across its transactions; once the joiner
+    /// has `UNREACHABLE_JOINER_MIN_REPORTS` reports in the window, this node
+    /// accepts it itself if [`RelayContext::should_accept_first_hop_fallback`]
+    /// admits it.
+    ///
+    /// `backed` is the caller's proof that the failure came from a real
+    /// downstream interaction: on `ConnectFailed`, a relayed acceptor answer
+    /// backs one report; on `Rejected`, a real (non-synthetic) downstream
+    /// `Rejected` with `initial_ttl >= max_ttl.min(MIN_REJECTED_FALLBACK_TTL)`
+    /// (and `>= 2`), `initial_uphill_budget >= MIN_REJECTED_FALLBACK_UPHILL_BUDGET`,
+    /// `initial_visited_bits <= MAX_REJECTED_FALLBACK_VISITED_BITS`, and no
+    /// relayed `Response` backs at most one report per failed transaction.
+    ///
+    /// Only the first hop does this: the node that filled in the joiner's
+    /// address from the packet source (the joiner is its upstream) and holds a
+    /// transport to it, so the connection exists already and only needs
+    /// promoting. A node further along never takes this path. On
+    /// `ConnectFailed`, re-routing to other acceptors continues as before; on
+    /// `Rejected`, this runs only after all normal retry/accept options are
+    /// exhausted, right before sending `Rejected` upstream.
+    pub(crate) fn accept_unreachable_joiner<C: RelayContext>(
+        &mut self,
+        ctx: &C,
+        backed: bool,
+    ) -> Option<AcceptOutcome> {
+        self.accept_first_hop_fallback(ctx, backed, FirstHopFallbackCause::UnreachableAcceptor)
+    }
+
+    /// First-hop fallback entry point for repeated downstream `Rejected`
+    /// replies (#6735), sharing the same report table and hard admission
+    /// bounds as [`Self::accept_unreachable_joiner`] while tagging logs and
+    /// counters with [`FirstHopFallbackCause::RepeatedRejected`].
+    pub(crate) fn accept_rejected_joiner<C: RelayContext>(
+        &mut self,
+        ctx: &C,
+        backed: bool,
+    ) -> Option<AcceptOutcome> {
+        self.accept_first_hop_fallback(ctx, backed, FirstHopFallbackCause::RepeatedRejected)
+    }
+
+    fn accept_first_hop_fallback<C: RelayContext>(
+        &mut self,
+        ctx: &C,
+        backed: bool,
+        cause: FirstHopFallbackCause,
+    ) -> Option<AcceptOutcome> {
+        if self.accepted_locally || !backed {
+            return None;
+        }
+        let joiner = KnownPeerKeyLocation::try_from(&self.request.joiner).ok()?;
+        if joiner.socket_addr() != self.upstream_addr
+            || !ctx.holds_transport_to(&self.request.joiner)
+        {
+            return None;
+        }
+        let reports = ctx.record_unreachable_joiner_report(joiner.socket_addr());
+        if reports < UNREACHABLE_JOINER_MIN_REPORTS {
+            return None;
+        }
+        // The native plan is read before the admission, as
+        // `plan_acceptance` reads it without UDP: the admission reserves a
+        // connection slot a decline would have to give back. Holding a
+        // transport to the joiner means the decision is never `Native`, so
+        // in practice nothing is declined here.
+        let own_key = ctx.self_location().pub_key().clone();
+        let plan = self.plan_native(ctx, &own_key);
+        if plan.declined().is_some() || !ctx.should_accept_first_hop_fallback(&joiner, cause) {
+            return None;
+        }
+        self.accepted_locally = true;
+        let acceptor = PeerKeyLocation::with_unknown_addr(own_key);
+        let (native_decision, native_arm, native_admission) = self.native_decision(ctx, plan);
+        tracing::debug!(
+            joiner_pub_key = %self.request.joiner.pub_key(),
+            joiner_addr = %self.upstream_addr,
+            ?cause,
+            reports,
+            "connect: first hop accepting stranded joiner locally (#6247, #6735)"
+        );
+        Some(AcceptOutcome {
+            response: ConnectResponse {
+                acceptor,
+                native_decision,
+            },
+            joiner: self.request.joiner.clone(),
+            native_arm,
+            native_admission,
+        })
+    }
+
+    /// Record a downstream `ConnectMsg::ConnectFailed` re-route before
+    /// re-running [`Self::handle_request`] (#6512).
+    pub(crate) fn record_connect_failed(&mut self) {
+        self.connect_failed_retries = self.connect_failed_retries.saturating_add(1);
     }
 
     /// Helper to prepare and execute forwarding to a peer.
@@ -743,6 +1230,13 @@ impl RelayState {
         // Note: self_addr is already marked as visited in handle_request() before
         // forward_to_peer is called, so no need to mark it again here.
         let forward_snapshot = forward_req.clone();
+        // Record the chosen downstream peer in this relay's own visited set
+        // after cloning `forward_snapshot` so retries on Rejected or
+        // ConnectFailed never re-pick it and subsequent retry hops also learn
+        // that this peer was already tried (#6512).
+        if let Some(peer_addr) = peer.socket_addr() {
+            forward_req.visited.mark_visited(peer_addr);
+        }
         self.forwarded_to = Some(peer.clone());
         self.forwarded_at = Some(now);
         self.request = forward_req;
@@ -755,6 +1249,52 @@ impl RelayState {
             },
         );
         (peer, forward_snapshot)
+    }
+
+    /// One line per relay decision in which the address-scope rule (#6378)
+    /// turned a neighbour away or decided a private joiner. INFO only for a
+    /// rejected private joiner that did not come from a public upstream (the
+    /// #6378 case, the one release builds keep); everything else is debug,
+    /// which release builds compile out. Every scope reject also reaches
+    /// `connect_rejected` telemetry as `JoinerOutOfScope`.
+    fn log_scope_exclusions(&self, scope: &ScopeFilter, outcome: &RelayActions) {
+        if !scope.excluded_any.get() && !scope.joiner_private {
+            return;
+        }
+        let label = if outcome.forward.is_some() {
+            "forwarded in scope"
+        } else if outcome.accept.is_some() {
+            "accepted locally"
+        } else if outcome.rejected.is_some() {
+            "rejected"
+        } else {
+            "no action"
+        };
+        // INFO only for the #6378 case: a private joiner seen at this relay's
+        // packet source, or filled in by an upstream on a non-global address,
+        // that this relay had to reject. Rare, and only a peer that really
+        // reaches this relay on a private address can cause it. A private joiner
+        // accepted here, a public joiner passing over a LAN neighbour (routine
+        // on any public relay with one), and the foreign-joiner refusal (which
+        // anyone sending a request with a private joiner address can trigger)
+        // stay at debug (#5335).
+        if scope.joiner_private && !scope.joiner_unreachable && outcome.rejected.is_some() {
+            tracing::info!(
+                joiner_addr = ?scope.joiner,
+                own_addr = ?scope.own,
+                upstream_addr = %self.upstream_addr,
+                outcome = label,
+                "connect: address-scope rule rejected a private joiner (#6378)"
+            );
+        } else {
+            tracing::debug!(
+                joiner_addr = ?scope.joiner,
+                upstream_addr = %self.upstream_addr,
+                joiner_unreachable = scope.joiner_unreachable,
+                outcome = label,
+                "connect: address-scope rule excluded neighbours (#6378)"
+            );
+        }
     }
 
     pub(crate) fn handle_request<C: RelayContext>(
@@ -770,7 +1310,7 @@ impl RelayState {
             joiner_addr = ?self.request.joiner.peer_addr,
             upstream_addr = %self.upstream_addr,
             observed_sent = self.observed_sent,
-            "RelayState::step() start"
+            "RelayState::handle_request() start"
         );
         // Add upstream's address (determined from transport layer) to visited list.
         // Mark upstream first since their observation of our address is more reliable for NAT.
@@ -825,11 +1365,61 @@ impl RelayState {
         // This prevents early relays (gateway, first hops) from accepting connections far
         // from the requested target, which would defeat the joiner's target selection.
 
-        let can_forward = self.forwarded_to.is_none() && self.request.ttl > 0;
+        let within_retry_cap = self.reject_retries <= MAX_RELAY_REJECT_RETRIES
+            && self.connect_failed_retries <= MAX_RELAY_CONNECT_FAILED_RETRIES;
+        // When TTL is still positive and this relay has exhausted its retry
+        // cap, stop backtracking immediately instead of falling through into
+        // strict-terminus acceptance (which would let an early/gateway relay
+        // far from `desired_location` accept locally). When TTL == 0, let the
+        // normal terminus path run so strict-terminus acceptance and
+        // `TtlExhausted` take precedence (#6512).
+        if self.request.ttl > 0 && !within_retry_cap {
+            if !self.accepted_locally && self.forwarded_to.is_none() {
+                tracing::debug!(
+                    target = %self.request.desired_location,
+                    ttl = self.request.ttl,
+                    uphill_budget = self.request.uphill_budget,
+                    reject_retries = self.reject_retries,
+                    connect_failed_retries = self.connect_failed_retries,
+                    visited = ?self.request.visited,
+                    "connect: relay retry limit reached, cannot forward: rejecting"
+                );
+                actions.rejected = Some(RejectReason::RetryLimitReached);
+            }
+            return actions;
+        }
+        // The address-scope rule (#6378), built once the joiner's address is
+        // filled in. See `crosses_address_scope` and `ScopeFilter`.
+        let scope = ScopeFilter::new(
+            ctx.self_location().socket_addr(),
+            self.request.joiner.socket_addr(),
+            self.upstream_addr,
+        );
+        // A joiner address that names a host on another relay's LAN can be
+        // neither forwarded nor accepted here: refuse with its own cause
+        // rather than falling through to a topology reject.
+        if scope.joiner_unreachable {
+            if !self.accepted_locally && self.forwarded_to.is_none() {
+                tracing::debug!(
+                    joiner_addr = ?self.request.joiner.socket_addr(),
+                    upstream_addr = %self.upstream_addr,
+                    "connect: joiner address out of relay scope — rejecting"
+                );
+                actions.rejected = Some(RejectReason::JoinerOutOfScope);
+            }
+            self.log_scope_exclusions(&scope, &actions);
+            return actions;
+        }
+        // A private joiner is never forwarded (`ScopeFilter::joiner_private`).
+        // Enforced here as well as by the selectors' candidate filter, so the
+        // invariant does not rest on every `RelayContext` honouring `scope`.
+        let can_forward =
+            self.forwarded_to.is_none() && self.request.ttl > 0 && !scope.joiner_private;
         let next_hop = if can_forward {
             ctx.select_next_hop(
                 self.request.desired_location,
                 &self.request.visited,
+                &scope,
                 recency,
                 estimator,
             )
@@ -870,14 +1460,25 @@ impl RelayState {
                             if let Ok(joiner_known) =
                                 KnownPeerKeyLocation::try_from(&self.request.joiner)
                             {
-                                if ctx.should_accept(&joiner_known) {
+                                let self_loc = ctx.self_location();
+                                let plan = match self.plan_acceptance(ctx, &joiner_known) {
+                                    AcceptancePlan::Accept(plan) => Some(plan),
+                                    AcceptancePlan::Decline(refusal) => {
+                                        // The forward above carries the
+                                        // CONNECT on, so this node only
+                                        // skips the extra accept (#6615).
+                                        self.record_native_declined(ctx, refusal, "forwarded");
+                                        None
+                                    }
+                                    AcceptancePlan::Refuse => None,
+                                };
+                                if let Some(plan) = plan {
                                     self.accepted_locally = true;
-                                    let self_loc = ctx.self_location();
                                     let acceptor = PeerKeyLocation::with_unknown_addr(
                                         self_loc.pub_key().clone(),
                                     );
                                     let (native_decision, native_arm, native_admission) =
-                                        self.native_decision(ctx, self_loc.pub_key());
+                                        self.native_decision(ctx, plan);
                                     actions.accept = Some(AcceptOutcome {
                                         response: ConnectResponse {
                                             acceptor,
@@ -924,39 +1525,37 @@ impl RelayState {
                 None
             }
         };
-        if is_terminus
-            && !self.accepted_locally
-            && self.forwarded_to.is_none()
-            && joiner_known.as_ref().is_some_and(|j| ctx.should_accept(j))
-        {
-            self.accepted_locally = true;
-            // Use unknown address for the acceptor - the acceptor doesn't know their own
-            // external address (especially behind NAT). The first relay that receives this
-            // response will fill in the address from the packet source, similar to how
-            // joiner addresses are filled in for ConnectRequest.
-            let self_loc = ctx.self_location();
-            let acceptor = PeerKeyLocation::with_unknown_addr(self_loc.pub_key().clone());
-            let dist = ring_distance(self_loc.location(), self.request.joiner.location());
-            let (native_decision, native_arm, native_admission) =
-                self.native_decision(ctx, self_loc.pub_key());
-            actions.accept = Some(AcceptOutcome {
-                response: ConnectResponse {
-                    acceptor,
-                    native_decision,
-                },
-                joiner: self.request.joiner.clone(),
-                native_arm,
-                native_admission,
-            });
-            // Response is routed hop-by-hop via upstream_addr, no target embedded in message
-            tracing::info!(
-                acceptor_pub_key = %self_loc.pub_key(),
-                joiner_pub_key = %self.request.joiner.pub_key(),
-                acceptor_loc = ?self_loc.location(),
-                joiner_loc = ?self.request.joiner.location(),
-                ring_distance = ?dist,
-                "connect: acceptance issued at terminus (acceptor addr will be filled by relay)"
+        let at_free_terminus = is_terminus && !self.accepted_locally && self.forwarded_to.is_none();
+        // Without UDP, a native setup this node cannot admit makes it decline
+        // the joiner as a node that cannot accept does, so the branches below
+        // route it uphill or reject it (#6615, `plan_acceptance`). A declined
+        // private joiner is rejected as out of scope: no other hop may take
+        // it, and the decline counter records the capacity cause.
+        let mut declined: Option<native::SetupAdmissionRefusal> = None;
+        let mut accept_plan: Option<NativePlan> = None;
+        if at_free_terminus {
+            if let Some(joiner) = joiner_known.as_ref() {
+                match self.plan_acceptance(ctx, joiner) {
+                    AcceptancePlan::Accept(plan) => accept_plan = Some(plan),
+                    AcceptancePlan::Decline(refusal) => declined = Some(refusal),
+                    AcceptancePlan::Refuse => {}
+                }
+            }
+        }
+        if let Some(plan) = accept_plan {
+            actions.accept = Some(self.accept_at_terminus(ctx, plan));
+        } else if at_free_terminus && scope.joiner_private {
+            // A private joiner this relay cannot accept has no other hop
+            // (`ScopeFilter::joiner_private`), so it is refused with the
+            // scope reason at once: routing uphill could only come back
+            // empty, and the TTL or uphill-budget gates below would report
+            // the cause as something else.
+            tracing::debug!(
+                target = %self.request.desired_location,
+                joiner_addr = ?self.request.joiner.socket_addr(),
+                "connect: joiner address out of relay scope — rejecting"
             );
+            actions.rejected = Some(RejectReason::JoinerOutOfScope);
         } else if is_terminus && !self.accepted_locally && self.forwarded_to.is_none() {
             // At terminus but should_accept() returned false (e.g., already connected
             // or at capacity). Route uphill to give other peers a chance to accept.
@@ -973,6 +1572,7 @@ impl RelayState {
                 let uphill_hop = ctx.select_uphill_hop(
                     self.request.desired_location,
                     &self.request.visited,
+                    &scope,
                     recency,
                 );
 
@@ -1051,7 +1651,54 @@ impl RelayState {
             );
         }
 
+        // A declined joiner went uphill or was rejected by the branches
+        // above; without UDP there is nothing to decide here (#6615).
+        // A private joiner declined for capacity is rejected as out of scope
+        // above, but the cause is the setup refusal the decline counts, so it
+        // must not reach the #6378 INFO line, which counts scope rejections.
+        if let Some(refusal) = declined {
+            let outcome = if actions.forward.is_some() {
+                "uphill"
+            } else {
+                "rejected"
+            };
+            self.record_native_declined(ctx, refusal, outcome);
+        }
+        if declined.is_none() || !scope.joiner_private {
+            self.log_scope_exclusions(&scope, &actions);
+        }
         actions
+    }
+
+    /// Accept the joiner here, at terminus, with `plan`'s native decision.
+    fn accept_at_terminus<C: RelayContext>(&mut self, ctx: &C, plan: NativePlan) -> AcceptOutcome {
+        self.accepted_locally = true;
+        // Use unknown address for the acceptor - the acceptor doesn't know their own
+        // external address (especially behind NAT). The first relay that receives this
+        // response will fill in the address from the packet source, similar to how
+        // joiner addresses are filled in for ConnectRequest.
+        let self_loc = ctx.self_location();
+        let acceptor = PeerKeyLocation::with_unknown_addr(self_loc.pub_key().clone());
+        let dist = ring_distance(self_loc.location(), self.request.joiner.location());
+        let (native_decision, native_arm, native_admission) = self.native_decision(ctx, plan);
+        // Response is routed hop-by-hop via upstream_addr, no target embedded in message
+        tracing::info!(
+            acceptor_pub_key = %self_loc.pub_key(),
+            joiner_pub_key = %self.request.joiner.pub_key(),
+            acceptor_loc = ?self_loc.location(),
+            joiner_loc = ?self.request.joiner.location(),
+            ring_distance = ?dist,
+            "connect: acceptance issued at terminus (acceptor addr will be filled by relay)"
+        );
+        AcceptOutcome {
+            response: ConnectResponse {
+                acceptor,
+                native_decision,
+            },
+            joiner: self.request.joiner.clone(),
+            native_arm,
+            native_admission,
+        }
     }
 }
 
@@ -1068,6 +1715,62 @@ impl<'a> RelayEnv<'a> {
             self_location,
         }
     }
+}
+
+/// Acceptor answers a relay passed upstream in one CONNECT transaction, each
+/// able to back one failed-acceptor report (#6247).
+///
+/// A report counts only if it names an acceptor whose answer this relay
+/// relayed, and each answer backs one report. That stops a `ConnectFailed`
+/// echoed back from downstream (mode (b) propagation) counting twice, and
+/// stops reports naming acceptors that never answered. A `Response` reaches
+/// the relay's driver only from a peer the relay forwarded the request to
+/// (`dispatch::waiter_for_message`), so the joiner cannot supply the answers
+/// itself. What this cannot stop is a joiner that lies about a punch to an
+/// acceptor that really answered, or a downstream peer that invents answers;
+/// the admission's own limits bound both.
+#[derive(Debug, Default)]
+pub(crate) struct RelayedAcceptors {
+    addrs: Vec<SocketAddr>,
+}
+
+impl RelayedAcceptors {
+    /// More answers than any transaction's acceptor budget; a downstream peer
+    /// sending more cannot grow this.
+    const MAX: usize = 64;
+
+    /// Record an acceptor answer relayed upstream.
+    pub(crate) fn relayed(&mut self, acceptor: Option<SocketAddr>) {
+        if let Some(addr) = acceptor {
+            if self.addrs.len() < Self::MAX && !self.addrs.contains(&addr) {
+                self.addrs.push(addr);
+            }
+        }
+    }
+
+    /// Whether a report of `failed` is backed by a relayed answer, consuming
+    /// that answer so it backs no other report.
+    pub(crate) fn take_backing(&mut self, failed: SocketAddr) -> bool {
+        match self.addrs.iter().position(|a| *a == failed) {
+            Some(i) => {
+                self.addrs.swap_remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// The checks [`RelayEnv::should_accept_first_hop_fallback`] makes before
+/// the connection manager's admission (#6247, #6735): the operator blocklist
+/// binds here as it does in `should_accept`, and the joiner must have a
+/// transport at its own address on this node.
+fn unreachable_joiner_gate(
+    blocked: Option<&std::collections::HashSet<SocketAddr>>,
+    addr: SocketAddr,
+    transport_at_addr: bool,
+) -> bool {
+    transport_at_addr && !blocked.is_some_and(|blocked| blocked.contains(&addr))
 }
 
 impl RelayContext for RelayEnv<'_> {
@@ -1141,10 +1844,35 @@ impl RelayContext for RelayEnv<'_> {
             .should_accept(location, addr)
     }
 
+    fn should_accept_first_hop_fallback(
+        &self,
+        joiner: &KnownPeerKeyLocation,
+        cause: FirstHopFallbackCause,
+    ) -> bool {
+        let addr = joiner.socket_addr();
+        let connections = &self.op_manager.ring.connection_manager;
+        unreachable_joiner_gate(
+            self.op_manager.blocked_addresses.as_deref(),
+            addr,
+            // A transport at the joiner's address itself, not merely a ring
+            // connection to its key (`holds_transport_to` accepts either): the
+            // admission promotes the connection this node already holds.
+            connections.has_open_transport(addr) || connections.is_transient(addr),
+        ) && connections.should_accept_first_hop_fallback(joiner.location(), addr, cause)
+    }
+
+    fn record_unreachable_joiner_report(&self, joiner_addr: SocketAddr) -> u32 {
+        self.op_manager
+            .ring
+            .connection_manager
+            .record_unreachable_joiner_report(joiner_addr)
+    }
+
     fn select_next_hop(
         &self,
         desired_location: Location,
         visited: &VisitedPeers,
+        scope: &ScopeFilter,
         recency: &HashMap<PeerKeyLocation, Instant>,
         estimator: &ConnectForwardEstimator,
     ) -> Option<PeerKeyLocation> {
@@ -1158,12 +1886,14 @@ impl RelayContext for RelayEnv<'_> {
         };
         let router = self.op_manager.ring.router.read();
 
-        let candidates = self.op_manager.ring.connection_manager.routing_candidates(
+        let mut candidates = self.op_manager.ring.connection_manager.routing_candidates(
             desired_location,
             None,
             skip,
             false, // CONNECT bypasses readiness filter to allow routing to not-yet-ready peers
         );
+        // Out-of-scope neighbours never enter the pool (#6378).
+        candidates.retain(|cand| !scope.excludes(cand));
 
         // Calculate our own distance to the target for greedy routing check
         let my_distance = self
@@ -1280,6 +2010,7 @@ impl RelayContext for RelayEnv<'_> {
         &self,
         desired_location: Location,
         visited: &VisitedPeers,
+        scope: &ScopeFilter,
         recency: &HashMap<PeerKeyLocation, Instant>,
     ) -> Option<PeerKeyLocation> {
         // SMARTER UPHILL ROUTING: When at terminus but can't accept, prefer
@@ -1299,12 +2030,14 @@ impl RelayContext for RelayEnv<'_> {
         let router = self.op_manager.ring.router.read();
         let conn_mgr = &self.op_manager.ring.connection_manager;
 
-        let candidates = conn_mgr.routing_candidates(
+        let mut candidates = conn_mgr.routing_candidates(
             desired_location,
             None,
             skip,
             false, // CONNECT bypasses readiness filter to allow routing to not-yet-ready peers
         );
+        // Out-of-scope neighbours never enter the pool (#6378).
+        candidates.retain(|cand| !scope.excludes(cand));
 
         // Score candidates by acceptor reliability, filtering out recency cooldown.
         // Single pass: score candidates, track the best reliability,
@@ -1492,6 +2225,8 @@ impl ConnectOp {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
         }));
         Self {
             id,
@@ -1550,6 +2285,8 @@ impl ConnectOp {
                 observed_sent: false,
                 accepted_locally: false,
                 response_forwarded: false,
+                reject_retries: 0,
+                connect_failed_retries: 0,
             })));
         }
 
@@ -1926,13 +2663,58 @@ pub(crate) fn prepare_join_request(
     }
 }
 
+/// RAII guard that releases a pending reservation acquired by
+/// `join_ring_request_inner` only if the address still carries the exact
+/// monotonic reservation token we created. Prevents an exiting or timed-out
+/// round from wiping a fresher reservation made by an overlapping round.
+struct OwnedReservationGuard<'a> {
+    op_manager: &'a OpManager,
+    addr: SocketAddr,
+    token: u64,
+}
+
+impl<'a> OwnedReservationGuard<'a> {
+    fn new(op_manager: &'a OpManager, addr: SocketAddr, token: u64) -> Self {
+        Self {
+            op_manager,
+            addr,
+            token,
+        }
+    }
+}
+
+impl Drop for OwnedReservationGuard<'_> {
+    fn drop(&mut self) {
+        self.op_manager
+            .ring
+            .connection_manager
+            .release_pending_reservation_if_token(self.addr, self.token);
+    }
+}
+
 #[tracing::instrument(fields(peer = %op_manager.ring.connection_manager.pub_key), skip_all)]
 pub(crate) async fn join_ring_request(
     gateway: &PeerKeyLocation,
     op_manager: &OpManager,
     overall_timeout: Option<std::time::Duration>,
+    round_cancel: Option<tokio_util::sync::CancellationToken>,
 ) -> Result<(), OpError> {
+    join_ring_request_inner(gateway, op_manager, overall_timeout, true, round_cancel)
+        .await
+        .map(|_| ())
+}
+
+async fn join_ring_request_inner(
+    gateway: &PeerKeyLocation,
+    op_manager: &OpManager,
+    overall_timeout: Option<std::time::Duration>,
+    count_jitter_failure: bool,
+    round_cancel: Option<tokio_util::sync::CancellationToken>,
+) -> Result<usize, OpError> {
     use crate::node::ConnectionError;
+    if round_cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+        return Ok(0);
+    }
     let gateway_location = gateway.location().ok_or_else(|| {
         tracing::error!(
             phase = "error",
@@ -1946,13 +2728,14 @@ pub(crate) async fn join_ring_request(
         OpError::ConnError(ConnectionError::LocationUnknown)
     })?;
 
-    if !op_manager
+    let Some(token) = op_manager
         .ring
         .connection_manager
-        .should_accept(gateway_location, gateway_addr)
-    {
+        .should_accept_with_token(gateway_location, gateway_addr)
+    else {
         return Err(OpError::ConnError(ConnectionError::UnwantedConnection));
-    }
+    };
+    let _reservation_guard = OwnedReservationGuard::new(op_manager, gateway_addr, token);
 
     let own = op_manager.ring.connection_manager.own_location();
     let base_location = own.location().unwrap_or_else(Location::random);
@@ -2118,11 +2901,15 @@ pub(crate) async fn join_ring_request(
         op_manager,
         own,
         desired_location,
+        round_cancel,
         overall_timeout,
-        op_ctx_task::ClientConnectKind::Standard,
+        op_ctx_task::ClientConnectKind::Bootstrap,
     )
     .await;
-    if jittered.load(std::sync::atomic::Ordering::Relaxed) && !matches!(connected, Ok(n) if n > 0) {
+    if count_jitter_failure
+        && jittered.load(std::sync::atomic::Ordering::Relaxed)
+        && !matches!(connected, Ok(n) if n > 0)
+    {
         // A jittered attempt ended without a connection: the next one
         // jitters further (#4362). Gap-targeted attempts never touched the
         // counter, as before.
@@ -2131,7 +2918,7 @@ pub(crate) async fn join_ring_request(
             .connection_manager
             .increment_connect_jitter_failures(Instant::now());
     }
-    connected.map(|_| ())
+    connected
 }
 
 /// Resolve the socket address of a gateway selected for a version probe.
@@ -2150,33 +2937,176 @@ pub(crate) fn resolve_probe_gateway_addr(
     })
 }
 
-/// Initiate a CONNECT to a gateway for version discovery (#3677).
+/// Maximum time a periodic gateway version probe waits for the transient
+/// transport handshake to complete (#6703). Exceeds `GATEWAY_JOIN_BUDGET`
+/// (16 s) so a native-first dial that falls back to UDP completes before the
+/// probe times out.
+pub(crate) const GATEWAY_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Bound on waiting for the event loop to drop a version probe's transient
+/// gateway link (#6703).
+const PROBE_LINK_DROP_WAIT: Duration = Duration::from_secs(2);
+
+/// RAII guard that queues a best-effort `NodeEvent::DropProbeGatewayLink` if
+/// [`gateway_version_probe`] is cancelled while awaiting the dial callback.
+struct ProbeLinkCleanupGuard<'a> {
+    op_manager: &'a OpManager,
+    gateway_addr: SocketAddr,
+    armed: bool,
+}
+
+impl Drop for ProbeLinkCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && !self
+                .op_manager
+                .ring
+                .connection_manager
+                .has_connection_or_pending(self.gateway_addr)
+        {
+            let (done, _rx) = tokio::sync::mpsc::channel(1);
+            if let Err(e) = self
+                .op_manager
+                .try_notify_node_event(NodeEvent::DropProbeGatewayLink {
+                    addr: self.gateway_addr,
+                    done,
+                })
+            {
+                tracing::debug!(
+                    gateway = %self.gateway_addr,
+                    error = %e,
+                    "gateway version probe: could not queue link drop on cancellation"
+                );
+            }
+        }
+    }
+}
+
+/// Release a non-ring gateway link opened for a periodic version probe (#6703),
+/// so the gateway does not hold a transient slot until the zombie sweep. Never
+/// drops a ring connection, a pending ring reservation, or a link with another
+/// active dial or transaction (checked on the event loop).
+async fn drop_probe_gateway_link(
+    op_manager: &OpManager,
+    tx: Transaction,
+    gateway_addr: SocketAddr,
+) {
+    if op_manager
+        .ring
+        .connection_manager
+        .has_connection_or_pending(gateway_addr)
+    {
+        return;
+    }
+    let (done, mut dropped) = tokio::sync::mpsc::channel(1);
+    if let Err(e) = op_manager.try_notify_node_event(NodeEvent::DropProbeGatewayLink {
+        addr: gateway_addr,
+        done,
+    }) {
+        tracing::debug!(
+            %tx,
+            gateway = %gateway_addr,
+            error = %e,
+            "gateway version probe: could not queue drop of probe gateway link"
+        );
+        return;
+    }
+    if tokio::time::timeout(PROBE_LINK_DROP_WAIT, dropped.recv())
+        .await
+        .is_err()
+    {
+        tracing::debug!(
+            %tx,
+            gateway = %gateway_addr,
+            "gateway version probe: probe gateway link drop not confirmed in time; continuing"
+        );
+    }
+}
+
+/// Probe a gateway for its protocol version via a handshake-only transient
+/// transport dial (#3677, #6703).
 ///
-/// Skips `should_accept()` so the probe runs even when the ring is full.
-/// The transport handshake exchanges version info via `report_peer_version()`
-/// / `signal_urgent_update()`. Called periodically from `connection_maintenance`.
+/// Both QUIC-native (`Hello` exchange, via `report_peer_version()` /
+/// `signal_urgent_update()`, or `signal_version_mismatch()` on
+/// `VersionIncompatible`) and legacy UDP (`AckConnectionV2` via
+/// `report_peer_version()`, or `SymmetricMessage::ack_error` via
+/// `signal_version_mismatch()`) exchange version info during the transport
+/// handshake before any application message is sent. Probing at the transport
+/// layer skips `ConnectMsg::Request` (so unsaturated or lattice-active gateways
+/// never promote the prober into their ring) and closes the probe-only
+/// transient link as soon as the handshake finishes, freeing the gateway's
+/// transient slot in ~1 RTT over QUIC-native instead of holding it until the
+/// zombie sweep.
+///
+/// Called periodically from `Ring::connection_maintenance`. Skips dialing when
+/// the gateway is already connected or has a pending dial.
+///
+/// # Cancellation safety
+///
+/// Cancellation-safe: `ProbeLinkCleanupGuard` is declared before the dial
+/// callback receiver `rx`, so dropping the future closes `rx` before queuing
+/// `NodeEvent::DropProbeGatewayLink`. If the dial is still in flight when
+/// cancelled, `handle_successful_connection` sees the closed callback and
+/// closes the probe-only link immediately on establishment.
 #[tracing::instrument(fields(peer = %op_manager.ring.connection_manager.pub_key), skip_all)]
 pub(crate) async fn gateway_version_probe(
     gateway: &PeerKeyLocation,
     op_manager: &OpManager,
 ) -> Result<(), OpError> {
     let gateway_addr = resolve_probe_gateway_addr(gateway)?;
+    if op_manager
+        .ring
+        .connection_manager
+        .has_connection_or_pending(gateway_addr)
+    {
+        return Ok(());
+    }
 
-    let own = op_manager.ring.connection_manager.own_location();
-    let desired_location = own.location().unwrap_or_else(Location::random);
+    // Declare `cleanup` BEFORE `rx` so Rust's reverse-declaration drop order
+    // closes `rx` before `ProbeLinkCleanupGuard::drop` queues
+    // `DropProbeGatewayLink` on cancellation (#6703).
+    let mut cleanup = ProbeLinkCleanupGuard {
+        op_manager,
+        gateway_addr,
+        armed: false,
+    };
 
     let tx = Transaction::new::<ConnectMsg>();
-    op_ctx_task::start_client_connect(
-        tx,
-        gateway.clone(),
-        gateway_addr,
-        op_manager,
-        own,
-        desired_location,
-        None,
-        op_ctx_task::ClientConnectKind::VersionProbe,
-    )
-    .await
+    let (callback, mut rx) = tokio::sync::mpsc::channel(1);
+    op_manager
+        .notify_node_event(NodeEvent::ProbeGatewayVersion {
+            gateway: gateway.clone(),
+            tx,
+            callback,
+        })
+        .await?;
+    cleanup.armed = true;
+
+    let connected_addr = match tokio::time::timeout(GATEWAY_VERSION_PROBE_TIMEOUT, rx.recv()).await
+    {
+        Ok(Some(Ok((addr, _)))) => Some(addr),
+        Ok(Some(Err(_))) | Ok(None) => None,
+        Err(_) => {
+            tracing::debug!(
+                %tx,
+                gateway = %gateway_addr,
+                timeout_secs = GATEWAY_VERSION_PROBE_TIMEOUT.as_secs(),
+                "gateway version probe timed out waiting for handshake"
+            );
+            Some(gateway_addr)
+        }
+    };
+    // Close `rx` BEFORE disarming and queuing `DropProbeGatewayLink` so an
+    // in-flight dial completing after timeout sees `callback.is_closed()` and
+    // tears down the probe-only connection immediately instead of delivering to
+    // an abandoned receiver (#6703).
+    drop(rx);
+    cleanup.armed = false;
+
+    if let Some(addr) = connected_addr {
+        drop_probe_gateway_link(op_manager, tx, addr).await;
+    }
+    Ok(())
 }
 
 /// When a gateway is in backoff but the node already has ring connections,
@@ -2309,11 +3239,29 @@ pub(crate) async fn initial_join_procedure(
                             // Driver returns Ok(()) on internal timeout
                             // — same outcome as the legacy "timed out"
                             // branch.
-                            match join_ring_request(&peer, &op_mgr, Some(CACHED_PEER_TIMEOUT)).await
+                            match join_ring_request_inner(
+                                &peer,
+                                &op_mgr,
+                                Some(CACHED_PEER_TIMEOUT),
+                                false,
+                                None,
+                            )
+                            .await
                             {
-                                Ok(()) => {
-                                    tracing::info!(peer = %peer, "Reconnected to cached peer");
+                                Ok(n) if n > 0 => {
+                                    tracing::info!(
+                                        peer = %peer,
+                                        connected = n,
+                                        "Reconnected to cached peer"
+                                    );
                                     true
+                                }
+                                Ok(_) => {
+                                    tracing::debug!(
+                                        peer = %peer,
+                                        "Cached peer reconnection timed out without establishing a ring connection"
+                                    );
+                                    false
                                 }
                                 Err(e) => {
                                     tracing::debug!(
@@ -2384,6 +3332,13 @@ pub(crate) async fn initial_join_procedure(
             } else {
                 None
             };
+            if bootstrap_round.is_some() {
+                let owned = op_manager.bootstrap_pacer.lock().take_owned_reservations();
+                op_manager
+                    .ring
+                    .connection_manager
+                    .clear_owned_reservations(&owned);
+            }
             // A paced round's joins were spawned; the pacer spaces the next.
             let mut round_issued = false;
 
@@ -2404,7 +3359,7 @@ pub(crate) async fn initial_join_procedure(
                 round_recorded = true;
             };
 
-            let unconnected_gateways: Vec<_> =
+            let mut unconnected_gateways: Vec<_> =
                 op_manager.ring.is_not_connected(gateways.iter()).collect();
 
             tracing::debug!(
@@ -2413,7 +3368,7 @@ pub(crate) async fn initial_join_procedure(
                 unconnected_gateways.len()
             );
 
-            let unconnected_count = unconnected_gateways.len();
+            let mut unconnected_count = unconnected_gateways.len();
 
             // When fully isolated (0 connections) but all gateways appear "connected/pending",
             // force-clear stale pending reservations so gateways become retryable immediately.
@@ -2424,15 +3379,21 @@ pub(crate) async fn initial_join_procedure(
             if open_conns == 0 && unconnected_count == 0 {
                 let gateway_addrs: Vec<_> =
                     gateways.iter().filter_map(|gw| gw.socket_addr()).collect();
-                op_manager
+                let cleared = op_manager
                     .ring
                     .connection_manager
                     .clear_pending_reservations_for(&gateway_addrs);
-                tracing::warn!(
-                    total_gateways = gateways.len(),
-                    "Fully isolated: cleared stale gateway reservations to unblock recovery"
-                );
-                // Don't clear gateway backoff here — let the normal exponential backoff
+                if cleared > 0 {
+                    tracing::warn!(
+                        cleared,
+                        total_gateways = gateways.len(),
+                        "Fully isolated: cleared stale gateway reservations to unblock recovery"
+                    );
+                    unconnected_gateways =
+                        op_manager.ring.is_not_connected(gateways.iter()).collect();
+                    unconnected_count = unconnected_gateways.len();
+                }
+                // Don't clear gateway backoff here: let the normal exponential backoff
                 // control retry timing to avoid thundering herd when multiple peers lose
                 // connectivity simultaneously. The 120-second isolation recovery in
                 // connection_maintenance resets both backoff and reservations periodically.
@@ -2557,6 +3518,7 @@ pub(crate) async fn initial_join_procedure(
                     number_of_parallel_connections.min(eligible_count),
                     unconnected_count - eligible_count
                 );
+                let round_cancel = bootstrap_round.as_ref().map(|r| r.cancel_token());
                 let select_all = FuturesUnordered::new();
                 for gateway in eligible_gateways
                     .into_iter()
@@ -2571,9 +3533,10 @@ pub(crate) async fn initial_join_procedure(
                     }
                     let gateway = gateway.clone();
                     let op_manager = op_manager.clone();
+                    let round_cancel = round_cancel.clone();
                     select_all.push(async move {
                         (
-                            join_ring_request(&gateway, &op_manager, None).await,
+                            join_ring_request(&gateway, &op_manager, None, round_cancel).await,
                             gateway,
                         )
                     });
@@ -2650,6 +3613,7 @@ pub(crate) async fn initial_join_procedure(
                         total_gateways = gateways.len(),
                         "Routing CONNECTs through connected gateways"
                     );
+                    let round_cancel = bootstrap_round.as_ref().map(|r| r.cancel_token());
                     let select_all = FuturesUnordered::new();
                     for gateway in eligible
                         .into_iter()
@@ -2658,9 +3622,10 @@ pub(crate) async fn initial_join_procedure(
                     {
                         let gateway = gateway.clone();
                         let op_manager = op_manager.clone();
+                        let round_cancel = round_cancel.clone();
                         select_all.push(async move {
                             (
-                                join_ring_request(&gateway, &op_manager, None).await,
+                                join_ring_request(&gateway, &op_manager, None, round_cancel).await,
                                 gateway,
                             )
                         });
@@ -2933,7 +3898,7 @@ mod tests {
 
     /// While isolated the maintenance loop sends no version probe (#5858):
     /// the paced bootstrap rounds already reach the gateways, and an unpaced
-    /// probe CONNECT would be a request the pacer does not count.
+    /// probe dial next to them would contend with bootstrap.
     #[test]
     fn maintenance_skips_version_probes_while_isolated() {
         const RING: &str = include_str!("../ring.rs");
@@ -3143,7 +4108,10 @@ mod tests {
                     )
                     .expect("OpManager"),
                 );
-                op_manager.ring.attach_op_manager(&op_manager);
+                // Do not attach op_manager to ring here: connection_maintenance's
+                // periodic isolation recovery calls backoff_reset() every 30s and
+                // cancels saturated rounds, whereas this test pins initial_join_procedure's
+                // round cap and slot-release behavior in isolation.
                 op_manager
                     .ring
                     .connection_manager
@@ -3182,7 +4150,7 @@ mod tests {
                             held.push(reply);
                         }
                     };
-                collect_until(Duration::from_secs(50), &mut requests, &mut held).await;
+                collect_until(Duration::from_secs(85), &mut requests, &mut held).await;
 
                 let rounds = |requests: &[Duration]| {
                     let mut starts: Vec<Duration> = Vec::new();
@@ -3218,11 +4186,11 @@ mod tests {
                 // close): its slot frees, and the next round follows at once,
                 // the backoff having long passed.
                 held.drain(..2);
-                collect_until(Duration::from_secs(60), &mut requests, &mut held).await;
+                collect_until(Duration::from_secs(95), &mut requests, &mut held).await;
                 handle.abort();
                 let after: Vec<_> = requests
                     .iter()
-                    .filter(|t| **t >= Duration::from_secs(50))
+                    .filter(|t| **t >= Duration::from_secs(85))
                     .collect();
                 assert_eq!(
                     after.len(),
@@ -3230,7 +4198,7 @@ mod tests {
                     "a freed slot must start one more round; requests at {requests:?}"
                 );
                 assert!(
-                    after.iter().all(|t| **t < Duration::from_secs(53)),
+                    after.iter().all(|t| **t < Duration::from_secs(88)),
                     "the round must follow the freed slot promptly; requests at {requests:?}"
                 );
                 drop(held);
@@ -3380,7 +4348,7 @@ mod tests {
     /// Short-timeout `join_ring_request`: the result is irrelevant (nothing
     /// answers), only whether the attempt was counted.
     async fn dial(gateway: &PeerKeyLocation, op_manager: &OpManager) {
-        join_ring_request(gateway, op_manager, Some(Duration::from_millis(100)))
+        join_ring_request(gateway, op_manager, Some(Duration::from_millis(100)), None)
             .await
             .ok();
     }
@@ -3399,8 +4367,12 @@ mod tests {
             tokio::time::pause();
             let cm = &op_manager.ring.connection_manager;
             let gateway = bootstrap_gateway(24871);
-            let attempt =
-                join_ring_request(&gateway, &op_manager, Some(Duration::from_millis(300)));
+            let attempt = join_ring_request(
+                &gateway,
+                &op_manager,
+                Some(Duration::from_millis(300)),
+                None,
+            );
             let during = async {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 cm.connect_jitter_failure_count()
@@ -3434,19 +4406,24 @@ mod tests {
                 ));
             }
             let gateway = bootstrap_gateway(24872);
-            join_ring_request(&gateway, &op_manager, Some(Duration::from_millis(300)))
-                .await
-                .ok();
+            join_ring_request(
+                &gateway,
+                &op_manager,
+                Some(Duration::from_millis(300)),
+                None,
+            )
+            .await
+            .ok();
             assert_eq!(cm.connect_jitter_failure_count(), 0);
         });
     }
 
     /// #5858: `connect_attempts_before_first_connection` counts exactly one
     /// per `join_ring_request` that issues a CONNECT, and nothing else. The
-    /// gateway version probe goes through the same `start_client_connect` and
-    /// must NOT count (it is not an attempt to obtain a first connection), nor
-    /// may a join refused before it issues (`UnwantedConnection`). Lattice
-    /// probes and ring acquisition do not pass through `join_ring_request`.
+    /// gateway version probe runs via a handshake-only transient dial and must
+    /// NOT count (it is not an attempt to obtain a first connection), nor may a
+    /// join refused before it issues (`UnwantedConnection`). Lattice probes and
+    /// ring acquisition do not pass through `join_ring_request`.
     #[test]
     fn join_attempts_counted_once_per_dial_and_not_for_probes() {
         with_network_status_lock(async {
@@ -3498,7 +4475,7 @@ mod tests {
                 false
             ));
             let refused =
-                join_ring_request(&gw_d, &op_manager, Some(Duration::from_millis(100))).await;
+                join_ring_request(&gw_d, &op_manager, Some(Duration::from_millis(100)), None).await;
             assert!(
                 matches!(
                     refused,
@@ -3987,6 +4964,411 @@ mod tests {
     }
 
     #[test]
+    fn cached_peer_timeout_does_not_log_reconnected_or_increment_jitter_failures() {
+        with_network_status_lock(async {
+            tokio::time::pause();
+            let cached_peer = bootstrap_gateway(25901);
+            let cached_addr = cached_peer.socket_addr().unwrap();
+
+            let config_args = crate::config::ConfigArgs {
+                id: Some("cached-peer-timeout-no-false-log".to_string()),
+                mode: Some(crate::contract::OperationMode::Local),
+                ..Default::default()
+            };
+            let node_config =
+                crate::node::NodeConfig::new(config_args.build().await.expect("Config"))
+                    .await
+                    .expect("NodeConfig");
+            let (notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+            let (ops_ch_channel, ch_channel, _wait_for_event) =
+                crate::contract::contract_handler_channel();
+            let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+            let (result_router_tx, result_router_rx) = tokio::sync::mpsc::channel(100);
+            let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+            let op_manager = Arc::new(
+                OpManager::new(
+                    notification_tx,
+                    ops_ch_channel,
+                    &node_config,
+                    crate::tracing::DynamicRegister::new(vec![]),
+                    connection_manager,
+                    result_router_tx,
+                    &task_monitor,
+                )
+                .expect("OpManager"),
+            );
+            op_manager.ring.attach_op_manager(&op_manager);
+            op_manager
+                .ring
+                .connection_manager
+                .set_own_addr_local_for_test("127.0.0.1:14901".parse().unwrap());
+            let cache_dir = op_manager
+                .ring
+                .peer_cache_dir
+                .as_ref()
+                .expect("non-gateway node has peer_cache_dir");
+            std::fs::create_dir_all(cache_dir).expect("create peer_cache_dir");
+            let cache = crate::ring::peer_cache::PeerCache {
+                peers: vec![crate::ring::peer_cache::CachedPeer {
+                    pub_key: cached_peer.pub_key().clone(),
+                    addr: cached_addr,
+                    saved_at: std::time::SystemTime::now(),
+                }],
+            };
+            cache.save(cache_dir).expect("save peer cache");
+            let crate::node::EventLoopNotificationsReceiver {
+                notifications_receiver,
+                mut op_execution_receiver,
+            } = notification_rx;
+            std::mem::forget((ch_channel, result_router_rx, notifications_receiver));
+
+            // 1. Direct unit check of join_ring_request_inner: count_jitter_failure=false
+            // leaves connect_jitter_failures at 0 and releases its own reservation on exit.
+            let op_mgr_direct = op_manager.clone();
+            let peer_direct = cached_peer.clone();
+            let direct_task = tokio::spawn(async move {
+                join_ring_request_inner(
+                    &peer_direct,
+                    &op_mgr_direct,
+                    Some(Duration::from_millis(50)),
+                    false,
+                    None,
+                )
+                .await
+            });
+            let (held_direct, _msg, target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution_receiver.recv())
+                    .await
+                    .expect("direct request sent")
+                    .expect("channel open");
+            assert_eq!(target, Some(cached_addr));
+            let direct_connected = tokio::time::timeout(Duration::from_secs(1), direct_task)
+                .await
+                .expect("direct task exits on timeout")
+                .expect("no panic")
+                .expect("timeout returns Ok(0)");
+            drop(held_direct);
+            assert_eq!(direct_connected, 0);
+            assert!(
+                !op_manager
+                    .ring
+                    .connection_manager
+                    .has_connection_or_pending(cached_addr),
+                "OwnedReservationGuard must release reservation on timeout exit"
+            );
+            assert_eq!(
+                op_manager
+                    .ring
+                    .connection_manager
+                    .connect_jitter_failures_at(Instant::now()),
+                0,
+                "cached-peer attempt with count_jitter_failure=false must not increment jitter failures"
+            );
+
+            // 1b. Contrast: count_jitter_failure=true increments connect_jitter_failures to 1,
+            // AND overlapping round's newer reservation is NOT wiped when the older round exits.
+            let gw_overlap = bootstrap_gateway(25909);
+            let gw_overlap_addr = gw_overlap.socket_addr().unwrap();
+            let op_mgr_r1 = op_manager.clone();
+            let peer_r1 = gw_overlap.clone();
+            let r1_task = tokio::spawn(async move {
+                join_ring_request_inner(
+                    &peer_r1,
+                    &op_mgr_r1,
+                    Some(Duration::from_millis(80)),
+                    true,
+                    None,
+                )
+                .await
+            });
+            let (held_r1, _msg, target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution_receiver.recv())
+                    .await
+                    .expect("round 1 request sent")
+                    .expect("channel open");
+            assert_eq!(target, Some(gw_overlap_addr));
+            // Simulate Round 2 clearing Round 1's reservation and inserting a fresher one.
+            op_manager
+                .ring
+                .connection_manager
+                .clear_pending_reservations_for(&[gw_overlap_addr]);
+            assert!(
+                op_manager
+                    .ring
+                    .connection_manager
+                    .should_accept(Location::from_address(&gw_overlap_addr), gw_overlap_addr)
+            );
+            let r2_token = op_manager
+                .ring
+                .connection_manager
+                .pending_reservation_token(gw_overlap_addr)
+                .expect("round 2 reservation token");
+            let r1_res = tokio::time::timeout(Duration::from_secs(1), r1_task)
+                .await
+                .expect("round 1 exits on timeout")
+                .expect("no panic")
+                .expect("timeout returns Ok(0)");
+            drop(held_r1);
+            assert_eq!(r1_res, 0);
+            assert_eq!(
+                op_manager
+                    .ring
+                    .connection_manager
+                    .pending_reservation_token(gw_overlap_addr),
+                Some(r2_token),
+                "round 1 exit must NOT wipe round 2's fresher reservation token"
+            );
+            assert_eq!(
+                op_manager
+                    .ring
+                    .connection_manager
+                    .connect_jitter_failures_at(Instant::now()),
+                1,
+                "count_jitter_failure=true must increment connect_jitter_failures"
+            );
+            op_manager
+                .ring
+                .connection_manager
+                .release_pending_reservation(gw_overlap_addr);
+            // 1c. Pre-cancelled round_cancel short-circuits before reserving or sending.
+            let pre_cancelled = tokio_util::sync::CancellationToken::new();
+            pre_cancelled.cancel();
+            let skipped_gw = bootstrap_gateway(25911);
+            let skipped_addr = skipped_gw.socket_addr().unwrap();
+            let skipped_res = join_ring_request_inner(
+                &skipped_gw,
+                &op_manager,
+                Some(Duration::from_millis(50)),
+                true,
+                Some(pre_cancelled),
+            )
+            .await
+            .expect("pre-cancelled join returns Ok(0)");
+            assert_eq!(skipped_res, 0);
+            assert!(
+                !op_manager
+                    .ring
+                    .connection_manager
+                    .has_connection_or_pending(skipped_addr),
+                "pre-cancelled join must not create a pending reservation"
+            );
+            assert!(
+                op_execution_receiver.try_recv().is_err(),
+                "pre-cancelled join must not emit a ConnectMsg::Request"
+            );
+
+            // Reset jitter failures so section 2 verifies cached-peer phase keeps it unchanged.
+            let jitter_before_cached = op_manager
+                .ring
+                .connection_manager
+                .connect_jitter_failures_at(Instant::now());
+
+            // 2. Full initial_join_procedure cached-peer phase: timeout logs
+            // successes=0, never logs "Reconnected to cached peer", and keeps
+            // connect_jitter_failures unchanged.
+            let gateways = vec![bootstrap_gateway(25902)];
+            let (logs, guard) = crate::util::test_log_capture::install();
+            let handle = initial_join_procedure(op_manager.clone(), &gateways)
+                .await
+                .expect("spawn join procedure");
+            let (held_cached, _msg, target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution_receiver.recv())
+                    .await
+                    .expect("cached peer connect sent")
+                    .expect("channel open");
+            assert_eq!(target, Some(cached_addr));
+            // Wait past CACHED_PEER_TIMEOUT (5s in paused time) until gateway round starts.
+            let (_held_gw, _gw_msg, gw_target) =
+                tokio::time::timeout(Duration::from_secs(10), op_execution_receiver.recv())
+                    .await
+                    .expect("gateway bootstrap starts after cached peer timeout")
+                    .expect("channel open");
+            assert_eq!(gw_target, gateways[0].socket_addr());
+            handle.abort();
+            drop(held_cached);
+            drop(guard);
+
+            assert_eq!(
+                op_manager
+                    .ring
+                    .connection_manager
+                    .connect_jitter_failures_at(Instant::now()),
+                jitter_before_cached,
+                "cached-peer timeout in initial_join_procedure must not pollute connect_jitter_failures"
+            );
+            let captured = logs.lock().unwrap();
+            assert!(
+                captured.iter().any(|line| {
+                    line.contains("Cached peer reconnection complete")
+                        && line.contains("successes=0")
+                }),
+                "cached peer completion must report successes=0 on timeout; captured: {captured:?}"
+            );
+            assert!(
+                !captured
+                    .iter()
+                    .any(|line| line.contains("Reconnected to cached peer")),
+                "timed-out cached peer must NEVER log 'Reconnected to cached peer'; captured: {captured:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn isolated_second_round_clears_owned_reservations_without_spurious_warn() {
+        with_network_status_lock(async {
+            tokio::time::pause();
+            let config_args = crate::config::ConfigArgs {
+                id: Some("isolated-owned-res-no-warn".to_string()),
+                mode: Some(crate::contract::OperationMode::Local),
+                ..Default::default()
+            };
+            let node_config =
+                crate::node::NodeConfig::new(config_args.build().await.expect("Config"))
+                    .await
+                    .expect("NodeConfig");
+            let (notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+            let (ops_ch_channel, ch_channel, _wait_for_event) =
+                crate::contract::contract_handler_channel();
+            let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+            let (result_router_tx, result_router_rx) = tokio::sync::mpsc::channel(100);
+            let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+            let op_manager = Arc::new(
+                OpManager::new(
+                    notification_tx,
+                    ops_ch_channel,
+                    &node_config,
+                    crate::tracing::DynamicRegister::new(vec![]),
+                    connection_manager,
+                    result_router_tx,
+                    &task_monitor,
+                )
+                .expect("OpManager"),
+            );
+            op_manager.ring.attach_op_manager(&op_manager);
+            op_manager
+                .ring
+                .connection_manager
+                .set_own_addr_local_for_test("127.0.0.1:14902".parse().unwrap());
+            let crate::node::EventLoopNotificationsReceiver {
+                notifications_receiver,
+                mut op_execution_receiver,
+            } = notification_rx;
+            std::mem::forget((ch_channel, result_router_rx, notifications_receiver));
+
+            let gateways = vec![bootstrap_gateway(25910)];
+            let (logs, guard) = crate::util::test_log_capture::install();
+            let handle = initial_join_procedure(op_manager.clone(), &gateways)
+                .await
+                .expect("spawn join procedure");
+
+            // Collect 2 rounds while holding Round 1's reply channel open so its
+            // owned pending reservation is still present when Round 2 begins.
+            let mut held = Vec::new();
+            for _ in 0..2 {
+                let (reply, _msg, target) =
+                    tokio::time::timeout(Duration::from_secs(15), op_execution_receiver.recv())
+                        .await
+                        .expect("round CONNECT sent")
+                        .expect("channel open");
+                assert_eq!(target, gateways[0].socket_addr());
+                held.push(reply);
+            }
+            handle.abort();
+            drop(guard);
+            drop(held);
+
+            let totals = RoundTotals::read();
+            assert_eq!(
+                totals.gateway, 2,
+                "both rounds must be classified as ConnectIssuedGateway; got {totals:?}"
+            );
+            assert_eq!(
+                totals.routed, 0,
+                "second round must NOT fall through to ConnectIssuedRouted; got {totals:?}"
+            );
+            let captured = logs.lock().unwrap();
+            assert!(
+                captured
+                    .iter()
+                    .filter(|line| line.contains("Attempting connection to gateway"))
+                    .count()
+                    >= 2,
+                "both rounds must take the gateway-dial branch; captured: {captured:?}"
+            );
+            assert!(
+                !captured.iter().any(|line| {
+                    line.contains("Fully isolated: cleared stale gateway reservations")
+                }),
+                "owned reservations from Round 1 must NOT trigger spurious WARN on Round 2; captured: {captured:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn isolated_non_owned_reservations_warn_once_and_route_as_gateway_round() {
+        with_network_status_lock(async {
+            tokio::time::pause();
+            let op_manager =
+                bootstrap_test_op_manager("isolated-non-owned-res", "127.0.0.1:14903").await;
+            let gateways = vec![bootstrap_gateway(25920)];
+            let gw_addr = gateways[0].socket_addr().unwrap();
+            // Inject a non-owned pending reservation (not recorded in bootstrap_pacer).
+            op_manager.ring.connection_manager.inject_reservation(
+                gw_addr,
+                Location::from_address(&gw_addr),
+                Instant::now(),
+            );
+            assert_eq!(op_manager.ring.is_not_connected(gateways.iter()).count(), 0);
+
+            let (logs, guard) = crate::util::test_log_capture::install();
+            let handle = initial_join_procedure(op_manager.clone(), &gateways)
+                .await
+                .expect("spawn join procedure");
+            let totals = wait_for_startup_round(Duration::from_secs(10)).await;
+            handle.abort();
+            drop(guard);
+
+            assert_eq!(
+                totals.gateway, 1,
+                "after clearing non-owned stale reservations, round must recompute and issue gateway round; got {totals:?}"
+            );
+            assert_eq!(
+                totals.routed, 0,
+                "must NOT misclassify recovered round as ConnectIssuedRouted; got {totals:?}"
+            );
+            let captured = logs.lock().unwrap();
+            let warn_count = captured
+                .iter()
+                .filter(|line| {
+                    line.starts_with("WARN ")
+                        && line.contains("Fully isolated: cleared stale gateway reservations")
+                        && line.contains("cleared=1")
+                })
+                .count();
+            assert_eq!(
+                warn_count, 1,
+                "clearing genuine non-owned stale reservation must emit WARN exactly once with cleared=1; captured: {captured:?}"
+            );
+
+            // Contrast: clearing once removes any reservation from the newly
+            // spawned round, and a subsequent call with no reservation present
+            // returns 0 (the `if cleared > 0` guard suppresses any WARN).
+            let _ = op_manager
+                .ring
+                .connection_manager
+                .clear_pending_reservations_for(&[gw_addr]);
+            assert_eq!(
+                op_manager
+                    .ring
+                    .connection_manager
+                    .clear_pending_reservations_for(&[gw_addr]),
+                0,
+                "no reservation remaining must return cleared=0"
+            );
+        });
+    }
+
+    #[test]
     fn resolve_probe_gateway_addr_returns_known_socket() {
         let pub_key = TransportKeypair::new().public().clone();
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 12345);
@@ -4024,6 +5406,29 @@ mod tests {
         native: Option<native::NativeReadiness>,
         holds_transport: bool,
         admission: Result<(), native::SetupAdmissionRefusal>,
+        /// When non-empty, replaces `next_hop`: selection returns the first
+        /// candidate that is neither visited nor excluded by the scope
+        /// filter, as the real context does. Used by the address-scope tests
+        /// (#6378).
+        next_hop_candidates: Vec<PeerKeyLocation>,
+        /// As `next_hop_candidates`, for the uphill selection.
+        uphill_candidates: Vec<PeerKeyLocation>,
+        /// Selection ignores the scope filter, as a `RelayContext` that
+        /// forgot it would: for the guard `handle_request` keeps itself.
+        ignore_scope: bool,
+        /// How many times `should_accept` was asked (the real one reserves a
+        /// connection slot each time it says yes).
+        should_accept_calls: std::cell::Cell<usize>,
+        /// Admit native setups through this real admission state instead of
+        /// `admission`, so a test can see slots taken and released.
+        real_admission: Option<std::sync::Arc<native::NativeConnectState>>,
+        /// What `should_accept_first_hop_fallback` answers (#6247, #6735).
+        accept_unreachable: bool,
+        /// Last [`FirstHopFallbackCause`] passed to `should_accept_first_hop_fallback`.
+        last_fallback_cause: std::cell::Cell<Option<FirstHopFallbackCause>>,
+        /// Failed-acceptor reports recorded for the joiner so far, as the
+        /// connection manager would count them across transactions.
+        unreachable_reports: std::cell::Cell<u32>,
     }
 
     impl TestRelayContext {
@@ -4036,7 +5441,67 @@ mod tests {
                 native: None,
                 holds_transport: false,
                 admission: Ok(()),
+                next_hop_candidates: Vec::new(),
+                uphill_candidates: Vec::new(),
+                ignore_scope: false,
+                should_accept_calls: std::cell::Cell::new(0),
+                real_admission: None,
+                accept_unreachable: true,
+                last_fallback_cause: std::cell::Cell::new(None),
+                unreachable_reports: std::cell::Cell::new(0),
             }
+        }
+
+        fn real_admission(mut self, state: std::sync::Arc<native::NativeConnectState>) -> Self {
+            self.real_admission = Some(state);
+            self
+        }
+
+        fn accept_unreachable(mut self, accept: bool) -> Self {
+            self.accept_unreachable = accept;
+            self
+        }
+
+        fn unreachable_reports(self, reports: u32) -> Self {
+            self.unreachable_reports.set(reports);
+            self
+        }
+
+        fn ignore_scope(mut self) -> Self {
+            self.ignore_scope = true;
+            self
+        }
+
+        fn next_hop_candidates(mut self, candidates: Vec<PeerKeyLocation>) -> Self {
+            self.next_hop_candidates = candidates;
+            self
+        }
+
+        fn uphill_candidates(mut self, candidates: Vec<PeerKeyLocation>) -> Self {
+            self.uphill_candidates = candidates;
+            self
+        }
+
+        /// Selection as the real context filters it: the first candidate
+        /// neither visited nor excluded by `scope`. With no candidate list the
+        /// fixed hop is used, under the same scope filter.
+        fn select(
+            candidates: &[PeerKeyLocation],
+            fixed: &Option<PeerKeyLocation>,
+            visited: &VisitedPeers,
+            scope: &ScopeFilter,
+        ) -> Option<PeerKeyLocation> {
+            if candidates.is_empty() {
+                return fixed.clone().filter(|hop| !scope.excludes(hop));
+            }
+            candidates
+                .iter()
+                .filter(|c| {
+                    c.socket_addr()
+                        .is_none_or(|addr| !visited.probably_visited(addr))
+                })
+                .find(|c| !scope.excludes(c))
+                .cloned()
         }
 
         /// What admitting a native setup answers.
@@ -4080,26 +5545,49 @@ mod tests {
         }
 
         fn should_accept(&self, _joiner: &KnownPeerKeyLocation) -> bool {
+            self.should_accept_calls
+                .set(self.should_accept_calls.get() + 1);
             self.accept
+        }
+
+        fn should_accept_first_hop_fallback(
+            &self,
+            _joiner: &KnownPeerKeyLocation,
+            cause: FirstHopFallbackCause,
+        ) -> bool {
+            self.last_fallback_cause.set(Some(cause));
+            self.accept_unreachable
+        }
+
+        fn record_unreachable_joiner_report(&self, _joiner_addr: SocketAddr) -> u32 {
+            let n = self.unreachable_reports.get() + 1;
+            self.unreachable_reports.set(n);
+            n
         }
 
         fn select_next_hop(
             &self,
             _desired_location: Location,
-            _visited: &VisitedPeers,
+            visited: &VisitedPeers,
+            scope: &ScopeFilter,
             _recency: &HashMap<PeerKeyLocation, Instant>,
             _estimator: &ConnectForwardEstimator,
         ) -> Option<PeerKeyLocation> {
-            self.next_hop.clone()
+            let inert = ScopeFilter::new(None, None, SocketAddr::from(([0, 0, 0, 0], 0)));
+            let scope = if self.ignore_scope { &inert } else { scope };
+            Self::select(&self.next_hop_candidates, &self.next_hop, visited, scope)
         }
 
         fn select_uphill_hop(
             &self,
             _desired_location: Location,
-            _visited: &VisitedPeers,
+            visited: &VisitedPeers,
+            scope: &ScopeFilter,
             _recency: &HashMap<PeerKeyLocation, Instant>,
         ) -> Option<PeerKeyLocation> {
-            self.uphill_hop.clone()
+            let inert = ScopeFilter::new(None, None, SocketAddr::from(([0, 0, 0, 0], 0)));
+            let scope = if self.ignore_scope { &inert } else { scope };
+            Self::select(&self.uphill_candidates, &self.uphill_hop, visited, scope)
         }
 
         fn native_readiness(&self) -> native::NativeReadiness {
@@ -4114,16 +5602,896 @@ mod tests {
             &self,
             joiner: &PeerKeyLocation,
         ) -> Result<native::SetupTicket, native::SetupAdmissionRefusal> {
+            if let Some(state) = &self.real_admission {
+                return state.admit_acceptor_setup(joiner.socket_addr());
+            }
             self.admission
                 .map(|()| native::SetupTicket::detached(joiner.socket_addr().expect("known")))
         }
 
         fn native_setup_room(
             &self,
-            _joiner: &PeerKeyLocation,
+            joiner: &PeerKeyLocation,
         ) -> Result<(), native::SetupAdmissionRefusal> {
+            if let Some(state) = &self.real_admission {
+                return state.acceptor_setup_room(joiner.socket_addr());
+            }
             self.admission
         }
+    }
+
+    fn peer_at(addr: &str) -> PeerKeyLocation {
+        let keypair = TransportKeypair::new();
+        PeerKeyLocation::new(keypair.public().clone(), addr.parse().unwrap())
+    }
+
+    /// A relay state for a CONNECT that arrived from `upstream`, whose joiner
+    /// did not know its own address (as every joiner sends it).
+    ///
+    /// The target sits opposite `PUBLIC_GATEWAY` on the ring: a random
+    /// target sometimes fell within `NEAR_TERMINUS_DISTANCE`, and the
+    /// probabilistic near-terminus accept on a forward then made the outcome
+    /// of a later re-run depend on the roll. A relay at another address may
+    /// still be near it, so a test there must not assert on `accept` after a
+    /// forward.
+    fn relay_state_from(upstream: &str) -> RelayState {
+        let joiner_key = TransportKeypair::new();
+        let gateway_loc = Location::from_address(&PUBLIC_GATEWAY.parse().unwrap());
+        RelayState {
+            upstream_addr: upstream.parse().unwrap(),
+            request: ConnectRequest {
+                desired_location: Location::new((gateway_loc.as_f64() + 0.5) % 1.0),
+                joiner: PeerKeyLocation::with_unknown_addr(joiner_key.public().clone()),
+                ttl: 5,
+                visited: VisitedPeers::default(),
+                uphill_budget: DEFAULT_UPHILL_BUDGET,
+                native_offer: None,
+            },
+            forwarded_to: None,
+            forwarded_at: None,
+            observed_sent: false,
+            accepted_locally: false,
+            response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
+        }
+    }
+
+    /// A first hop's relay state: the joiner's address is the upstream, filled
+    /// in from the packet source as `handle_request` does.
+    fn first_hop_state(upstream: &str) -> RelayState {
+        let mut state = relay_state_from(upstream);
+        state.request.joiner.set_addr(state.upstream_addr);
+        state
+    }
+
+    /// #6247: the first hop takes a joiner its acceptors could not reach once
+    /// the joiner has `UNREACHABLE_JOINER_MIN_REPORTS` backed reports, and not
+    /// before; and only once per transaction.
+    #[test]
+    fn first_hop_accepts_unreachable_joiner_at_the_report_threshold() {
+        let self_loc = peer_at("203.0.113.10:31337");
+        let ctx = TestRelayContext::new(self_loc.clone()).holds_transport(true);
+        let mut state = first_hop_state("198.51.100.20:40000");
+
+        for report in 1..UNREACHABLE_JOINER_MIN_REPORTS {
+            assert!(
+                state.accept_unreachable_joiner(&ctx, true).is_none(),
+                "no accept at report {report}"
+            );
+            assert!(!state.accepted_locally);
+        }
+        let accept = state
+            .accept_unreachable_joiner(&ctx, true)
+            .expect("accepts at the threshold");
+        assert_eq!(
+            ctx.unreachable_reports.get(),
+            UNREACHABLE_JOINER_MIN_REPORTS
+        );
+        assert!(state.accepted_locally);
+        assert_eq!(
+            ctx.last_fallback_cause.get(),
+            Some(FirstHopFallbackCause::UnreachableAcceptor),
+            "accept_unreachable_joiner must pass FirstHopFallbackCause::UnreachableAcceptor"
+        );
+        assert_eq!(accept.response.acceptor.pub_key(), self_loc.pub_key());
+        assert_eq!(accept.joiner.socket_addr(), Some(state.upstream_addr));
+        assert!(
+            state.accept_unreachable_joiner(&ctx, true).is_none(),
+            "accepts at most once per transaction"
+        );
+
+        // #6735: accept_rejected_joiner passes FirstHopFallbackCause::RepeatedRejected.
+        let mut rejected_state = first_hop_state("198.51.100.21:40000");
+        assert!(
+            rejected_state.accept_rejected_joiner(&ctx, true).is_some(),
+            "accept_rejected_joiner accepts once at threshold"
+        );
+        assert_eq!(
+            ctx.last_fallback_cause.get(),
+            Some(FirstHopFallbackCause::RepeatedRejected),
+            "accept_rejected_joiner must pass FirstHopFallbackCause::RepeatedRejected"
+        );
+    }
+
+    /// #6247: a `ConnectFailed` this node relayed no acceptor answer for is
+    /// not counted, since the joiner can send one at will.
+    #[test]
+    fn unbacked_connect_failed_is_not_counted() {
+        let ctx = TestRelayContext::new(peer_at("203.0.113.10:31337"))
+            .holds_transport(true)
+            .unreachable_reports(UNREACHABLE_JOINER_MIN_REPORTS - 1);
+        let mut state = first_hop_state("198.51.100.20:40000");
+        for _ in 0..UNREACHABLE_JOINER_MIN_REPORTS {
+            assert!(state.accept_unreachable_joiner(&ctx, false).is_none());
+        }
+        assert_eq!(
+            ctx.unreachable_reports.get(),
+            UNREACHABLE_JOINER_MIN_REPORTS - 1,
+            "an unbacked report was recorded"
+        );
+        assert!(!state.accepted_locally);
+    }
+
+    /// #6247: a node further along the route never takes the joiner this way
+    /// (it does not reach the joiner directly), and records nothing.
+    #[test]
+    fn non_first_hop_never_accepts_unreachable_joiner() {
+        let ctx = TestRelayContext::new(peer_at("203.0.113.10:31337"))
+            .holds_transport(true)
+            .unreachable_reports(UNREACHABLE_JOINER_MIN_REPORTS);
+        let mut state = relay_state_from("198.51.100.20:40000");
+        state
+            .request
+            .joiner
+            .set_addr("192.0.2.30:50000".parse().unwrap());
+        assert!(state.accept_unreachable_joiner(&ctx, true).is_none());
+        assert_eq!(
+            ctx.unreachable_reports.get(),
+            UNREACHABLE_JOINER_MIN_REPORTS
+        );
+        assert!(!state.accepted_locally);
+    }
+
+    /// #6247: no transport to the joiner, or the connection manager refuses
+    /// (no room, source bound, rate, blocklist), means no accept.
+    #[test]
+    fn first_hop_unreachable_joiner_accept_respects_transport_and_admission() {
+        let self_loc = peer_at("203.0.113.10:31337");
+        let mut state = first_hop_state("198.51.100.20:40000");
+        let no_transport = TestRelayContext::new(self_loc.clone())
+            .unreachable_reports(UNREACHABLE_JOINER_MIN_REPORTS);
+        assert!(
+            state
+                .accept_unreachable_joiner(&no_transport, true)
+                .is_none()
+        );
+        assert_eq!(
+            no_transport.unreachable_reports.get(),
+            UNREACHABLE_JOINER_MIN_REPORTS,
+            "a report was recorded for a joiner this node holds no transport to"
+        );
+        let refused = TestRelayContext::new(self_loc)
+            .holds_transport(true)
+            .unreachable_reports(UNREACHABLE_JOINER_MIN_REPORTS)
+            .accept_unreachable(false);
+        assert!(state.accept_unreachable_joiner(&refused, true).is_none());
+        assert!(!state.accepted_locally);
+    }
+
+    /// #6247: a first hop that already accepted the joiner does not accept
+    /// it again, by this path or by `handle_request` on a later re-route.
+    #[test]
+    fn first_hop_that_already_accepted_does_not_accept_again() {
+        let ctx = TestRelayContext::new(peer_at("203.0.113.10:31337"))
+            .holds_transport(true)
+            .unreachable_reports(UNREACHABLE_JOINER_MIN_REPORTS);
+        let mut state = first_hop_state("198.51.100.20:40000");
+        state
+            .accept_unreachable_joiner(&ctx, true)
+            .expect("accepts at the threshold");
+        assert!(state.accept_unreachable_joiner(&ctx, true).is_none());
+        let actions = run_relay(&mut state, &ctx);
+        assert!(
+            actions.accept.is_none(),
+            "handle_request accepted a joiner this node had already accepted"
+        );
+    }
+
+    /// #6247: the relay-level gate refuses a blocked joiner and one with no
+    /// transport at its own address.
+    #[test]
+    fn unreachable_joiner_gate_checks_blocklist_and_transport() {
+        let addr: SocketAddr = "198.51.100.20:40000".parse().unwrap();
+        let other: SocketAddr = "198.51.100.21:40000".parse().unwrap();
+        let blocked: std::collections::HashSet<SocketAddr> = [addr].into_iter().collect();
+        assert!(unreachable_joiner_gate(None, addr, true));
+        assert!(!unreachable_joiner_gate(None, addr, false));
+        assert!(!unreachable_joiner_gate(Some(&blocked), addr, true));
+        assert!(unreachable_joiner_gate(Some(&blocked), other, true));
+    }
+
+    /// #6247: each relayed acceptor answer backs exactly one report naming
+    /// that acceptor. An echo of the same report (a `ConnectFailed` sent back
+    /// up from downstream) and a report naming an acceptor whose answer was
+    /// never relayed are not backed.
+    #[test]
+    fn relayed_acceptors_back_one_report_each() {
+        let a: SocketAddr = "198.51.100.30:5000".parse().unwrap();
+        let b: SocketAddr = "198.51.100.31:5000".parse().unwrap();
+        let never: SocketAddr = "198.51.100.32:5000".parse().unwrap();
+        let mut relayed = RelayedAcceptors::default();
+        assert!(!relayed.take_backing(a), "nothing relayed yet");
+        relayed.relayed(Some(a));
+        relayed.relayed(Some(a));
+        relayed.relayed(None);
+        relayed.relayed(Some(b));
+        assert!(!relayed.take_backing(never));
+        assert!(relayed.take_backing(a));
+        assert!(
+            !relayed.take_backing(a),
+            "one answer must not back a second (echoed) report"
+        );
+        assert!(relayed.take_backing(b));
+        assert!(!relayed.take_backing(b));
+    }
+
+    /// #6247: a downstream peer sending many answers cannot grow the record
+    /// past its bound.
+    #[test]
+    fn relayed_acceptors_stay_bounded() {
+        let mut relayed = RelayedAcceptors::default();
+        for port in 0..(RelayedAcceptors::MAX as u16 + 10) {
+            relayed.relayed(Some(SocketAddr::from(([198, 51, 100, 40], port))));
+        }
+        assert_eq!(relayed.addrs.len(), RelayedAcceptors::MAX);
+    }
+
+    fn run_relay(state: &mut RelayState, ctx: &TestRelayContext) -> RelayActions {
+        let recency = HashMap::new();
+        let mut forward_attempts = HashMap::new();
+        let estimator = ConnectForwardEstimator::new();
+        state.handle_request(
+            ctx,
+            &recency,
+            &mut forward_attempts,
+            &estimator,
+            Instant::now(),
+        )
+    }
+
+    // The addresses below stand in for the #6378 incident: a gateway with a
+    // public address (TEST-NET-3), a joiner behind the same home router that
+    // the gateway sees through hairpin NAT as the router's LAN address, and
+    // peers elsewhere on the internet (TEST-NET-2).
+    const PUBLIC_GATEWAY: &str = "203.0.113.28:31336";
+    const HAIRPIN_JOINER: &str = "192.168.1.1:60454";
+    const PUBLIC_JOINER: &str = "198.51.100.20:40000";
+    const PUBLIC_PEER: &str = "198.51.100.7:50000";
+    const LAN_PEER: &str = "192.168.1.1:51000";
+
+    /// #6378: a gateway that sees a joiner only through hairpin NAT must not
+    /// introduce it to a peer on the internet, which would be told to punch
+    /// to the gateway's LAN address for it and never connect. With nowhere
+    /// in scope to route and no room to accept, it rejects, which makes the
+    /// joiner back off this gateway and route through another.
+    #[test]
+    fn hairpin_joiner_is_not_forwarded_to_a_public_peer() {
+        let mut state = relay_state_from(HAIRPIN_JOINER);
+        let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+            .accept(false)
+            .next_hop_candidates(vec![peer_at(PUBLIC_PEER)])
+            .uphill_candidates(vec![peer_at(PUBLIC_PEER)]);
+
+        let actions = run_relay(&mut state, &ctx);
+
+        assert!(
+            actions.forward.is_none(),
+            "a hairpin joiner must not be forwarded to a public peer, got {:?}",
+            actions.forward.map(|(peer, _)| peer.socket_addr())
+        );
+        assert!(actions.accept.is_none());
+        assert_eq!(
+            actions.rejected,
+            Some(RejectReason::JoinerOutOfScope),
+            "a reject the scope rule caused carries its own reason"
+        );
+    }
+
+    /// #6378: the gateway can still take a hairpin joiner itself, since it
+    /// holds the joiner's transport at that address.
+    #[test]
+    fn hairpin_joiner_is_accepted_by_the_gateway_itself() {
+        let mut state = relay_state_from(HAIRPIN_JOINER);
+        let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+            .accept(true)
+            .next_hop_candidates(vec![peer_at(PUBLIC_PEER)]);
+
+        let actions = run_relay(&mut state, &ctx);
+
+        assert!(actions.forward.is_none());
+        let accept = actions
+            .accept
+            .expect("the gateway accepts the joiner itself");
+        assert_eq!(
+            accept.joiner.socket_addr(),
+            Some(HAIRPIN_JOINER.parse().unwrap())
+        );
+    }
+
+    /// #6378, the mirror case: a gateway must not make a neighbour it sees
+    /// through hairpin NAT the acceptor for a joiner on the internet, since
+    /// it would report that neighbour to the joiner at the LAN address. It
+    /// passes over that neighbour to the next public one, and does not put
+    /// the passed-over neighbour in the forwarded request's visited set,
+    /// because it is still a good hop for joiners on its own LAN.
+    #[test]
+    fn public_joiner_skips_a_lan_neighbour_for_the_next_public_one() {
+        let mut state = relay_state_from(PUBLIC_JOINER);
+        let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+            .next_hop_candidates(vec![peer_at(LAN_PEER), peer_at(PUBLIC_PEER)]);
+
+        let actions = run_relay(&mut state, &ctx);
+
+        let (next, forwarded) = actions.forward.expect("forwards to the public peer");
+        assert_eq!(next.socket_addr(), Some(PUBLIC_PEER.parse().unwrap()));
+        assert!(
+            !forwarded
+                .visited
+                .probably_visited(LAN_PEER.parse().unwrap()),
+            "the passed-over neighbour must not leak into the forwarded visited set"
+        );
+        assert!(
+            !state
+                .request
+                .visited
+                .probably_visited(LAN_PEER.parse().unwrap()),
+            "nor into this relay's own visited set"
+        );
+    }
+
+    /// #6378: the uphill path, taken when the relay cannot accept at
+    /// terminus, applies the same rule.
+    #[test]
+    fn uphill_routing_skips_a_neighbour_in_another_scope() {
+        let mut state = relay_state_from(PUBLIC_JOINER);
+        let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+            .accept(false)
+            .uphill_candidates(vec![peer_at(LAN_PEER), peer_at(PUBLIC_PEER)]);
+
+        let actions = run_relay(&mut state, &ctx);
+
+        let (next, _) = actions.forward.expect("routes uphill to the public peer");
+        assert_eq!(next.socket_addr(), Some(PUBLIC_PEER.parse().unwrap()));
+    }
+
+    /// Public ends are paired as before: a public joiner goes to a public
+    /// neighbour.
+    #[test]
+    fn same_scope_public_ends_are_still_forwarded() {
+        let mut public = relay_state_from(PUBLIC_JOINER);
+        let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+            .next_hop_candidates(vec![peer_at(PUBLIC_PEER)]);
+        let (next, _) = run_relay(&mut public, &ctx)
+            .forward
+            .expect("a public joiner goes to a public neighbour");
+        assert_eq!(next.socket_addr(), Some(PUBLIC_PEER.parse().unwrap()));
+    }
+
+    /// The mirror side of #6378: a public joiner whose only neighbour is one
+    /// this relay sees on a LAN address is not handed that neighbour. The
+    /// relay accepts the joiner itself, or rejects with the scope reason.
+    #[test]
+    fn a_public_joiner_with_only_a_lan_neighbour_is_not_handed_it() {
+        let mut state = relay_state_from(PUBLIC_JOINER);
+        let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+            .accept(true)
+            .next_hop_candidates(vec![peer_at(LAN_PEER)])
+            .uphill_candidates(vec![peer_at(LAN_PEER)]);
+        let actions = run_relay(&mut state, &ctx);
+        assert!(
+            actions.forward.is_none(),
+            "must not forward to the LAN peer"
+        );
+        assert!(actions.accept.is_some(), "accepts the joiner itself");
+
+        let mut state = relay_state_from(PUBLIC_JOINER);
+        let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+            .accept(false)
+            .next_hop_candidates(vec![peer_at(LAN_PEER)])
+            .uphill_candidates(vec![peer_at(LAN_PEER)]);
+        let actions = run_relay(&mut state, &ctx);
+        assert!(
+            actions.forward.is_none(),
+            "must not route uphill to it either"
+        );
+        assert!(actions.accept.is_none());
+        assert_eq!(
+            actions.rejected,
+            Some(RejectReason::NoUphillPeers),
+            "a public joiner's reject keeps the topology reason"
+        );
+    }
+
+    /// A relay without a public address (an all-LAN network, loopback, every
+    /// simulation) applies no scope rule: mixed scopes there are how the
+    /// network is built, not a sign of hairpin NAT.
+    #[test]
+    fn a_relay_without_a_public_address_applies_no_scope_rule() {
+        for own in [
+            "192.168.1.10:31337",
+            "127.0.0.1:31337",
+            "[fd00::1]:31337",
+            "100.64.0.10:31337",
+            "169.254.0.10:31337",
+            "0.0.0.0:31337",
+            "[::]:31337",
+        ] {
+            let mut state = relay_state_from(HAIRPIN_JOINER);
+            let ctx =
+                TestRelayContext::new(peer_at(own)).next_hop_candidates(vec![peer_at(PUBLIC_PEER)]);
+            let (next, _) = run_relay(&mut state, &ctx)
+                .forward
+                .unwrap_or_else(|| panic!("relay at {own} forwards as before"));
+            assert_eq!(next.socket_addr(), Some(PUBLIC_PEER.parse().unwrap()));
+
+            // Nor does it refuse a private joiner another relay filled in.
+            let mut state = relay_state_with_joiner(HAIRPIN_JOINER, "198.51.100.99:31337");
+            let ctx = TestRelayContext::new(peer_at(own))
+                .accept(true)
+                .next_hop_candidates(vec![peer_at(PUBLIC_PEER)]);
+            let actions = run_relay(&mut state, &ctx);
+            assert_eq!(actions.rejected, None, "relay at {own} must not refuse");
+            assert!(
+                actions.forward.is_some() || actions.accept.is_some(),
+                "relay at {own} forwards or accepts as before"
+            );
+        }
+        // Nor does one that has not learned its own address yet.
+        let mut state = relay_state_from(HAIRPIN_JOINER);
+        let unknown = PeerKeyLocation::with_unknown_addr(TransportKeypair::new().public().clone());
+        let ctx = TestRelayContext::new(unknown).next_hop_candidates(vec![peer_at(PUBLIC_PEER)]);
+        let (next, _) = run_relay(&mut state, &ctx)
+            .forward
+            .expect("a relay with no known address forwards as before");
+        assert_eq!(next.socket_addr(), Some(PUBLIC_PEER.parse().unwrap()));
+        let mut state = relay_state_with_joiner(HAIRPIN_JOINER, "198.51.100.99:31337");
+        let unknown = PeerKeyLocation::with_unknown_addr(TransportKeypair::new().public().clone());
+        let ctx = TestRelayContext::new(unknown).next_hop_candidates(vec![peer_at(PUBLIC_PEER)]);
+        assert_eq!(run_relay(&mut state, &ctx).rejected, None);
+    }
+
+    /// In both production selectors the scope filter runs on the candidate
+    /// pool, before any scoring: an out-of-scope neighbour must never take
+    /// part in ranking, `filter_low_score_peers` or the uphill reliability
+    /// band, or it could push an in-scope peer out. Behavioural coverage of
+    /// the scored path needs a trained estimator; this pins the ordering.
+    #[test]
+    fn relay_env_filters_scope_before_scoring() {
+        const SOURCE: &str = include_str!("connect.rs");
+        let impl_at = SOURCE
+            .find("impl RelayContext for RelayEnv<'_> {")
+            .expect("RelayEnv's RelayContext impl");
+        let retain = "candidates.retain(|cand| !scope.excludes(cand));";
+        for selector in ["fn select_next_hop(", "fn select_uphill_hop("] {
+            let body = fn_body(&SOURCE[impl_at..], selector);
+            let pool = body
+                .find("routing_candidates(")
+                .unwrap_or_else(|| panic!("{selector} builds its pool"));
+            let filtered = body
+                .match_indices(retain)
+                .map(|(at, _)| at)
+                .find(|at| {
+                    let line_start = body[..*at].rfind('\n').map_or(0, |n| n + 1);
+                    body[line_start..*at].trim().is_empty()
+                })
+                .unwrap_or_else(|| panic!("{selector} must filter at statement position"));
+            let scoring = body
+                .find("scored")
+                .unwrap_or_else(|| panic!("{selector} scores candidates"));
+            assert!(
+                pool < filtered && filtered < scoring,
+                "{selector}: the scope filter must run on the pool before scoring"
+            );
+        }
+    }
+
+    /// A relay state for a CONNECT whose joiner address an earlier relay
+    /// already filled in, arriving from `upstream`.
+    fn relay_state_with_joiner(joiner: &str, upstream: &str) -> RelayState {
+        let mut state = relay_state_from(upstream);
+        state.request.joiner = peer_at(joiner);
+        state
+    }
+
+    /// #6378 at the second hop: a public relay receiving a request whose
+    /// joiner address is private, filled in by ANOTHER relay, cannot reach
+    /// that address and neither can any of its neighbours, its own LAN
+    /// peers included (the address names a host on the other relay's LAN).
+    /// It neither forwards nor accepts, and rejects.
+    #[test]
+    fn a_private_joiner_address_observed_elsewhere_is_rejected() {
+        let mut state = relay_state_with_joiner(HAIRPIN_JOINER, "198.51.100.99:31337");
+        let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+            .accept(true)
+            .next_hop_candidates(vec![peer_at(LAN_PEER), peer_at(PUBLIC_PEER)])
+            .uphill_candidates(vec![peer_at(LAN_PEER), peer_at(PUBLIC_PEER)]);
+
+        let actions = run_relay(&mut state, &ctx);
+
+        assert!(
+            actions.forward.is_none(),
+            "forwarded to {:?}",
+            actions.forward.map(|(peer, _)| peer.socket_addr())
+        );
+        assert!(actions.accept.is_none(), "must not accept it either");
+        assert_eq!(actions.rejected, Some(RejectReason::JoinerOutOfScope));
+    }
+
+    /// A private joiner the relay cannot accept is refused with the scope
+    /// reason whatever its remaining TTL or uphill budget: those gates would
+    /// otherwise report `TtlExhausted` or `UphillBudgetExhausted` for a
+    /// joiner that had no hop anyway.
+    #[test]
+    fn a_private_joiner_reject_carries_the_scope_reason_at_any_ttl_or_budget() {
+        for (ttl, budget) in [
+            (5, DEFAULT_UPHILL_BUDGET),
+            (1, DEFAULT_UPHILL_BUDGET),
+            (0, DEFAULT_UPHILL_BUDGET),
+            (5, 0),
+        ] {
+            let mut state = relay_state_from(HAIRPIN_JOINER);
+            state.request.ttl = ttl;
+            state.request.uphill_budget = budget;
+            let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY)).accept(false);
+            let actions = run_relay(&mut state, &ctx);
+            assert!(actions.forward.is_none());
+            assert_eq!(
+                actions.rejected,
+                Some(RejectReason::JoinerOutOfScope),
+                "ttl {ttl}, uphill budget {budget}"
+            );
+        }
+    }
+
+    /// The scope reason marks private joiners only. A public joiner at a
+    /// public relay whose only neighbour is on a LAN address is a topology
+    /// reject, or every public relay with a LAN neighbour would report its
+    /// routine rejects as scope refusals and hide the #6378 signal.
+    #[test]
+    fn a_public_joiner_reject_never_carries_the_scope_reason() {
+        for uphill in [vec![], vec![peer_at(LAN_PEER)]] {
+            let mut state = relay_state_from(PUBLIC_JOINER);
+            let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+                .accept(false)
+                .uphill_candidates(uphill.clone());
+            let actions = run_relay(&mut state, &ctx);
+            assert!(actions.forward.is_none());
+            assert_eq!(
+                actions.rejected,
+                Some(RejectReason::NoUphillPeers),
+                "{} uphill candidates",
+                uphill.len()
+            );
+        }
+    }
+
+    /// A relay whose own address is public IPv6 (a dual-stack gateway)
+    /// applies the rule as an IPv4 one does.
+    #[test]
+    fn a_relay_with_a_public_ipv6_address_applies_the_rule() {
+        let mut state = relay_state_from(HAIRPIN_JOINER);
+        let ctx = TestRelayContext::new(peer_at("[2001:db8::28]:31337"))
+            .accept(false)
+            .next_hop_candidates(vec![peer_at(PUBLIC_PEER)])
+            .uphill_candidates(vec![peer_at(PUBLIC_PEER)]);
+        let actions = run_relay(&mut state, &ctx);
+        assert!(actions.forward.is_none());
+        assert_eq!(actions.rejected, Some(RejectReason::JoinerOutOfScope));
+    }
+
+    /// `handle_request` never forwards a private joiner itself, even through
+    /// a `RelayContext` whose selection ignores the scope filter.
+    #[test]
+    fn a_private_joiner_is_not_forwarded_even_if_selection_ignores_scope() {
+        let mut state = relay_state_from(HAIRPIN_JOINER);
+        let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+            .accept(true)
+            .ignore_scope()
+            .next_hop_candidates(vec![peer_at(PUBLIC_PEER)]);
+        let actions = run_relay(&mut state, &ctx);
+        assert!(
+            actions.forward.is_none(),
+            "forwarded to {:?}",
+            actions.forward.map(|(peer, _)| peer.socket_addr())
+        );
+        assert!(actions.accept.is_some());
+
+        // Nor uphill, when it cannot accept.
+        let mut state = relay_state_from(HAIRPIN_JOINER);
+        let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+            .accept(false)
+            .ignore_scope()
+            .uphill_candidates(vec![peer_at(PUBLIC_PEER)]);
+        let actions = run_relay(&mut state, &ctx);
+        assert!(
+            actions.forward.is_none(),
+            "routed uphill to {:?}",
+            actions.forward.map(|(peer, _)| peer.socket_addr())
+        );
+        assert_eq!(actions.rejected, Some(RejectReason::JoinerOutOfScope));
+    }
+
+    /// INFO, the line release builds keep, only for a rejected private
+    /// joiner that did not come from a public upstream: the foreign-joiner
+    /// refusal can be triggered by anyone and a public joiner skipping a LAN
+    /// neighbour is routine, so both must stay at debug (#5335).
+    #[test]
+    fn scope_logging_is_info_only_for_a_rejected_local_private_joiner() {
+        const SOURCE: &str = include_str!("connect.rs");
+        let body = fn_body(SOURCE, "fn log_scope_exclusions(");
+        assert_eq!(
+            body.matches("tracing::info!(").count(),
+            1,
+            "exactly one INFO line"
+        );
+        let info_at = body.find("tracing::info!(").expect("checked above");
+        let condition_at = body[..info_at]
+            .rfind("if ")
+            .expect("the INFO line is conditional");
+        let condition: String = body[condition_at..info_at]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert_eq!(
+            condition,
+            "ifscope.joiner_private&&!scope.joiner_unreachable&&outcome.rejected.is_some(){",
+            "the INFO condition changed"
+        );
+    }
+
+    /// At the second hop a public joiner is handled as at the first: the
+    /// joiner address the rule reads is the one in the request, not the
+    /// upstream relay's.
+    #[test]
+    fn a_public_joiner_at_the_second_hop_skips_a_lan_neighbour() {
+        let mut state = relay_state_with_joiner(PUBLIC_JOINER, "198.51.100.99:31337");
+        let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+            .next_hop_candidates(vec![peer_at(LAN_PEER), peer_at(PUBLIC_PEER)]);
+
+        let (next, _) = run_relay(&mut state, &ctx)
+            .forward
+            .expect("forwards to the public peer");
+        assert_eq!(next.socket_addr(), Some(PUBLIC_PEER.parse().unwrap()));
+    }
+
+    /// A private joiner this relay observed itself is not forwarded, not
+    /// even to a LAN neighbour: under hairpin NAT the address is the
+    /// router's, with a port only this relay's own flow maps. The relay
+    /// accepts it itself when it can.
+    #[test]
+    fn a_private_joiner_observed_here_is_accepted_not_forwarded() {
+        let mut state = relay_state_with_joiner(HAIRPIN_JOINER, HAIRPIN_JOINER);
+        let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+            .accept(true)
+            .next_hop_candidates(vec![peer_at(PUBLIC_PEER), peer_at(LAN_PEER)]);
+
+        let actions = run_relay(&mut state, &ctx);
+        assert!(
+            actions.forward.is_none(),
+            "forwarded to {:?}",
+            actions.forward.map(|(peer, _)| peer.socket_addr())
+        );
+        assert!(actions.accept.is_some(), "accepts it itself");
+    }
+
+    /// A relay that knows its own public address and gets a private joiner
+    /// from an upstream it sees on a non-global address shares a network with
+    /// that upstream (an all-LAN relay with no public address forwarding to
+    /// it), so the joiner may be reachable here: it is not refused as foreign.
+    /// It is still not forwarded, so this relay accepts it itself.
+    #[test]
+    fn a_private_joiner_from_a_lan_upstream_is_not_refused() {
+        const LAN_JOINER: &str = "192.168.1.5:40000";
+        for upstream in ["192.168.1.10:31337", "100.64.0.9:31337", "[fd00::9]:31337"] {
+            let mut state = relay_state_with_joiner(LAN_JOINER, upstream);
+            let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+                .accept(true)
+                .next_hop_candidates(vec![peer_at(PUBLIC_PEER), peer_at(LAN_PEER)]);
+            let actions = run_relay(&mut state, &ctx);
+            assert!(actions.forward.is_none(), "upstream {upstream}: no forward");
+            assert!(actions.accept.is_some(), "upstream {upstream}: accepts it");
+            assert_eq!(actions.rejected, None, "upstream {upstream}");
+        }
+    }
+
+    /// #6378 with LAN neighbours: a gateway that cannot accept a hairpin
+    /// joiner rejects it at once with the scope reason, however many LAN
+    /// neighbours it has. It does not walk them (each would see the gateway
+    /// on its public address and refuse the joiner as foreign) and burn its
+    /// retry budget into `RetryLimitReached`.
+    #[test]
+    fn a_hairpin_joiner_is_not_walked_through_lan_neighbours() {
+        let mut state = relay_state_from(HAIRPIN_JOINER);
+        let lan = |i: u8| peer_at(&format!("192.168.1.1:5100{i}"));
+        let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+            .accept(false)
+            .next_hop_candidates(vec![lan(1), lan(2), lan(3), peer_at(PUBLIC_PEER)])
+            .uphill_candidates(vec![lan(1), lan(2), lan(3), peer_at(PUBLIC_PEER)]);
+        let actions = run_relay(&mut state, &ctx);
+        assert!(actions.forward.is_none());
+        assert!(actions.accept.is_none());
+        assert_eq!(actions.rejected, Some(RejectReason::JoinerOutOfScope));
+    }
+
+    /// The rule applies again when a downstream rejection re-runs the
+    /// decision.
+    #[test]
+    fn a_retry_after_a_rejection_still_skips_out_of_scope_neighbours() {
+        const PUBLIC_PEER_2: &str = "198.51.100.8:50000";
+        let mut state = relay_state_from(PUBLIC_JOINER);
+        let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY)).next_hop_candidates(vec![
+            peer_at(PUBLIC_PEER),
+            peer_at(LAN_PEER),
+            peer_at(PUBLIC_PEER_2),
+        ]);
+        let (first, _) = run_relay(&mut state, &ctx).forward.expect("first forward");
+        assert_eq!(first.socket_addr(), Some(PUBLIC_PEER.parse().unwrap()));
+
+        state.forwarded_to = None;
+        state.forwarded_at = None;
+        state.record_downstream_rejected();
+        let (second, _) = run_relay(&mut state, &ctx)
+            .forward
+            .expect("re-routes to the other public peer");
+        assert_eq!(second.socket_addr(), Some(PUBLIC_PEER_2.parse().unwrap()));
+    }
+
+    /// A hairpin joiner whose gateway has LAN neighbours is accepted by the
+    /// gateway at once, not forwarded to one of them first.
+    #[test]
+    fn a_hairpin_joiner_with_lan_neighbours_is_accepted_by_the_gateway() {
+        let mut state = relay_state_from(HAIRPIN_JOINER);
+        let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+            .accept(true)
+            .next_hop_candidates(vec![peer_at(LAN_PEER), peer_at(PUBLIC_PEER)]);
+        let actions = run_relay(&mut state, &ctx);
+        assert!(actions.forward.is_none());
+        assert!(actions.accept.is_some(), "the gateway accepts it itself");
+        assert_eq!(actions.rejected, None);
+    }
+
+    /// The production selectors (`RelayEnv`) apply the filter to the real
+    /// candidate pool: with a LAN neighbour closest to the target and a
+    /// public one next, a public joiner gets the public one and a hairpin
+    /// joiner no hop at all, on both the next-hop and the uphill paths.
+    #[test]
+    fn relay_env_selects_only_in_scope_neighbours() {
+        with_network_status_lock(async {
+            let op_manager =
+                bootstrap_test_op_manager("scope-6378-relay-env", PUBLIC_GATEWAY).await;
+            let env = RelayEnv::new(&op_manager);
+            let own_loc = env
+                .self_location()
+                .location()
+                .expect("own location from a public address");
+            let cm = &op_manager.ring.connection_manager;
+            let lan: SocketAddr = LAN_PEER.parse().unwrap();
+            let public: SocketAddr = PUBLIC_PEER.parse().unwrap();
+            // A peer's location is a hash of its address, so aim at the LAN
+            // neighbour's own location: unfiltered ranking then prefers it,
+            // which is what makes the public-joiner half of this test fail
+            // if the filter is removed. Both must also be closer than this
+            // relay, or neither would be a greedy hop.
+            let lan_loc = Location::from_address(&lan);
+            let public_loc = Location::from_address(&public);
+            let target = lan_loc;
+            assert!(
+                lan_loc.distance(target) < public_loc.distance(target)
+                    && public_loc.distance(target) < own_loc.distance(target),
+                "premise: LAN neighbour closest, public next, this relay farther \
+                 (own {own_loc:?}, lan {lan_loc:?}, public {public_loc:?})"
+            );
+            assert!(cm.add_connection(
+                lan_loc,
+                lan,
+                TransportKeypair::new().public().clone(),
+                false
+            ));
+            assert!(cm.add_connection(
+                public_loc,
+                public,
+                TransportKeypair::new().public().clone(),
+                false
+            ));
+
+            let visited = VisitedPeers::default();
+            let recency = HashMap::new();
+            let estimator = ConnectForwardEstimator::new();
+            let own = env.self_location().socket_addr();
+            // Unfiltered (no own address, so no rule), ranking prefers the LAN
+            // neighbour on both paths: what the filter must override.
+            let inert = ScopeFilter::new(None, Some(PUBLIC_JOINER.parse().unwrap()), lan);
+            let pick = |scope: &ScopeFilter| {
+                (
+                    env.select_next_hop(target, &visited, scope, &recency, &estimator)
+                        .and_then(|p| p.socket_addr()),
+                    env.select_uphill_hop(target, &visited, scope, &recency)
+                        .and_then(|p| p.socket_addr()),
+                )
+            };
+            assert_eq!(
+                pick(&inert),
+                (Some(lan), Some(lan)),
+                "premise: LAN ranks first"
+            );
+
+            // A public joiner gets the public neighbour on both paths.
+            let joiner: SocketAddr = PUBLIC_JOINER.parse().unwrap();
+            let scope = ScopeFilter::new(own, Some(joiner), joiner);
+            assert_eq!(pick(&scope), (Some(public), Some(public)));
+
+            // A hairpin joiner observed here gets no hop at all.
+            let joiner: SocketAddr = HAIRPIN_JOINER.parse().unwrap();
+            let scope = ScopeFilter::new(own, Some(joiner), joiner);
+            assert_eq!(pick(&scope), (None, None));
+
+            // A private joiner address another relay filled in: no hop.
+            let foreign: SocketAddr = HAIRPIN_JOINER.parse().unwrap();
+            let scope =
+                ScopeFilter::new(own, Some(foreign), "198.51.100.99:31337".parse().unwrap());
+            assert!(
+                env.select_next_hop(target, &visited, &scope, &recency, &estimator)
+                    .is_none()
+            );
+            assert!(
+                env.select_uphill_hop(target, &visited, &scope, &recency)
+                    .is_none()
+            );
+        });
+    }
+
+    #[test]
+    fn crosses_address_scope_classifies_each_range() {
+        let a = |s: &str| Some(s.parse::<SocketAddr>().unwrap());
+        let own = a(PUBLIC_GATEWAY);
+        let public = a(PUBLIC_PEER);
+        for non_global in [
+            "10.1.2.3:1",
+            "172.16.0.1:1",
+            "192.168.0.1:1",
+            "127.0.0.1:1",
+            "169.254.1.1:1",
+            "100.64.0.1:1",
+            "[fd00::1]:1",
+            "[fe80::1]:1",
+            "[::ffff:192.168.1.1]:1",
+            "[::ffff:100.64.0.1]:1",
+        ] {
+            assert!(
+                crosses_address_scope(own, a(non_global), public),
+                "{non_global} joiner vs public candidate"
+            );
+            assert!(
+                crosses_address_scope(own, public, a(non_global)),
+                "public joiner vs {non_global} candidate"
+            );
+            assert!(
+                !crosses_address_scope(own, a(non_global), a("10.9.9.9:2")),
+                "{non_global} joiner vs non-global candidate"
+            );
+        }
+        assert!(!crosses_address_scope(own, public, a("[2001:db8::5]:1")));
+        // A dual-stack socket reports IPv4 peers in mapped form.
+        assert!(!crosses_address_scope(
+            own,
+            public,
+            a("[::ffff:198.51.100.9]:1")
+        ));
+        // Missing any address: no rule.
+        assert!(!crosses_address_scope(None, a(HAIRPIN_JOINER), public));
+        assert!(!crosses_address_scope(own, None, public));
+        assert!(!crosses_address_scope(own, a(HAIRPIN_JOINER), None));
     }
 
     fn make_peer(port: u16) -> PeerKeyLocation {
@@ -4314,6 +6682,8 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
         };
 
         let ctx = TestRelayContext::new(self_loc.clone());
@@ -4360,6 +6730,8 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
         }
     }
 
@@ -4421,8 +6793,10 @@ mod tests {
 
     /// A pair the acceptor would decide `Native` for, but whose native setup
     /// it cannot admit (no room, or its source has too many pending), is
-    /// decided `Udp` at once and counted in neither arm; admitted, it is
-    /// `Native` and treated.
+    /// decided `Udp` at once while UDP exists and counted in neither arm;
+    /// admitted, it is `Native` and treated. Without UDP a `Full` or
+    /// `SourceFull` refusal declines the joiner instead (#6615, the
+    /// `without_udp_*` tests below).
     #[test]
     fn acceptor_decides_udp_when_it_cannot_admit_the_setup() {
         let self_loc = make_peer(4000);
@@ -4487,6 +6861,413 @@ mod tests {
             dropped_before + 1,
             "the drop is counted"
         );
+    }
+
+    fn ready_at_100() -> native::NativeReadiness {
+        native::NativeReadiness {
+            ready: true,
+            percent: 100,
+        }
+    }
+
+    fn handle(state: &mut RelayState, ctx: &TestRelayContext) -> RelayActions {
+        state.handle_request(
+            ctx,
+            &HashMap::new(),
+            &mut HashMap::new(),
+            &ConnectForwardEstimator::new(),
+            Instant::now(),
+        )
+    }
+
+    fn declines_on_this_thread() -> u64 {
+        crate::transport::metrics::NATIVE_SETUPS_DECLINED_ON_THIS_THREAD.with(|c| c.get())
+    }
+
+    fn refused_decided_udp_on_this_thread() -> u64 {
+        crate::transport::metrics::NATIVE_REFUSED_DECIDED_UDP_ON_THIS_THREAD.with(|c| c.get())
+    }
+
+    /// While UDP exists (`breaker::udp_fallback()`, production today), a
+    /// terminus that cannot admit the native setup decides `Udp` for the
+    /// joiner, even with an uphill peer it could send the
+    /// CONNECT to: the joiner dials UDP at once to the acceptor nearest its
+    /// target. Nothing is declined (#6615 declines only without UDP), and
+    /// `should_accept` is asked before the native setup is admitted.
+    #[test]
+    fn while_udp_exists_a_terminus_without_room_still_decides_udp() {
+        assert!(crate::transport::quic::breaker::udp_fallback());
+        let self_loc = make_peer(4000);
+        let joiner = make_peer(5000);
+        let offer = Some(native::NativeOffer::capable(100));
+        for refusal in [
+            native::SetupAdmissionRefusal::Full,
+            native::SetupAdmissionRefusal::SourceFull,
+        ] {
+            let declines = declines_on_this_thread();
+            let decided_udp = refused_decided_udp_on_this_thread();
+            let ctx = TestRelayContext::new(self_loc.clone())
+                .native(ready_at_100())
+                .admission(Err(refusal))
+                .uphill_hop(Some(make_peer(6000)));
+            let actions = handle(&mut native_relay_state(&joiner, offer), &ctx);
+            assert!(actions.forward.is_none(), "{refusal:?}: not sent uphill");
+            let accept = actions.accept.expect("accepted here");
+            assert_eq!(
+                accept.response.native_decision,
+                Some(native::NativeDecision::Udp),
+                "{refusal:?}"
+            );
+            assert_eq!(declines_on_this_thread(), declines, "{refusal:?}");
+            assert_eq!(
+                refused_decided_udp_on_this_thread(),
+                decided_udp + 1,
+                "{refusal:?}"
+            );
+        }
+        // A terminus that will not accept the joiner never admits a native
+        // setup for it: `should_accept` is asked first while UDP exists.
+        let state = std::sync::Arc::new(native::NativeConnectState::new(None));
+        let refuses = TestRelayContext::new(self_loc)
+            .native(ready_at_100())
+            .accept(false)
+            .real_admission(state.clone())
+            .uphill_hop(Some(make_peer(6000)));
+        let actions = handle(&mut native_relay_state(&joiner, offer), &refuses);
+        assert!(actions.forward.is_some());
+        assert_eq!(state.pending_acceptor_setups(), 0);
+    }
+
+    /// #6615, without UDP: a terminus that would decide `Native` but cannot
+    /// admit the setup for a reason another acceptor need not share (`Full`,
+    /// `SourceFull`) declines the joiner, so the CONNECT goes uphill to an
+    /// acceptor with room, instead of deciding a `Udp` no node could dial. It
+    /// never asks `should_accept`, which would reserve a connection slot for
+    /// a joiner it does not take. A joiner that is not decided `Native` here
+    /// (held transport, outside the slice) is not declined. Runs in a child
+    /// process (`run_with_no_udp_fallback`).
+    #[test]
+    fn without_udp_a_terminus_without_room_routes_the_joiner_uphill() {
+        if !crate::transport::quic::breaker::run_with_no_udp_fallback(
+            module_path!(),
+            "without_udp_a_terminus_without_room_routes_the_joiner_uphill",
+        ) {
+            return;
+        }
+        assert!(!crate::transport::quic::breaker::udp_fallback());
+        let self_loc = make_peer(4000);
+        let joiner = make_peer(5000);
+        let uphill = make_peer(6000);
+        let offer = Some(native::NativeOffer::capable(100));
+        for refusal in [
+            native::SetupAdmissionRefusal::Full,
+            native::SetupAdmissionRefusal::SourceFull,
+        ] {
+            let declines = declines_on_this_thread();
+            let ctx = TestRelayContext::new(self_loc.clone())
+                .native(ready_at_100())
+                .admission(Err(refusal))
+                .uphill_hop(Some(uphill.clone()));
+            let mut state = native_relay_state(&joiner, offer);
+            let actions = handle(&mut state, &ctx);
+            assert!(actions.accept.is_none(), "{refusal:?}: not accepted here");
+            assert!(actions.rejected.is_none(), "{refusal:?}");
+            let (to, forwarded) = actions.forward.expect("routed uphill");
+            assert_eq!(to.pub_key(), uphill.pub_key(), "{refusal:?}");
+            assert_eq!(
+                forwarded.uphill_budget,
+                DEFAULT_UPHILL_BUDGET - 1,
+                "{refusal:?}: an uphill hop, charged to the uphill budget"
+            );
+            assert_eq!(
+                forwarded.native_offer, offer,
+                "{refusal:?}: the next acceptor decides on the same offer"
+            );
+            assert!(!state.accepted_locally, "{refusal:?}");
+            assert_eq!(
+                ctx.should_accept_calls.get(),
+                0,
+                "{refusal:?}: no connection slot is reserved for a declined joiner"
+            );
+            assert_eq!(declines_on_this_thread(), declines + 1, "{refusal:?}");
+        }
+        // With room the same terminus accepts natively, uphill peer or not.
+        let room = TestRelayContext::new(self_loc.clone())
+            .native(ready_at_100())
+            .uphill_hop(Some(uphill.clone()));
+        let accept = accept_once(&mut native_relay_state(&joiner, offer), &room);
+        assert_eq!(
+            accept.response.native_decision,
+            Some(native::NativeDecision::Native)
+        );
+        assert!(accept.native_admission.is_some());
+        // Only a `Native` decision needs a setup slot: a pair this node holds
+        // a transport to, or one outside the slice, is accepted at once.
+        let full = |ctx: TestRelayContext| {
+            ctx.admission(Err(native::SetupAdmissionRefusal::Full))
+                .uphill_hop(Some(uphill.clone()))
+        };
+        let held = full(TestRelayContext::new(self_loc.clone()).native(ready_at_100()))
+            .holds_transport(true);
+        let accept = accept_once(&mut native_relay_state(&joiner, offer), &held);
+        assert_eq!(
+            accept.response.native_decision,
+            Some(native::NativeDecision::Udp)
+        );
+        let offered_zero = full(TestRelayContext::new(self_loc).native(ready_at_100()));
+        let accept = accept_once(
+            &mut native_relay_state(&joiner, Some(native::NativeOffer::capable(0))),
+            &offered_zero,
+        );
+        assert_eq!(
+            accept.response.native_decision,
+            Some(native::NativeDecision::Udp)
+        );
+    }
+
+    /// Without UDP a declined terminus with no other acceptor rejects the
+    /// joiner, which retries later, rather than deciding a `Udp` it could not
+    /// dial; nothing is decided `Udp` and the decline is counted. The same
+    /// with the uphill budget spent. Runs in a child process.
+    #[test]
+    fn without_udp_a_declined_terminus_with_no_other_acceptor_rejects() {
+        if !crate::transport::quic::breaker::run_with_no_udp_fallback(
+            module_path!(),
+            "without_udp_a_declined_terminus_with_no_other_acceptor_rejects",
+        ) {
+            return;
+        }
+        assert!(!crate::transport::quic::breaker::udp_fallback());
+        let self_loc = make_peer(4000);
+        let joiner = make_peer(5000);
+        let offer = Some(native::NativeOffer::capable(100));
+        let full = || {
+            TestRelayContext::new(self_loc.clone())
+                .native(ready_at_100())
+                .admission(Err(native::SetupAdmissionRefusal::Full))
+        };
+        let declines = declines_on_this_thread();
+        let decided_udp = refused_decided_udp_on_this_thread();
+        let alone = full();
+        let actions = handle(&mut native_relay_state(&joiner, offer), &alone);
+        assert!(actions.accept.is_none(), "no UDP decision without UDP");
+        assert!(actions.forward.is_none());
+        assert_eq!(actions.rejected, Some(RejectReason::NoUphillPeers));
+        assert_eq!(alone.should_accept_calls.get(), 0);
+
+        let spent = full().uphill_hop(Some(make_peer(6000)));
+        let mut state = native_relay_state(&joiner, offer);
+        state.request.uphill_budget = 0;
+        let actions = handle(&mut state, &spent);
+        assert!(actions.accept.is_none());
+        assert_eq!(actions.rejected, Some(RejectReason::UphillBudgetExhausted));
+
+        assert_eq!(declines_on_this_thread(), declines + 2);
+        assert_eq!(refused_decided_udp_on_this_thread(), decided_udp);
+    }
+
+    /// Without UDP the native setup is admitted before `should_accept`, so a
+    /// slot taken for a joiner this node then refuses must be given back at
+    /// once, and one taken for a joiner it accepts is held by the accept
+    /// until that is dropped. Against the real admission state. Runs in a
+    /// child process.
+    #[test]
+    fn without_udp_a_setup_admitted_for_a_refused_joiner_is_released() {
+        if !crate::transport::quic::breaker::run_with_no_udp_fallback(
+            module_path!(),
+            "without_udp_a_setup_admitted_for_a_refused_joiner_is_released",
+        ) {
+            return;
+        }
+        let self_loc = make_peer(4000);
+        let joiner = make_peer(5000);
+        let offer = Some(native::NativeOffer::capable(100));
+        let state = std::sync::Arc::new(native::NativeConnectState::new(None));
+        let refuses = TestRelayContext::new(self_loc.clone())
+            .native(ready_at_100())
+            .accept(false)
+            .real_admission(state.clone())
+            .uphill_hop(Some(make_peer(6000)));
+        let actions = handle(&mut native_relay_state(&joiner, offer), &refuses);
+        assert!(actions.forward.is_some(), "refused here, so routed uphill");
+        assert_eq!(refuses.should_accept_calls.get(), 1);
+        assert_eq!(state.pending_acceptor_setups(), 0, "the slot was released");
+
+        let accepts = TestRelayContext::new(self_loc)
+            .native(ready_at_100())
+            .real_admission(state.clone());
+        let accept = accept_once(&mut native_relay_state(&joiner, offer), &accepts);
+        assert_eq!(
+            accept.response.native_decision,
+            Some(native::NativeDecision::Native)
+        );
+        assert_eq!(state.pending_acceptor_setups(), 1, "held by the accept");
+        drop(accept);
+        assert_eq!(state.pending_acceptor_setups(), 0);
+    }
+
+    /// Without UDP, refusals from the real admission state decline the
+    /// joiner (#6615): a node at its pending-setup cap (`Full`) and a source
+    /// holding its share (`SourceFull`) both send the CONNECT uphill, and the
+    /// refused try leaves the pending setups as they were. Runs in a child
+    /// process.
+    #[test]
+    fn without_udp_real_admission_refusals_route_the_joiner_uphill() {
+        if !crate::transport::quic::breaker::run_with_no_udp_fallback(
+            module_path!(),
+            "without_udp_real_admission_refusals_route_the_joiner_uphill",
+        ) {
+            return;
+        }
+        let offer = Some(native::NativeOffer::capable(100));
+        let terminus = |state: &std::sync::Arc<native::NativeConnectState>| {
+            TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+                .native(ready_at_100())
+                .real_admission(state.clone())
+                .uphill_hop(Some(peer_at(PUBLIC_PEER)))
+        };
+        let addr = |s: &str| Some(s.parse::<SocketAddr>().expect("address"));
+
+        // Full: a cap of one pending setup, held for another address.
+        let full =
+            std::sync::Arc::new(native::NativeConnectState::new(None).with_acceptor_setup_limit(2));
+        let _held = full
+            .admit_acceptor_setup(addr("198.51.100.30:1000"))
+            .expect("first setup admitted");
+        let declines = declines_on_this_thread();
+        let ctx = terminus(&full);
+        let actions = handle(
+            &mut native_relay_state(&peer_at("198.51.100.31:1000"), offer),
+            &ctx,
+        );
+        assert!(actions.accept.is_none(), "no UDP decision without UDP");
+        assert!(actions.forward.is_some(), "routed uphill");
+        assert_eq!(ctx.should_accept_calls.get(), 0);
+        assert_eq!(
+            full.pending_acceptor_setups(),
+            1,
+            "nothing taken for the decline"
+        );
+        assert_eq!(declines_on_this_thread(), declines + 1);
+
+        // SourceFull: the joiner's IPv4 address already holds its share.
+        let crowded = std::sync::Arc::new(native::NativeConnectState::new(None));
+        let _held: Vec<_> = (0..native::ACCEPTOR_PENDING_SETUPS_PER_SOURCE as u16)
+            .map(|i| {
+                crowded
+                    .admit_acceptor_setup(addr(&format!("198.51.100.40:{}", 1000 + i)))
+                    .expect("within the source's share")
+            })
+            .collect();
+        assert!(
+            matches!(
+                crowded.admit_acceptor_setup(addr("198.51.100.40:2000")),
+                Err(native::SetupAdmissionRefusal::SourceFull)
+            ),
+            "premise: the joiner's source is at its share, not the node cap"
+        );
+        let ctx = terminus(&crowded);
+        let actions = handle(
+            &mut native_relay_state(&peer_at("198.51.100.40:2000"), offer),
+            &ctx,
+        );
+        assert!(actions.accept.is_none());
+        assert!(actions.forward.is_some(), "routed uphill");
+        assert_eq!(ctx.should_accept_calls.get(), 0);
+        assert_eq!(
+            crowded.pending_acceptor_setups(),
+            native::ACCEPTOR_PENDING_SETUPS_PER_SOURCE
+        );
+        assert_eq!(declines_on_this_thread(), declines + 2);
+    }
+
+    /// Without UDP a private joiner this relay cannot admit a native setup
+    /// for is rejected (no other hop may take it), and the decline is what
+    /// is counted: the rejection's scope reason is not the cause (#6615).
+    /// Runs in a child process.
+    #[test]
+    fn without_udp_a_declined_private_joiner_is_rejected_and_counted() {
+        if !crate::transport::quic::breaker::run_with_no_udp_fallback(
+            module_path!(),
+            "without_udp_a_declined_private_joiner_is_rejected_and_counted",
+        ) {
+            return;
+        }
+        // A private joiner filled in by a relay on this node's LAN: one
+        // observed here directly would be held (this node has a transport to
+        // it), so no setup would be admitted or declined.
+        let mut state = relay_state_with_joiner("192.168.1.5:40000", "192.168.1.10:31337");
+        state.request.native_offer = Some(native::NativeOffer::capable(100));
+        let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+            .native(ready_at_100())
+            .admission(Err(native::SetupAdmissionRefusal::Full))
+            .next_hop_candidates(vec![peer_at(PUBLIC_PEER), peer_at(LAN_PEER)]);
+        let declines = declines_on_this_thread();
+        let actions = run_relay(&mut state, &ctx);
+        assert!(
+            actions.forward.is_none(),
+            "a private joiner is never forwarded"
+        );
+        assert!(actions.accept.is_none(), "no UDP decision without UDP");
+        assert_eq!(actions.rejected, Some(RejectReason::JoinerOutOfScope));
+        assert_eq!(declines_on_this_thread(), declines + 1);
+    }
+
+    /// Without UDP a relay near the target that may accept while it forwards
+    /// only forwards when it has no room for the native setup (#6615): the
+    /// forward carries the CONNECT to another acceptor, and nothing is decided
+    /// `Udp` here. With room some of the same tries accept, so the loop is
+    /// not vacuous. Runs in a child process.
+    #[test]
+    fn without_udp_a_near_terminus_relay_without_room_only_forwards() {
+        if !crate::transport::quic::breaker::run_with_no_udp_fallback(
+            module_path!(),
+            "without_udp_a_near_terminus_relay_without_room_only_forwards",
+        ) {
+            return;
+        }
+        let self_loc = make_peer(4000);
+        let joiner = make_peer(5000);
+        let closer = make_peer(7000);
+        let target = self_loc.location().expect("located");
+        let offer = Some(native::NativeOffer::capable(100));
+        let run = |ctx: &TestRelayContext| {
+            let mut accepted = 0;
+            for _ in 0..200 {
+                let mut state = native_relay_state(&joiner, offer);
+                state.request.desired_location = target;
+                let actions = handle(&mut state, ctx);
+                assert!(
+                    actions.forward.is_some(),
+                    "always forwards to the closer peer"
+                );
+                if let Some(accept) = actions.accept {
+                    assert_eq!(
+                        accept.response.native_decision,
+                        Some(native::NativeDecision::Native)
+                    );
+                    accepted += 1;
+                }
+            }
+            accepted
+        };
+        for refusal in [
+            native::SetupAdmissionRefusal::Full,
+            native::SetupAdmissionRefusal::SourceFull,
+        ] {
+            let declines = declines_on_this_thread();
+            let no_room = TestRelayContext::new(self_loc.clone())
+                .native(ready_at_100())
+                .admission(Err(refusal))
+                .next_hop(Some(closer.clone()));
+            assert_eq!(run(&no_room), 0, "{refusal:?}: no near-terminus accept");
+            assert_eq!(no_room.should_accept_calls.get(), 0, "{refusal:?}");
+            assert!(declines_on_this_thread() > declines, "{refusal:?}");
+        }
+        let room = TestRelayContext::new(self_loc)
+            .native(ready_at_100())
+            .next_hop(Some(closer));
+        assert!(run(&room) > 0, "premise: near-terminus accepts happen");
     }
 
     /// The "already connected" input is read when this node accepts, not
@@ -4668,6 +7449,8 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
         };
 
         let ctx = TestRelayContext::new(self_loc.clone());
@@ -4718,6 +7501,8 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
         };
 
         let ctx = TestRelayContext::new(self_loc)
@@ -4772,6 +7557,8 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
         };
 
         // should_accept() returns true, but we have a next_hop - so we're NOT at terminus
@@ -4842,6 +7629,8 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
         };
 
         let ctx = TestRelayContext::new(self_loc);
@@ -4914,6 +7703,8 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
         };
 
         let ctx = TestRelayContext::new(self_loc);
@@ -5107,6 +7898,8 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
         };
 
         let ctx = TestRelayContext::new(relay.clone());
@@ -5278,6 +8071,8 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
         };
 
         // First call: should forward (next_hop available)
@@ -5374,6 +8169,8 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
         };
 
         // Terminus (next_hop=None) with should_accept=true — every condition
@@ -5522,6 +8319,8 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
         };
 
         // No next hop available (we're at terminus)
@@ -5572,6 +8371,8 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
         };
 
         // Next hop exists, but TTL is 0
@@ -5637,6 +8438,8 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
         };
 
         // At terminus (no next_hop), cannot accept, but uphill_hop available
@@ -5706,6 +8509,8 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
         };
 
         // At terminus, cannot accept, no uphill peers
@@ -5761,6 +8566,8 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
         };
 
         // At terminus, cannot accept, uphill peer exists but TTL is 0
@@ -5815,6 +8622,8 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
         };
 
         let ctx = TestRelayContext::new(self_loc)
@@ -6022,6 +8831,8 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
         };
 
         let ctx = TestRelayContext::new(self_loc)
@@ -6067,6 +8878,8 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
         };
 
         let ctx = TestRelayContext::new(self_loc).accept(false);
@@ -6111,6 +8924,8 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
         };
 
         let ctx = TestRelayContext::new(self_loc)
@@ -6164,6 +8979,8 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
         };
 
         // Step 1: Initial forward to peer_a
@@ -6230,6 +9047,8 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
         };
 
         // Step 1: Initial forward to peer_a
@@ -6303,6 +9122,8 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
         };
 
         // Step 1: Initial forward to peer_a (matches what process_message does
@@ -6675,6 +9496,8 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: true,
+            reject_retries: 0,
+            connect_failed_retries: 0,
         };
 
         // With response_forwarded=true, even though forwarded_to is Some,
@@ -6892,6 +9715,8 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
         };
         let ctx = TestRelayContext::new(self_loc)
             .accept(false)
@@ -6925,6 +9750,8 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
         };
         let ctx = TestRelayContext::new(self_loc).accept(false);
         state.handle_request(
@@ -6956,6 +9783,8 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
         };
         let ctx = TestRelayContext::new(self_loc)
             .accept(false)
@@ -6991,6 +9820,8 @@ mod tests {
             observed_sent: false,
             accepted_locally: false,
             response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
         };
         let ctx = TestRelayContext::new(self_loc)
             .accept(false)
@@ -7030,21 +9861,50 @@ mod tests {
         assert_eq!(both_spent.as_event_reason(), "uphill budget exhausted");
     }
 
-    /// #5335: each terminus-rejection cause must reach the structured
+    fn reject_actions_retry_limit_reached() -> RelayActions {
+        let self_loc = make_peer(4099);
+        let joiner = make_peer(5099);
+        let candidate = make_peer(6099);
+        let tx = Transaction::new::<ConnectMsg>();
+        let mut state = RelayState {
+            upstream_addr: joiner.socket_addr().expect("test peer must have address"),
+            request: ConnectRequest {
+                desired_location: candidate.location().expect("candidate has location"),
+                joiner,
+                ttl: 5,
+                visited: VisitedPeers::new(&tx),
+                uphill_budget: DEFAULT_UPHILL_BUDGET,
+                native_offer: None,
+            },
+            forwarded_to: None,
+            forwarded_at: None,
+            observed_sent: false,
+            accepted_locally: false,
+            response_forwarded: false,
+            reject_retries: MAX_RELAY_REJECT_RETRIES + 1,
+            connect_failed_retries: 0,
+        };
+        let ctx = TestRelayContext::new(self_loc)
+            .accept(false)
+            .next_hop(Some(candidate));
+        state.handle_request(
+            &ctx,
+            &HashMap::new(),
+            &mut HashMap::new(),
+            &ConnectForwardEstimator::new(),
+            Instant::now(),
+        )
+    }
+
+    /// #5335 / #6512: each rejection cause must reach the structured
     /// `connect_rejected` event under its OWN distinct reason string.
     ///
-    /// This is what makes the log downgrade a cleanup rather than a trade.
-    /// The three causes are diagnostically different — no uphill candidate is
-    /// a topology/connectivity condition, a spent budget is the amplification
-    /// bound working as designed, a spent TTL is exhausted reach — and once
-    /// the log lines are `debug!` (compiled out of release builds by
-    /// `release_max_level_info`) this event's reason is the only thing that
-    /// tells them apart in production. Before this, all three arrived as the
-    /// constant `"rejected by handle_request"`.
-    ///
-    /// Asserts the specific mapping, not merely that they differ: a test
-    /// checking only `a != b` would stay green if the arms of
-    /// `as_event_reason` were swapped.
+    /// Five causes are diagnostically distinct: no uphill candidate is a
+    /// topology/connectivity condition, a spent budget is the uphill
+    /// amplification bound working as designed, a spent TTL is exhausted
+    /// reach, retry limit reached is the per-relay backtracking cap, and a
+    /// joiner out of scope is a private joiner the address-scope rule
+    /// refused (#6378; not only at terminus, see `ScopeFilter`).
     #[test]
     fn each_terminus_rejection_cause_reaches_the_event_with_its_own_reason() {
         let no_uphill = reject_actions_no_uphill_peers()
@@ -7056,10 +9916,22 @@ mod tests {
         let ttl_spent = reject_actions_ttl_exhausted()
             .rejected
             .expect("TTL-exhausted scenario must reject");
+        let retry_limit = reject_actions_retry_limit_reached()
+            .rejected
+            .expect("retry-limit scenario must reject via handle_request");
+        let out_of_scope = {
+            let mut state = relay_state_with_joiner(HAIRPIN_JOINER, "198.51.100.99:31337");
+            let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY));
+            run_relay(&mut state, &ctx)
+                .rejected
+                .expect("a foreign private joiner must be refused")
+        };
 
         assert_eq!(no_uphill, RejectReason::NoUphillPeers);
         assert_eq!(budget_spent, RejectReason::UphillBudgetExhausted);
         assert_eq!(ttl_spent, RejectReason::TtlExhausted);
+        assert_eq!(retry_limit, RejectReason::RetryLimitReached);
+        assert_eq!(out_of_scope, RejectReason::JoinerOutOfScope);
 
         assert_eq!(
             no_uphill.as_event_reason(),
@@ -7074,16 +9946,29 @@ mod tests {
         assert_eq!(
             ttl_spent.as_event_reason(),
             "TTL exhausted",
-            "the TTL cause must carry its own event reason — budget and TTL \
+            "the TTL cause must carry its own event reason: budget and TTL \
              have DIFFERENT remedies and must not be merged (#5335 F2)"
         );
+        assert_eq!(
+            retry_limit.as_event_reason(),
+            "relay retry limit reached",
+            "the retry-limit cause must carry its own event reason (#6512)"
+        );
 
-        // All three distinct: a merge would make one indistinguishable from
+        assert_eq!(
+            out_of_scope.as_event_reason(),
+            "joiner address out of relay scope",
+            "the address-scope refusal must carry its own event reason (#6378)"
+        );
+
+        // All distinct: a merge would make one indistinguishable from
         // another in production, which is the whole failure mode here.
         let reasons = [
             no_uphill.as_event_reason(),
             budget_spent.as_event_reason(),
             ttl_spent.as_event_reason(),
+            retry_limit.as_event_reason(),
+            out_of_scope.as_event_reason(),
         ];
         let unique: std::collections::HashSet<_> = reasons.iter().collect();
         assert_eq!(
@@ -7111,33 +9996,55 @@ mod tests {
         const SOURCE: &str = include_str!("connect.rs");
         let body = fn_body(SOURCE, "pub(crate) fn handle_request<C: RelayContext>(");
 
-        for (variant, expected_message) in [
-            ("RejectReason::NoUphillPeers", "no uphill peers available"),
+        // Exact site counts: a cause may be assigned at more than one site
+        // (the address-scope refusal is, #6378), but a duplicated or stray
+        // assignment of any cause must still fail here.
+        for (variant, expected_message, expected_sites) in [
+            (
+                "RejectReason::NoUphillPeers",
+                "no uphill peers available",
+                1,
+            ),
             (
                 "RejectReason::UphillBudgetExhausted",
                 "uphill budget exhausted",
+                1,
             ),
-            ("RejectReason::TtlExhausted", "TTL exhausted"),
+            ("RejectReason::TtlExhausted", "TTL exhausted", 1),
+            (
+                "RejectReason::RetryLimitReached",
+                "relay retry limit reached",
+                1,
+            ),
+            (
+                "RejectReason::JoinerOutOfScope",
+                "joiner address out of relay scope",
+                2,
+            ),
         ] {
             let assignment = format!("actions.rejected = Some({variant});");
-            let occurrences = body.matches(assignment.as_str()).count();
+            let sites: Vec<usize> = body
+                .match_indices(assignment.as_str())
+                .map(|(at, _)| at)
+                .collect();
             assert_eq!(
-                occurrences, 1,
-                "expected exactly one `{assignment}` in handle_request, found \
-                 {occurrences}"
+                sites.len(),
+                expected_sites,
+                "expected {expected_sites} `{assignment}` in handle_request"
             );
-            let at = body.find(assignment.as_str()).expect("checked above");
-            let macro_start = body[..at]
-                .rfind("tracing::debug!(")
-                .expect("each rejection branch must log before assigning its cause");
-            let branch = &body[macro_start..at];
-            assert!(
-                branch.contains(expected_message),
-                "the branch assigning `{variant}` must log the matching \
-                 message `{expected_message}` (#5335) — a log and an event \
-                 describing one rejection must not disagree. Branch was: \
-                 {branch}"
-            );
+            for at in sites {
+                let macro_start = body[..at]
+                    .rfind("tracing::debug!(")
+                    .expect("each rejection branch must log before assigning its cause");
+                let branch = &body[macro_start..at];
+                assert!(
+                    branch.contains(expected_message),
+                    "the branch assigning `{variant}` must log the matching \
+                     message `{expected_message}` (#5335) — a log and an event \
+                     describing one rejection must not disagree. Branch was: \
+                     {branch}"
+                );
+            }
         }
     }
 
@@ -7307,6 +10214,7 @@ mod tests {
             "\"connect: at terminus, cannot accept, no uphill peers available",
             "\"connect: at terminus, cannot accept, uphill budget exhausted",
             "\"connect: at terminus, cannot accept, TTL exhausted",
+            "\"connect: relay retry limit reached, cannot forward",
         ] {
             let occurrences = body.matches(marker).count();
             assert_eq!(
@@ -7329,5 +10237,342 @@ mod tests {
                  Found `{found}`."
             );
         }
+    }
+
+    #[test]
+    fn relay_caps_retries_and_marks_forwarded_peer_visited() {
+        // #6512: a relay must mark each forwarded peer visited on its own state
+        // after cloning `forward_snapshot` (so the target peer does not receive
+        // itself pre-marked while subsequent retries carry earlier failed peers)
+        // and stop backtracking after MAX_RELAY_REJECT_RETRIES (1 initial + 2
+        // retries = 3 forwards total).
+        let self_loc = make_peer(4000);
+        let joiner = make_peer(5000);
+        let candidates: Vec<PeerKeyLocation> = (0..8).map(|i| make_peer(6100 + i)).collect();
+        let tx = Transaction::new::<ConnectMsg>();
+        let mut state = RelayState {
+            upstream_addr: joiner.socket_addr().expect("test peer must have address"),
+            request: ConnectRequest {
+                desired_location: candidates[0].location().expect("candidate has location"),
+                joiner: joiner.clone(),
+                ttl: 10,
+                visited: VisitedPeers::new(&tx),
+                uphill_budget: DEFAULT_UPHILL_BUDGET,
+                native_offer: None,
+            },
+            forwarded_to: None,
+            forwarded_at: None,
+            observed_sent: false,
+            accepted_locally: false,
+            response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
+        };
+
+        let mut forward_attempts = HashMap::new();
+        let estimator = ConnectForwardEstimator::new();
+        let recency = HashMap::new();
+        let mut forwarded_addrs: Vec<SocketAddr> = Vec::new();
+
+        for candidate in &candidates {
+            let ctx = TestRelayContext::new(self_loc.clone())
+                .accept(false)
+                .next_hop(Some(candidate.clone()));
+            let actions = state.handle_request(
+                &ctx,
+                &recency,
+                &mut forward_attempts,
+                &estimator,
+                Instant::now(),
+            );
+            if let Some((fwd_peer, fwd_snapshot)) = actions.forward {
+                let fwd_addr = fwd_peer.socket_addr().expect("candidate has addr");
+                // The outbound snapshot to `fwd_peer` must NOT pre-mark `fwd_peer`
+                // itself, while carrying all previously tried peers.
+                assert!(
+                    !fwd_snapshot.visited.probably_visited(fwd_addr),
+                    "forward_snapshot sent to peer must not pre-mark that peer"
+                );
+                for prev in &forwarded_addrs {
+                    assert!(
+                        fwd_snapshot.visited.probably_visited(*prev),
+                        "retry forward_snapshot must include previously rejected peer {prev}"
+                    );
+                }
+                assert!(
+                    state.request.visited.probably_visited(fwd_addr),
+                    "forwarded peer must be marked visited in relay state so retries never re-pick it"
+                );
+                forwarded_addrs.push(fwd_addr);
+                // Simulate downstream Rejected arriving and resetting forwarded_to.
+                state.forwarded_to = None;
+                state.forwarded_at = None;
+                state.record_downstream_rejected();
+            } else {
+                assert_eq!(
+                    actions.rejected,
+                    Some(RejectReason::RetryLimitReached),
+                    "relay must reject with RetryLimitReached once reject retry cap is reached"
+                );
+                break;
+            }
+        }
+
+        assert_eq!(
+            forwarded_addrs.len(),
+            MAX_RELAY_REJECT_RETRIES + 1,
+            "relay must cap total forwards per tx on Rejected (1 initial + {} retries)",
+            MAX_RELAY_REJECT_RETRIES
+        );
+    }
+
+    #[test]
+    fn non_terminus_relay_rejects_instead_of_accepting_locally_at_retry_limit() {
+        // #6512: an early/non-terminus relay (ttl > 0) that exhausts its retry
+        // cap must reject upstream rather than pretending to be at terminus and
+        // accepting a joiner far from `desired_location`.
+        let self_loc = make_peer(4001);
+        let joiner = make_peer(5001);
+        let candidate = make_peer(6200);
+        let tx = Transaction::new::<ConnectMsg>();
+        let mut state = RelayState {
+            upstream_addr: joiner.socket_addr().expect("test peer must have address"),
+            request: ConnectRequest {
+                desired_location: candidate.location().expect("candidate has location"),
+                joiner: joiner.clone(),
+                ttl: 7,
+                visited: VisitedPeers::new(&tx),
+                uphill_budget: DEFAULT_UPHILL_BUDGET,
+                native_offer: None,
+            },
+            forwarded_to: None,
+            forwarded_at: None,
+            observed_sent: false,
+            accepted_locally: false,
+            response_forwarded: false,
+            reject_retries: MAX_RELAY_REJECT_RETRIES + 1,
+            connect_failed_retries: 0,
+        };
+
+        let ctx = TestRelayContext::new(self_loc)
+            .accept(true)
+            .next_hop(Some(candidate));
+        let actions = state.handle_request(
+            &ctx,
+            &HashMap::new(),
+            &mut HashMap::new(),
+            &ConnectForwardEstimator::new(),
+            Instant::now(),
+        );
+        assert!(
+            actions.forward.is_none(),
+            "relay past retry cap must not forward again"
+        );
+        assert!(
+            actions.accept.is_none(),
+            "non-terminus relay past retry cap must not accept locally far from target"
+        );
+        assert_eq!(actions.rejected, Some(RejectReason::RetryLimitReached));
+    }
+
+    #[test]
+    fn ttl_zero_takes_precedence_over_retry_limit_and_allows_terminus_accept() {
+        // #6512: when TTL has hit 0, the request genuinely reached terminus, so
+        // strict-terminus acceptance and TtlExhausted take precedence over
+        // RetryLimitReached.
+        let self_loc = make_peer(4003);
+        let joiner = make_peer(5003);
+        let tx = Transaction::new::<ConnectMsg>();
+        let mut state = RelayState {
+            upstream_addr: joiner.socket_addr().expect("test peer must have address"),
+            request: ConnectRequest {
+                desired_location: Location::new(0.4),
+                joiner: joiner.clone(),
+                ttl: 0,
+                visited: VisitedPeers::new(&tx),
+                uphill_budget: DEFAULT_UPHILL_BUDGET,
+                native_offer: None,
+            },
+            forwarded_to: None,
+            forwarded_at: None,
+            observed_sent: false,
+            accepted_locally: false,
+            response_forwarded: false,
+            reject_retries: MAX_RELAY_REJECT_RETRIES + 1,
+            connect_failed_retries: 0,
+        };
+
+        let ctx_decline = TestRelayContext::new(self_loc.clone()).accept(false);
+        let actions_decline = state.handle_request(
+            &ctx_decline,
+            &HashMap::new(),
+            &mut HashMap::new(),
+            &ConnectForwardEstimator::new(),
+            Instant::now(),
+        );
+        assert_eq!(
+            actions_decline.rejected,
+            Some(RejectReason::TtlExhausted),
+            "TTL=0 must report TtlExhausted rather than RetryLimitReached"
+        );
+
+        let ctx_accept = TestRelayContext::new(self_loc).accept(true);
+        let actions_accept = state.handle_request(
+            &ctx_accept,
+            &HashMap::new(),
+            &mut HashMap::new(),
+            &ConnectForwardEstimator::new(),
+            Instant::now(),
+        );
+        assert!(
+            actions_accept.accept.is_some(),
+            "TTL=0 terminus must still be eligible to accept locally"
+        );
+    }
+
+    #[test]
+    fn connect_failed_retries_are_not_starved_by_rejected_retries() {
+        // #6512: synchronous Rejected retries (capped at 2) must not starve
+        // NAT hole-punch recovery via ConnectFailed (capped separately at
+        // MAX_RELAY_CONNECT_FAILED_RETRIES).
+        let self_loc = make_peer(4004);
+        let joiner = make_peer(5004);
+        let candidates: Vec<PeerKeyLocation> = (0..12).map(|i| make_peer(6400 + i)).collect();
+        let tx = Transaction::new::<ConnectMsg>();
+        let mut state = RelayState {
+            upstream_addr: joiner.socket_addr().expect("test peer must have address"),
+            request: ConnectRequest {
+                desired_location: Location::new(0.5),
+                joiner: joiner.clone(),
+                ttl: 12,
+                visited: VisitedPeers::new(&tx),
+                uphill_budget: DEFAULT_UPHILL_BUDGET,
+                native_offer: None,
+            },
+            forwarded_to: None,
+            forwarded_at: None,
+            observed_sent: false,
+            accepted_locally: false,
+            response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
+        };
+        let mut forward_attempts = HashMap::new();
+        let estimator = ConnectForwardEstimator::new();
+        let recency = HashMap::new();
+
+        // Initial forward + 2 Rejected retries -> 3rd candidate accepts.
+        for candidate in &candidates[..3] {
+            let ctx = TestRelayContext::new(self_loc.clone())
+                .accept(false)
+                .next_hop(Some(candidate.clone()));
+            let actions = state.handle_request(
+                &ctx,
+                &recency,
+                &mut forward_attempts,
+                &estimator,
+                Instant::now(),
+            );
+            assert!(actions.forward.is_some());
+            state.forwarded_to = None;
+            state.forwarded_at = None;
+            if state.reject_retries < MAX_RELAY_REJECT_RETRIES {
+                state.record_downstream_rejected();
+            }
+        }
+        assert_eq!(state.reject_retries, MAX_RELAY_REJECT_RETRIES);
+
+        // Now hole-punch fails on that 3rd candidate: ConnectFailed re-routes
+        // must still succeed up to MAX_RELAY_CONNECT_FAILED_RETRIES.
+        let mut cf_forwards = 0usize;
+        for candidate in &candidates[3..] {
+            state.record_connect_failed();
+            let ctx = TestRelayContext::new(self_loc.clone())
+                .accept(false)
+                .next_hop(Some(candidate.clone()));
+            let actions = state.handle_request(
+                &ctx,
+                &recency,
+                &mut forward_attempts,
+                &estimator,
+                Instant::now(),
+            );
+            if actions.forward.is_some() {
+                cf_forwards += 1;
+                state.forwarded_to = None;
+                state.forwarded_at = None;
+            } else {
+                assert_eq!(actions.rejected, Some(RejectReason::RetryLimitReached));
+                break;
+            }
+        }
+        assert_eq!(
+            cf_forwards, MAX_RELAY_CONNECT_FAILED_RETRIES,
+            "ConnectFailed must get its own full retry budget even after {} Rejected retries",
+            MAX_RELAY_REJECT_RETRIES
+        );
+    }
+
+    #[test]
+    fn relay_caps_uphill_retries_at_reject_limit() {
+        // #6512: uphill retries share MAX_RELAY_REJECT_RETRIES so a relay
+        // cannot walk all uphill neighbors on synchronous Rejected cascades.
+        let self_loc = make_peer(4002);
+        let joiner = make_peer(5002);
+        let uphill_peers: Vec<PeerKeyLocation> = (0..6).map(|i| make_peer(6300 + i)).collect();
+        let tx = Transaction::new::<ConnectMsg>();
+        let mut state = RelayState {
+            upstream_addr: joiner.socket_addr().expect("test peer must have address"),
+            request: ConnectRequest {
+                desired_location: Location::new(0.25),
+                joiner: joiner.clone(),
+                ttl: 10,
+                visited: VisitedPeers::new(&tx),
+                uphill_budget: DEFAULT_UPHILL_BUDGET,
+                native_offer: None,
+            },
+            forwarded_to: None,
+            forwarded_at: None,
+            observed_sent: false,
+            accepted_locally: false,
+            response_forwarded: false,
+            reject_retries: 0,
+            connect_failed_retries: 0,
+        };
+
+        let mut forward_attempts = HashMap::new();
+        let estimator = ConnectForwardEstimator::new();
+        let recency = HashMap::new();
+        let mut forwarded = 0usize;
+
+        for uphill in &uphill_peers {
+            let ctx = TestRelayContext::new(self_loc.clone())
+                .accept(false)
+                .next_hop(None)
+                .uphill_hop(Some(uphill.clone()));
+            let actions = state.handle_request(
+                &ctx,
+                &recency,
+                &mut forward_attempts,
+                &estimator,
+                Instant::now(),
+            );
+            if let Some((fwd_peer, _)) = actions.forward {
+                forwarded += 1;
+                let fwd_addr = fwd_peer.socket_addr().expect("uphill has addr");
+                assert!(
+                    state.request.visited.probably_visited(fwd_addr),
+                    "uphill forwarded peer must be marked visited in relay state"
+                );
+                state.forwarded_to = None;
+                state.forwarded_at = None;
+                state.record_downstream_rejected();
+            } else {
+                assert_eq!(actions.rejected, Some(RejectReason::RetryLimitReached));
+                break;
+            }
+        }
+
+        assert_eq!(forwarded, MAX_RELAY_REJECT_RETRIES + 1);
     }
 }

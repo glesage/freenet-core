@@ -41,14 +41,17 @@ static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn run(args: &[String], stdin: &[u8]) -> (Vec<u8>, std::process::ExitStatus) {
     let _serial = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let exe = private_copy();
-    let mut child = Command::new(&exe)
-        .args(args)
+    let mut cmd = Command::new(&exe);
+    cmd.args(args)
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::null());
+    #[cfg(target_env = "musl")]
+    cmd.env("MIMALLOC_ARENA_EAGER_COMMIT", "0");
+    #[cfg(target_env = "gnu")]
+    cmd.env("MALLOC_CONF", "background_thread:false");
+    let mut child = cmd.spawn().unwrap();
     child.stdin.take().unwrap().write_all(stdin).unwrap();
     let mut out = Vec::new();
     child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
@@ -141,4 +144,17 @@ fn the_river_room_contract_and_chat_delegate_are_accepted_under_the_default_caps
         let code = asset(&format!("tests/data/compile_worker/{name}"));
         accepted_by_the_production_worker(&code).unwrap_or_else(|e| panic!("{name}: {e}"));
     }
+}
+
+/// Real River chat delegate under the delegate guard-elided reservation flag
+/// (`FLAG_LARGE_MEMORY_RESERVATION`, #6690) and default worker caps.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn the_production_worker_accepts_chat_delegate_with_large_memory_reservation() {
+    let _serial = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let exe = private_copy();
+    let code = asset("tests/data/compile_worker/chat_delegate.wasm");
+    let result = freenet::production_worker_accepts_delegate_for_tests(&exe, &code);
+    drop(std::fs::remove_dir_all(exe.parent().unwrap()));
+    result.expect("chat_delegate.wasm accepted with guard-elided reservation");
 }

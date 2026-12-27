@@ -172,16 +172,43 @@ fn load_contract_for_publish(
     Ok(container)
 }
 
-/// Inspect a pre-compressed `.tar.xz` webapp archive for an `index.html` entry
-/// using the same bounded liblzma decoder memory limit as the node runtime.
-fn archive_contains_index_html(archive: &[u8]) -> anyhow::Result<bool> {
+/// Decompress and validate a pre-compressed `.tar.xz` webapp archive against
+/// the same node unpack limits as `fdev website publish` and `fdev build`:
+/// liblzma decoder memory limit, total decompressed stream cap, full xz/tar
+/// integrity, entry count, unpacked byte limits, path depth/bytes, path safety,
+/// duplicate/conflicting entries, and entry types. Returns `Ok(true)` if an
+/// `index.html` entry is present.
+fn validate_webapp_archive(archive: &[u8], source: &std::path::Path) -> anyhow::Result<bool> {
+    validate_webapp_archive_with_stream_limit(
+        archive,
+        source,
+        freenet::server::MAX_DECOMPRESSED_STREAM_BYTES,
+    )
+}
+
+fn validate_webapp_archive_with_stream_limit(
+    archive: &[u8],
+    source: &std::path::Path,
+    max_stream: u64,
+) -> anyhow::Result<bool> {
     use std::io::Cursor;
     use tar::Archive;
 
     let stream =
         xz2::stream::Stream::new_stream_decoder(freenet::server::MAX_XZ_DECODER_MEM_BYTES, 0)?;
     let decoder = XzDecoder::new_stream(Cursor::new(archive), stream);
-    let mut tar = Archive::new(decoder);
+    let mut tar_buf = Vec::new();
+    decoder.take(max_stream + 1).read_to_end(&mut tar_buf)?;
+    if tar_buf.len() as u64 > max_stream {
+        anyhow::bail!(
+            "{} exceeds the node's {max_stream}-byte decompressed web archive limit",
+            source.display()
+        );
+    }
+
+    crate::website::ensure_archive_within_unpack_limits(&tar_buf, source)?;
+
+    let mut tar = Archive::new(Cursor::new(&tar_buf));
     for entry in tar.entries()? {
         let entry = entry?;
         let path = entry.path()?;
@@ -192,6 +219,11 @@ fn archive_contains_index_html(archive: &[u8]) -> anyhow::Result<bool> {
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+fn archive_contains_index_html(archive: &[u8]) -> anyhow::Result<bool> {
+    validate_webapp_archive(archive, std::path::Path::new("<webapp-archive>"))
 }
 
 async fn put_contract(
@@ -215,8 +247,8 @@ async fn put_contract(
             vec![]
         };
 
-        // Validate archive has index.html (warning only)
-        if !archive_contains_index_html(&archive)? {
+        // Validate archive against node unpack limits and check for index.html (warning only)
+        if !validate_webapp_archive(&archive, webapp_archive)? {
             tracing::warn!("Warning: No index.html found at root of webapp archive");
         }
 
@@ -297,10 +329,10 @@ async fn put_contract(
             tracing::info!(%response_key, "Contract updated successfully");
             Ok(())
         }
-        Ok(Ok(HostResponse::ContractResponse(other))) => {
-            Err(anyhow::anyhow!("Unexpected contract response: {:?}", other))
+        Ok(Ok(other @ HostResponse::ContractResponse(_))) => {
+            Err(anyhow::anyhow!("Unexpected contract response: {other}"))
         }
-        Ok(Ok(other)) => Err(anyhow::anyhow!("Unexpected response type: {:?}", other)),
+        Ok(Ok(other)) => Err(anyhow::anyhow!("Unexpected response type: {other}")),
         Ok(Err(e)) => Err(anyhow::anyhow!("Failed to receive response: {e}")),
         Err(_) => Err(ResponseTimeout {
             target: format!("contract {key}"),
@@ -374,7 +406,7 @@ async fn put_delegate(
             tracing::info!(%key, response_count = values.len(), "Delegate registered successfully");
             Ok(())
         }
-        Ok(Ok(other)) => Err(anyhow::anyhow!("Unexpected response type: {:?}", other)),
+        Ok(Ok(other)) => Err(anyhow::anyhow!("Unexpected response type: {other}")),
         Ok(Err(e)) => Err(anyhow::anyhow!("Failed to receive response: {e}")),
         Err(_) => Err(ResponseTimeout {
             target: format!("delegate {}", delegate_key.encode()),
@@ -447,13 +479,17 @@ pub async fn update(config: UpdateConfig, other: BaseConfig) -> anyhow::Result<(
             key: response_key,
             summary,
         }))) => {
-            tracing::info!(%response_key, ?summary, "Contract updated successfully");
+            tracing::info!(
+                %response_key,
+                summary_bytes = summary.size(),
+                "Contract updated successfully"
+            );
             Ok(())
         }
-        Ok(Ok(HostResponse::ContractResponse(other))) => {
-            Err(anyhow::anyhow!("Unexpected contract response: {:?}", other))
+        Ok(Ok(other @ HostResponse::ContractResponse(_))) => {
+            Err(anyhow::anyhow!("Unexpected contract response: {other}"))
         }
-        Ok(Ok(other)) => Err(anyhow::anyhow!("Unexpected response type: {:?}", other)),
+        Ok(Ok(other)) => Err(anyhow::anyhow!("Unexpected response type: {other}")),
         Ok(Err(e)) => Err(anyhow::anyhow!("Failed to receive response: {e}")),
         Err(_) => Err(ResponseTimeout {
             target: format!("contract {key}"),
@@ -505,10 +541,10 @@ pub async fn get(config: GetConfig, other: BaseConfig) -> anyhow::Result<()> {
         Ok(Ok(HostResponse::ContractResponse(ContractResponse::NotFound { instance_id }))) => {
             Err(anyhow::anyhow!("Contract not found: {instance_id}"))
         }
-        Ok(Ok(HostResponse::ContractResponse(other))) => {
-            Err(anyhow::anyhow!("Unexpected contract response: {:?}", other))
+        Ok(Ok(other @ HostResponse::ContractResponse(_))) => {
+            Err(anyhow::anyhow!("Unexpected contract response: {other}"))
         }
-        Ok(Ok(other)) => Err(anyhow::anyhow!("Unexpected response type: {:?}", other)),
+        Ok(Ok(other)) => Err(anyhow::anyhow!("Unexpected response type: {other}")),
         Ok(Err(e)) => Err(anyhow::anyhow!("Failed to receive response: {e}")),
         Err(_) => Err(ResponseTimeout {
             target: format!("contract {key}"),
@@ -534,48 +570,34 @@ pub async fn subscribe(config: SubscribeConfig, other: BaseConfig) -> anyhow::Re
     let mut client = start_api_client(other).await?;
     execute_command(request, &mut client).await?;
 
-    // Wait for initial subscribe confirmation
+    // Wait for initial subscribe confirmation. The timeout covers the whole wait,
+    // so early updates do not extend it.
     let timeout = resolve_response_timeout(config.timeout);
-    match tokio::time::timeout(timeout, client.recv()).await {
-        Ok(Ok(HostResponse::ContractResponse(ContractResponse::SubscribeResponse {
-            key: response_key,
-            subscribed: true,
-        }))) => {
+    let output = config.output.as_deref();
+    let mut update_count: u64 = 0;
+    let confirmation = tokio::time::timeout(
+        timeout,
+        wait_for_subscribe_confirmation(&mut client, output, &mut update_count),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(ResponseTimeout {
+            target: format!("contract {key} (subscribe)"),
+            timeout,
+        }
+        .into())
+    });
+    match confirmation {
+        Ok(response_key) => {
             eprintln!("Subscribed to {response_key}, waiting for updates (Ctrl+C to stop)...");
         }
-        Ok(Ok(HostResponse::ContractResponse(ContractResponse::SubscribeResponse {
-            key: response_key,
-            subscribed: false,
-        }))) => {
+        Err(e) => {
             close_api_client(&mut client).await;
-            return Err(anyhow::anyhow!(
-                "Subscription rejected for contract {response_key}"
-            ));
-        }
-        Ok(Ok(HostResponse::ContractResponse(ContractResponse::NotFound { instance_id }))) => {
-            close_api_client(&mut client).await;
-            return Err(anyhow::anyhow!("Contract not found: {instance_id}"));
-        }
-        Ok(Ok(other)) => {
-            close_api_client(&mut client).await;
-            return Err(anyhow::anyhow!("Unexpected response: {:?}", other));
-        }
-        Ok(Err(e)) => {
-            close_api_client(&mut client).await;
-            return Err(anyhow::anyhow!("Failed to receive response: {e}"));
-        }
-        Err(_) => {
-            close_api_client(&mut client).await;
-            return Err(ResponseTimeout {
-                target: format!("contract {key} (subscribe)"),
-                timeout,
-            }
-            .into());
+            return Err(e);
         }
     }
 
     // Stream update notifications until interrupted
-    let mut update_count: u64 = 0;
     loop {
         tokio::select! {
             response = client.recv() => {
@@ -584,24 +606,10 @@ pub async fn subscribe(config: SubscribeConfig, other: BaseConfig) -> anyhow::Re
                         key: update_key,
                         update,
                     })) => {
-                        update_count += 1;
-                        let update_bytes = extract_update_bytes(&update);
-                        eprintln!(
-                            "Update #{update_count} for {update_key}: {} bytes ({})",
-                            update_bytes.len(),
-                            describe_update_variant(&update),
-                        );
-                        if let Some(output_path) = &config.output {
-                            atomic_write(output_path, update_bytes)?;
-                            eprintln!("Update written to {}", output_path.display());
-                        } else {
-                            use std::io::Write;
-                            std::io::stdout().write_all(update_bytes)?;
-                            std::io::stdout().flush()?;
-                        }
+                        deliver_update(&update_key, &update, output, &mut update_count)?;
                     }
                     Ok(other) => {
-                        tracing::debug!("Received non-update response: {:?}", other);
+                        tracing::debug!("Received non-update response: {other}");
                     }
                     Err(e) => {
                         close_api_client(&mut client).await;
@@ -616,6 +624,65 @@ pub async fn subscribe(config: SubscribeConfig, other: BaseConfig) -> anyhow::Re
             }
         }
     }
+}
+
+/// Wait for the node to confirm a subscribe request, delivering any updates that
+/// arrive first.
+///
+/// The node registers the client for updates before the network subscribe has
+/// finished, so an update can overtake the confirmation.
+async fn wait_for_subscribe_confirmation(
+    client: &mut WebApi,
+    output: Option<&std::path::Path>,
+    update_count: &mut u64,
+) -> anyhow::Result<ContractKey> {
+    loop {
+        match client.recv().await {
+            Ok(HostResponse::ContractResponse(ContractResponse::SubscribeResponse {
+                key,
+                subscribed: true,
+            })) => return Ok(key),
+            Ok(HostResponse::ContractResponse(ContractResponse::SubscribeResponse {
+                key,
+                subscribed: false,
+            })) => anyhow::bail!("Subscription rejected for contract {key}"),
+            Ok(HostResponse::ContractResponse(ContractResponse::NotFound { instance_id })) => {
+                anyhow::bail!("Contract not found: {instance_id}")
+            }
+            Ok(HostResponse::ContractResponse(ContractResponse::UpdateNotification {
+                key,
+                update,
+            })) => deliver_update(&key, &update, output, update_count)?,
+            Ok(other) => anyhow::bail!("Unexpected response: {other}"),
+            Err(e) => anyhow::bail!("Failed to receive response: {e}"),
+        }
+    }
+}
+
+/// Count an update notification and write its bytes to `output`, or to stdout
+/// when no output file was given.
+fn deliver_update(
+    key: &ContractKey,
+    update: &UpdateData<'_>,
+    output: Option<&std::path::Path>,
+    update_count: &mut u64,
+) -> anyhow::Result<()> {
+    *update_count += 1;
+    let update_bytes = extract_update_bytes(update);
+    eprintln!(
+        "Update #{update_count} for {key}: {} bytes ({})",
+        update_bytes.len(),
+        describe_update_variant(update),
+    );
+    if let Some(output_path) = output {
+        atomic_write(output_path, update_bytes)?;
+        eprintln!("Update written to {}", output_path.display());
+    } else {
+        use std::io::Write;
+        std::io::stdout().write_all(update_bytes)?;
+        std::io::stdout().flush()?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn start_api_client(cfg: BaseConfig) -> anyhow::Result<WebApi> {
@@ -1056,6 +1123,192 @@ mod tests {
     }
 
     #[test]
+    fn validate_webapp_archive_rejects_limit_violations_and_corrupt_streams() {
+        use std::io::Write;
+        let source = std::path::Path::new("site.tar.xz");
+
+        let compress = |tar_bytes: &[u8]| -> Vec<u8> {
+            let mut enc = xz2::write::XzEncoder::new(Vec::new(), 1);
+            enc.write_all(tar_bytes).unwrap();
+            enc.finish().unwrap()
+        };
+
+        // 1. Archive exceeding MAX_WEBSITE_ENTRIES (valid 0-byte files).
+        let mut too_many_tar = Vec::new();
+        {
+            let mut tar = tar::Builder::new(&mut too_many_tar);
+            for i in 0..=freenet::dev_tool::MAX_WEBSITE_ENTRIES {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(0);
+                hdr.set_mode(0o644);
+                hdr.set_cksum();
+                tar.append_data(&mut hdr, format!("f{i}.txt"), std::io::empty())
+                    .unwrap();
+            }
+            tar.finish().unwrap();
+        }
+        let err = validate_webapp_archive(&compress(&too_many_tar), source)
+            .expect_err("archive exceeding MAX_WEBSITE_ENTRIES must be rejected");
+        assert!(
+            err.to_string().contains("files and folders"),
+            "expected entry-count refusal error, got: {err:#}"
+        );
+
+        // 2. Archive containing a symlink (unsupported entry type).
+        let mut symlink_tar = Vec::new();
+        {
+            let mut tar = tar::Builder::new(&mut symlink_tar);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Symlink);
+            hdr.set_size(0);
+            hdr.set_mode(0o777);
+            tar.append_link(&mut hdr, "link", "index.html").unwrap();
+            tar.finish().unwrap();
+        }
+        let err = validate_webapp_archive(&compress(&symlink_tar), source)
+            .expect_err("symlink entry must be rejected");
+        assert!(
+            err.to_string().contains("Symlink"),
+            "expected unsupported entry type error, got: {err:#}"
+        );
+
+        // 3. Archive exceeding MAX_WEBSITE_PATH_DEPTH.
+        let deep_path = format!(
+            "{}/index.html",
+            vec!["a"; freenet::dev_tool::MAX_WEBSITE_PATH_DEPTH].join("/")
+        );
+        let mut deep_tar = Vec::new();
+        {
+            let mut tar = tar::Builder::new(&mut deep_tar);
+            let data = b"<html>deep</html>";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(data.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            tar.append_data(&mut hdr, &deep_path, &data[..]).unwrap();
+            tar.finish().unwrap();
+        }
+        let err = validate_webapp_archive(&compress(&deep_tar), source)
+            .expect_err("deeply nested path must be rejected");
+        assert!(
+            err.to_string().contains("levels deep"),
+            "expected path-depth refusal error, got: {err:#}"
+        );
+
+        // 4. Corrupt / truncated xz stream must be rejected.
+        let mut valid_tar = Vec::new();
+        {
+            let mut tar = tar::Builder::new(&mut valid_tar);
+            let data = b"<html>ok</html>";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(data.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            tar.append_data(&mut hdr, "index.html", &data[..]).unwrap();
+            tar.finish().unwrap();
+        }
+        let valid_xz = compress(&valid_tar);
+        assert!(
+            validate_webapp_archive(&valid_xz, source).expect("valid archive must pass"),
+            "valid archive with index.html must return Ok(true)"
+        );
+        let truncated_xz = &valid_xz[..valid_xz.len() - 4];
+        assert!(
+            validate_webapp_archive(truncated_xz, source).is_err(),
+            "truncated xz stream must be rejected"
+        );
+
+        // 5. Decompressed stream limit guard rejects oversized decompressed streams.
+        let err = validate_webapp_archive_with_stream_limit(&valid_xz, source, 512)
+            .expect_err("decompressed tar exceeding stream limit must be rejected");
+        assert!(
+            err.to_string().contains("decompressed web archive limit"),
+            "expected stream limit error, got: {err:#}"
+        );
+
+        // 6. Absolute path and `..` traversal must be rejected (build raw tar
+        // headers directly since `tar::Builder::append_data` refuses them).
+        let raw_single_entry_tar = |name: &str, data: &[u8]| -> Vec<u8> {
+            let mut raw = Vec::new();
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Regular);
+            hdr.set_size(data.len() as u64);
+            hdr.set_mode(0o644);
+            let name_bytes = name.as_bytes();
+            hdr.as_gnu_mut().unwrap().name[..name_bytes.len()].copy_from_slice(name_bytes);
+            hdr.set_cksum();
+            raw.extend_from_slice(hdr.as_bytes());
+            raw.extend_from_slice(data);
+            let pad = (512 - (data.len() % 512)) % 512;
+            raw.extend(std::iter::repeat_n(0u8, pad));
+            raw.extend(std::iter::repeat_n(0u8, 1024));
+            raw
+        };
+        let abs_err = validate_webapp_archive(
+            &compress(&raw_single_entry_tar("/etc/passwd", b"root")),
+            source,
+        )
+        .expect_err("absolute path must be rejected");
+        assert!(
+            abs_err.to_string().contains("points outside the website"),
+            "expected outside-website error, got: {abs_err:#}"
+        );
+
+        let traversal_err = validate_webapp_archive(
+            &compress(&raw_single_entry_tar("../escape.html", b"bad")),
+            source,
+        )
+        .expect_err("parent traversal path must be rejected");
+        assert!(
+            traversal_err
+                .to_string()
+                .contains("points outside the website"),
+            "expected outside-website error, got: {traversal_err:#}"
+        );
+
+        // 7. Regular file ending with `/` must be rejected.
+        let mut trailing_slash_tar = Vec::new();
+        {
+            let mut tar = tar::Builder::new(&mut trailing_slash_tar);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Regular);
+            hdr.set_size(3);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            tar.append_data(&mut hdr, "ambig/", &b"abc"[..]).unwrap();
+            tar.finish().unwrap();
+        }
+        let slash_err = validate_webapp_archive(&compress(&trailing_slash_tar), source)
+            .expect_err("regular file with trailing slash must be rejected");
+        assert!(
+            slash_err
+                .to_string()
+                .contains("regular file path must not end with '/'"),
+            "expected trailing-slash error, got: {slash_err:#}"
+        );
+
+        // 8. Duplicate normalized entry paths must be rejected.
+        let mut dup_tar = Vec::new();
+        {
+            let mut tar = tar::Builder::new(&mut dup_tar);
+            for path in ["index.html", "./index.html"] {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(2);
+                hdr.set_mode(0o644);
+                hdr.set_cksum();
+                tar.append_data(&mut hdr, path, &b"ok"[..]).unwrap();
+            }
+            tar.finish().unwrap();
+        }
+        let dup_err = validate_webapp_archive(&compress(&dup_tar), source)
+            .expect_err("duplicate normalized entry must be rejected");
+        assert!(
+            dup_err.to_string().contains("duplicates or conflicts"),
+            "expected duplicate error, got: {dup_err:#}"
+        );
+    }
+
+    #[test]
     fn resolve_related_contracts_returns_explicit_error_when_set() {
         assert!(resolve_related_contracts(None).is_ok());
         let err = resolve_related_contracts(Some(std::path::Path::new("related.json")))
@@ -1064,5 +1317,187 @@ mod tests {
             err.to_string().contains("--related-contracts"),
             "unexpected error: {err:#}"
         );
+    }
+
+    // ---------------------------------------------------------------
+    // subscribe: updates that arrive before the subscribe confirmation
+    // ---------------------------------------------------------------
+
+    type ServerSocket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+    /// Upper bound on any single wait in the subscribe tests, so that a
+    /// regression fails instead of hanging.
+    const SUBSCRIBE_TEST_LIMIT: Duration = Duration::from_secs(20);
+
+    fn subscribe_test_key() -> ContractKey {
+        ContractKey::from_id_and_code(ContractInstanceId::new([7; 32]), CodeHash::new([9; 32]))
+    }
+
+    fn update_notification(state: &[u8]) -> ContractResponse {
+        ContractResponse::UpdateNotification {
+            key: subscribe_test_key(),
+            update: UpdateData::State(State::from(state.to_vec())),
+        }
+    }
+
+    fn subscribe_response(subscribed: bool) -> ContractResponse {
+        ContractResponse::SubscribeResponse {
+            key: subscribe_test_key(),
+            subscribed,
+        }
+    }
+
+    async fn send_response(ws: &mut ServerSocket, response: ContractResponse) {
+        use futures::SinkExt;
+        let response: HostResponse<WrappedState> = HostResponse::ContractResponse(response);
+        let bytes = bincode::serialize(&Ok::<_, freenet_stdlib::client_api::ClientError>(response))
+            .expect("serialize response");
+        // The client may already have hung up; the test asserts on its result.
+        let _ = ws
+            .send(tokio_tungstenite::tungstenite::Message::Binary(
+                bytes.into(),
+            ))
+            .await;
+    }
+
+    /// Run the real `subscribe` command against a mock node. `node` takes over
+    /// the connection once the subscribe request has arrived, and the
+    /// connection drops when it returns. Yields the error `subscribe` ended with
+    /// (it only returns `Ok` on Ctrl+C).
+    async fn subscribe_against<F>(
+        output: Option<PathBuf>,
+        timeout_secs: u64,
+        node: impl FnOnce(ServerSocket) -> F,
+    ) -> anyhow::Error
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        let config = SubscribeConfig {
+            key: subscribe_test_key().id().to_string(),
+            output,
+            timeout: Some(timeout_secs),
+        };
+        let base = BaseConfig {
+            paths: Default::default(),
+            mode: OperationMode::Local,
+            port,
+            address: std::net::Ipv4Addr::LOCALHOST.into(),
+            node_url: None,
+        };
+        let server = async {
+            use futures::StreamExt;
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("ws accept");
+            ws.next().await.expect("request").expect("receive request");
+            node(ws).await;
+            // Leave the result to `subscribe`.
+            std::future::pending::<()>().await
+        };
+        tokio::time::timeout(SUBSCRIBE_TEST_LIMIT, async {
+            tokio::select! {
+                result = subscribe(config, base) => {
+                    result.expect_err("subscribe only returns Ok on Ctrl+C")
+                }
+                () = server => unreachable!("the mock node never finishes"),
+            }
+        })
+        .await
+        .expect("subscribe did not finish")
+    }
+
+    async fn wait_for_file(path: &std::path::Path, expected: &[u8]) {
+        while std::fs::read(path).ok().as_deref() != Some(expected) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// The node registers the subscriber before the network subscribe finishes,
+    /// so an update can overtake the confirmation. It must be delivered at once,
+    /// and the command must carry on to the confirmation and later updates.
+    #[tokio::test]
+    async fn subscribe_accepts_update_before_confirmation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output = dir.path().join("update.bin");
+        let delivered = std::cell::Cell::new(0);
+        let err = subscribe_against(Some(output.clone()), 15, async |mut ws| {
+            // Each step waits for the previous one, so the early updates are
+            // delivered before the confirmation is even sent.
+            for (i, early) in [b"early 1", b"early 2"].into_iter().enumerate() {
+                send_response(&mut ws, update_notification(early)).await;
+                wait_for_file(&output, early).await;
+                delivered.set(i + 1);
+            }
+            send_response(&mut ws, subscribe_response(true)).await;
+            send_response(&mut ws, update_notification(b"late")).await;
+            wait_for_file(&output, b"late").await;
+            delivered.set(3);
+        })
+        .await;
+
+        assert_eq!(delivered.get(), 3, "subscribe stopped early: {err:#}");
+        // The mock node hanging up is what ended the command.
+        assert!(err.to_string().contains("Connection error"), "{err:#}");
+    }
+
+    /// An early update is not a confirmation: a refusal after it still fails.
+    #[tokio::test]
+    async fn subscribe_reports_refusal_after_early_update() {
+        for (refusal, expected) in [
+            (subscribe_response(false), "Subscription rejected"),
+            (
+                ContractResponse::NotFound {
+                    instance_id: *subscribe_test_key().id(),
+                },
+                "Contract not found",
+            ),
+        ] {
+            let err = subscribe_against(None, 15, async |mut ws| {
+                send_response(&mut ws, update_notification(b"early")).await;
+                send_response(&mut ws, refusal).await;
+                std::future::pending::<()>().await
+            })
+            .await;
+            assert!(err.to_string().contains(expected), "{err:#}");
+        }
+    }
+
+    /// `--timeout` bounds the whole wait for the confirmation. Updates that keep
+    /// arriving faster than the timeout must not extend it.
+    #[tokio::test]
+    async fn subscribe_early_updates_do_not_extend_confirmation_timeout() {
+        let err = subscribe_against(None, 1, async |mut ws| {
+            loop {
+                send_response(&mut ws, update_notification(b"early")).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        let timeout = err
+            .downcast_ref::<ResponseTimeout>()
+            .unwrap_or_else(|| panic!("expected ResponseTimeout, got: {err:#}"));
+        assert_eq!(timeout.timeout, Duration::from_secs(1));
+    }
+
+    /// Only updates are accepted early; any other response is still an error.
+    #[tokio::test]
+    async fn subscribe_rejects_unrelated_response_before_confirmation() {
+        let err = subscribe_against(None, 15, async |mut ws| {
+            send_response(
+                &mut ws,
+                ContractResponse::PutResponse {
+                    key: subscribe_test_key(),
+                },
+            )
+            .await;
+            std::future::pending::<()>().await
+        })
+        .await;
+        assert!(err.to_string().contains("Unexpected response"), "{err:#}");
     }
 }

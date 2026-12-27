@@ -5,9 +5,10 @@
 //! a property of the bytes, so it is permanent for them. A compile failure that
 //! is not a property of the bytes (memory pressure, disk errors) is never kept.
 //!
-//! One cache is owned by each shared backend engine, so every executor of a pool
-//! answers from the same entries and the memory bound does not multiply with the
-//! pool size. Time comes from a [`DynTimeSource`], entries expire so a later
+//! One cache is owned by each shared backend engine (one for contract pool
+//! executors and, on eligible hosts, one for the pool's dedicated delegate
+//! engine), so every executor sharing an engine answers from the same entries
+//! and the memory bound does not multiply with the pool size. Time comes from a [`DynTimeSource`], entries expire so a later
 //! change to the limits is picked up, and a hit does not extend an entry's life.
 //!
 //! The cache is bounded in bytes, not only in entries: the code that builds a
@@ -17,7 +18,7 @@
 
 use std::time::Duration;
 
-use dashmap::{DashMap, DashSet};
+use dashmap::DashMap;
 use tokio::time::Instant;
 
 use super::compile_limits::CompileRefusal;
@@ -63,7 +64,7 @@ pub(crate) struct CompileVerdictCache {
     /// every key, so entries recorded under other limits are never found.
     limits: [u8; 32],
     /// Modules already reported as near a limit (see `first_near_limit_report`).
-    reported: DashSet<[u8; 32]>,
+    reported: crate::util::CompactDashSet<[u8; 32]>,
 }
 
 /// Most code hashes remembered as already reported; the set is cleared when
@@ -85,11 +86,11 @@ impl CompileVerdictCache {
     ) -> Self {
         Self {
             time,
-            entries: DashMap::new(),
+            entries: crate::util::compact_dashmap(),
             ttl,
             capacity,
             limits: super::compile_limits::limits_fingerprint(engine_id),
-            reported: DashSet::new(),
+            reported: crate::util::CompactDashSet::new(),
         }
     }
 

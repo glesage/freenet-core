@@ -57,7 +57,8 @@ refused. The node also refuses to serve web app and dashboard pages for a
 
 ## Keep the flag in the invocation
 
-A node persists its resolved configuration to `config.toml` on every boot. That
+A node persists its resolved configuration to `config.toml` (`local/config.toml`
+under the config directory for `freenet local`) on every boot. That
 means a wildcard or loopback `ws-api-address` sitting in that file is just as
 likely to be the node's own past output as your choice, and the two are
 indistinguishable by value. So those values are **re-derived on every boot**
@@ -106,7 +107,7 @@ Three messages, all after the logger is up:
 
 ## Rolling back
 
-The narrowed `ws-api-address` stays in `config.toml`. An older binary reads it
+The narrowed `ws-api-address` stays in the node's `config.toml`. An older binary reads it
 as an explicit choice, so a rolled-back node comes back loopback-only and has no
 message explaining why. Nothing fails to parse — no key changed — but the
 previous reachability is not restored automatically. Add `--ws-api-address ::`
@@ -141,16 +142,67 @@ The legacy `/permission/events` stream, the standalone
 `/permission/{nonce}` page, the capability-grant routes
 (`/permission/grants`, `/permission/grants/revoke`, `/permission/apps`) and the
 native app grant routes (`/v1/app-grants/*`, `/permission/native-grants`,
-`/permission/native-grants/revoke`) are not served on a hosted node. The 64
-permission-socket slots are node-wide and shared by all users; a tab that gets no slot falls back to polling
-`/permission/pending`. On a node that is not hosted these routes take no
-token and behave as before.
+`/permission/native-grants/revoke`) are not served on a hosted node. A hosted
+node has 4096 permission-socket slots shared by all users, of which one user
+may hold 64. A tab that gets no slot polls `/permission/pending` with
+exponential backoff from 3 seconds up to 30 seconds (with +/-20% jitter) while
+visible, pauses fallback polling while hidden (reconciling immediately when the
+tab becomes visible again), and after ten refusals in a row tries the socket
+again only about every five minutes. In the same way up to 4096 connections, 128
+of them from one user, can register with one delegate for the messages it sends
+on its own, and up to 4096 connections, 256 of them from one user, can subscribe
+to one contract. On a node that is not hosted these routes take no token and
+keep the 30-second socket retry ceiling, while the backed-off and
+visibility-paused `/permission/pending` fallback polling applies to all shell
+tabs.
 
 The token travels in the URL query on the two WebSockets (the app socket and
 the permission socket), since a browser cannot set a header on a WebSocket
 handshake. The node records full request URIs only at debug level, which
 release builds compile out; configure the reverse proxy's access log to omit
 query strings.
+
+### Capacity
+
+`--hosted-max-active-users N` caps the users active at once (distinct user
+tokens with an open client-API connection; default 0, no cap). At the cap, a new
+visitor's shell load gets a small busy page instead (HTTP 503, `Retry-After:
+120`) linking to the Freenet install page and to the same app on the visitor's
+own peer at `http://127.0.0.1:7509/...`. Users already connected keep working.
+A visitor presenting a shell token the node registered for the same app (a
+reload, an in-app navigation, or anyone holding such a token, connected or
+not) is still served up to the connection cap, `N + max(N / 4, 1)`. A new
+user's connection past that is closed with code 4401, which makes the shell
+reload onto the busy page.
+
+One client address may hold at most `N / 20` of the users (at least 4; IPv6
+counted by /56), so one client cannot fill the cap with invented tokens. An
+address at its share gets the busy page too, including a user of it who
+reloads. Behind the reverse proxy the node learns the client's address from the
+`X-Freenet-Client-IP` header, honoured only from loopback; the proxy must
+overwrite it on every request (Caddy: `header_up X-Freenet-Client-IP
+{client_ip}`; nginx: `proxy_set_header X-Freenet-Client-IP $remote_addr;`).
+Without it, or with a value that is not one address (or two copies of it), the
+per-address limit is off and the node logs a warning. If a CDN or another proxy
+sits in front of yours, configure your proxy to take the client address from
+it (Caddy: `trusted_proxies` and `client_ip_headers`); otherwise every visitor
+shares the CDN's few addresses and the share caps the whole node. The share
+also turns people away below the cap when many share one address (a campus, a
+mobile carrier's NAT); the refusal log counts those separately (`*_by_source`).
+An IPv6 /48 holds 256 /56s, so one holder of a /48 can still take up to 256
+shares.
+
+The cap is one pool for everything the node hosts, custom domains included.
+Known limits: an idle open tab counts as active; at the connection cap, a
+user who reloads gets the busy page (their open tabs keep working); a user
+whose only connection drops at the connection cap can lose the slot before
+reconnecting; the shell's recovery reload is limited to 3 a minute, so a
+visitor whose reloads are already spent stays on a shell that does not
+connect rather than reaching the busy page; a browser that loads the page and
+opens its connection over different address families (IPv6 and IPv4) can be
+admitted to the page and refused the connection; and on a custom domain a reload is not recognised as a returning
+visitor, because the shell's token cookie is scoped to the `/v1/contract/web/`
+path the browser does not show there (#6593).
 
 On a loopback bind with hosted mode on, no exposure warning fires, including
 when a reverse proxy is in front of the node: every client-API connection
@@ -208,3 +260,53 @@ A connection open when its grant is revoked is closed with 4401 and the reason
 
 Approval does not protect against a malicious program already running as the
 same user, which can open and answer the approval page itself.
+
+## Browser extension grants
+
+A browser extension cannot use the native routes: the browser sends
+`Sec-Fetch-*` and usually `Origin` on its requests and cannot set an
+`Authorization` header on a WebSocket. It asks for a grant on
+`POST /v1/app-grants/extension-request` and polls
+`POST /v1/app-grants/extension-request/<id>`, with an empty body, instead
+(#6861). These two routes have the same loopback, `Host`, forwarding-header and
+hosted-node refusals as the native ones, but require an `Origin` that is
+exactly one extension's origin (`chrome-extension://<32-letter id>` or
+`moz-extension://<uuid>`), and answer CORS, including the preflight, for that
+origin only. One extension origin may have at most two requests waiting for
+the user and two polls open. The approval page shows the extension's origin
+next to the app, and the grant is bound to that origin and listed with it on
+the Apps and permissions page. Extension grants count toward the same limit
+as native grants.
+
+Poll with POST, not GET. The node answers a GET poll the same way, but Chrome
+and other Chromium browsers leave `Origin` off a GET from an extension that has
+`host_permissions` for the node, so the node refuses it with 403 (#6938). They
+send `Origin` on a POST, even an empty one.
+
+Nodes 0.2.180 and 0.2.181 accept only GET on this route. They answer a POST
+poll with a 405 that has no CORS headers, so an extension without host access
+sees `fetch` fail with a network error, not a 405. An extension that supports
+those nodes should try GET after either one; that works wherever the browser
+sends `Origin` on a GET.
+
+The extension should open the approval page with `tabs.create`. Firefox reports
+that as a cross-site load (#6910), so for a request an extension made, the page
+accepts a cross-site load that is a top-level document navigation. It refuses
+every other cross-site load, such as a frame or a script's fetch, and refuses
+all of them for a native request.
+
+An upgrade whose `Origin` is an extension's is never accepted for its scheme
+alone. It is accepted only when its single `freenet-grant.<token>` WebSocket
+subprotocol names a grant bound to exactly that origin, on a loopback
+connection with a loopback `Host`, no forwarding headers and a node that is
+not hosted; the node then echoes the subprotocol. A token in the query string
+or the `Authorization` header is refused on such an upgrade, a native grant
+is never accepted from an extension origin, and an extension's grant is never
+accepted without its origin. Every refusal is an HTTP 403 before the upgrade
+(503 while the grant store cannot be read). Revocation closes an open
+connection as for native grants.
+
+The origin binding is a consent gate, not isolation between extensions: the
+browser sets `Origin`, so web pages cannot forge it, but an extension allowed
+to rewrite request headers could claim another extension's origin. It would
+still need that extension's token, which only the approved extension received.

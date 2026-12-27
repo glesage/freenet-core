@@ -1,3 +1,4 @@
+use super::known_apps::{known_app_name, named_key_html};
 use super::*;
 use crate::transport::bandwidth_history::RateSample;
 
@@ -13,13 +14,13 @@ use crate::transport::bandwidth_history::RateSample;
 /// on rather than rounding across it.
 fn answered_share(ok: u32, total: u32) -> String {
     // Defence in depth. The only caller gates on `total >= MIN_SAMPLE`, so
-    // zero cannot reach here today — but without this the `ok == total` arm
+    // zero cannot reach here today, but without this the `ok == total` arm
     // below would answer "100%" for nothing at all, which is the worst
     // possible wrong answer from a panel whose entire purpose is not
     // overstating success. A future caller that forgets the guard should get
     // an honest dash, not a perfect score.
     if total == 0 {
-        return "—".to_string();
+        return "-".to_string();
     }
     if ok == total {
         return "100%".to_string();
@@ -29,7 +30,7 @@ fn answered_share(ok: u32, total: u32) -> String {
     }
     // Inspect what would ACTUALLY be displayed rather than reasoning about
     // where the boundary falls. Comparing against 99.5 / 0.5 by hand gets the
-    // exact-half case wrong — 1 of 200 is precisely 0.5%, and Rust's `{:.0}`
+    // exact-half case wrong: 1 of 200 is precisely 0.5%, and Rust's `{:.0}`
     // rounds half to even, so it renders "0" while a hand-written `pct < 0.5`
     // does not catch it. Formatting first removes the second guess.
     let pct = (ok as f64 / total as f64) * 100.0;
@@ -84,7 +85,7 @@ fn build_get_success_line(snap: &network_status::NetworkStatusSnapshot) -> Strin
     // low. Two reasons it has to be visible rather than a tooltip.
     //
     // First, an unanswered GET is frequently the NETWORK failing to route,
-    // not this node failing to serve — dead-ends dominate the not-found mode
+    // not this node failing to serve: dead-ends dominate the not-found mode
     // today. A bare "GET success 1%" invites the operator to conclude their
     // own node is broken and report it, which is a support burden built out
     // of our own phrasing.
@@ -95,7 +96,7 @@ fn build_get_success_line(snap: &network_status::NetworkStatusSnapshot) -> Strin
     // and it says "not by itself" rather than "not your fault", because on a
     // node with no connections it genuinely is this node.
     // Plain text, not a <span>. An earlier draft wrapped this in
-    // `class="gsr-caveat"`, which no stylesheet rule ever matched — a dead
+    // `class="gsr-caveat"`, which no stylesheet rule ever matched. A dead
     // class name reads as if it carries styling and invites someone to
     // "restore" formatting that never existed. The wrapping <p> is styled.
     let caveat = "Unanswered includes requests the network could not route, so a low share does not by itself mean this node is faulty.";
@@ -105,6 +106,54 @@ fn build_get_success_line(snap: &network_status::NetworkStatusSnapshot) -> Strin
             <span class="gsr-label">GET requests</span> {body}
         </p>
         <p class="get-success-caveat">{caveat}</p>"#
+    )
+}
+
+/// Shared check for whether any recorded gateway failure is a version mismatch,
+/// used by both the Diagnostics status card and the Apps tab status notice.
+pub(super) fn has_version_mismatch(snap: &network_status::NetworkStatusSnapshot) -> bool {
+    snap.failures
+        .iter()
+        .any(|f| f.reason_html.contains("Version mismatch"))
+}
+
+/// How many connection attempts have failed, for a node with no connections.
+fn failed_connections_line(snap: &network_status::NetworkStatusSnapshot) -> String {
+    let failed = snap.connection_attempts;
+    let attempts_have = if failed == 1 {
+        "attempt has"
+    } else {
+        "attempts have"
+    };
+    format!(
+        r#"<p class="attempts">{failed} connection {attempts_have} failed since this node started {elapsed} ago. Retrying...</p>"#,
+        elapsed = format_duration(snap.elapsed_secs),
+    )
+}
+
+/// What the red banner says, on both the Apps and the Diagnostics tab: one
+/// cause and what to do about it.
+pub(super) fn trouble_help_html(snap: &network_status::NetworkStatusSnapshot) -> String {
+    if has_version_mismatch(snap) {
+        return "<span>Version mismatch: this Freenet is older than the network needs. It normally updates itself; to update now, run freenet update, or download the latest from freenet.org.</span>".to_string();
+    }
+    if snap.listening_port == 0 {
+        // `freenet local`: there is no connection to fix.
+        return "<span>This node runs in local mode, so it does not connect to other peers.</span>"
+            .to_string();
+    }
+    // The steps run from the quickest check to the most work.
+    format!(
+        r#"<div class="connect-help">
+            <strong>Unable to connect to Freenet.</strong> Your internet connection may be down, or something may be blocking UDP port <code>{port}</code>. Try these in order:
+            <ol>
+                <li>Check that this computer is online.</li>
+                <li>Allow Freenet to use UDP port <code>{port}</code> in this computer's firewall.</li>
+                <li>Forward UDP port <code>{port}</code> to this computer on your router.</li>
+            </ol>
+            Freenet keeps trying to connect in the meantime.
+        </div>"#,
+        port = snap.listening_port,
     )
 }
 
@@ -118,12 +167,12 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
             .to_string();
     };
 
-    // Health banner — the primary "everything looks good" indicator
+    // Health banner: the primary "everything looks good" indicator
     let health_banner = match snap.health {
         network_status::HealthLevel::Healthy => {
             // Deliberately NOT a verdict. This used to read "Node is healthy",
             // with a tick, on the strength of four connectivity inputs that
-            // say nothing about whether the node can actually serve reads —
+            // say nothing about whether the node can actually serve reads:
             // four live v0.2.128 peers displayed it while answering between
             // 1.3% and 89% of their GETs (#5370).
             //
@@ -142,7 +191,7 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
         }
         network_status::HealthLevel::Degraded => {
             let detail = if snap.gateway_only_persisting {
-                "Only connected to gateways — no peer-to-peer connections yet"
+                "Only connected to gateways: no peer-to-peer connections yet"
             } else {
                 "Connected but NAT traversal is failing"
             };
@@ -159,28 +208,22 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
             </div>"#
             .to_string(),
         network_status::HealthLevel::Trouble => {
-            let has_version_mismatch = snap
-                .failures
-                .iter()
-                .any(|f| f.reason_html.contains("Version mismatch"));
-            let detail = if has_version_mismatch {
-                "Version mismatch — update required"
-            } else {
-                "Unable to connect — check firewall and network settings"
-            };
+            let detail = trouble_help_html(snap);
             format!(
                 r#"<div class="health-banner health-trouble">
                     <span class="health-icon">&#x2716;</span>
-                    <span>{detail}</span>
+                    {detail}
                 </div>"#,
             )
         }
     };
 
-    // Contract-compile isolation was requested but is not running: the node
+    // Contract-compile isolation the operator chose is not running: the node
     // compiles contract code without its hard limits. Said on the page so it is
-    // not found only in a log.
-    let health_banner = if snap.compile_isolation_degraded {
+    // not found only in a log. A node that cannot run the DEFAULT mode (a small
+    // or unreadable memory limit) gets no banner: it asked for nothing, and the
+    // `compile_isolation_degraded` gauge and one log warning still record it.
+    let health_banner = if snap.compile_isolation_degraded && snap.compile_isolation_explicit {
         format!(
             r#"{health_banner}<div class="health-banner health-degraded">
                     <span class="health-icon">&#x26A0;</span>
@@ -210,7 +253,7 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
     // External address info (shown once discovered via NAT traversal)
     let external_addr_html = if let Some(addr) = snap.external_address {
         format!(
-            r#"<p class="external-addr">External address: <code>{ip}</code> &mdash; UDP port: <code>{port}</code></p>"#,
+            r#"<p class="external-addr">External address: <code>{ip}</code>, UDP port: <code>{port}</code></p><p class="muted-hint">Peers you connect to can see your IP address, and the Peers list below shows theirs. Freenet is not an anonymity network. <a href="https://freenet.org/about/faq/#does-freenet-provide-anonymity-like-tor-or-i2p" target="_blank" rel="noopener noreferrer">Learn more</a>.</p>"#,
             ip = addr.ip(),
             port = addr.port(),
         )
@@ -220,182 +263,28 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
         String::new()
     };
 
-    // Ring stats row: connection count, hosted contracts, connection attempts
+    // The only two tiles in this card. Every other counter lives in the "More
+    // counters" card (`build_counters_card`), so a node owner reads the state
+    // of the node here without wading through internals (#6927).
     let ring_stats_html = format!(
         r#"<div class="metrics-row">
             <div class="metric-tile">
                 <span class="metric-value">{conns}</span>
-                <span class="metric-label">Ring peers</span>
+                <span class="metric-label">Peers</span>
             </div>
             <div class="metric-tile">
                 <span class="metric-value">{hosted}</span>
-                <span class="metric-label">Hosted contracts</span>
-            </div>
-            <div class="metric-tile">
-                <span class="metric-value">{attempts}</span>
-                <span class="metric-label">Conn attempts</span>
+                <span class="metric-label">Contracts hosted</span>
             </div>
         </div>"#,
-        conns = snap.ring_stats.connection_count,
+        // The banner's number, so the card never gives two peer counts. The ring
+        // count leaves out connections with no place in the ring yet, and is in
+        // "More counters".
+        conns = snap.open_connections,
         hosted = snap.ring_stats.hosted_contracts,
-        attempts = snap.connection_attempts,
     );
 
-    // UPDATE rate-limiter stats: only shown once the limiter has seen
-    // traffic, so idle nodes stay uncluttered. A non-zero "Rate-limited"
-    // or "Capacity-dropped" count is the operator's signal that the
-    // per-(sender, contract) UPDATE limiter is dropping relayed traffic.
-    let rate_limit_html = if snap.ring_stats.updates_accepted > 0
-        || snap.ring_stats.updates_rate_limited > 0
-        || snap.ring_stats.updates_capacity_dropped > 0
-        || snap.ring_stats.updates_capacity_evicted > 0
-        || snap.ring_stats.updates_sender_budget_dropped > 0
-        || snap.ring_stats.updates_sender_budget_unmetered > 0
-        || snap.ring_stats.updates_merge_budget_dropped > 0
-        || snap.ring_stats.updates_merge_budget_unmetered > 0
-    {
-        format!(
-            r#"<div class="metrics-row">
-            <div class="metric-tile">
-                <span class="metric-value">{accepted}</span>
-                <span class="metric-label">UPDATEs relayed</span>
-            </div>
-            <div class="metric-tile">
-                <span class="metric-value">{rate_limited}</span>
-                <span class="metric-label">Rate-limited</span>
-            </div>
-            <div class="metric-tile">
-                <span class="metric-value">{capacity_dropped}</span>
-                <span class="metric-label">Capacity-dropped</span>
-            </div>
-            <div class="metric-tile">
-                <span class="metric-value">{capacity_evicted}</span>
-                <span class="metric-label">Capacity-evicted</span>
-            </div>
-            <div class="metric-tile">
-                <span class="metric-value">{sender_budget_dropped}</span>
-                <span class="metric-label">Fresh-id-dropped</span>
-            </div>
-            <div class="metric-tile">
-                <span class="metric-value">{sender_budget_unmetered}</span>
-                <span class="metric-label">Fresh-id-unmetered</span>
-            </div>
-            <div class="metric-tile">
-                <span class="metric-value">{merge_budget_dropped}</span>
-                <span class="metric-label">Merge-budget-dropped</span>
-            </div>
-            <div class="metric-tile">
-                <span class="metric-value">{merge_budget_unmetered}</span>
-                <span class="metric-label">Merge-budget-unmetered</span>
-            </div>
-        </div>"#,
-            accepted = snap.ring_stats.updates_accepted,
-            rate_limited = snap.ring_stats.updates_rate_limited,
-            capacity_dropped = snap.ring_stats.updates_capacity_dropped,
-            capacity_evicted = snap.ring_stats.updates_capacity_evicted,
-            sender_budget_dropped = snap.ring_stats.updates_sender_budget_dropped,
-            sender_budget_unmetered = snap.ring_stats.updates_sender_budget_unmetered,
-            merge_budget_dropped = snap.ring_stats.updates_merge_budget_dropped,
-            merge_budget_unmetered = snap.ring_stats.updates_merge_budget_unmetered,
-        )
-    } else {
-        String::new()
-    };
-
-    // Contract-handler queue occupancy (#4917). Every client operation passes
-    // through this queue on its way to the single-threaded WASM executor, so a
-    // sustained backlog here is what a user experiences as a slow or
-    // timed-out request — the #4912 failure mode, where a client PUT waited
-    // ~2 minutes behind it with no way to see the queue at all.
-    //
-    // Hidden while the queue has never been used AND has never rejected
-    // anything, so an idle node shows nothing. `high_water` is the load-bearing
-    // number: this page is polled, and a burst between two polls would leave
-    // no trace in the instantaneous depth.
-    let fair_queue_html = if snap.fair_queue.high_water > 0
-        || snap.fair_queue.rejected_global_capacity > 0
-        || snap.fair_queue.rejected_per_contract > 0
-    {
-        format!(
-            r#"<div class="metrics-row">
-            <div class="metric-tile">
-                <span class="metric-value">{depth}</span>
-                <span class="metric-label">Queue depth</span>
-            </div>
-            <div class="metric-tile">
-                <span class="metric-value">{high_water}</span>
-                <span class="metric-label">Peak depth</span>
-            </div>
-            <div class="metric-tile">
-                <span class="metric-value">{rejected_capacity}</span>
-                <span class="metric-label">Queue-full rejects</span>
-            </div>
-            <div class="metric-tile">
-                <span class="metric-value">{rejected_contract}</span>
-                <span class="metric-label">Contract-cap rejects</span>
-            </div>
-            <div class="metric-tile">
-                <span class="metric-value">{shed}</span>
-                <span class="metric-label">Background shed</span>
-            </div>
-        </div>"#,
-            depth = snap.fair_queue.depth_total,
-            high_water = snap.fair_queue.high_water,
-            // Shown as its own tile rather than folded into the total: the
-            // whole point of splitting the two causes is that node-wide
-            // backpressure and one contract hitting its own cap call for
-            // different responses. Summing them would put the misdiagnosis
-            // this split exists to prevent back on the dashboard.
-            rejected_capacity = snap.fair_queue.rejected_global_capacity,
-            rejected_contract = snap.fair_queue.rejected_per_contract,
-            shed = snap.fair_queue.background_shed,
-        )
-    } else {
-        String::new()
-    };
-
-    // Nearest-neighbor ring lattice completeness. A peer with BOTH a successor
-    // (closest-higher) and predecessor (closest-lower) ring edge has the base
-    // lattice greedy routing needs. Shown once the node has any connections.
-    let lattice_html = if snap.open_connections > 0 {
-        let mark = |held: bool, dist: Option<f64>| -> String {
-            match (held, dist) {
-                (true, Some(d)) => format!("yes ({d:.4})"),
-                (true, None) => "yes".to_string(),
-                (false, _) => "no".to_string(),
-            }
-        };
-        let (probes, improvements) = (
-            snap.ring_stats.lattice_probes_issued,
-            snap.ring_stats.lattice_probe_improvements,
-        );
-        format!(
-            r#"<div class="metrics-row">
-            <div class="metric-tile">
-                <span class="metric-value">{succ}</span>
-                <span class="metric-label">Lattice successor</span>
-            </div>
-            <div class="metric-tile">
-                <span class="metric-value">{pred}</span>
-                <span class="metric-label">Lattice predecessor</span>
-            </div>
-            <div class="metric-tile">
-                <span class="metric-value">{improvements}/{probes}</span>
-                <span class="metric-label">Discovery hits/probes</span>
-            </div>
-        </div>"#,
-            succ = mark(
-                snap.ring_stats.lattice_has_successor,
-                snap.ring_stats.lattice_successor_distance
-            ),
-            pred = mark(
-                snap.ring_stats.lattice_has_predecessor,
-                snap.ring_stats.lattice_predecessor_distance
-            ),
-        )
-    } else {
-        String::new()
-    };
+    let counter_notes_html = build_counter_notes(snap);
 
     let spinner = if snap.open_connections == 0 {
         r#"<div class="spinner"></div>"#
@@ -422,93 +311,63 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
         String::new()
     };
 
-    // NAT stats with rolling trend
-    let nat_html = if snap.nat_stats.attempts > 0 {
-        // `looks_blocked`, not "no successes yet": single attempts fail
-        // routinely, so one or two failures are not a verdict on the port.
-        let all_failed = snap.nat_stats.looks_blocked();
-        let class = if all_failed { " nat-fail" } else { "" };
-        let extra = if all_failed && !snap.gateway_only_persisting {
+    // Only the verdict that the port looks blocked belongs in this card. The
+    // ordinary hole-punching counts are in the "More counters" card.
+    // `looks_blocked`, not "no successes yet": single attempts fail routinely,
+    // so one or two failures are not a verdict on the port.
+    let nat_html = if snap.nat_stats.looks_blocked() {
+        // With no peers the red banner gives the cause and the steps, so this
+        // line must not add its own advice, nor blame the port when the cause
+        // is a version mismatch.
+        let disconnected = snap.open_connections == 0;
+        let banner_gives_steps =
+            disconnected && matches!(snap.health, network_status::HealthLevel::Trouble);
+        let verdict = if snap.nat_stats.recent_attempts > 0
+            && snap.nat_stats.recent_successes == 0
+            && !(disconnected && has_version_mismatch(snap))
+        {
+            r#" <span class="nat-verdict nat-verdict-bad">Port may be blocked</span>"#
+        } else {
+            ""
+        };
+        // `gateway_warning` above already says which port to forward.
+        let extra = if snap.gateway_only_persisting || banner_gives_steps {
+            String::new()
+        } else {
             format!(
                 r#"<p class="nat-advice">All NAT traversal attempts have failed. Try forwarding UDP port <code>{}</code> on your router.</p>"#,
                 snap.listening_port
             )
-        } else {
-            String::new()
         };
-
-        // Rolling trend: recent window stats; only show verdict when truly blocked
-        let (recent, verdict) = if snap.nat_stats.recent_attempts > 0 {
-            let rs = snap.nat_stats.recent_successes;
-            let ra = snap.nat_stats.recent_attempts;
-            let verdict = if rs == 0 && all_failed {
-                r#" <span class="nat-verdict nat-verdict-bad">Port may be blocked</span>"#
-                    .to_string()
-            } else {
-                String::new()
-            };
-            (
-                format!(r#" <span class="nat-recent">({rs}/{ra} recent)</span>"#),
-                verdict,
-            )
-        } else {
-            (String::new(), String::new())
-        };
-
         format!(
-            r#"<p class="nat-stat{class}">NAT hole punching: {s}/{a} successful{recent} {verdict}</p>{extra}"#,
-            class = class,
-            s = snap.nat_stats.successes,
-            a = snap.nat_stats.attempts,
-            recent = recent,
-            verdict = verdict,
-            extra = extra,
+            r#"<p class="nat-stat nat-fail">NAT hole punching: {counts}{verdict}</p>{extra}"#,
+            counts = nat_counts(&snap.nat_stats),
         )
-    } else if snap.open_connections == 0 {
-        r#"<p class="nat-stat">No NAT traversal attempts yet</p>"#.to_string()
     } else {
         String::new()
     };
 
-    // Failure diagnostics — demoted when connected (muted style, collapsed)
-    let failures_html = if !snap.failures.is_empty() {
-        let mut items = String::new();
-        for f in &snap.failures {
-            items.push_str(&format!(
-                "<li><code>{}</code>: {}</li>",
-                f.address, f.reason_html
-            ));
-        }
-        if snap.open_connections > 0 {
-            // Demoted: muted style when node is otherwise connected. The id
-            // lets dashboard.js keep it open across the 5 s refresh.
-            format!(
-                r#"<details class="diagnostics-muted" id="connection-failures">
-                    <summary>{n} recent connection attempt(s) failed <span class="muted-hint">(normal)</span></summary>
-                    <ul>{items}</ul>
-                </details>"#,
-                n = snap.failures.len(),
-                items = items,
-            )
+    // Prominent when the node is disconnected or in trouble (version mismatch,
+    // gateway-only or blocked NAT): the failures are then something to act on. Ordinary ones
+    // are listed in the "More counters" card.
+    let failures_html = if failures_are_ordinary(snap) {
+        String::new()
+    } else if !snap.failures.is_empty() {
+        let attempts_line = if snap.open_connections == 0 {
+            failed_connections_line(snap)
         } else {
-            // Prominent: when not connected, failures are actionable
-            format!(
-                r#"<div class="diagnostics">
-                    <h3>Connection Issues</h3>
-                    <ul>{items}</ul>
-                    <p class="attempts">Attempted {attempts} connection(s) over {elapsed}. Retrying...</p>
-                </div>"#,
-                items = items,
-                attempts = snap.connection_attempts,
-                elapsed = format_duration(snap.elapsed_secs),
-            )
-        }
-    } else if snap.open_connections == 0 && snap.connection_attempts > 0 {
+            String::new()
+        };
         format!(
-            r#"<p class="attempts">Attempted {} connection(s) over {}. Retrying...</p>"#,
-            snap.connection_attempts,
-            format_duration(snap.elapsed_secs),
+            r#"<div class="diagnostics">
+                <h3>Connection Issues</h3>
+                <ul>{items}</ul>
+                {attempts_line}
+            </div>"#,
+            items = failure_items(snap),
         )
+    } else if snap.open_connections == 0 && snap.connection_attempts > 0 {
+        failed_connections_line(snap)
     } else {
         String::new()
     };
@@ -519,9 +378,7 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
             {health_banner}
             {get_success}
             {ring_stats_html}
-            {lattice_html}
-            {rate_limit_html}
-            {fair_queue_html}
+            {counter_notes_html}
             {external_addr_html}
             {spinner}
             {gateway_warning}
@@ -531,14 +388,411 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
         health_banner = health_banner,
         get_success = get_success,
         ring_stats_html = ring_stats_html,
-        lattice_html = lattice_html,
-        rate_limit_html = rate_limit_html,
-        fair_queue_html = fair_queue_html,
+        counter_notes_html = counter_notes_html,
         external_addr_html = external_addr_html,
         spinner = spinner,
         gateway_warning = gateway_warning,
         nat_html = nat_html,
         failures_html = failures_html,
+    )
+}
+
+/// Hole-punching results as text, e.g. "31/71 successful (4/10 recent)".
+fn nat_counts(nat: &network_status::NatStatsSnapshot) -> String {
+    let mut counts = format!("{}/{} successful", nat.successes, nat.attempts);
+    if nat.recent_attempts > 0 {
+        // Infallible: writing to a String cannot fail.
+        write!(
+            counts,
+            " ({}/{} recent)",
+            nat.recent_successes, nat.recent_attempts
+        )
+        .unwrap();
+    }
+    counts
+}
+
+/// Whether failed connections are normal churn on this node: it is connected
+/// and has no version mismatch, persisting gateway-only or blocked-NAT state.
+/// Calling failures normal beside one of those warnings contradicts it.
+fn failures_are_ordinary(snap: &network_status::NetworkStatusSnapshot) -> bool {
+    snap.open_connections > 0
+        && !has_version_mismatch(snap)
+        && !snap.gateway_only_persisting
+        && !snap.nat_stats.looks_blocked()
+}
+
+/// The recent connection failures as list items. A retried gateway fails the
+/// same way each time: one line per distinct failure, with a count. Once the
+/// record is full, older failures have been dropped from it, so a count is only
+/// a lower bound.
+fn failure_items(snap: &network_status::NetworkStatusSnapshot) -> String {
+    let or_more = if snap.failures.len() >= network_status::MAX_RECORDED_FAILURES {
+        "+"
+    } else {
+        ""
+    };
+    let mut distinct: Vec<(&network_status::FailureSnapshot, usize)> = Vec::new();
+    for f in &snap.failures {
+        match distinct
+            .iter_mut()
+            .find(|(d, _)| d.address == f.address && d.reason_html == f.reason_html)
+        {
+            Some((_, count)) => *count += 1,
+            None => distinct.push((f, 1)),
+        }
+    }
+    distinct
+        .into_iter()
+        .map(|(f, count)| {
+            let times = if count > 1 {
+                format!(" ({count}{or_more} times)")
+            } else {
+                String::new()
+            };
+            format!(
+                "<li><code>{}</code>{times}: {}</li>",
+                f.address, f.reason_html
+            )
+        })
+        .collect()
+}
+
+/// More than this many dropped updates per thousand is worth showing. Below
+/// it the drops are the odd admission that lost a race for a slot, which the
+/// limiter's own stress test accepts (`ring::update_rate_limit`).
+const CAPACITY_DROPS_PER_THOUSAND: u64 = 2;
+
+/// The counters that mean something is wrong, in words, for the first card.
+///
+/// "More counters" is closed by default, so a counter that signals a real
+/// problem has to say so outside it. These are the only ones that do:
+///
+/// - the work queue is at least half full now, the depth at which the queue
+///   itself logs a warning;
+/// - the work queue filled up and refused work;
+/// - updates were lost because the rate limiter's table was full, beyond the
+///   odd lost race;
+/// - a limit let work through unchecked because its own table was full. Both
+///   such counters are documented as "should be zero".
+///
+/// Nothing else may appear here (#5770). Rate-limited updates, replaced table
+/// entries, background work put off (it is retried), a past queue peak, failed
+/// connection attempts and a missing ring neighbor are normal on a healthy
+/// node. One peer or one contract hitting its own limit is not normal for that
+/// peer or contract, but it means the limit worked: nothing is wrong with this
+/// node, and its owner has nothing to do.
+fn build_counter_notes(snap: &network_status::NetworkStatusSnapshot) -> String {
+    let ring = &snap.ring_stats;
+    let queue = &snap.fair_queue;
+    let updates = |n: u64| if n == 1 { "update was" } else { "updates were" };
+    let mut notes: Vec<String> = Vec::new();
+
+    // "Work", not "requests": the queue also holds relayed and background work.
+    if queue.depth_total >= crate::contract::FAIR_QUEUE_BACKLOG_WARN_DEPTH {
+        notes.push(format!(
+            "{} pieces of work are waiting in this node's queue right now, which is at least half full. Apps may respond slowly.",
+            queue.depth_total
+        ));
+    }
+    let current_notes = notes.len();
+
+    // "Or nearly full": relayed and background work is refused a little before
+    // the end, to keep room for local clients.
+    if queue.rejected_global_capacity > 0 {
+        let n = queue.rejected_global_capacity;
+        let work = if n == 1 {
+            "piece of work was"
+        } else {
+            "pieces of work were"
+        };
+        notes.push(format!(
+            "{n} {work} refused because this node's queue was full or nearly full."
+        ));
+    }
+    let dropped = ring.updates_capacity_dropped;
+    let considered = ring.updates_accepted.saturating_add(dropped);
+    if dropped.saturating_mul(1000) > considered.saturating_mul(CAPACITY_DROPS_PER_THOUSAND) {
+        notes.push(format!(
+            "{dropped} {} dropped because the table that tracks them was full.",
+            if dropped == 1 {
+                "update from peers was"
+            } else {
+                "updates from peers were"
+            }
+        ));
+    }
+    // These two lead with the full table. A peer can inflate the count once
+    // the table is full, so the count is not the finding.
+    if ring.updates_sender_budget_unmetered > 0 {
+        let n = ring.updates_sender_budget_unmetered;
+        notes.push(format!(
+            "The table behind the limit on new contracts filled up, so {n} {} not limited.",
+            updates(n)
+        ));
+    }
+    if ring.updates_merge_budget_unmetered > 0 {
+        let n = ring.updates_merge_budget_unmetered;
+        notes.push(format!(
+            "The table behind the limit on fast-changing contracts filled up, so {n} {} not limited.",
+            updates(n)
+        ));
+    }
+    if notes.is_empty() {
+        return String::new();
+    }
+    // Everything but the current queue depth is a total, so it stays after the
+    // problem is over. Say so, but not beside a note about right now.
+    let period = if notes.len() > current_notes {
+        format!(
+            "Totals cover the {} since this node started, so the problem may be over. ",
+            format_duration(snap.elapsed_secs)
+        )
+    } else {
+        String::new()
+    };
+    let items: String = notes
+        .iter()
+        .map(|n| format!("<li>{}</li>", html_escape(n)))
+        .collect();
+    format!(
+        r##"<div class="counter-notes" id="counter-notes">
+            <h3>Worth checking</h3>
+            <ul>{items}</ul>
+            <p>{period}<a href="#diag-counters">See all counters</a>.</p>
+        </div>"##,
+    )
+}
+
+/// One row of the "More counters" card. The explanation is always visible
+/// text, never a tooltip: a `title` cannot be read by touch or keyboard.
+fn counter_row(label: &str, value: &str, explanation: &str) -> String {
+    format!(
+        r#"<div class="counter"><dt>{label}</dt><dd class="counter-value">{value}</dd><dd class="counter-note">{explanation}</dd></div>"#,
+        label = html_escape(label),
+        value = html_escape(value),
+        explanation = html_escape(explanation),
+    )
+}
+
+fn counter_group(title: &str, rows: &[String]) -> String {
+    format!(
+        r#"<h3 class="counter-group">{}</h3><dl class="counters">{}</dl>"#,
+        html_escape(title),
+        rows.concat(),
+    )
+}
+
+/// The internal counters, closed by default and grouped by subject (#6927).
+///
+/// The ids matter: `dashboard.js` reopens a `<details>` after the 5 second
+/// refresh only if it has one, and opens `#more-counters` when a link points
+/// at this card.
+pub fn build_counters_card(snap: &Option<network_status::NetworkStatusSnapshot>) -> String {
+    let Some(snap) = snap else {
+        return String::new();
+    };
+    let ring = &snap.ring_stats;
+    let queue = &snap.fair_queue;
+    let mut body = String::new();
+
+    let nat = &snap.nat_stats;
+    let nat_value = if nat.attempts > 0 {
+        nat_counts(nat)
+    } else {
+        "none yet".to_string()
+    };
+    // The reassurance only when some attempts failed and nothing is wrong: with
+    // no failures it would describe something that did not happen, and when the
+    // node is disconnected, looks blocked or has only gateways it would
+    // contradict the first card.
+    let nat_note = if nat.successes < nat.attempts && failures_are_ordinary(snap) {
+        "Direct connections opened to other peers, out of the attempts made. Failed attempts are normal: many peers sit behind routers that block unsolicited connections, and your node keeps trying others."
+    } else {
+        "Direct connections opened to other peers, out of the attempts made."
+    };
+    body.push_str(&counter_group(
+        "Connections",
+        &[
+            counter_row(
+                "Peers in the ring",
+                &ring.connection_count.to_string(),
+                "Connected peers that have a place in this node's routing ring. A new connection may not have one yet, so this can differ from the count in the first card.",
+            ),
+            // `connection_attempts` is only incremented when an attempt FAILS
+            // (`record_gateway_failure`), so the label says so (#5538).
+            counter_row(
+                "Failed connection attempts",
+                &snap.connection_attempts.to_string(),
+                if failures_are_ordinary(snap) {
+                    "Attempts to reach another node that did not connect. Some always fail, because nodes come and go."
+                } else {
+                    "Attempts to reach another node that did not connect."
+                },
+            ),
+            counter_row("NAT hole punching", &nat_value, nat_note),
+        ],
+    ));
+    if failures_are_ordinary(snap) && !snap.failures.is_empty() {
+        // Infallible: writing to a String cannot fail.
+        write!(
+            body,
+            r#"<details class="diagnostics-muted" id="connection-failures">
+                <summary>{n} recent connection attempt(s) failed <span class="muted-hint">(normal)</span></summary>
+                <ul>{items}</ul>
+            </details>"#,
+            n = snap.failures.len(),
+            items = failure_items(snap),
+        )
+        .unwrap();
+    }
+
+    // A peer with BOTH a nearest higher and a nearest lower neighbor has the
+    // base lattice greedy routing needs. Shown once it has any connections.
+    if snap.open_connections > 0 {
+        let held = |held: bool, dist: Option<f64>| match (held, dist) {
+            (true, Some(d)) => format!("yes ({d:.4})"),
+            (true, None) => "yes".to_string(),
+            (false, _) => "no".to_string(),
+        };
+        body.push_str(&counter_group(
+            "Place in the network",
+            &[
+                counter_row(
+                    "Neighbor above",
+                    &held(ring.lattice_has_successor, ring.lattice_successor_distance),
+                    "Whether this node has a peer just above it on the ring, and how far away it is (0.5 is the far side). \u{201c}No\u{201d} is normal while joining.",
+                ),
+                counter_row(
+                    "Neighbor below",
+                    &held(
+                        ring.lattice_has_predecessor,
+                        ring.lattice_predecessor_distance,
+                    ),
+                    "The same, for the peer just below it on the ring.",
+                ),
+                counter_row(
+                    "Closer neighbors found",
+                    &format!(
+                        "{}/{}",
+                        ring.lattice_probe_improvements, ring.lattice_probes_issued
+                    ),
+                    "Times this node gained a closer neighbor, then searches made. The two are counted separately, and the first slows down once the neighbors are close.",
+                ),
+            ],
+        ));
+    }
+
+    // Shown once the limiter has seen traffic, so an idle node stays short.
+    if ring.updates_accepted > 0
+        || ring.updates_rate_limited > 0
+        || ring.updates_capacity_dropped > 0
+        || ring.updates_capacity_evicted > 0
+        || ring.updates_sender_budget_dropped > 0
+        || ring.updates_sender_budget_unmetered > 0
+        || ring.updates_merge_budget_dropped > 0
+        || ring.updates_merge_budget_unmetered > 0
+    {
+        let rows: Vec<String> = [
+            (
+                "Updates accepted",
+                ring.updates_accepted,
+                "Contract updates from peers that passed this node's rate limit.",
+            ),
+            (
+                "Over the rate limit",
+                ring.updates_rate_limited,
+                "Updates dropped because one peer sent them too fast for one contract. Some are normal on a busy node.",
+            ),
+            (
+                "Dropped, table full",
+                ring.updates_capacity_dropped,
+                "Updates dropped because the table that tracks peers and contracts was full and could not make room.",
+            ),
+            (
+                "Table entries replaced",
+                ring.updates_capacity_evicted,
+                "Oldest entries removed from that table to make room. Normal on a busy node, and no update is lost.",
+            ),
+            (
+                "Too many new contracts",
+                ring.updates_sender_budget_dropped,
+                "Updates dropped because one peer sent updates for contracts this node was not tracking faster than it allows.",
+            ),
+            (
+                "New contracts not limited",
+                ring.updates_sender_budget_unmetered,
+                "Updates let through without that limit because its table was full. Should be 0.",
+            ),
+            (
+                "Contract changing too fast",
+                ring.updates_merge_budget_dropped,
+                "Updates dropped because one contract was changing faster than this node allows.",
+            ),
+            (
+                "Fast changes not limited",
+                ring.updates_merge_budget_unmetered,
+                "Updates let through without that limit because its table was full. Should be 0.",
+            ),
+        ]
+        .into_iter()
+        .map(|(label, value, note)| counter_row(label, &value.to_string(), note))
+        .collect();
+        body.push_str(&counter_group("Updates from peers", &rows));
+    }
+
+    // Contract-handler queue occupancy (#4917). Every client operation passes
+    // through this queue on its way to the single-threaded WASM executor, so a
+    // sustained backlog here is what a user experiences as a slow or
+    // timed-out request (#4912).
+    //
+    // Hidden while the queue has never been used AND has never rejected
+    // anything. The peak is the load-bearing number: this page is polled, and
+    // a burst between two polls leaves no trace in the current depth. The two
+    // causes of a refusal stay separate because they call for different
+    // responses: the whole node is behind, or one contract is.
+    if queue.high_water > 0 || queue.rejected_global_capacity > 0 || queue.rejected_per_contract > 0
+    {
+        body.push_str(&counter_group(
+            "Work queue",
+            &[
+                counter_row(
+                    "Waiting now",
+                    &queue.depth_total.to_string(),
+                    "Work waiting for the part of the node that runs contracts.",
+                ),
+                counter_row(
+                    "Most waiting at once",
+                    &queue.high_water.to_string(),
+                    "The most work that has waited at one time since the node started.",
+                ),
+                counter_row(
+                    "Refused, queue full",
+                    &queue.rejected_global_capacity.to_string(),
+                    "Work refused because the queue was full or nearly full. Should be 0.",
+                ),
+                counter_row(
+                    "Refused, one contract too busy",
+                    &queue.rejected_per_contract.to_string(),
+                    "Work refused because one contract or delegate already had too much waiting. The others are not affected.",
+                ),
+                counter_row(
+                    "Background work put off",
+                    &queue.background_shed.to_string(),
+                    "Low-priority work set aside to make room for requests. The node tries it again later.",
+                ),
+            ],
+        ));
+    }
+
+    format!(
+        r#"<div class="card">
+            <details class="counters-details" id="more-counters">
+                <summary><h2>More counters</h2></summary>
+                <p class="note">For developers and anyone tracing a problem. Most of these are totals since the node started. The ones that point to a problem with this node are repeated in the first card.</p>
+                {body}
+            </details>
+        </div>"#,
     )
 }
 
@@ -562,10 +816,26 @@ pub fn format_bytes(bytes: u64) -> String {
 /// Presets offered in the local dashboard's upload limit control (#6375).
 const BANDWIDTH_PRESETS: &[(&str, &str, Option<u64>)] = &[
     ("Unlimited", "No cap", None),
-    ("Home", "1 MB/s", Some(1_000_000)),
+    (
+        "Home",
+        "1 MB/s",
+        Some(crate::config::DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT as u64),
+    ),
     ("Shared / Slow", "500 KB/s", Some(500_000)),
     ("Mobile / Metered", "250 KB/s", Some(250_000)),
 ];
+
+/// `age` in seconds, rounded up to what `format_duration` can show, so the
+/// period printed is never shorter than the real one. It drops the seconds from
+/// one hour up.
+fn whole_period_secs(age: std::time::Duration) -> u64 {
+    let secs = age.as_secs() + 1;
+    if secs < 3600 {
+        secs
+    } else {
+        secs.div_ceil(60) * 60
+    }
+}
 
 #[cfg(test)]
 pub fn build_transfer_card(snap: &Option<network_status::NetworkStatusSnapshot>) -> String {
@@ -580,7 +850,7 @@ pub(super) fn build_transfer_card_for(
         return String::new();
     };
     // Always show the card once the node has been up for more than a few
-    // seconds — initial connection flapping shouldn't make the panel
+    // seconds: initial connection flapping shouldn't make the panel
     // appear/disappear rhythmically during auto-refresh.
     if snap.bytes_uploaded == 0 && snap.bytes_downloaded == 0 && snap.elapsed_secs < 10 {
         return String::new();
@@ -588,9 +858,16 @@ pub(super) fn build_transfer_card_for(
 
     let ts = &snap.transport_snapshot;
 
-    let peak_tput = if ts.peak_throughput_bps > 0 {
+    // Its own row, not a note on "Uploaded": it can cover a different period,
+    // and it is the average speed of the fastest single stream rather than the
+    // peak of the upload total. Only outbound streams are recorded, here and in
+    // the row of completed and failed ones, so both say "upload".
+    let fastest_str = if ts.peak_throughput_bps > 0 {
         format!(
-            " <span class=\"transfer-detail\">(peak {}/s)</span>",
+            r#"<div class="transfer-stat">
+                <span class="transfer-label">Fastest upload</span>
+                <span class="transfer-value">{}/s</span>
+            </div>"#,
             format_bytes(ts.peak_throughput_bps)
         )
     } else {
@@ -611,29 +888,21 @@ pub(super) fn build_transfer_card_for(
         String::new()
     };
 
-    // `avg_cwnd_bytes` is `None` when no bounded window was sampled, so the
-    // row is hidden.
+    // Sampled at the end of each upload. `avg_cwnd_bytes` is `None` when no
+    // bounded window was sampled, so the row is hidden.
+    //
+    // Two figures in the snapshot are left out because no period describes
+    // them. `peak_cwnd_bytes` can be a connection's all-time peak, however long
+    // ago. `slowdowns_triggered` adds a LEDBAT connection's running total again
+    // for every upload it finishes, so it is not a count of slowdowns.
     let cwnd_str = if let Some(avg_cwnd) = ts.avg_cwnd_bytes.filter(|v| *v > 0) {
         format!(
             r#"<div class="transfer-stat">
-                <span class="transfer-label">cwnd (avg/peak/min)</span>
-                <span class="transfer-value">{avg} / {peak} / {min}</span>
+                <span class="transfer-label">cwnd (avg/min)</span>
+                <span class="transfer-value">{avg} / {min}</span>
             </div>"#,
             avg = format_bytes(avg_cwnd as u64),
-            peak = format_bytes(ts.peak_cwnd_bytes as u64),
             min = format_bytes(ts.min_cwnd_bytes as u64),
-        )
-    } else {
-        String::new()
-    };
-
-    let slowdown_str = if ts.slowdowns_triggered > 0 {
-        format!(
-            r#"<div class="transfer-stat">
-                <span class="transfer-label">LEDBAT slowdowns</span>
-                <span class="transfer-value">{s}</span>
-            </div>"#,
-            s = ts.slowdowns_triggered,
         )
     } else {
         String::new()
@@ -642,7 +911,7 @@ pub(super) fn build_transfer_card_for(
     // Only render the average when something actually completed.
     // `avg_transfer_time_ms` is a sentinel 0 when `transfers_completed == 0`
     // (metrics.rs guards the division), so an all-failures window would
-    // otherwise render "0 ok / 3 fail (0.000s avg)" — presenting the sentinel
+    // otherwise render "0 ok / 3 fail (0.000s avg)", presenting the sentinel
     // as a measured timing. That window became reachable when #4827 gave
     // `transfers_failed` a writer: before that the counter was structurally 0,
     // so this row only ever rendered with >=1 completion and the avg was always
@@ -659,7 +928,7 @@ pub(super) fn build_transfer_card_for(
     let xfer_str = if ts.transfers_completed > 0 || ts.transfers_failed > 0 {
         format!(
             r#"<div class="transfer-stat">
-                <span class="transfer-label">Transfers (avg time)</span>
+                <span class="transfer-label">Uploads (avg time)</span>
                 <span class="transfer-value">{ok} ok / {fail} fail{avg_str}</span>
             </div>"#,
             ok = ts.transfers_completed,
@@ -702,24 +971,37 @@ pub(super) fn build_transfer_card_for(
         String::new()
     };
 
+    // The byte totals count from node start. The rows below them are reset on
+    // the telemetry worker's snapshot timer, so on a node that reports
+    // telemetry they cover a different period and need their own heading
+    // (#4860). With telemetry off nothing resets them and one heading covers
+    // every row.
+    let period_rows = format!("{xfer_str}{fastest_str}{rtt_str}{cwnd_str}");
+    let period_heading = match snap.transport_period_age {
+        Some(age) if !period_rows.is_empty() => format!(
+            r#"<h3 class="transfer-period">Recorded in the last {}</h3>"#,
+            format_duration(whole_period_secs(age))
+        ),
+        Some(_) | None => String::new(),
+    };
+
     format!(
         r#"<div class="card">
             <h2>Data Transfer</h2>
             {bandwidth}
             {cap_control}
             {totals_rows}
+            <h3 class="transfer-period">Since this node started</h3>
             <div class="transfer-stat">
                 <span class="transfer-label">Uploaded</span>
-                <span class="transfer-value">{uploaded}{peak_tput}</span>
+                <span class="transfer-value">{uploaded}</span>
             </div>
             <div class="transfer-stat">
                 <span class="transfer-label">Downloaded</span>
                 <span class="transfer-value">{downloaded}</span>
             </div>
-            {xfer_str}
-            {rtt_str}
-            {cwnd_str}
-            {slowdown_str}
+            {period_heading}
+            {period_rows}
         </div>"#,
         bandwidth = bandwidth_section(
             &snap.bandwidth_history,
@@ -730,12 +1012,115 @@ pub(super) fn build_transfer_card_for(
         cap_control = cap_control,
         totals_rows = totals_rows,
         uploaded = format_bytes(snap.bytes_uploaded),
-        peak_tput = peak_tput,
         downloaded = format_bytes(snap.bytes_downloaded),
-        xfer_str = xfer_str,
-        rtt_str = rtt_str,
-        cwnd_str = cwnd_str,
-        slowdown_str = slowdown_str,
+    )
+}
+
+/// One-time telemetry opt-in prompt for existing users upgrading to the
+/// opt-in default (#6516). Shown only on local (non-hosted) nodes until
+/// the user answers or dismisses it, or if telemetry is already enabled.
+///
+/// Held back while the banner says the node is connecting or cannot connect,
+/// so the request never competes with a problem the user has to fix first.
+pub(super) fn build_telemetry_prompt_for(
+    snap: &Option<network_status::NetworkStatusSnapshot>,
+    hosted: bool,
+) -> String {
+    if hosted {
+        return String::new();
+    }
+    let Some(snap) = snap else {
+        return String::new();
+    };
+    match snap.health {
+        network_status::HealthLevel::Healthy | network_status::HealthLevel::Degraded => {}
+        network_status::HealthLevel::Connecting | network_status::HealthLevel::Trouble => {
+            return String::new();
+        }
+    }
+    let t = snap.telemetry_control;
+    if !t.configurable || t.prompted || t.running_enabled || t.saved_enabled {
+        return String::new();
+    }
+    r#"<div class="card telemetry-prompt" id="telemetry-prompt" role="region" aria-label="Telemetry opt-in">
+        <div class="telemetry-prompt-header">
+            <h2>Help improve Freenet with node telemetry?</h2>
+            <button type="button" class="telemetry-dismiss-btn" data-telemetry-choice="false" aria-label="Dismiss telemetry prompt" title="Keep telemetry off">&times;</button>
+        </div>
+        <p class="note">
+            Telemetry is now off by default. If you turn it on, this node sends its public IP address and port, public key, peer connections, contract keys, OS/architecture, version, and operation timings over HTTPS to the public dashboard at <a href="https://telemetry.freenet.org" target="_blank" rel="noopener noreferrer">telemetry.freenet.org</a>. Contract content is never sent.
+        </p>
+        <div class="telemetry-actions">
+            <button type="button" class="import-btn import-btn-primary telemetry-choice-btn" data-telemetry-choice="true">Share telemetry</button>
+            <button type="button" class="import-btn import-btn-secondary telemetry-choice-btn" data-telemetry-choice="false">Keep off</button>
+            <span class="telemetry-status" id="telemetry-prompt-status" role="status" aria-live="polite"></span>
+        </div>
+    </div>"#.to_string()
+}
+
+/// Permanent telemetry toggle card in the Diagnostics tab (#6516).
+/// Rendered only on local (non-hosted) nodes with a wired controller.
+pub(super) fn build_telemetry_card_for(
+    snap: &Option<network_status::NetworkStatusSnapshot>,
+    hosted: bool,
+) -> String {
+    if hosted {
+        return String::new();
+    }
+    let Some(snap) = snap else {
+        return String::new();
+    };
+    let t = snap.telemetry_control;
+    if !t.configurable {
+        return String::new();
+    }
+    let off_active = if !t.saved_enabled {
+        " bw-preset-active"
+    } else {
+        ""
+    };
+    let on_active = if t.saved_enabled {
+        " bw-preset-active"
+    } else {
+        ""
+    };
+    let off_pressed = if !t.saved_enabled { "true" } else { "false" };
+    let on_pressed = if t.saved_enabled { "true" } else { "false" };
+    let override_note = if t.overridden_by_cli_or_env {
+        r#"<p class="note">Note: telemetry is currently set by a CLI flag or <code>FREENET_TELEMETRY_ENABLED</code>, which overrides <code>config.toml</code> on startup.</p>"#
+    } else {
+        ""
+    };
+    let state_note = if t.restart_required {
+        if t.saved_enabled {
+            r#"<p class="telemetry-restart-note">Saved as On in <code>config.toml</code>. Restart Freenet to start sending telemetry.</p>"#
+        } else {
+            r#"<p class="telemetry-restart-note">Saved as Off in <code>config.toml</code>. Restart Freenet to stop sending telemetry.</p>"#
+        }
+    } else if t.running_enabled {
+        r#"<p class="note">Currently On. Sending node telemetry to <a href="https://telemetry.freenet.org" target="_blank" rel="noopener noreferrer">telemetry.freenet.org</a>.</p>"#
+    } else {
+        r#"<p class="note">Currently Off. No telemetry is being sent.</p>"#
+    };
+    format!(
+        r#"<div class="card" id="telemetry-card">
+            <h2>Telemetry</h2>
+            <p class="note">
+                Share node telemetry with the public dashboard at <a href="https://telemetry.freenet.org" target="_blank" rel="noopener noreferrer">telemetry.freenet.org</a> to help improve Freenet. Includes this node's public IP address and port, public key, peer connections, contract keys, OS/architecture, version, and operation timings over HTTPS. Contract content is never sent.
+            </p>
+            <div class="bw-control">
+                <div class="bw-control-header">
+                    <span class="bw-control-title">Node telemetry</span>
+                    <span class="bw-cap-status" id="telemetry-card-status" role="status" aria-live="polite"></span>
+                </div>
+                <div class="bw-presets" role="group" aria-label="Telemetry setting">
+                    <button type="button" class="bw-preset telemetry-choice-btn{off_active}" data-telemetry-choice="false" aria-pressed="{off_pressed}"><span class="bw-preset-name">Off</span><span class="bw-preset-sub">Default</span></button>
+                    <button type="button" class="bw-preset telemetry-choice-btn{on_active}" data-telemetry-choice="true" aria-pressed="{on_pressed}"><span class="bw-preset-name">On</span><span class="bw-preset-sub">Share via HTTPS</span></button>
+                </div>
+            </div>
+            {state_note}
+            {override_note}
+        </div>"#,
     )
 }
 
@@ -1040,12 +1425,7 @@ pub fn build_peers_card(snap: &Option<network_status::NetworkStatusSnapshot>) ->
         );
     }
 
-    let ring_svg = build_ring_svg(
-        snap.own_location,
-        &snap.peers,
-        Some(&snap.governance),
-        &snap.contracts,
-    );
+    let ring_svg = build_ring_svg(snap.own_location, &snap.peers, &snap.contracts);
 
     let mut rows = String::new();
     for p in &snap.peers {
@@ -1054,16 +1434,16 @@ pub fn build_peers_card(snap: &Option<network_status::NetworkStatusSnapshot>) ->
         let loc = p
             .location
             .map(|l| format!("{:.4}", l))
-            .unwrap_or_else(|| "—".to_string());
+            .unwrap_or_else(|| "-".to_string());
         let sent = if p.bytes_sent > 0 {
             format_bytes(p.bytes_sent)
         } else {
-            "—".to_string()
+            "-".to_string()
         };
         let recv = if p.bytes_received > 0 {
             format_bytes(p.bytes_received)
         } else {
-            "—".to_string()
+            "-".to_string()
         };
         rows.push_str(&format!(
             r#"<tr class="peer-row" onclick="window.location='/peer/{addr_enc}'"><td data-sort="{addr_enc}"><code>{addr}</code></td><td data-sort="{loc_sort}">{loc}</td><td data-sort="{ptype}">{ptype}</td><td data-sort="{bytes_sent}">{sent}</td><td data-sort="{bytes_recv}">{recv}</td><td data-sort="{conn_secs}">{connected}</td></tr>"#,
@@ -1088,7 +1468,7 @@ pub fn build_peers_card(snap: &Option<network_status::NetworkStatusSnapshot>) ->
             {filter_controls}
             <div class="table-wrap">
                 <table class="sortable" data-table-id="peers">
-                    <thead><tr><th data-sort-type="text">Address</th><th data-sort-type="num">Location</th><th data-sort-type="text">Type</th><th data-sort-type="num">Sent</th><th data-sort-type="num">Recv</th><th data-sort-type="num">Connected</th></tr></thead>
+                    <thead><tr><th data-sort-type="text"><button type="button" class="sort-btn">Address</button></th><th data-sort-type="num"><button type="button" class="sort-btn">Location</button></th><th data-sort-type="text"><button type="button" class="sort-btn">Type</button></th><th data-sort-type="num"><button type="button" class="sort-btn">Sent</button></th><th data-sort-type="num"><button type="button" class="sort-btn">Recv</button></th><th data-sort-type="num"><button type="button" class="sort-btn">Connected</button></th></tr></thead>
                     <tbody>{rows}</tbody>
                 </table>
             </div>
@@ -1102,7 +1482,7 @@ pub fn build_peers_card(snap: &Option<network_status::NetworkStatusSnapshot>) ->
 
 /// Filter + collapse controls for a long table.
 ///
-/// The peers and subscribed-contracts tables are unbounded — a production
+/// The peers and subscribed-contracts tables are unbounded: a production
 /// gateway rendered 210 peer rows, 70% of an 11,780px page, with no way to
 /// locate one row. The rows are still all rendered (truncating server-side
 /// would make the filter lie about what it searched); `dashboard.js`
@@ -1134,7 +1514,7 @@ fn table_filter_controls(table_id: &str, label: &str) -> String {
 ///
 /// Lines (Bezier curves through the interior) go YOU → peer (outer)
 /// and YOU → contract (inner). All curves originate from or terminate
-/// at YOU — a node only sees its own traffic, so anything else would
+/// at YOU: a node only sees its own traffic, so anything else would
 /// be fabricated.
 ///
 /// Falls back to outer-ring-only rendering when no governance
@@ -1142,19 +1522,13 @@ fn table_filter_controls(table_id: &str, label: &str) -> String {
 pub fn build_ring_svg(
     own_location: Option<f64>,
     peers: &[network_status::PeerSnapshot],
-    governance: Option<&network_status::GovernanceSnapshot>,
     hosted_contracts: &[network_status::ContractSnapshot],
 ) -> String {
-    // Render when there's *something* to show. The historical guard
-    // (at least one peer with a location) still applies.
     let has_any_location = own_location.is_some() || peers.iter().any(|p| p.location.is_some());
     if !has_any_location {
         return String::new();
     }
 
-    // Larger viewBox than the original 240×240 so the inner ring +
-    // labels have room. Use a viewBox-only sizing (no fixed width)
-    // so the SVG scales with the card.
     let size: f64 = 480.0;
     let cx: f64 = size / 2.0;
     let cy: f64 = size / 2.0;
@@ -1165,22 +1539,18 @@ pub fn build_ring_svg(
         "<div class=\"ring-wrap\"><svg viewBox=\"0 0 {size:.0} {size:.0}\" class=\"ring-svg\" preserveAspectRatio=\"xMidYMid meet\">"
     );
 
-    // Show the inner ring when there are *any* contracts to display
-    // (governance-flagged OR hosted).  Without this the hosted dots
-    // render orphaned on an invisible ring.
-    let has_inner_ring =
-        governance.is_some_and(|g| !g.contracts.is_empty()) || !hosted_contracts.is_empty();
+    let has_inner_ring = !hosted_contracts.is_empty();
 
     // === Background rings ===
     write!(
         svg,
-        "<circle cx=\"{cx}\" cy=\"{cy}\" r=\"{r_outer}\" fill=\"none\" stroke=\"#363c4a\" stroke-width=\"1\"/>"
+        "<circle cx=\"{cx}\" cy=\"{cy}\" r=\"{r_outer}\" class=\"ring-track\"/>"
     )
     .ok();
     if has_inner_ring {
         write!(
             svg,
-            "<circle cx=\"{cx}\" cy=\"{cy}\" r=\"{r_inner}\" fill=\"none\" stroke=\"#363c4a\" stroke-width=\"1\"/>"
+            "<circle cx=\"{cx}\" cy=\"{cy}\" r=\"{r_inner}\" class=\"ring-track\"/>"
         )
         .ok();
     }
@@ -1214,14 +1584,14 @@ pub fn build_ring_svg(
     // === Ring labels at top ===
     write!(
         svg,
-        "<text x=\"{cx}\" y=\"{y:.1}\" text-anchor=\"middle\" fill=\"#6b7280\" font-family=\"monospace\" font-size=\"9\" letter-spacing=\"0.18em\">PEERS</text>",
+        "<text x=\"{cx}\" y=\"{y:.1}\" text-anchor=\"middle\" class=\"ring-label\">PEERS</text>",
         y = cy - r_outer - 8.0,
     )
     .ok();
     if has_inner_ring {
         write!(
             svg,
-            "<text x=\"{cx}\" y=\"{y:.1}\" text-anchor=\"middle\" fill=\"#6b7280\" font-family=\"monospace\" font-size=\"9\" letter-spacing=\"0.18em\">CONTRACTS</text>",
+            "<text x=\"{cx}\" y=\"{y:.1}\" text-anchor=\"middle\" class=\"ring-label\">CONTRACTS</text>",
             y = cy - r_inner - 8.0,
         )
         .ok();
@@ -1233,7 +1603,8 @@ pub fn build_ring_svg(
     // Stroke width scales with total bytes transferred to this peer,
     // giving a visual "data flow" indication.  Floor at 0.6 so even
     // idle peers are visible; ceiling at 3.0 for the busiest peer.
-    // Gateways get a warm amber arc, regular peers a teal one.
+    // Gateway arcs and peer arcs are told apart by class (see style.css):
+    // colours come from the design-language tokens so they follow the theme.
     if let Some((ox, oy)) = own_xy {
         // Find max transfer for relative scaling
         let max_xfer = peers
@@ -1247,15 +1618,15 @@ pub fn build_ring_svg(
                 let (px, py) = loc_to_xy(ploc, r_outer);
                 let total = p.bytes_sent.saturating_add(p.bytes_received);
                 let sw = 0.6 + 2.4 * (total as f64 / max_xfer as f64);
-                let (stroke, opacity) = if p.is_gateway {
-                    ("#f0a030", 0.55)
+                let class = if p.is_gateway {
+                    "ring-arc ring-arc-gw"
                 } else {
-                    ("#0abab5", 0.45)
+                    "ring-arc"
                 };
                 let path = curve_path(ox, oy, px, py, 0.55);
                 write!(
                     svg,
-                    "<path d=\"{path}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{sw:.1}\" stroke-opacity=\"{opacity}\" stroke-linecap=\"round\"/>"
+                    "<path d=\"{path}\" class=\"{class}\" stroke-width=\"{sw:.1}\"/>"
                 )
                 .ok();
             }
@@ -1284,107 +1655,38 @@ pub fn build_ring_svg(
     // flagged will get a brighter overlay drawn on top below.
     //
     // This addresses the "inner ring looks broken" finding from the
-    // UI feedback doc — operators saw the CONTRACTS wordmark with
+    // UI feedback doc: operators saw the CONTRACTS wordmark with
     // no dots beneath it and assumed the renderer was unfinished.
-    let governance_ids: std::collections::HashSet<&str> = governance
-        .map(|g| g.contracts.iter().map(|c| c.instance_id.as_str()).collect())
-        .unwrap_or_default();
     for c in hosted_contracts {
-        // Skip contracts that are flagged — they get a more visible
-        // marker in the flagged-rendering loop below. Drawing them
-        // here would just be overlapped.
-        if governance_ids.contains(c.instance_id.as_str()) {
-            continue;
-        }
-        // Hash on the instance_id so the hosted-dot position matches
-        // the same contract's flagged-dot position (which also hashes
-        // on instance_id) — Codex review caught the previous
-        // key_full vs instance_id mismatch.
         let loc = hash_to_loc(&c.instance_id);
         let (kx, ky) = loc_to_xy(loc, r_inner);
-        // Dim teal dot — same brand color as YOU but smaller and
-        // translucent so flagged dots stand out by contrast.
         write!(
             svg,
-            "<circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"2.5\" fill=\"#43c178\" fill-opacity=\"0.45\"><title>{title}</title></circle>",
+            "<circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"2.5\" class=\"ring-hosted\"><title>{title}</title></circle>",
             x = kx,
             y = ky,
-            title = html_escape(&format!("{} (hosted)", &c.key_short)),
+            title = html_escape(&format!("{} (hosted)", c.key_short)),
         )
         .ok();
-    }
-
-    // === Contract dots (and YOU → flagged-contract curves) ===
-    if let Some(gov) = governance {
-        for c in &gov.contracts {
-            let loc = hash_to_loc(&c.instance_id);
-            let (kx, ky) = loc_to_xy(loc, r_inner);
-            let (fill, glow) = match c.state {
-                network_status::GovernanceStateSnapshot::Normal => ("#43c178", false),
-                network_status::GovernanceStateSnapshot::Borderline => ("#ffb610", false),
-                network_status::GovernanceStateSnapshot::WouldEvict => ("#ff8a3d", true),
-                network_status::GovernanceStateSnapshot::Evicted => ("#ff667a", true),
-                network_status::GovernanceStateSnapshot::Banned => ("#d33682", true),
-            };
-            // Flagged contracts get a curve from YOU into the inner
-            // ring + a small label of the short instance id. Normal
-            // ones get a dot only — they'd otherwise overwhelm the
-            // visual with curves.
-            let is_flagged = !matches!(c.state, network_status::GovernanceStateSnapshot::Normal);
-            if is_flagged {
-                if let Some((ox, oy)) = own_xy {
-                    let path = curve_path(ox, oy, kx, ky, 0.6);
-                    write!(
-                        svg,
-                        "<path d=\"{path}\" fill=\"none\" stroke=\"{fill}\" stroke-width=\"1.4\" stroke-opacity=\"0.7\"/>"
-                    )
-                    .ok();
-                }
-            }
-            // Use a more distinctive shape for flagged (rect) than
-            // normal (smaller, dimmer dot) so glance-scanning the
-            // ring surfaces flagged contracts first.
-            let size_px = if is_flagged { 6.0 } else { 3.0 };
-            let opacity = if is_flagged { "1.0" } else { "0.55" };
-            let glow_attr = if glow {
-                "filter=\"drop-shadow(0 0 3px currentColor)\""
-            } else {
-                ""
-            };
-            write!(
-                svg,
-                "<rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{size_px:.1}\" height=\"{size_px:.1}\" fill=\"{fill}\" fill-opacity=\"{opacity}\" {glow_attr}><title>{title}</title></rect>",
-                x = kx - size_px / 2.0,
-                y = ky - size_px / 2.0,
-                title = html_escape(&format!("{} ({:?})", c.instance_id_short, c.state)),
-            )
-            .ok();
-            // Short label next to flagged contracts so the ring view
-            // matches the table without clicking.
-            if is_flagged {
-                let label_loc_r = r_inner - 12.0;
-                let (lx, ly) = loc_to_xy(loc, label_loc_r);
-                write!(
-                    svg,
-                    "<text x=\"{lx:.1}\" y=\"{ly:.1}\" text-anchor=\"middle\" dominant-baseline=\"middle\" fill=\"{fill}\" font-family=\"monospace\" font-size=\"9\" font-weight=\"500\">{label}</text>",
-                    label = html_escape(&c.instance_id_short),
-                )
-                .ok();
-            }
-        }
     }
 
     // === Peer dots on the outer ring ===
     for p in peers {
         if let Some(loc) = p.location {
             let (px, py) = loc_to_xy(loc, r_outer);
-            let fill = if p.is_gateway { "#ffb610" } else { "#66d9ff" };
+            // Gateways are ordinary peers on the same ring, set apart by a
+            // hollow drawn marker rather than a separate colour.
+            let class = if p.is_gateway {
+                "ring-peer ring-peer-gw"
+            } else {
+                "ring-peer"
+            };
             let kind = if p.is_gateway { "Gateway" } else { "Peer" };
             let addr = p.address.to_string();
             let title = format!("{kind} {addr} (loc {loc:.4})");
             write!(
                 svg,
-                "<a href=\"/peer/{href}\" class=\"ring-peer-link\"><title>{title}</title><circle cx=\"{px:.1}\" cy=\"{py:.1}\" r=\"4\" fill=\"{fill}\"/></a>",
+                "<a href=\"/peer/{href}\" class=\"ring-peer-link\"><title>{title}</title><circle cx=\"{px:.1}\" cy=\"{py:.1}\" r=\"4\" class=\"{class}\"/></a>",
                 href = html_escape(&addr),
                 title = html_escape(&title),
             )
@@ -1392,14 +1694,14 @@ pub fn build_ring_svg(
         }
     }
 
-    // === YOU marker — drawn last so it sits above everything ===
+    // === YOU marker, drawn last so it sits above everything ===
     if let Some(own_loc) = own_location {
         let (ox, oy) = loc_to_xy(own_loc, r_outer);
         write!(
             svg,
-            "<g class=\"ring-self\"><title>You (loc {own_loc:.4})</title><circle cx=\"{ox:.1}\" cy=\"{oy:.1}\" r=\"6\" fill=\"#43c178\" stroke=\"#ebecf0\" stroke-width=\"1.5\" class=\"you-dot\"/><text x=\"{lx:.1}\" y=\"{ly:.1}\" text-anchor=\"middle\" fill=\"#43c178\" font-family=\"monospace\" font-size=\"9\" font-weight=\"500\" letter-spacing=\"0.05em\">YOU</text></g>",
+            "<g class=\"ring-self\"><title>You (loc {own_loc:.4})</title><circle cx=\"{ox:.1}\" cy=\"{oy:.1}\" r=\"6\" class=\"you-dot\"/><text x=\"{lx:.1}\" y=\"{ly:.1}\" text-anchor=\"middle\" class=\"you-label\">YOU</text></g>",
             lx = ox,
-            ly = oy + 18.0,
+            ly = oy + 20.0,
         )
         .ok();
     }
@@ -1413,370 +1715,10 @@ pub fn build_ring_svg(
         "<span class=\"ring-key\"><span class=\"ring-dot ring-dot-peer\"></span> Peer</span>",
         "<span class=\"ring-key\"><span class=\"ring-dot ring-dot-gw\"></span> Gateway</span>",
         "<span class=\"ring-key\"><span class=\"ring-dot ring-dot-contract-normal\"></span> Hosted</span>",
-        "<span class=\"ring-key\"><span class=\"ring-dot ring-dot-contract-flagged\"></span> Flagged</span>",
         "</div></div>",
     ));
 
     svg
-}
-
-/// Format the governance card's "last evaluated" footer from the number
-/// of seconds since the reaper last ticked. `format_ago` already appends
-/// " ago" (or returns "just now"), so the template must NOT add a second
-/// "ago" — doing so rendered "Last evaluated 18s ago ago".
-pub fn format_last_evaluated(secs: u64) -> String {
-    format!("Last evaluated {}", format_ago(secs))
-}
-
-/// Build the governance card. Reads `snap.governance` (sourced from
-/// `Ring::dashboard_governance_snapshot` → `GovernanceManager`). Every
-/// field rendered here came from the back-end's computation —
-/// nothing is invented at render time.
-///
-/// Layout follows the prototype: verdict block on the left (big
-/// number + headline), mini-strip with network-norms on the right,
-/// then the per-contract table below. The histogram and ring inner-
-/// ring renderings are deliberately separate commits — this commit
-/// proves the data path end-to-end with the simplest visualisations.
-pub fn build_governance_card(snap: &Option<network_status::NetworkStatusSnapshot>) -> String {
-    let Some(snap) = snap else {
-        return String::new();
-    };
-    let g = &snap.governance;
-
-    // Retire the dormant MAD-governance card on default nodes. The MAD-based
-    // `GovernanceManager` is default-Off (see `GovernanceConfig` in
-    // contract/governance.rs) and is being replaced by demand-driven eviction
-    // (#4296, #4642); on a default node it only ever renders "Governance is
-    // off", so hide the card entirely unless an operator has explicitly enabled
-    // governance (DryRun/Enforce). Live retention is surfaced by the
-    // demand-driven eviction card instead. See .claude/rules/hosting-invariants.md
-    // (retention is now demand-driven, not MAD cost/benefit outlier detection).
-    if matches!(g.mode, network_status::GovernanceModeSnapshot::Off) {
-        return String::new();
-    }
-
-    let mode_txt = match g.mode {
-        network_status::GovernanceModeSnapshot::Off => "off",
-        network_status::GovernanceModeSnapshot::DryRun => "dry-run",
-        network_status::GovernanceModeSnapshot::Enforce => "enforce",
-    };
-
-    let last_tick_footer = match g.last_tick_at {
-        Some(at) => {
-            // Compute "Ns ago" using TOKIO instant arithmetic via
-            // a wall-clock comparison. The snapshot was built
-            // moments ago so we can approximate "now" inline.
-            let now = tokio::time::Instant::now();
-            let secs = now.saturating_duration_since(at).as_secs();
-            format_last_evaluated(secs)
-        }
-        None => "Reaper has not yet ticked".to_string(),
-    };
-
-    // Empty state: no FLAGGED contracts. Render the structural
-    // skeleton (mode pill, 5-tile mini-strip with em-dashes if data
-    // is unavailable, observed/required progress) rather than just a
-    // paragraph — teaches operators what data will appear and what
-    // mode is active. The previous empty state hid this and made
-    // an operator think the dashboard was half-implemented.
-    if g.contracts.is_empty() {
-        let observed = g.observed_count;
-        let needed = g.min_samples;
-        // NOTE: this branch is only reachable when governance is explicitly
-        // enabled (DryRun/Enforce) — the default `Off` mode returns an empty
-        // card above, so the ramp-up / "scoring activates" copy below is only
-        // shown to an operator who opted in.
-        // Tiny pluralization helper so the user-facing messages
-        // don't read "1 contracts" — Codex review nit.
-        let plural = |n: usize| if n == 1 { "contract" } else { "contracts" };
-        let progress_msg = if needed == 0 {
-            "Governance manager is not yet wired.".to_string()
-        } else if observed == 0 {
-            format!(
-                "No contracts observed yet. Scoring activates after {needed} {n_word} \
-                 have accumulated cost.",
-                n_word = plural(needed),
-            )
-        } else if observed < needed {
-            let remaining = needed - observed;
-            let verb = if remaining == 1 {
-                "accumulates"
-            } else {
-                "accumulate"
-            };
-            format!(
-                "Observed {observed} / {needed} {n_word} needed for statistical scoring. \
-                 Scoring activates once {remaining} more {r_word} {verb} cost.",
-                n_word = plural(needed),
-                r_word = plural(remaining),
-            )
-        } else {
-            // Enough samples observed but none flagged — that's the
-            // healthy steady state.
-            format!(
-                "All {observed} tracked {n_word} within normal range. \
-                 (Scored against the network's own observed distribution.)",
-                n_word = plural(observed),
-            )
-        };
-        let verdict_main = if observed >= needed {
-            format!(
-                r#"<div class="verdict-num">✓</div>
-                   <div class="verdict-headline">{observed} contracts within normal range</div>
-                   <div class="verdict-detail">No flags raised.</div>"#
-            )
-        } else {
-            format!(
-                r#"<div class="verdict-num">{observed}<span class="verdict-num-denom">/{needed}</span></div>
-                   <div class="verdict-headline">contracts observed</div>
-                   <div class="verdict-detail">Scoring activates at {needed}.</div>"#
-            )
-        };
-
-        // 5-tile skeleton — render even with no data, using em-dashes
-        // for missing values. This shows operators what fields will
-        // populate as the reaper ticks.
-        let median_txt = g
-            .norms
-            .median_log_ratio
-            .map(|v| format!("{:.2}", v))
-            .unwrap_or_else(|| "—".to_string());
-        let mad_txt = g
-            .norms
-            .mad
-            .map(|v| format!("{:.2}", v))
-            .unwrap_or_else(|| "—".to_string());
-        let threshold_txt = g
-            .norms
-            .threshold
-            .map(|v| format!("{:.2}", v))
-            .unwrap_or_else(|| "—".to_string());
-        let sample_size_txt = if g.norms.sample_size == 0 {
-            "—".to_string()
-        } else {
-            g.norms.sample_size.to_string()
-        };
-
-        return format!(
-            r##"<div class="card">
-                <div class="card-header"><h2>Contract Governance</h2><span class="g-mode g-mode-{mode}">{mode}</span></div>
-                <div class="g-verdict-row">
-                    <div class="g-verdict verdict-ok">{verdict_main}</div>
-                    <div class="g-norms">
-                        <div class="g-norm"><div class="g-norm-label">Tracked</div><div class="g-norm-value">{observed}</div></div>
-                        <div class="g-norm"><div class="g-norm-label">Sample size</div><div class="g-norm-value">{sample_size}</div></div>
-                        <div class="g-norm"><div class="g-norm-label">Median log-ratio</div><div class="g-norm-value">{median}</div></div>
-                        <div class="g-norm"><div class="g-norm-label">MAD spread</div><div class="g-norm-value">{mad}</div></div>
-                        <div class="g-norm"><div class="g-norm-label">Eviction threshold</div><div class="g-norm-value">{threshold}</div></div>
-                    </div>
-                </div>
-                <p class="empty" style="margin: 0.6rem 0.9rem 0.2rem; font-size: 0.9rem;">{progress}</p>
-                <p class="empty" style="margin: 0 0.9rem 0.6rem; font-size: 0.78rem; color: var(--text-muted, #888);">{tick_footer}</p>
-            </div>"##,
-            mode = mode_txt,
-            verdict_main = verdict_main,
-            observed = observed,
-            sample_size = sample_size_txt,
-            median = median_txt,
-            mad = mad_txt,
-            threshold = threshold_txt,
-            progress = progress_msg,
-            tick_footer = last_tick_footer,
-        );
-    }
-
-    // Verdict counts. Mirror state-snapshot enum → string.
-    let mut counts = [0u32; 5];
-    for c in &g.contracts {
-        let idx = match c.state {
-            network_status::GovernanceStateSnapshot::Normal => 0,
-            network_status::GovernanceStateSnapshot::Borderline => 1,
-            network_status::GovernanceStateSnapshot::WouldEvict => 2,
-            network_status::GovernanceStateSnapshot::Evicted => 3,
-            network_status::GovernanceStateSnapshot::Banned => 4,
-        };
-        counts[idx] = counts[idx].saturating_add(1);
-    }
-    let borderline = counts[1];
-    let would_evict = counts[2];
-    let evicted = counts[3];
-    let banned = counts[4];
-    let flagged = borderline + would_evict + evicted + banned;
-    let total = g.contracts.len();
-
-    let verdict_class = if flagged == 0 {
-        "verdict-ok"
-    } else {
-        "verdict-alert"
-    };
-    let verdict_main = if flagged == 0 {
-        format!(
-            r#"<div class="verdict-num">✓</div>
-               <div class="verdict-headline">All {total} contracts within normal range</div>"#,
-        )
-    } else {
-        let mut detail_parts: Vec<String> = Vec::new();
-        if would_evict > 0 {
-            detail_parts.push(format!(
-                r#"<span class="sw sw-wouldevict"></span>{would_evict} would be evicted"#
-            ));
-        }
-        if borderline > 0 {
-            detail_parts.push(format!(
-                r#"<span class="sw sw-borderline"></span>{borderline} borderline"#
-            ));
-        }
-        if evicted > 0 {
-            detail_parts.push(format!(
-                r#"<span class="sw sw-evicted"></span>{evicted} evicted"#
-            ));
-        }
-        if banned > 0 {
-            detail_parts.push(format!(
-                r#"<span class="sw sw-banned"></span>{banned} banned"#
-            ));
-        }
-        format!(
-            r#"<div class="verdict-num">{flagged}</div>
-               <div class="verdict-headline">contracts flagged on this node</div>
-               <div class="verdict-detail">{detail}</div>"#,
-            detail = detail_parts.join(" &nbsp;·&nbsp; "),
-        )
-    };
-
-    // Network-norms mini-strip — sourced from the last reaper-tick
-    // result. Empty if no tick has run yet (cold start; sample size
-    // didn't reach min_samples; MAD collapsed).
-    let median_txt = g
-        .norms
-        .median_log_ratio
-        .map(|v| format!("{:.2}", v))
-        .unwrap_or_else(|| "—".to_string());
-    let mad_txt = g
-        .norms
-        .mad
-        .map(|v| format!("{:.2}", v))
-        .unwrap_or_else(|| "—".to_string());
-    let threshold_txt = g
-        .norms
-        .threshold
-        .map(|v| format!("{:.2}", v))
-        .unwrap_or_else(|| "—".to_string());
-    let sample_size_txt = g.norms.sample_size.to_string();
-    // `mode_txt` and `last_tick_footer` are in scope from the top
-    // of this function (defined once, reused in both empty and
-    // populated branches).
-
-    // Per-contract table — flagged-only by default; an "all" link
-    // could come later. Honest principle: this table reflects the
-    // governance manager's `iter_scores()`, nothing else.
-    let mut rows = String::new();
-    let mut shown_count = 0;
-    // Sort: most-flagged first (Banned > Evicted > WouldEvict >
-    // Borderline > Normal), then by highest log-ratio descending so
-    // the worst offenders sit at the top.
-    let mut sorted: Vec<&network_status::ContractGovernanceEntry> = g.contracts.iter().collect();
-    sorted.sort_by(|a, b| {
-        let rank = |s: network_status::GovernanceStateSnapshot| match s {
-            network_status::GovernanceStateSnapshot::Banned => 0,
-            network_status::GovernanceStateSnapshot::Evicted => 1,
-            network_status::GovernanceStateSnapshot::WouldEvict => 2,
-            network_status::GovernanceStateSnapshot::Borderline => 3,
-            network_status::GovernanceStateSnapshot::Normal => 4,
-        };
-        rank(a.state).cmp(&rank(b.state)).then_with(|| {
-            b.log_ratio
-                .partial_cmp(&a.log_ratio)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-    });
-    for c in sorted.iter() {
-        // Default: only show flagged contracts. An "all" toggle could
-        // come later; for now keeping the table digestible.
-        if matches!(c.state, network_status::GovernanceStateSnapshot::Normal) {
-            continue;
-        }
-        shown_count += 1;
-        let state_label = match c.state {
-            network_status::GovernanceStateSnapshot::Normal => "normal",
-            network_status::GovernanceStateSnapshot::Borderline => "borderline",
-            network_status::GovernanceStateSnapshot::WouldEvict => "would evict",
-            network_status::GovernanceStateSnapshot::Evicted => "evicted",
-            network_status::GovernanceStateSnapshot::Banned => "banned",
-        };
-        let state_class = match c.state {
-            network_status::GovernanceStateSnapshot::Normal => "g-normal",
-            network_status::GovernanceStateSnapshot::Borderline => "g-borderline",
-            network_status::GovernanceStateSnapshot::WouldEvict => "g-wouldevict",
-            network_status::GovernanceStateSnapshot::Evicted => "g-evicted",
-            network_status::GovernanceStateSnapshot::Banned => "g-banned",
-        };
-        let log_ratio_txt = c
-            .log_ratio
-            .map(|v| format!("{:+.2}", v))
-            .unwrap_or_else(|| "—".to_string());
-        let age = format_ago(c.age_secs);
-        let state_rank = match c.state {
-            network_status::GovernanceStateSnapshot::Banned => 0u8,
-            network_status::GovernanceStateSnapshot::Evicted => 1,
-            network_status::GovernanceStateSnapshot::WouldEvict => 2,
-            network_status::GovernanceStateSnapshot::Borderline => 3,
-            network_status::GovernanceStateSnapshot::Normal => 4,
-        };
-        let log_ratio_sort = c.log_ratio.map(|v| format!("{v:.6}")).unwrap_or_default();
-        rows.push_str(&format!(
-            r#"<tr><td title="{full}" data-sort="{full}"><code>{short}</code><button type="button" class="copy-key" data-copy="{full}" title="Copy contract key" aria-label="Copy contract key">⧉</button></td><td data-sort="{state_rank}"><span class="g-badge {state_class}">{state_label}</span></td><td class="right" data-sort="{log_ratio_sort}">{log_ratio}</td><td class="right" data-sort="{cost:.6}">{cost:.2}</td><td class="right" data-sort="{benefit:.6}">{benefit:.2}</td><td class="right" data-sort="{age_secs}">{age}</td></tr>"#,
-            full = html_escape(&c.instance_id),
-            short = html_escape(&c.instance_id_short),
-            state_class = state_class,
-            state_label = state_label,
-            state_rank = state_rank,
-            log_ratio = log_ratio_txt,
-            log_ratio_sort = log_ratio_sort,
-            cost = c.cost_used,
-            benefit = c.benefit_score,
-            age = age,
-            age_secs = c.age_secs,
-        ));
-    }
-    if shown_count == 0 {
-        rows = r#"<tr class="sort-disabled"><td colspan="6" class="empty" style="padding: 0.5rem 0.9rem">All contracts within normal range.</td></tr>"#.to_string();
-    }
-
-    let tracked_total = g.observed_count.max(total);
-    format!(
-        r##"<div class="card">
-            <div class="card-header"><h2>Contract Governance</h2><span class="g-mode g-mode-{mode}">{mode}</span></div>
-            <div class="g-verdict-row">
-                <div class="g-verdict {verdict_class}">{verdict_main}</div>
-                <div class="g-norms">
-                    <div class="g-norm"><div class="g-norm-label">Tracked</div><div class="g-norm-value">{tracked_total}</div></div>
-                    <div class="g-norm"><div class="g-norm-label">Sample size</div><div class="g-norm-value">{sample_size}</div></div>
-                    <div class="g-norm"><div class="g-norm-label">Median log-ratio</div><div class="g-norm-value">{median}</div></div>
-                    <div class="g-norm"><div class="g-norm-label">MAD spread</div><div class="g-norm-value">{mad}</div></div>
-                    <div class="g-norm"><div class="g-norm-label">Eviction threshold</div><div class="g-norm-value">{threshold}</div></div>
-                </div>
-            </div>
-            <div class="table-wrap">
-                <table class="sortable" data-table-id="governance">
-                    <thead><tr><th data-sort-type="text">Contract</th><th data-sort-type="num">State</th><th class="right" data-sort-type="num">log-ratio</th><th class="right" data-sort-type="num">Cost</th><th class="right" data-sort-type="num">Benefit</th><th class="right" data-sort-type="num">Age</th></tr></thead>
-                    <tbody>{rows}</tbody>
-                </table>
-            </div>
-            <p class="empty" style="margin: 0.4rem 0.9rem 0.6rem; font-size: 0.78rem; color: var(--text-muted, #888);">{tick_footer}</p>
-        </div>"##,
-        mode = mode_txt,
-        verdict_class = verdict_class,
-        verdict_main = verdict_main,
-        tracked_total = tracked_total,
-        tick_footer = last_tick_footer,
-        sample_size = sample_size_txt,
-        median = median_txt,
-        mad = mad_txt,
-        threshold = threshold_txt,
-        rows = rows,
-    )
 }
 
 /// What reaching a ceiling on the hosting card MEANS, which decides whether a
@@ -1924,7 +1866,7 @@ impl LimitAxis {
             .map(|n| format!(r#"<div class="hz-binding-note">{}</div>"#, html_escape(n)))
             .unwrap_or_default();
         format!(
-            r#"<div class="hz-binding" title="{tooltip}"><div class="hz-binding-head">{lead}: <strong>{name}</strong> — {detail} ({shown:.0}%)</div><div class="hz-bar" role="img" aria-label="{name} at {shown:.0} percent of its limit"><span class="hz-bar-fill" style="width: {bar_pct:.1}%; background: {tone};"></span></div>{note}</div>"#,
+            r#"<div class="hz-binding" title="{tooltip}"><div class="hz-binding-head">{lead}: <strong>{name}</strong>, {detail} ({shown:.0}%)</div><div class="hz-bar" role="img" aria-label="{name} at {shown:.0} percent of its limit"><span class="hz-bar-fill" style="width: {bar_pct:.1}%; background: {tone};"></span></div>{note}</div>"#,
             lead = html_escape(lead),
             name = html_escape(self.name),
             detail = html_escape(&self.detail),
@@ -1947,7 +1889,7 @@ impl LimitAxis {
 /// rework, and left the table sorted by a column it did not display (#4830).
 /// `recency_seq` is the ordering input the cache actually sorts these rows by.
 ///
-/// Hidden when the node hosts nothing (a fresh/idle node) — the budget still
+/// Hidden when the node hosts nothing (a fresh/idle node): the budget still
 /// exists but there's nothing to retain, so the panel would just be noise.
 pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) -> String {
     let Some(snap) = snap else {
@@ -1963,7 +1905,7 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
     // is a state the operator most needs to see accurately; clamping rendered
     // "150 B / 100 B (100%)", which contradicts its own numerator and hides
     // how far over the node is. (Found when the binding strip below started
-    // reporting the true figure and the two disagreed — the clamp here
+    // reporting the true figure and the two disagreed: the clamp here
     // predates this change.)
     let used_pct = h.used_bytes as f64 / budget as f64 * 100.0;
     let headroom = h.budget_bytes.saturating_sub(h.used_bytes);
@@ -1973,7 +1915,7 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
     // saying which one binds. On a real low-RAM peer that is not academic: a
     // measured framework node sat at 34% of its state-byte budget, 1% of its
     // disk budget, and 99.2% of its then contract-slot ceiling (since #5647 the
-    // contract-memory ceiling) — the one number
+    // contract-memory ceiling), the one number
     // that mattered, rendered in the same muted grey as the two that had room
     // to spare.
     //
@@ -1992,26 +1934,11 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
     let axis_utilisation = |used: u64, budget: u64| -> Option<f64> {
         (budget > 0).then(|| used as f64 / budget as f64)
     };
-    // Each axis carries a note saying what CROSSING it actually does, because
-    // the three are not the same kind of ceiling and "closest limit" alone
-    // would imply they are:
-    //
-    //   - contract state: the sweep's own condition (`current_bytes >
-    //     budget_bytes`), so crossing fires it directly.
-    //   - contract memory: also a sweep condition, but only once the breach has
-    //     been SUSTAINED (`resident_overhead_over_budget` requires half of
-    //     RESIDENT_OVERHEAD_SUSTAINED_WINDOW, ~2.5 min). A transient spike to
-    //     99% here self-resolves without evicting anything, so the strip must
-    //     not read as though eviction is imminent.
-    //   - disk: not a sweep condition at all. Its direct consequence is
-    //     ADMISSION: `admit_state_write` / `admit_state_update` /
-    //     `admit_wasm_write` (disk_usage.rs) reject new growth once the
-    //     projected total exceeds the budget. It can additionally tighten the
-    //     contract-state limit via `effective = ram.min(disk_budget)`, but
-    //     only when the disk budget is the SMALLER of the two — on a typical
-    //     node it is not (measured: 1.0 GB RAM budget against 32.0 GB disk),
-    //     so saying "filling disk tightens the state limit" would be wrong in
-    //     the ordinary case and wrong precisely when writes start failing.
+    // Each axis carries a note saying what CROSSING it actually does:
+    //   - contract state: crossing triggers unified eviction on the DiskBytes axis.
+    //   - contract memory: crossing triggers unified eviction on the ResidentMemBytes axis.
+    //   - disk: bounds total on-disk usage (state + WASM + compile cache) via write
+    //     admission gates and sets the live state ceiling (`disk_budget - wasm - compile_cache`).
     let mut axes: Vec<LimitAxis> = Vec::new();
     if let Some(u) = axis_utilisation(h.used_bytes, h.budget_bytes) {
         axes.push(LimitAxis {
@@ -2035,12 +1962,10 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
                 kind: CeilingKind::Admission,
                 utilisation: u,
                 detail: format!("{} of {}", format_bytes(used), format_bytes(disk_budget)),
-                tooltip: "Filling this rejects new writes — the disk admission gates refuse \
+                tooltip: "Filling this rejects new writes: the disk admission gates refuse \
                  state and WASM growth once the projected total would exceed the \
-                 budget. It does not by itself trigger an eviction sweep. It can \
-                 also tighten the contract-state limit, but only when the disk \
-                 budget is the smaller of the two, since that limit is \
-                 min(RAM budget, disk budget).",
+                 budget. The live contract-state eviction ceiling tracks disk budget \
+                 minus WASM and compile-cache bytes.",
                 over_note: "At its limit, so new writes are being refused.",
             });
         }
@@ -2056,19 +1981,33 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
                 format_bytes(h.resident_overhead_budget_bytes)
             ),
             tooltip: "Memory hosted contracts hold to stay up to date (neighbours' \
-             summaries). Crossing this triggers a sweep only if it stays over for a \
-             few minutes, so a brief spike here resolves on its own.",
-            over_note: "A little over is normal while summaries arrive. If it stays \
-             over for a few minutes the node evicts its least-demanded contracts.",
+             summaries plus per-entry metadata). Crossing this triggers unified \
+             eviction on the resident-memory axis.",
+            over_note: "A little over is normal while summaries arrive; the unified \
+             solver sheds the lowest-value unsubscribed contracts on sweep to get \
+             back under.",
+        });
+    }
+    if let Some(u) = axis_utilisation(h.tier0_contract_count, h.tier0_count_cap) {
+        axes.push(LimitAxis {
+            name: "tier-0 contracts",
+            kind: CeilingKind::Cache,
+            utilisation: u,
+            detail: format!("{} of {}", h.tier0_contract_count, h.tier0_count_cap),
+            tooltip: "Hard bound on unsubscribed (Tier 0) hosted contracts derived from \
+             protocol digest and advertisement limits. Subscribed contracts are never \
+             counted against this ceiling.",
+            over_note: "Over the Tier-0 count bound; the node is pacing down lowest-value \
+             unsubscribed contracts across sweeps while keeping subscribed copies.",
         });
     }
     // Cost pressure (#4861) is deliberately absent: it is a sustained-rate
     // condition on a single offending contract, not a utilisation ratio, so it
-    // has no comparable denominator to rank against these three.
+    // has no comparable denominator to rank against these four.
     //
     // The closest axis is always shown. Any OTHER axis that is in a warning
     // state is shown as well: a cache axis renders neutral however full it is,
-    // so a full contract-memory ceiling would otherwise outrank — and hide — a disk at
+    // so a full contract-memory ceiling would otherwise outrank, and hide, a disk at
     // 95%, which is the one axis here where nearly-full is a real problem.
     axes.sort_by(|a, b| b.utilisation.total_cmp(&a.utilisation));
     let binding: String = axes
@@ -2090,7 +2029,7 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
     // Deliberately NOT coloured. This used to go red whenever it was non-zero,
     // as "the miscalibration alarm (#4338)". But it is a lifetime counter that
     // increments for any evicted contract read twice or more over its whole
-    // residency, however long ago — so on a node running at its ceiling it is
+    // residency, however long ago. So on a node running at its ceiling it is
     // non-zero after a while and stays that way, which made the tile
     // permanently red on a healthy peer. The signal `HostingCacheStats`
     // documents is a rising RATE against budget evictions, and a bare count
@@ -2098,34 +2037,42 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
     let recently_read_value = h.evictions_of_recently_read_total.to_string();
 
     // Per-contract table, bounded. Rows arrive from the cache already sorted
-    // ascending by `(recency_seq, key)` — so `recency_seq` is the column that
+    // ascending by `(recency_seq, key)`, so `recency_seq` is the column that
     // explains each row's position, and it is the one shown. `keep_score` and
     // `predicted_demand` are the DEMOTED telemetry-only estimator: eviction
     // reads neither, so rendering them here as though they ranked anything
     // described a mechanism that was retired by the subscriber-primary rework
-    // (#4830). They are gone from this projection entirely — they survive only
+    // (#4830). They are gone from this projection entirely: they survive only
     // on the cache-side `HostedContract`, where they still drive the
     // Greedy-Dual `eviction_floor` ratchet.
     //
     // Caveat the footer states rather than hides: the cache-side sort is only
     // the ordering WITHIN the zero-subscriber tier. `victim_order` ranks
     // local-subscription count and downstream-subscriber count above recency,
-    // and those counts are computed transiently during the sweep — the cache
+    // and those counts are computed transiently during the sweep. The cache
     // cannot see them, so they are not available to render.
     //
     // The "next to evict" badge marks the first EVICTION-ELIGIBLE row. A
     // contract still in use (a local client / downstream subscriber) is ordered
-    // LAST by the sweep — shed only as a last resort when nothing with fewer
-    // subscribers is eligible — so it is not the common-case next victim.
+    // LAST by the sweep (shed only as a last resort when nothing with fewer
+    // subscribers is eligible), so it is not the common-case next victim.
     // `is_eviction_eligible` reflects that (not in use; there is no longer a
     // `min_ttl` age gate). When nothing is currently eligible (every hosted
     // contract is in use), no row is badged.
     const MAX_ROWS: usize = 20;
     let next_victim_idx = h.contracts.iter().position(|c| c.eviction_eligible);
     let mut rows = String::new();
-    for (i, c) in h.contracts.iter().take(MAX_ROWS).enumerate() {
+    // Known apps are listed wherever they rank, so the cut never drops the
+    // contracts a reader can recognise by name.
+    let listed: Vec<_> = h
+        .contracts
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| *i < MAX_ROWS || known_app_name(&c.key_full).is_some())
+        .collect();
+    for &(i, c) in &listed {
         let next_badge = if Some(i) == next_victim_idx {
-            r#" <span class="hz-badge hz-next" title="First eviction-eligible contract (not pinned by a local client or downstream subscriber) in the sweep's order — the over-budget sweep would evict this one first.">next to evict</span>"#
+            r#" <span class="hz-badge hz-next" title="First eviction-eligible contract (not pinned by a local client or downstream subscriber) in the sweep's order: the over-budget sweep would evict this one first.">next to evict</span>"#
         } else {
             ""
         };
@@ -2145,7 +2092,7 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
         };
         // A contract pinned by a local client or downstream subscriber is
         // ordered LAST by the real sweep, but the cache-side sort this table
-        // shows cannot see subscriber counts — so a pinned, never-read contract
+        // shows cannot see subscriber counts, so a pinned, never-read contract
         // lands at the top reading "never", looking exactly like the most
         // evictable row. Mark it, or the ordering caveat in the footer is the
         // only thing standing between the operator and the wrong conclusion.
@@ -2155,9 +2102,9 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
             r#" <span class="fresh-pill use-active" title="Pinned by a local client or downstream subscriber. The sweep evicts these last, regardless of this row's position.">in use</span>"#
         };
         rows.push_str(&format!(
-            r#"<tr><td title="{full}" data-sort="{full}"><a href="/contract/{full}" class="key-link"><code>{short}</code></a><button type="button" class="copy-key" data-copy="{full}" title="Copy contract key" aria-label="Copy contract key">⧉</button>{next}{pin}</td><td class="right" data-sort="{seq}">{recency}</td><td class="right" data-sort="{size}">{size_fmt}</td><td class="right" data-sort="{reads}">{reads}</td></tr>"#,
+            r#"<tr><td title="{full}" data-sort="{full}"><a href="/contract/{full}" class="key-link">{named_key}</a><button type="button" class="copy-key" data-copy="{full}" title="Copy contract key" aria-label="Copy contract key">⧉</button>{next}{pin}</td><td class="right" data-sort="{seq}">{recency}</td><td class="right" data-sort="{size}">{size_fmt}</td><td class="right" data-sort="{reads}">{reads}</td></tr>"#,
             full = html_escape(&c.key_full),
-            short = html_escape(&c.key_short),
+            named_key = named_key_html(&c.key_full, &c.key_short),
             next = next_badge,
             pin = pin_badge,
             seq = c.recency_seq,
@@ -2168,10 +2115,17 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
         ));
     }
     let shown = (h.contracts.len()).min(MAX_ROWS);
-    let footer = if (h.contract_count as usize) > shown {
+    let added = listed.len() - shown;
+    let footer = if (h.contract_count as usize) > listed.len() {
+        let added = if added > 0 {
+            format!(", plus {added} from the Apps tab")
+        } else {
+            String::new()
+        };
         format!(
-            r#"<p class="empty" style="margin: 0.4rem 0.9rem 0.6rem; font-size: 0.78rem; color: var(--text-muted, #888);">Showing {shown} of {total} hosted contracts, lowest eviction-recency first. That clock is set by a real GET or PUT and also when a contract loses its last subscriber, so it is not purely a last-read time. Contracts with a local client or downstream subscriber outrank recency and are evicted last, but those counts aren't available here — so this is the eviction order only among contracts with no subscribers.</p>"#,
+            r#"<p class="empty" style="margin: 0.4rem 0.9rem 0.6rem; font-size: 0.78rem; color: var(--text-muted, #888);">Showing {shown} of {total} hosted contracts, lowest unified net score first (recency tiebreak shown){added}. That recency clock is set by a real GET or PUT and also when a contract loses its last subscriber. Contracts with a local client or downstream subscriber sit in higher priority tiers and are evicted last, so this table reflects the eviction order only among contracts with no subscribers.</p>"#,
             shown = shown,
+            added = added,
             total = h.contract_count,
         )
     } else {
@@ -2232,63 +2186,71 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
 
     // The state-byte tile was labelled "RAM used" until 2026-09. It is not RAM:
     // `used_bytes` is `HostingCacheStats::current_bytes`, the tracked contract
-    // STATE bytes, and `budget_bytes` is a ceiling on that STATE — most of which
-    // lives on disk. Reading it as resident memory produced a real support
-    // thread: an operator saw a 4 GB node "near full" while the process used
-    // well under 1 GB, and the node's home page was the reason. The node's
-    // actual RSS is the `memory_rss_bytes` / `memory_limit_bytes` pair from
-    // `node::resource_metrics`, which is exported to telemetry and is NOT
-    // rendered anywhere on this page — so the tooltip must not send an operator
-    // looking for it here. Do NOT re-label this as memory: it is on-disk state.
-    // (The contract-memory tile below IS memory, and says so, because since
-    // #5647 its figure is counted bytes held in RAM.)
-    //
-    // The ceiling is NOT simply "RAM/8". `budget_bytes` is documented as "the
-    // RAM-scaled default, OR THE OPERATOR OVERRIDE" (`HostingCacheStats`), and
-    // `HostingManager::recompute_effective_budget` installs `ram.min(disk_budget)`
-    // on every 60s recompute. Stating the default as though it were the only path
-    // contradicts the disk tooltip on this very card, which already says
-    // `min(RAM budget, disk budget)` — and a confidently wrong explanation inside
-    // the fix for a wrong label is the same defect one layer out.
+    // STATE bytes on disk, bounded by `disk_budget - wasm_bytes - compile_cache_bytes`
+    // (or an explicit `--max-hosting-storage` cap). Resident memory overhead is
+    // tracked independently in the Contract memory row below.
     let state_tooltip = format!(
-        "Contract STATE bytes, not the node's resident memory. The node tracks \
-         {used} of stored contract state against a {budget} ceiling. That ceiling is \
-         whatever max-hosting-storage is set to, or by default one eighth of system \
-         RAM (clamped between 128 MB and 1 GB), tightened to the disk budget when \
-         that is smaller. Either way what it bounds is stored state, most of which \
-         lives on disk, so this filling up does not mean the process is using that \
-         much memory. The node's own resident memory is a separate measurement and \
-         is not shown on this page.",
+        "Contract STATE bytes, not the node's resident memory. The node tracks {used} \
+         of stored contract state against a {budget} ceiling bounded by the disk budget \
+         (available disk less WASM code and compile cache, or an explicit \
+         --max-hosting-storage override). Resident memory overhead is tracked separately.",
         used = format_bytes(h.used_bytes),
         budget = format_bytes(h.budget_bytes),
     );
 
-    // Contract-memory tiles (#5325, #5647): the state-byte budget above bounds
-    // contract STATE bytes, which live on disk. This axis bounds the memory
-    // hosted contracts hold in RAM, mostly neighbours' summaries, counted from
-    // what is stored rather than estimated per contract, so printing it in
-    // bytes is accurate.
     let memory_tooltip = format!(
-        "Memory hosted contracts hold to stay up to date: each neighbour's summary of \
-         its copy, plus a small fixed amount per contract. Counted from what is \
-         stored. The budget is the --hosting-mem-share of this node's memory limit. \
-         Currently {used} of {budget}.",
+        "Memory hosted contracts hold in RAM to stay up to date (neighbour summaries \
+         plus fixed per-entry metadata), sized automatically at 1/8 of the host/cgroup \
+         memory limit. Currently {used} of {budget}.",
         used = format_bytes(h.resident_overhead_bytes),
         budget = format_bytes(h.resident_overhead_budget_bytes),
     );
 
+    let mem_evictions = h.evictions_by_axis[crate::ring::ResourceAxis::ResidentMemBytes.index()];
+    let cost_evictions = h.evictions_by_axis
+        [crate::ring::ResourceAxis::UpdateCpuMicrosPerSec.index()]
+    .saturating_add(
+        h.evictions_by_axis[crate::ring::ResourceAxis::FanoutBandwidthBytesPerSec.index()],
+    )
+    .saturating_add(h.evictions_by_axis[crate::ring::ResourceAxis::UpdateMsgRatePerSec.index()]);
+    let tier0_count_evictions =
+        h.evictions_by_axis[crate::ring::ResourceAxis::Tier0ContractCount.index()];
+    let alt_skill_display = match h.alt_retrievability_skill {
+        Some(skill) => format!("{skill:+.2} ({} obs)", h.alt_retrievability_samples),
+        None => format!("warming up ({} obs)", h.alt_retrievability_samples),
+    };
+    let active_shadow_axes = h.shadow_prices.iter().filter(|&&p| p > 0.0).count();
+    let shadow_tooltip = format!(
+        "Lagrangian dual shadow prices [disk={:.3e}, mem={:.3e}, cpu={:.3e}, bw={:.3e}, msgs={:.3e}, tier0_count={:.3e}]. \
+         Victim tiers [unsub={}, down_sub={}, local_sub={}]. All shadow prices zero when all 6 ceilings have headroom.",
+        h.shadow_prices[crate::ring::ResourceAxis::DiskBytes.index()],
+        h.shadow_prices[crate::ring::ResourceAxis::ResidentMemBytes.index()],
+        h.shadow_prices[crate::ring::ResourceAxis::UpdateCpuMicrosPerSec.index()],
+        h.shadow_prices[crate::ring::ResourceAxis::FanoutBandwidthBytesPerSec.index()],
+        h.shadow_prices[crate::ring::ResourceAxis::UpdateMsgRatePerSec.index()],
+        h.shadow_prices[crate::ring::ResourceAxis::Tier0ContractCount.index()],
+        h.evictions_by_tier[crate::ring::SubscriptionTier::Unsubscribed.index()],
+        h.evictions_by_tier[crate::ring::SubscriptionTier::DownstreamSubscribed.index()],
+        h.evictions_by_tier[crate::ring::SubscriptionTier::LocalSubscribed.index()],
+    );
+
     format!(
         r##"<div class="card">
-            <div class="card-header"><h2>Demand-driven eviction</h2></div>
-            <p class="empty" style="margin: 0.2rem 0.9rem 0.4rem; font-size: 0.82rem; color: var(--text-muted, #888);">Retention is demand-driven. When over budget the node sheds contracts with the fewest subscribers first — a local client subscription outranks a downstream one, and among contracts with neither, the one with the lowest eviction-recency goes first. A sweep can be triggered by any of several independent pressures: contract state bytes, disk usage, the memory hosted contracts hold to stay up to date (#5325, #5647), or a single zero-demand contract taking a sustained share of the node's update work (#4861).</p>
+            <div class="card-header"><h2>Contracts this node hosts</h2></div>
+            <p class="note">Your node keeps copies of contracts so that other people can reach them. When it runs short of room, it drops the least useful copies first and keeps the ones someone is subscribed to for as long as it can.</p>
+            <details class="diagnostics-muted" id="hosting-explainer">
+                <summary>How the node decides what to keep</summary>
+                <p>Retention uses one unified 6-axis optimization decision across contract state bytes on disk, the memory hosted contracts hold in RAM, ongoing update work (CPU, fan-out bandwidth, and update message rate), and the Tier-0 (unsubscribed) contract count bound. When all ceilings have headroom, zero contracts are evicted. Under pressure, unsubscribed contracts are ranked by expected retrievability loss minus shadow-priced resource cost, while subscribed contracts stay protected in higher priority tiers and are never counted against the Tier-0 count bound.</p>
+                <p>State headroom and disk headroom are usually the same number, because the limit on contract state is the disk budget less the space used by contract code and its compile cache. They can differ when the operator sets <code>--max-hosting-storage</code> or the disk is nearly full.</p>
+            </details>
             {binding}
             <div class="g-verdict-row">
                 <div class="g-norms">
                     <div class="g-norm" title="{state_tooltip}"><div class="g-norm-label">Contract state</div><div class="g-norm-value">{used} / {budget} ({pct:.0}%)</div></div>
-                    <div class="g-norm"><div class="g-norm-label">Headroom</div><div class="g-norm-value">{headroom}</div></div>
-                    <div class="g-norm"><div class="g-norm-label">Hosted</div><div class="g-norm-value">{count}</div></div>
-                    <div class="g-norm"><div class="g-norm-label">Budget evictions</div><div class="g-norm-value">{budget_evictions}</div></div>
-                    <div class="g-norm" title="Evictions of a contract that had been read at least twice while this node held it. A lifetime count since the node started, so it grows on any node running at its ceiling. It is only a concern if it is a large and rising share of budget evictions."><div class="g-norm-label">Evicted w/ demand</div><div class="g-norm-value">{recently_read}</div></div>
+                    <div class="g-norm"><div class="g-norm-label">State headroom</div><div class="g-norm-value">{headroom}</div></div>
+                    <div class="g-norm" title="Total hosted contracts ({tier0_count} unsubscribed / {tier0_cap} Tier-0 bound; {tier0_count_evictions} count-bound evictions)."><div class="g-norm-label">Hosted</div><div class="g-norm-value">{count}</div></div>
+                    <div class="g-norm" title="{shadow_tooltip}"><div class="g-norm-label">Evictions ({active_shadow_axes} tight)</div><div class="g-norm-value">{budget_evictions}</div></div>
+                    <div class="g-norm" title="Evictions of a contract that had been read at least twice while this node held it."><div class="g-norm-label">Evicted w/ demand</div><div class="g-norm-value">{recently_read}</div></div>
                 </div>
             </div>
             <div class="g-verdict-row">
@@ -2296,18 +2258,21 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
                     <div class="g-norm" title="{disk_breakdown_title}"><div class="g-norm-label">Disk used</div><div class="g-norm-value">{disk_used}</div></div>
                     <div class="g-norm"><div class="g-norm-label">Disk budget</div><div class="g-norm-value">{disk_budget}</div></div>
                     <div class="g-norm"><div class="g-norm-label">Disk headroom</div><div class="g-norm-value">{disk_headroom}</div></div>
+                    <div class="g-norm" title="Passive transit offers declined without displacing subscribed or higher-value incumbents."><div class="g-norm-label">Offers declined</div><div class="g-norm-value">{offers_declined}</div></div>
                 </div>
             </div>
             <div class="g-verdict-row">
                 <div class="g-norms">
                     <div class="g-norm" title="{memory_tooltip}"><div class="g-norm-label">Contract memory</div><div class="g-norm-value">{memory_used} / {memory_budget}</div></div>
                     <div class="g-norm"><div class="g-norm-label">Memory headroom</div><div class="g-norm-value">{memory_headroom}</div></div>
-                    <div class="g-norm" title="Evictions where contract memory was the active pressure (#5325). May overlap with budget evictions."><div class="g-norm-label">Memory-pressure evictions</div><div class="g-norm-value">{resident_overhead_evictions}</div></div>
+                    <div class="g-norm" title="Evictions driven primarily by the resident memory axis."><div class="g-norm-label">Memory-axis evictions</div><div class="g-norm-value">{mem_evictions}</div></div>
+                    <div class="g-norm" title="Evictions driven primarily by update CPU, fan-out bandwidth, or update message rate."><div class="g-norm-label">Cost-axis evictions</div><div class="g-norm-value">{cost_evictions}</div></div>
+                    <div class="g-norm" title="Prequential Brier skill of the monotone PAV P_alt(d) estimator on unhosted forwarded GETs."><div class="g-norm-label">P_alt(d) skill</div><div class="g-norm-value">{alt_skill}</div></div>
                 </div>
             </div>
             <div class="table-wrap">
                 <table class="sortable" data-table-id="hosting">
-                    <thead><tr><th data-sort-type="text">Contract</th><th class="right" data-sort-type="num" title="The eviction recency clock: a per-run sequence, higher is more recent. Reset by a real GET or PUT, and also when a contract loses its last subscriber — the sweep deliberately gives a just-unsubscribed contract a grace period, so this is NOT purely a last-read time. &quot;never&quot; means the clock has not been set since this node started, which includes everything reloaded from disk at startup. This is the column the eviction sweep orders by among contracts with no subscribers.">Recency</th><th class="right" data-sort-type="num">Size</th><th class="right" data-sort-type="num">Reads</th></tr></thead>
+                    <thead><tr><th data-sort-type="text"><button type="button" class="sort-btn">Contract</button></th><th class="right" data-sort-type="num" title="Per-run recency tiebreak sequence used when unified net scores tie."><button type="button" class="sort-btn">Recency</button></th><th class="right" data-sort-type="num"><button type="button" class="sort-btn">Size</button></th><th class="right" data-sort-type="num"><button type="button" class="sort-btn">Reads</button></th></tr></thead>
                     <tbody>{rows}</tbody>
                 </table>
             </div>
@@ -2320,12 +2285,18 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
         pct = used_pct,
         headroom = format_bytes(headroom),
         count = h.contract_count,
+        tier0_count = h.tier0_contract_count,
+        tier0_cap = h.tier0_count_cap,
+        tier0_count_evictions = tier0_count_evictions,
+        shadow_tooltip = html_escape(&shadow_tooltip),
+        active_shadow_axes = active_shadow_axes,
         budget_evictions = h.budget_evictions_total,
         recently_read = recently_read_value,
         disk_breakdown_title = html_escape(&disk_breakdown_title),
         disk_used = disk_used_value,
         disk_budget = disk_budget_value,
         disk_headroom = disk_headroom_value,
+        offers_declined = h.offer_declined_total,
         memory_tooltip = html_escape(&memory_tooltip),
         memory_used = format_bytes(h.resident_overhead_bytes),
         memory_budget = format_bytes(h.resident_overhead_budget_bytes),
@@ -2333,31 +2304,37 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
             h.resident_overhead_budget_bytes
                 .saturating_sub(h.resident_overhead_bytes)
         ),
-        resident_overhead_evictions = h.resident_overhead_evictions_total,
+        mem_evictions = mem_evictions,
+        cost_evictions = cost_evictions,
+        alt_skill = alt_skill_display,
         rows = rows,
         footer = footer,
     )
 }
 
 /// Contract ban-list card (#4302). Surfaces the canonical
-/// `Ring::contract_ban_list` so operators can see whether the Phase 7
-/// hardening mechanism is catching abusers or sitting idle.
+/// `Ring::contract_ban_list` so operators can see which contracts this node
+/// refuses, and why.
 ///
 /// Two concrete asks from the issue: a count tile ("N contracts on ban
 /// list") and a per-entry list (key, reason, time remaining). The
 /// governance-state-machine drill-down is deferred (the ban list stores
 /// only the current entry, not the transition history that led to it).
 ///
-/// The card is rendered whenever a snapshot exists — including when the
-/// list is empty — so an idle-but-active mechanism is distinguishable
-/// from one that isn't wired. Every value here comes from the ban list's
-/// own accessors via the provider closure; nothing is invented at render
-/// time.
+/// The card is hidden while the list is empty, which today is always: only
+/// tests call `ContractBanList::ban` (the governance reaper that used to is
+/// gone, and the operator command in #4274 is not built). It used to render
+/// regardless and call the mechanism "active and currently idle" (#4830).
+/// Every value here comes from the ban list's own accessors via the provider
+/// closure; nothing is invented at render time.
 pub fn build_ban_list_card(snap: &Option<network_status::NetworkStatusSnapshot>) -> String {
     let Some(snap) = snap else {
         return String::new();
     };
     let b = &snap.ban_list;
+    if b.entries.is_empty() {
+        return String::new();
+    }
 
     let plural = |n: usize| if n == 1 { "contract" } else { "contracts" };
 
@@ -2366,7 +2343,7 @@ pub fn build_ban_list_card(snap: &Option<network_status::NetworkStatusSnapshot>)
     // that the bounded list (MAX_BANNED_CONTRACTS) is overflowing.
     let capacity_note = if b.capacity_rejected_total > 0 {
         format!(
-            r#"<p class="empty" style="margin: 0 0.9rem 0.6rem; font-size: 0.82rem; color: var(--danger, #c0392b);">{n} ban{s} rejected — list at capacity.</p>"#,
+            r#"<p class="empty" style="margin: 0 0.9rem 0.6rem; font-size: 0.82rem; color: var(--danger, #c0392b);">{n} ban{s} rejected: list at capacity.</p>"#,
             n = b.capacity_rejected_total,
             s = if b.capacity_rejected_total == 1 {
                 ""
@@ -2378,15 +2355,12 @@ pub fn build_ban_list_card(snap: &Option<network_status::NetworkStatusSnapshot>)
         String::new()
     };
 
-    let body = if b.entries.is_empty() {
-        r#"<p class="empty" style="margin: 0.6rem 0.9rem;">No contracts banned. The mechanism is active and currently idle.</p>"#
-            .to_string()
-    } else {
+    let body = {
         let mut rows = String::new();
         for e in &b.entries {
             let reason_txt = match e.reason {
                 // The MAD auto-ban path is dormant (governance default-Off,
-                // being replaced by demand-driven eviction — #4296/#4642), so
+                // being replaced by demand-driven eviction, #4296/#4642), so
                 // in practice only the operator path produces live entries.
                 network_status::BanReasonSnapshot::AutoMad => "auto (legacy governance, dormant)",
                 network_status::BanReasonSnapshot::Operator => "operator",
@@ -2455,11 +2429,11 @@ pub fn build_contracts_card(snap: &Option<network_status::NetworkStatusSnapshot>
         let last_update = c
             .last_updated_secs
             .map(format_ago)
-            .unwrap_or_else(|| "—".to_string());
+            .unwrap_or_else(|| "-".to_string());
         let last_update_sort = c.last_updated_secs.unwrap_or(u64::MAX);
         // Freshness / demand cell (replaces the retired MAD-governance
         // column). `is_receiving_updates` is the REAL per-contract freshness
-        // signal — only an active subscription keeps the cached state current
+        // signal: only an active subscription keeps the cached state current
         // (is_hosting is NOT a freshness signal, PR #3699). `in_use` shows
         // whether real demand (a local client or a downstream subscriber)
         // pins the contract, vs. a network-only subscription with no reader.
@@ -2476,9 +2450,9 @@ pub fn build_contracts_card(snap: &Option<network_status::NetworkStatusSnapshot>
         // Sort healthiest-first: freshness weighs more than in-use demand.
         let fresh_sort = (c.is_receiving_updates as u8) * 2 + (c.in_use as u8);
         rows.push_str(&format!(
-            r#"<tr><td title="{full}" data-sort="{full}"><a href="/contract/{full}" class="key-link"><code>{short}</code></a><button type="button" class="copy-key" data-copy="{full}" title="Copy contract key" aria-label="Copy contract key">⧉</button></td><td data-sort="{fresh_sort}"><span class="fresh-pill {fresh_class}">{fresh_label}</span> <span class="fresh-pill {use_class}">{use_label}</span></td><td data-sort="{sub_secs}">{subscribed}</td><td data-sort="{last_sort}">{last_update}</td></tr>"#,
+            r#"<tr><td title="{full}" data-sort="{full}"><a href="/contract/{full}" class="key-link">{named_key}</a><button type="button" class="copy-key" data-copy="{full}" title="Copy contract key" aria-label="Copy contract key">⧉</button></td><td data-sort="{fresh_sort}"><span class="fresh-pill {fresh_class}">{fresh_label}</span> <span class="fresh-pill {use_class}">{use_label}</span></td><td data-sort="{sub_secs}">{subscribed}</td><td data-sort="{last_sort}">{last_update}</td></tr>"#,
             full = html_escape(&c.key_full),
-            short = html_escape(&c.key_short),
+            named_key = named_key_html(&c.key_full, &c.key_short),
             fresh_sort = fresh_sort,
             fresh_class = fresh_class,
             fresh_label = fresh_label,
@@ -2497,7 +2471,7 @@ pub fn build_contracts_card(snap: &Option<network_status::NetworkStatusSnapshot>
             {filter_controls}
             <div class="table-wrap">
                 <table class="sortable" data-table-id="contracts">
-                    <thead><tr><th data-sort-type="text">Contract</th><th data-sort-type="num">Freshness</th><th data-sort-type="num">Subscribed</th><th data-sort-type="num">Last Update</th></tr></thead>
+                    <thead><tr><th data-sort-type="text"><button type="button" class="sort-btn">Contract</button></th><th data-sort-type="num"><button type="button" class="sort-btn">Freshness</button></th><th data-sort-type="num"><button type="button" class="sort-btn">Subscribed</button></th><th data-sort-type="num"><button type="button" class="sort-btn">Last Update</button></th></tr></thead>
                     <tbody>{rows}</tbody>
                 </table>
             </div>
@@ -2569,9 +2543,9 @@ pub fn build_ops_card(snap: &Option<network_status::NetworkStatusSnapshot>) -> S
         put = op_cell("PUT", ops.puts.0, ops.puts.1),
         update = update_cell,
         subscribe = {
-            // Show active subscription count as primary metric since the cumulative
-            // operation count includes periodic lease renewals (every 2 min per contract)
-            // which inflates the number and confuses users.
+            // Show the active subscription count as the primary metric. The
+            // operation count is client SUBSCRIBE requests only: lease renewals
+            // and sub-operations are not recorded (see `record_op_result`).
             let active = snap.contracts.len() as u32;
             let total_ops = ops.subscribes.0.saturating_add(ops.subscribes.1);
             if total_ops > 0 {

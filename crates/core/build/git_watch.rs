@@ -460,8 +460,12 @@ mod tests {
             "crates/netcheck/src/ephemeral.rs",
             // A real built contract, read only by the
             // `wasm_runtime::engine::{compile_limits, wasmtime_engine}` tests that
-            // check the compile limits do not refuse modules shipped in this tree.
+            // check the compile limits do not refuse modules shipped in this tree,
+            // and by `conformance::website_contract_tests`.
             "crates/fdev/resources/website_contract.wasm",
+            // Holds a copy of a rendered table row, read only by the
+            // `home_page::known_apps` test that keeps the copy current.
+            "crates/core/tests/playwright/tests/dashboard-apps.spec.ts",
         ];
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let src = manifest_dir.join("src").canonicalize().unwrap();

@@ -28,8 +28,8 @@
 //!
 //! - **Renewal (driven).** The renewal loop (`Ring::recover_orphaned_subscriptions`)
 //!   gates its per-contract renewal spawn on `OpManager::reconcile_wants_renewal`,
-//!   which builds a FRESH [`ReconcileInputs`] snapshot at emission time and applies
-//!   the interest gate [`wants_renewal`] = design §5a `contract_in_use` (renew iff
+//!   which reads the demand signals from the live maps and applies
+//!   the interest gate [`in_demand`] = design §5a `contract_in_use` (renew iff
 //!   a local client OR a STRICTLY-farther downstream depends on this peer). When it
 //!   goes false the loop skips the spawn and the lease lapses — non-renewal IS the
 //!   collapse primitive (§5a).
@@ -52,15 +52,11 @@
 //! disconnect, `OpManager::spawn_prompt_reroots` drives a storm-safe PROMPT
 //! re-subscribe for the in-use contracts the dropped peer stranded (interest-gated
 //! via `reconcile_wants_reroot`, single-target, make-before-break, per-drop-capped
-//! and jittered). The one remaining SHADOW site is the host-formation announce
-//! (`Announce`, needs the `actively_acquiring` source). The `Retract` action
-//! likewise stays deferred — it is wired live on EVICTION (#4722) but NOT yet
-//! driven from collapse/renewal teardown. The shadow site builds a
-//! [`ReconcileInputs`] snapshot, computes what [`reconcile`] WOULD do, and records
-//! the divergence via [`action_set_divergence`] →
-//! `node::network_status::ReconcileShadowStats`. Because the `Announce` driver and
-//! the `Retract` hook are still unwired, some surface here is exercised only by the
-//! shadow compare and tests, so `#[allow(dead_code)]` stays.
+//! and jittered). The `Retract` action stays deferred: it is wired live on
+//! eviction (#4722) but not yet driven from collapse/renewal teardown.
+//! Because the `Announce` driver and the `Retract` hook are still unwired,
+//! some surface here is exercised only by tests, so `#[allow(dead_code)]`
+//! stays.
 //!
 //! Hosting is BINARY throughout: [`ReconcileInputs::state_present`] means this
 //! peer holds the FULL contract (code + params + state), never a partial tier.
@@ -264,7 +260,7 @@ pub(crate) struct ReconcileInputs {
     /// [`has_local_client`](Self::has_local_client) and
     /// [`has_farther_downstream_subscriber`](Self::has_farther_downstream_subscriber)
     /// this forms `contract_in_use`, the interest gate for renewal / collapse.
-    /// Without it, the FLIP's renewal gate ([`wants_renewal`]) drops a
+    /// Without it, the FLIP's renewal gate ([`in_demand`]) drops a
     /// read-only/PUT-only contract the builder still emits, its lease lapses, it
     /// leaves the mesh, and later local reads serve stale.
     pub has_recent_local_client_access: bool,
@@ -446,88 +442,6 @@ impl ReconcileActionDivergence {
     }
 }
 
-/// Compare the reconcile controller's desired action set against the actual
-/// behavior's action set BY SET MEMBERSHIP (order- and duplicate-insensitive),
-/// returning which action classes diverge. Pure; the shadow-mode wiring
-/// (keystone step-2, #4642) records the result but drives nothing.
-///
-/// An action "diverges" when it is present in exactly one of the two sets — the
-/// controller wanted it but the site did not do it, or the site did it but the
-/// controller would not. Set membership (not exact-`Vec` equality) is the right
-/// comparison: a single production site maps to a fixed Action SET (e.g.
-/// `send_unsubscribe_upstream` = `{Collapse, Unsubscribe}`), and the
-/// controller's internal emission ORDER is irrelevant to whether the two agree.
-pub(crate) fn action_set_divergence(
-    reconcile_actions: &[Action],
-    actual_actions: &[Action],
-) -> ReconcileActionDivergence {
-    // Set the divergence flag for one Action class. The exhaustive `match` (NO
-    // wildcard) is load-bearing: adding a new `Action` variant fails to COMPILE
-    // here until it is wired into the flags, so a future action can never be
-    // silently left unmeasured by the shadow telemetry.
-    fn flag(div: &mut ReconcileActionDivergence, action: Action) {
-        match action {
-            Action::Subscribe => div.subscribe = true,
-            Action::Renew => div.renew = true,
-            Action::Unsubscribe => div.unsubscribe = true,
-            Action::Collapse => div.collapse = true,
-            Action::Announce => div.announce = true,
-            Action::Retract => div.retract = true,
-            Action::ReRootSearch => div.reroot_search = true,
-        }
-    }
-
-    let mut div = ReconcileActionDivergence::default();
-    // Symmetric difference: an action in exactly one of the two sets. The two
-    // passes together cover both directions; an action in BOTH sets is flagged
-    // by neither, and duplicates within a slice are idempotent (`flag` just
-    // re-sets the same bool).
-    for &a in reconcile_actions {
-        if !actual_actions.contains(&a) {
-            flag(&mut div, a);
-        }
-    }
-    for &a in actual_actions {
-        if !reconcile_actions.contains(&a) {
-            flag(&mut div, a);
-        }
-    }
-    div
-}
-
-/// Like [`action_set_divergence`] but restricted to the `relevant` action
-/// classes: any action NOT in `relevant` is filtered out of BOTH sets before
-/// comparing, so it can never flag.
-///
-/// Used by the single-aspect EDGE decision sites (keystone step-2 completion,
-/// #4642) — inbound-unsubscribe collapse, connection-drop re-root, and
-/// host-formation announce. Those sites each decide ONE thing (tear down? /
-/// re-root? / announce?) at an event, whereas [`reconcile`] returns the FULL
-/// level-triggered desired-state set (which for a maintained in-use contract
-/// always includes `Renew`). A full-set comparison at an event site would
-/// therefore be dominated by `Renew` cross-talk that the event does not decide
-/// (renewal is measured at the renewal site). Focusing on the class the site is
-/// responsible for keeps each per-site signal trustworthy. The
-/// collapse/renewal MAINTENANCE sites keep the full comparison — they ARE the
-/// drivers for their whole action set.
-pub(crate) fn action_set_divergence_focused(
-    reconcile_actions: &[Action],
-    actual_actions: &[Action],
-    relevant: &[Action],
-) -> ReconcileActionDivergence {
-    let r: Vec<Action> = reconcile_actions
-        .iter()
-        .copied()
-        .filter(|a| relevant.contains(a))
-        .collect();
-    let a: Vec<Action> = actual_actions
-        .iter()
-        .copied()
-        .filter(|a| relevant.contains(a))
-        .collect();
-    action_set_divergence(&r, &a)
-}
-
 /// The interest gate (design doc §5a / §6): a peer keeps hosting AND keeps
 /// renewing iff it is `contract_in_use` — it has a **local client**, a
 /// **STRICTLY-farther** downstream subscriber (piece D: a downstream counts only
@@ -538,12 +452,14 @@ pub(crate) fn action_set_divergence_focused(
 /// web/UI containers — must stay renewed in the mesh and retained. This is the
 /// SINGLE predicate that drives both the collapse rule inside [`reconcile`]
 /// (teardown fires iff `!contract_in_use`) and the FLIP's renewal gate
-/// ([`wants_renewal`]) — "a peer keeps hosting exactly as long as it keeps
+/// ([`in_demand`]) — "a peer keeps hosting exactly as long as it keeps
 /// renewing, and stops both together" (design §6).
 pub(crate) fn contract_in_use(inputs: &ReconcileInputs) -> bool {
-    inputs.has_local_client
-        || inputs.has_farther_downstream_subscriber
-        || inputs.has_recent_local_client_access
+    in_demand(
+        inputs.has_local_client,
+        || inputs.has_recent_local_client_access,
+        || inputs.has_farther_downstream_subscriber,
+    )
 }
 
 /// The FLIP's RENEWAL gate (keystone sub-task 3, #4642; design doc §5a): whether
@@ -555,7 +471,7 @@ pub(crate) fn contract_in_use(inputs: &ReconcileInputs) -> bool {
 /// (reads/PUTs are permanent demand, invariant 3). When it goes false the renewal loop
 /// skips the spawn, the lease lapses, and the chain collapses inward — non-renewal
 /// IS the collapse primitive (§5a). Consumed by
-/// `OpManager::reconcile_wants_renewal`, which supplies the fresh snapshot.
+/// `OpManager::reconcile_wants_renewal`, which supplies the signals (lazily, cheapest first).
 ///
 /// It is deliberately NOT the reconcile *action set*: an in-use keyward ROOT (a
 /// local client, but no upstream to renew toward) emits `[]`/`[Announce]`, and an
@@ -568,12 +484,16 @@ pub(crate) fn contract_in_use(inputs: &ReconcileInputs) -> bool {
 /// lease that lapsed under churn.
 ///
 /// Pure (no side effects): the DRIVING lives at the call site.
-pub(crate) fn wants_renewal(inputs: &ReconcileInputs) -> bool {
-    contract_in_use(inputs)
+pub(crate) fn in_demand(
+    has_local_client: bool,
+    has_recent_local_client_access: impl FnOnce() -> bool,
+    has_farther_downstream_subscriber: impl FnOnce() -> bool,
+) -> bool {
+    has_local_client || has_recent_local_client_access() || has_farther_downstream_subscriber()
 }
 
 /// The FLIP's COLLAPSE gate (keystone P6, #4642; design doc §5a / §6): the exact
-/// INVERSE of [`wants_renewal`]. "A peer keeps hosting exactly as long as it keeps
+/// INVERSE of [`in_demand`]. "A peer keeps hosting exactly as long as it keeps
 /// renewing, and stops both together" (§6) — so an active collapse fires precisely
 /// when the interest gate goes false: no local client, no STRICTLY-farther
 /// downstream subscriber, AND no recent local GET/PUT access (a recently read or
@@ -590,7 +510,7 @@ pub(crate) fn wants_renewal(inputs: &ReconcileInputs) -> bool {
 /// telemetry (`record_upstream_divergence_comparison`), unflipped, so it can be
 /// re-measured before a future full compute-upstream flip.
 ///
-/// Like [`wants_renewal`], it gates on DEMAND, never on lease/upstream/root state:
+/// Like [`in_demand`], it gates on DEMAND, never on lease/upstream/root state:
 /// the teardown mechanics below it are self-no-op'ing (`ring.unsubscribe` is a
 /// no-op without a lease; the wire `Unsubscribe` only fires when the stored flag
 /// resolves an upstream), so this gate does not re-derive them. It is only the
@@ -611,6 +531,11 @@ mod tests {
     use crate::transport::TransportKeypair;
     use std::cmp::Ordering;
     use std::net::SocketAddr;
+
+    /// The renewal gate as a function of a whole snapshot.
+    fn wants_renewal(inputs: &ReconcileInputs) -> bool {
+        contract_in_use(inputs)
+    }
 
     /// A dummy computed upstream. Its identity is irrelevant to `reconcile`, which
     /// only tests `computed_upstream.is_some()`.
@@ -1071,102 +996,6 @@ mod tests {
         };
         assert!(!wants_renewal(&idle));
         assert!(wants_collapse(&idle));
-    }
-
-    /// `action_set_divergence` is the set-membership comparator the shadow
-    /// wiring feeds the divergence telemetry. Pin its semantics: order- and
-    /// duplicate-insensitive, per-action symmetric difference, `any()` iff the
-    /// sets differ.
-    #[test]
-    fn action_set_divergence_by_membership() {
-        use Action::*;
-
-        // Identical sets ⇒ no divergence.
-        let d = action_set_divergence(&[Collapse, Unsubscribe], &[Collapse, Unsubscribe]);
-        assert!(!d.any(), "identical sets must not diverge");
-
-        // Order- and duplicate-insensitive: same members, different order/dups.
-        let d = action_set_divergence(&[Unsubscribe, Collapse, Collapse], &[Collapse, Unsubscribe]);
-        assert!(!d.any(), "set membership ignores order and duplicates");
-
-        // The collapse Retract gap: reconcile wants Retract, the actual site
-        // does not ⇒ retract diverges, nothing else.
-        let d = action_set_divergence(&[Collapse, Unsubscribe, Retract], &[Collapse, Unsubscribe]);
-        assert_eq!(
-            d,
-            ReconcileActionDivergence {
-                retract: true,
-                ..Default::default()
-            },
-            "only Retract should diverge (present in reconcile, absent in actual)"
-        );
-
-        // Renewal disagreement: reconcile would Subscribe (not-yet-subscribed),
-        // actual renews ⇒ both Subscribe and Renew are in the symmetric diff.
-        let d = action_set_divergence(&[Subscribe], &[Renew]);
-        assert_eq!(
-            d,
-            ReconcileActionDivergence {
-                subscribe: true,
-                renew: true,
-                ..Default::default()
-            }
-        );
-
-        // Empty reconcile vs a single actual action ⇒ that action diverges.
-        let d = action_set_divergence(&[], &[Collapse]);
-        assert_eq!(
-            d,
-            ReconcileActionDivergence {
-                collapse: true,
-                ..Default::default()
-            }
-        );
-
-        // Renewal agreement (steady-state in-use host) ⇒ no divergence.
-        let d = action_set_divergence(&[Renew], &[Renew]);
-        assert!(!d.any());
-    }
-
-    /// `action_set_divergence_focused` restricts the comparison to the relevant
-    /// action classes — the single-aspect edge sites use it so level-triggered
-    /// `Renew` cross-talk (which the event does not decide) can't flag.
-    #[test]
-    fn action_set_divergence_focused_ignores_irrelevant_classes() {
-        use Action::*;
-
-        // Connection-drop shape: reconcile wants {Renew, ReRootSearch}, the site
-        // does nothing ({}). Focused on {ReRootSearch}: only reroot flags; the
-        // level-triggered Renew is ignored (it's the renewal site's concern).
-        let d = action_set_divergence_focused(&[Renew, ReRootSearch], &[], &[ReRootSearch]);
-        assert_eq!(
-            d,
-            ReconcileActionDivergence {
-                reroot_search: true,
-                ..Default::default()
-            },
-            "focused compare must ignore the irrelevant Renew and flag only ReRootSearch"
-        );
-
-        // Host-formation shape: reconcile wants {Renew, Announce}, production
-        // announces ({Announce}). Focused on {Announce}: agree, no divergence.
-        let d = action_set_divergence_focused(&[Renew, Announce], &[Announce], &[Announce]);
-        assert!(
-            !d.any(),
-            "focused Announce compare agrees; the Renew is out of scope"
-        );
-
-        // Inbound-unsubscribe shape: reconcile would tear down ({Collapse}), the
-        // site kept hosting ({}). Focused on {Collapse}: collapse flags (the
-        // strict-farther mutual-co-host signal), Renew ignored.
-        let d = action_set_divergence_focused(&[Renew, Collapse], &[], &[Collapse]);
-        assert_eq!(
-            d,
-            ReconcileActionDivergence {
-                collapse: true,
-                ..Default::default()
-            }
-        );
     }
 
     /// Pin for the `Distance` Eq/Ord gotcha (`ring/location.rs:223-243`): two

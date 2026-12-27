@@ -47,18 +47,60 @@ impl P2pConnManager {
         &mut self,
         message: crate::message::NeighborHostingMessage,
     ) {
-        tracing::debug!(
-            message = ?message,
-            peer_count = self.connections.len(),
-            phase = "broadcast",
-            "Broadcasting hosting update to connected peers"
-        );
+        self.handle_hosting_broadcast_batch([Some(message), None])
+            .await;
+    }
 
-        let msg = crate::message::NetMessage::V1(crate::message::NetMessageV1::NeighborHosting {
-            message: message.clone(),
-        });
+    /// Broadcast up to two hosting update messages to all connected peers in
+    /// causal order (within a single spawned task in production so a flushed
+    /// pending announce always precedes a subsequent non-coalesceable message).
+    pub(super) async fn handle_hosting_broadcast_batch(
+        &mut self,
+        messages: [Option<crate::message::NeighborHostingMessage>; 2],
+    ) {
+        let net_msgs: Vec<crate::message::NetMessage> = messages
+            .into_iter()
+            .flatten()
+            .map(|message| {
+                tracing::debug!(
+                    message = ?message,
+                    peer_count = self.connections.len(),
+                    phase = "broadcast",
+                    "Broadcasting hosting update to connected peers"
+                );
+                crate::message::NetMessage::V1(crate::message::NetMessageV1::NeighborHosting {
+                    message,
+                })
+            })
+            .collect();
+        if net_msgs.is_empty() || self.connections.is_empty() {
+            return;
+        }
         let peers: Vec<SocketAddr> = self.connections.keys().copied().collect();
-        Self::broadcast_to_peers(&self.bridge, peers, msg).await;
+        let bridge = self.bridge.clone();
+        let send_all = async move {
+            for msg in net_msgs {
+                for &peer_addr in &peers {
+                    // channel-safety: ok -- in production this future is detached via
+                    // `tokio::spawn(send_all)` below, so the blocking bridge.send cannot
+                    // stall the event loop; it is only awaited inline under
+                    // `simulation_tests` (single-threaded deterministic ordering).
+                    if let Err(e) = bridge.send(peer_addr, msg.clone()).await {
+                        tracing::warn!(
+                            peer_addr = %peer_addr,
+                            error = %e,
+                            "Failed to send broadcast message to peer"
+                        );
+                    }
+                }
+            }
+        };
+
+        #[cfg(not(feature = "simulation_tests"))]
+        tokio::spawn(send_all);
+
+        #[cfg(feature = "simulation_tests")]
+        send_all.await;
     }
 
     /// Broadcast ChangeInterests message to all connected peers.
@@ -95,17 +137,20 @@ impl P2pConnManager {
         let msg =
             crate::message::NetMessage::V1(crate::message::NetMessageV1::InterestSync { message });
 
-        // Non-blocking (#4145): this handler is dispatched INLINE on the
-        // event-loop task from the NodeEvent::SendInterestMessage arm, so
-        // bridge.send()'s await on the cap-512 ev_listener_tx (drained by this
-        // same task) would self-stall. A dropped InterestSync is recovered by
-        // the next periodic InterestSync exchange / summary reconciliation.
-        if let Err(e) = self.bridge.try_send(target, msg) {
-            tracing::warn!(
-                peer_addr = %target,
-                error = %e,
-                "Failed to send interest message to peer (will re-sync periodically)"
-            );
+        // Direct non-blocking dispatch on `self.connections`: this handler runs
+        // inline on the event loop, so looping back through `ev_listener_tx`
+        // (which is drained at P5 below P1 Notification) caused bridge-full
+        // drops under burst load. Disconnected peers are skipped at debug level
+        // without warning or auto-dialing.
+        match self.try_send_to_connected_peer(target, msg).await {
+            DirectSendOutcome::Sent | DirectSendOutcome::NotConnected => {}
+            outcome @ (DirectSendOutcome::ChannelFull | DirectSendOutcome::ChannelClosed) => {
+                tracing::warn!(
+                    peer_addr = %target,
+                    ?outcome,
+                    "Failed to send interest message to peer (will re-sync periodically)"
+                );
+            }
         }
     }
 
@@ -127,19 +172,22 @@ impl P2pConnManager {
             "Sending net message to peer"
         );
 
-        // Non-blocking (#4145): dispatched INLINE on the event-loop task from
-        // the NodeEvent::SendNetMessage arm, so bridge.send()'s await on the
-        // cap-512 ev_listener_tx (drained by this same task) would self-stall.
-        // This path carries the CONNECT joiner's upstream ConnectFailed; if the
-        // message is dropped here, the upstream connect operation still fails on
-        // its own OPERATION_TTL rather than hanging — so dropping is safe, and a
-        // wedged event loop (the alternative) would be strictly worse.
-        if let Err(e) = self.bridge.try_send(target, msg) {
-            tracing::warn!(
-                peer_addr = %target,
-                error = %e,
-                "Failed to send net message to peer (upstream op falls back to TTL)"
-            );
+        // Direct non-blocking dispatch on `self.connections`: this handler runs
+        // inline on the event loop, so looping back through `ev_listener_tx`
+        // caused bridge-full drops of Plumtree OfferState/BroadcastPrune/
+        // OfferResponse and NeighborHosting messages. Disconnected peers are
+        // skipped at debug level without warning or auto-dialing; if a peer's
+        // own outbound channel is full/closed, upstream ops still recover via
+        // OPERATION_TTL / periodic re-sync.
+        match self.try_send_to_connected_peer(target, msg).await {
+            DirectSendOutcome::Sent | DirectSendOutcome::NotConnected => {}
+            outcome @ (DirectSendOutcome::ChannelFull | DirectSendOutcome::ChannelClosed) => {
+                tracing::warn!(
+                    peer_addr = %target,
+                    ?outcome,
+                    "Failed to send net message to peer (upstream op falls back to TTL)"
+                );
+            }
         }
     }
 
@@ -164,9 +212,105 @@ impl P2pConnManager {
     /// Base delay between broadcast retries (scaled by attempt number for linear backoff).
     const BROADCAST_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 
-    /// Maximum entries in the no-target streak tracker. Prevents unbounded growth
-    /// from network-influenced contract keys.
+    /// Maximum entries in the no-target streak tracker and `broadcast_retries`.
+    /// Prevents unbounded growth from network-influenced contract keys.
     const MAX_BROADCAST_STREAK_ENTRIES: usize = 256;
+
+    /// TTL after which a stale `broadcast_retries` entry (e.g. from a failed
+    /// detached retry notification) is expired and reclaimed. Well past the
+    /// 1s + 2s + 3s = 6s retry sequence.
+    const BROADCAST_RETRY_TTL: Duration = Duration::from_secs(60);
+
+    /// Sweep expired entries from `broadcast_retries`.
+    pub(super) fn sweep_expired_broadcast_retries(&mut self, now: Instant) {
+        Self::sweep_expired_broadcast_retries_map(&mut self.broadcast_retries, now);
+    }
+
+    fn sweep_expired_broadcast_retries_map(
+        retries: &mut HashMap<freenet_stdlib::prelude::ContractKey, (u8, Instant)>,
+        now: Instant,
+    ) {
+        retries.retain(|_, (_, last_retry_at)| {
+            now.saturating_duration_since(*last_retry_at) < Self::BROADCAST_RETRY_TTL
+        });
+    }
+
+    /// Enforce `MAX_BROADCAST_STREAK_ENTRIES` on `broadcast_retries` before
+    /// inserting a new key: sweep expired entries first, then deterministically
+    /// evict the oldest timestamp (tie-broken by contract ID bytes).
+    fn bound_broadcast_retries_map(
+        retries: &mut HashMap<freenet_stdlib::prelude::ContractKey, (u8, Instant)>,
+        incoming: &freenet_stdlib::prelude::ContractKey,
+        now: Instant,
+    ) {
+        static BROADCAST_RETRY_EVICTIONS: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        if retries.contains_key(incoming) || retries.len() < Self::MAX_BROADCAST_STREAK_ENTRIES {
+            return;
+        }
+        Self::sweep_expired_broadcast_retries_map(retries, now);
+        if retries.len() >= Self::MAX_BROADCAST_STREAK_ENTRIES {
+            if let Some(evict_key) = retries
+                .iter()
+                .min_by(|(ka, (_, ta)), (kb, (_, tb))| {
+                    ta.cmp(tb)
+                        .then_with(|| ka.id().as_bytes().cmp(kb.id().as_bytes()))
+                })
+                .map(|(k, _)| *k)
+            {
+                retries.remove(&evict_key);
+                let total = BROADCAST_RETRY_EVICTIONS
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                if total == 1 || total.is_power_of_two() {
+                    tracing::info!(
+                        evictions_at_cap = total,
+                        cap = Self::MAX_BROADCAST_STREAK_ENTRIES,
+                        "broadcast_retries hit contract cap; evicted oldest entry"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when an `is_retry` event arrives for a contract that was
+    /// already evicted under cap saturation or whose retry entry has expired
+    /// past `BROADCAST_RETRY_TTL`. Treating it as exhausted prevents an infinite
+    /// ~1 Hz retry loop under `>= MAX_BROADCAST_STREAK_ENTRIES + 1` saturation.
+    fn should_abort_stale_or_evicted_retry(
+        retries: &HashMap<freenet_stdlib::prelude::ContractKey, (u8, Instant)>,
+        key: &freenet_stdlib::prelude::ContractKey,
+        is_retry: bool,
+        now: Instant,
+    ) -> bool {
+        if !is_retry {
+            return false;
+        }
+        retries
+            .get(key)
+            .is_none_or(|(_, ts)| now.saturating_duration_since(*ts) >= Self::BROADCAST_RETRY_TTL)
+    }
+
+    /// Advance a per-contract retry counter if it has not reached
+    /// `MAX_BROADCAST_RETRIES`, resetting stale counters older than
+    /// `BROADCAST_RETRY_TTL`. Returns `Some(attempt)` to schedule, or `None`
+    /// when retries are exhausted.
+    fn advance_broadcast_retry_entry(
+        retry_count: &mut u8,
+        last_retry_at: &mut Instant,
+        now: Instant,
+    ) -> Option<u8> {
+        if now.saturating_duration_since(*last_retry_at) >= Self::BROADCAST_RETRY_TTL {
+            *retry_count = 0;
+        }
+        *last_retry_at = now;
+        if *retry_count < Self::MAX_BROADCAST_RETRIES {
+            *retry_count += 1;
+            Some(*retry_count)
+        } else {
+            None
+        }
+    }
 
     /// Notify interested network peers about a state change.
     ///
@@ -377,10 +521,25 @@ impl P2pConnManager {
                 );
             }
 
-            let retry_count = self.broadcast_retries.entry(key).or_insert(0);
-            if *retry_count < Self::MAX_BROADCAST_RETRIES {
-                *retry_count += 1;
-                let attempt = *retry_count;
+            let now = Instant::now();
+            // If this is a retry for a contract that was already evicted under
+            // cap saturation or expired past BROADCAST_RETRY_TTL, treat retries
+            // as exhausted instead of re-inserting at attempt 1 (which would
+            // loop indefinitely at ~1 Hz when >= 257 contracts saturate the map).
+            let next_attempt = if Self::should_abort_stale_or_evicted_retry(
+                &self.broadcast_retries,
+                &key,
+                is_retry,
+                now,
+            ) {
+                None
+            } else {
+                Self::bound_broadcast_retries_map(&mut self.broadcast_retries, &key, now);
+                let (retry_count, last_retry_at) =
+                    self.broadcast_retries.entry(key).or_insert((0, now));
+                Self::advance_broadcast_retry_entry(retry_count, last_retry_at, now)
+            };
+            if let Some(attempt) = next_attempt {
                 tracing::info!(
                     contract = %key,
                     self_addr = %self_addr,
@@ -741,6 +900,36 @@ impl P2pConnManager {
             }
         }
 
+        // #5147: the originator target list, computed ONCE for the whole eager
+        // fan-out BEFORE `filter_converged_eager_targets` and shared by `Arc`
+        // across its remaining legs. Lazy targets are excluded because they
+        // only receive a delayed `OfferState`, not the payload itself. Eager
+        // peers dropped below by `filter_converged_eager_targets` STAY in
+        // `CoveredPeers` because they are already proven to hold `new_state`'s
+        // summary: omitting them would cause remaining recipients to relay
+        // `new_state` right back to those already-converged peers.
+        #[cfg(not(feature = "simulation_tests"))]
+        let fanout: super::super::broadcast_queue::FanoutTargets = std::sync::Arc::new(
+            eager_targets
+                .iter()
+                .map(|target| target.pub_key().clone())
+                .collect(),
+        );
+
+        // Pre-enqueue convergence filter: drop eager targets already known to
+        // hold `new_state`'s summary using only the shared summary cache and
+        // `InterestManager`, avoiding wasted `BroadcastQueue` entries and
+        // `GetSummaryQuery` trips through the serialized contract loop.
+        if !eager_targets.is_empty() {
+            let _ = Self::filter_converged_eager_targets(
+                op_manager,
+                &key,
+                &new_state,
+                &mut eager_targets,
+                now,
+            );
+        }
+
         // Cost telemetry (cost-aware eviction, #4861): attribute eager fan-out
         // message COUNT here; lazy OfferState messages are attributed when
         // actually flushed by `broadcast_tree::flush_due_lazy_offers_once`.
@@ -761,16 +950,6 @@ impl P2pConnManager {
         // delivery order and breaks convergence.
         #[cfg(not(feature = "simulation_tests"))]
         {
-            // #5147: the originator target list, computed ONCE for the whole
-            // eager fan-out and shared by `Arc` across its legs. Lazy targets
-            // are excluded because they only receive a delayed `OfferState`,
-            // not the payload itself.
-            let fanout: super::super::broadcast_queue::FanoutTargets = std::sync::Arc::new(
-                eager_targets
-                    .iter()
-                    .map(|target| target.pub_key().clone())
-                    .collect(),
-            );
             for target in &eager_targets {
                 self.broadcast_queue
                     .enqueue(
@@ -827,6 +1006,108 @@ impl P2pConnManager {
                 .await;
             }
         }
+    }
+
+    /// Pre-enqueue convergence filter for eager broadcast targets.
+    ///
+    /// Drops peers already known to be converged with `new_state` (byte-equal
+    /// cached summary or cached empty-delta verdict) without touching the
+    /// serialized contract loop.
+    ///
+    /// Scope and guards:
+    /// - Skips immediately if `new_state.as_ref().len() > ASYNC_HASH_OFFLOAD_THRESHOLD`
+    ///   so large states are never hashed synchronously on the network event loop.
+    /// - Checks whether any non-forced target has a cached peer summary before
+    ///   checking hosting status, locking `summary_cache`, or hashing `new_state`.
+    /// - Checks `should_broadcast_contract(op_manager, key)` after the in-memory
+    ///   summary-cache probe (so cold-cache mutations avoid a redb lookup) but
+    ///   before any skip, so unhosted/non-broadcastable contracts never refresh
+    ///   peer interest TTLs or emit convergence skip counters from a stale
+    ///   summary-cache entry.
+    /// - Narrow cache-warmth scope: hits only when `shared_summary_cache` already
+    ///   holds a summary matching `state_hash(new_state)` (e.g. re-broadcast,
+    ///   retry, re-emit, or after an earlier leg warmed the cache). Brand-new
+    ///   mutations with a cold summary cache miss cleanly and fall through to
+    ///   `BroadcastQueue` without invoking WASM.
+    /// - `CoveredPeers` (`fanout`) is built BEFORE this filter runs so remaining
+    ///   recipients know already-converged eager peers have `new_state` and do
+    ///   not relay it back to them.
+    /// - Conservative on every miss: if `verify_soon` holds a live forced mark
+    ///   for `(key, peer)`, the peer stays in `eager_targets` so `take_forced`
+    ///   runs in `broadcast_to_single_peer`.
+    /// - Compares peers against the cached summary of the event's `new_state`
+    ///   rather than re-reading stored state; if a newer commit's best-effort
+    ///   notification was dropped or a non-monotone transition is in flight,
+    ///   opportunistic repair falls back to `InterestSync`.
+    pub(super) fn filter_converged_eager_targets(
+        op_manager: &Arc<OpManager>,
+        key: &freenet_stdlib::prelude::ContractKey,
+        new_state: &freenet_stdlib::prelude::WrappedState,
+        eager_targets: &mut Vec<crate::ring::PeerKeyLocation>,
+        now: tokio::time::Instant,
+    ) -> usize {
+        if new_state.as_ref().len()
+            > crate::operations::update::stream_offer::ASYNC_HASH_OFFLOAD_THRESHOLD
+        {
+            return 0;
+        }
+        let has_candidate = eager_targets.iter().any(|target| {
+            let peer_key = crate::ring::PeerKey::from(target.pub_key().clone());
+            !op_manager.verify_soon.has_forced(key, &peer_key, now)
+                && op_manager.interest_manager.has_peer_summary(key, &peer_key)
+        });
+        if !has_candidate {
+            return 0;
+        }
+        // Probe the in-memory summary cache before the disk-backed hosting
+        // gate so cold-cache mutations avoid a redb lookup on the event loop;
+        // `should_broadcast_contract` still gates every skip and TTL refresh.
+        let Some(our_summary) = op_manager.cached_summary_for_state(key, new_state) else {
+            return 0;
+        };
+        if !super::super::broadcast_queue::should_broadcast_contract(op_manager, key) {
+            return 0;
+        }
+        let mut skipped = 0usize;
+        eager_targets.retain(|target| {
+            let peer_key = crate::ring::PeerKey::from(target.pub_key().clone());
+            // #6143 verify-soon escalation: a live forced mark must reach
+            // `broadcast_to_single_peer` so `take_forced` consumes it and sends
+            // full state regardless of cached summaries.
+            if op_manager.verify_soon.has_forced(key, &peer_key, now) {
+                return true;
+            }
+            if !op_manager.interest_manager.peer_known_converged_with_summary(
+                key,
+                &peer_key,
+                our_summary.as_ref(),
+            ) {
+                return true;
+            }
+            crate::config::GlobalTestMetrics::record_fanout_summary_skip();
+            crate::operations::update::propagation_stats::record_propagation_event(
+                op_manager,
+                key.id(),
+                crate::operations::update::propagation_stats::PropagationEvent::SkipPreEnqueueConverged,
+            );
+            // Refresh interest TTL just like `broadcast_to_single_peer` does
+            // on a converged skip (#3046, #3093), so skipping an unchanged
+            // peer never ages its interest entry past `INTEREST_TTL`.
+            op_manager
+                .interest_manager
+                .refresh_peer_interest(key, &peer_key);
+            skipped += 1;
+            false
+        });
+        if skipped > 0 {
+            tracing::trace!(
+                contract = %key,
+                skipped,
+                remaining = eager_targets.len(),
+                "Pre-enqueue broadcast filter skipped converged eager targets"
+            );
+        }
+        skipped
     }
 
     /// Send state to a specific peer that reported a stale summary.
@@ -1496,6 +1777,10 @@ impl P2pConnManager {
                 );
             } else {
                 send_success += 1;
+                // #6574: same hook as the production queue's dispatch sites.
+                op_manager
+                    .interest_manager
+                    .record_state_delivered(&key, &peer_key);
                 // Unlike production, a streamed full state here counts only
                 // `SentFull`, no `wire_stream` or stream fate: `send_stream`
                 // gives no completion signal. Inline sends still get their
@@ -1506,6 +1791,8 @@ impl P2pConnManager {
                     PropagationEvent::SentFull
                 });
                 // Track delta vs full state sends for testing (PR #2763)
+                #[cfg(any(test, feature = "testing"))]
+                crate::node::stale_peer_heal_observations::record_state_send(&key);
                 if sent_delta {
                     op_manager
                         .interest_manager
@@ -1679,5 +1966,965 @@ mod broadcast_fanout_cost_pin_tests {
              COUNT report re-opens the exact #4861 blind spot — a tiny-payload \
              storm that the byte axis cannot see"
         );
+    }
+
+    #[test]
+    fn broadcast_retries_map_bounds_capacity_and_sweeps_expired() {
+        use super::P2pConnManager;
+        use std::collections::HashMap;
+        use std::time::Duration;
+        use tokio::time::Instant;
+
+        let mut retries = HashMap::new();
+        let t0 = Instant::now();
+        let make_key = |i: usize| {
+            let mut id_bytes = [0u8; 32];
+            id_bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            freenet_stdlib::prelude::ContractKey::from_id_and_code(
+                freenet_stdlib::prelude::ContractInstanceId::new(id_bytes),
+                freenet_stdlib::prelude::CodeHash::new([0x77; 32]),
+            )
+        };
+
+        // Fill past MAX_BROADCAST_STREAK_ENTRIES with staggered timestamps:
+        // oldest entries must be evicted deterministically.
+        for i in 0..(P2pConnManager::MAX_BROADCAST_STREAK_ENTRIES + 20) {
+            let key = make_key(i);
+            let ts = t0 + Duration::from_millis(i as u64);
+            P2pConnManager::bound_broadcast_retries_map(&mut retries, &key, ts);
+            retries.insert(key, (1, ts));
+        }
+        assert_eq!(retries.len(), P2pConnManager::MAX_BROADCAST_STREAK_ENTRIES);
+        assert!(
+            !retries.contains_key(&make_key(0)),
+            "oldest entry must be evicted at capacity"
+        );
+        let newest_key = make_key(P2pConnManager::MAX_BROADCAST_STREAK_ENTRIES + 19);
+        assert!(
+            retries.contains_key(&newest_key),
+            "newest entry must be retained"
+        );
+
+        // Updating an already-present key at capacity must not evict another key.
+        let before_len = retries.len();
+        let next_oldest = make_key(20);
+        P2pConnManager::bound_broadcast_retries_map(&mut retries, &newest_key, t0);
+        assert_eq!(retries.len(), before_len);
+        assert!(retries.contains_key(&next_oldest));
+
+        // Just before BROADCAST_RETRY_TTL elapses, fresh entries remain retained.
+        let t_just_before = t0 + Duration::from_millis(20) + P2pConnManager::BROADCAST_RETRY_TTL
+            - Duration::from_secs(1);
+        P2pConnManager::sweep_expired_broadcast_retries_map(&mut retries, t_just_before);
+        assert_eq!(retries.len(), P2pConnManager::MAX_BROADCAST_STREAK_ENTRIES);
+
+        // Once BROADCAST_RETRY_TTL elapses, bound_broadcast_retries_map sweeps
+        // expired entries first instead of keeping stale keys.
+        let t_after = t0
+            + Duration::from_millis((P2pConnManager::MAX_BROADCAST_STREAK_ENTRIES + 20) as u64)
+            + P2pConnManager::BROADCAST_RETRY_TTL;
+        let fresh_key = make_key(9999);
+        P2pConnManager::bound_broadcast_retries_map(&mut retries, &fresh_key, t_after);
+        assert_eq!(retries.len(), 0);
+
+        // Inline stale-counter reset: an exhausted entry aged past BROADCAST_RETRY_TTL
+        // resets to attempt 1 instead of staying permanently exhausted.
+        let mut count = P2pConnManager::MAX_BROADCAST_RETRIES;
+        let mut last_ts = t0;
+        assert_eq!(
+            P2pConnManager::advance_broadcast_retry_entry(
+                &mut count,
+                &mut last_ts,
+                t0 + Duration::from_secs(5),
+            ),
+            None,
+            "unexpired exhausted entry must return None"
+        );
+        assert_eq!(
+            P2pConnManager::advance_broadcast_retry_entry(
+                &mut count,
+                &mut last_ts,
+                t0 + Duration::from_secs(5) + P2pConnManager::BROADCAST_RETRY_TTL,
+            ),
+            Some(1),
+            "stale entry past BROADCAST_RETRY_TTL must reset counter to 1"
+        );
+        assert_eq!(count, 1);
+
+        // Stale or evicted `is_retry` must abort (return true -> fall through to stash)
+        // rather than re-inserting at attempt 1 and looping at 1 Hz under saturation.
+        let evicted_k = make_key(777);
+        assert!(
+            P2pConnManager::should_abort_stale_or_evicted_retry(&retries, &evicted_k, true, t0),
+            "evicted key on is_retry=true must abort retry loop"
+        );
+        assert!(
+            !P2pConnManager::should_abort_stale_or_evicted_retry(&retries, &evicted_k, false, t0),
+            "fresh non-retry broadcast must proceed"
+        );
+        retries.insert(evicted_k, (1, t0));
+        assert!(
+            !P2pConnManager::should_abort_stale_or_evicted_retry(
+                &retries,
+                &evicted_k,
+                true,
+                t0 + Duration::from_secs(5),
+            ),
+            "in-flight unexpired retry must continue"
+        );
+        assert!(
+            P2pConnManager::should_abort_stale_or_evicted_retry(
+                &retries,
+                &evicted_k,
+                true,
+                t0 + P2pConnManager::BROADCAST_RETRY_TTL,
+            ),
+            "expired-but-unswept entry on is_retry=true must abort instead of resetting"
+        );
+    }
+
+    async fn make_broadcast_filter_test_op_manager(
+        id: &str,
+    ) -> std::sync::Arc<crate::node::OpManager> {
+        let config_args = crate::config::ConfigArgs {
+            id: Some(id.to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+        let (_notifications, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, _ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = tokio::sync::mpsc::channel(16);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = std::sync::Arc::new(
+            crate::node::OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        op_manager.ring.attach_op_manager(&op_manager);
+        op_manager
+    }
+
+    fn install_test_summary(
+        op_manager: &crate::node::OpManager,
+        key: freenet_stdlib::prelude::ContractKey,
+        state: &freenet_stdlib::prelude::WrappedState,
+        summary: freenet_stdlib::prelude::StateSummary<'static>,
+    ) {
+        let cache = crate::contract::executor::new_summary_cache(1024 * 1024, 1024 * 1024, None);
+        let hash = crate::wasm_runtime::state_hash(state);
+        {
+            let mut guard = crate::contract::executor::lock_fast_path_cache(&cache);
+            guard.put(key, (hash, summary));
+        }
+        op_manager.set_summary_cache(cache);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn filter_converged_eager_targets_skips_warm_converged_peers_and_refreshes_ttl() {
+        use super::P2pConnManager;
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+        use crate::ring::{PeerKey, PeerKeyLocation};
+        use crate::transport::TransportPublicKey;
+        use freenet_stdlib::prelude::{
+            CodeHash, ContractInstanceId, ContractKey, StateDelta, StateSummary, WrappedState,
+        };
+        use std::net::SocketAddr;
+        use std::time::Duration;
+
+        let op_manager = make_broadcast_filter_test_op_manager("filter-warm").await;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xA1; 32]),
+            CodeHash::new([0xB2; 32]),
+        );
+        let state = WrappedState::new(b"current-state-v1".to_vec());
+        let our_summary = StateSummary::from(b"summary-v1".to_vec());
+        let alt_converged_summary = StateSummary::from(b"summary-v1-nondet".to_vec());
+        let stale_summary = StateSummary::from(b"summary-v0-stale".to_vec());
+        let divergent_summary = StateSummary::from(b"summary-v0-divergent".to_vec());
+
+        op_manager.ring.host_contract(
+            key,
+            state.size() as u64,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+        install_test_summary(&op_manager, key, &state, our_summary.clone());
+
+        let p_equal = PeerKeyLocation::new(
+            TransportPublicKey::from_bytes([1u8; 32]),
+            "127.0.0.1:48101".parse::<SocketAddr>().unwrap(),
+        );
+        let p_cached = PeerKeyLocation::new(
+            TransportPublicKey::from_bytes([2u8; 32]),
+            "127.0.0.1:48102".parse::<SocketAddr>().unwrap(),
+        );
+        let p_stale = PeerKeyLocation::new(
+            TransportPublicKey::from_bytes([3u8; 32]),
+            "127.0.0.1:48103".parse::<SocketAddr>().unwrap(),
+        );
+        let p_divergent = PeerKeyLocation::new(
+            TransportPublicKey::from_bytes([4u8; 32]),
+            "127.0.0.1:48104".parse::<SocketAddr>().unwrap(),
+        );
+
+        let pk_equal = PeerKey::from(p_equal.pub_key().clone());
+        let pk_cached = PeerKey::from(p_cached.pub_key().clone());
+        let pk_stale = PeerKey::from(p_stale.pub_key().clone());
+        let pk_divergent = PeerKey::from(p_divergent.pub_key().clone());
+
+        op_manager.interest_manager.register_peer_interest(
+            &key,
+            pk_equal.clone(),
+            Some(our_summary.clone()),
+            false,
+        );
+
+        op_manager.interest_manager.register_peer_interest(
+            &key,
+            pk_cached.clone(),
+            Some(alt_converged_summary.clone()),
+            false,
+        );
+        op_manager.interest_manager.cache_delta(
+            &key,
+            alt_converged_summary.as_ref(),
+            our_summary.as_ref(),
+            StateDelta::from(Vec::<u8>::new()),
+        );
+
+        op_manager.interest_manager.register_peer_interest(
+            &key,
+            pk_stale.clone(),
+            Some(stale_summary),
+            false,
+        );
+
+        op_manager.interest_manager.register_peer_interest(
+            &key,
+            pk_divergent.clone(),
+            Some(divergent_summary.clone()),
+            false,
+        );
+        op_manager.interest_manager.cache_delta(
+            &key,
+            divergent_summary.as_ref(),
+            our_summary.as_ref(),
+            StateDelta::from(b"non-empty-delta".to_vec()),
+        );
+
+        // Advance more than half of INTEREST_TTL (20 min) so only refreshed
+        // peers survive a subsequent half-TTL advance.
+        tokio::time::advance(Duration::from_secs(12 * 60)).await;
+
+        let mut eager = vec![
+            p_equal.clone(),
+            p_cached.clone(),
+            p_stale.clone(),
+            p_divergent.clone(),
+        ];
+        let now = op_manager.ring.time_source.now();
+        let skipped = P2pConnManager::filter_converged_eager_targets(
+            &op_manager,
+            &key,
+            &state,
+            &mut eager,
+            now,
+        );
+
+        assert_eq!(
+            skipped, 2,
+            "byte-equal and cached-converged peers must be skipped"
+        );
+        assert_eq!(
+            eager.len(),
+            2,
+            "stale and cached-divergent peers must remain in eager_targets"
+        );
+        assert_eq!(eager[0].pub_key(), p_stale.pub_key());
+        assert_eq!(eager[1].pub_key(), p_divergent.pub_key());
+
+        let counts = op_manager
+            .update_propagation_stats
+            .events_for_test(key.id());
+        assert_eq!(counts.get(Ev::SkipPreEnqueueConverged), 2);
+        assert_eq!(counts.get(Ev::SkipSummaryEqual), 0);
+        assert_eq!(counts.get(Ev::SkipCachedConverged), 0);
+
+        // Advance another 10 minutes (total 22 min > 20 min INTEREST_TTL):
+        // p_stale (not refreshed by filter) expires, while p_equal and p_cached
+        // (refreshed at t=12m) must still be live!
+        tokio::time::advance(Duration::from_secs(10 * 60)).await;
+        let expired = op_manager.interest_manager.sweep_expired_interests();
+        assert!(
+            expired.iter().any(|(k, p)| k == &key && p == &pk_stale),
+            "unrefreshed stale peer should expire past INTEREST_TTL"
+        );
+        assert!(
+            !expired.iter().any(|(k, p)| k == &key && p == &pk_equal),
+            "skipped byte-equal peer must have its interest TTL refreshed"
+        );
+        assert!(
+            !expired.iter().any(|(k, p)| k == &key && p == &pk_cached),
+            "skipped cached-converged peer must have its interest TTL refreshed"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn filter_converged_eager_targets_falls_back_when_cache_cold_or_mismatched() {
+        use super::P2pConnManager;
+        use crate::ring::{PeerKey, PeerKeyLocation};
+        use crate::transport::TransportPublicKey;
+        use freenet_stdlib::prelude::{
+            CodeHash, ContractInstanceId, ContractKey, StateSummary, WrappedState,
+        };
+        use std::net::SocketAddr;
+
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xC3; 32]),
+            CodeHash::new([0xD4; 32]),
+        );
+        let state_v1 = WrappedState::new(b"state-v1".to_vec());
+        let state_v2 = WrappedState::new(b"state-v2".to_vec());
+        let summary_v1 = StateSummary::from(b"summary-v1".to_vec());
+
+        let peer = PeerKeyLocation::new(
+            TransportPublicKey::from_bytes([4u8; 32]),
+            "127.0.0.1:48104".parse::<SocketAddr>().unwrap(),
+        );
+        let peer_key = PeerKey::from(peer.pub_key().clone());
+
+        // Case A: no summary_cache installed on OpManager -> keep all targets.
+        let op_cold = make_broadcast_filter_test_op_manager("filter-cold").await;
+        op_cold.ring.host_contract(
+            key,
+            state_v1.size() as u64,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+        op_cold.interest_manager.register_peer_interest(
+            &key,
+            peer_key.clone(),
+            Some(summary_v1.clone()),
+            false,
+        );
+        let mut eager = vec![peer.clone()];
+        let skipped = P2pConnManager::filter_converged_eager_targets(
+            &op_cold,
+            &key,
+            &state_v1,
+            &mut eager,
+            op_cold.ring.time_source.now(),
+        );
+        assert_eq!(skipped, 0);
+        assert_eq!(eager.len(), 1);
+
+        // Case B: summary_cache holds state_v1, broadcast is for state_v2 -> hash mismatch, keep.
+        install_test_summary(&op_cold, key, &state_v1, summary_v1.clone());
+        let mut eager = vec![peer.clone()];
+        let skipped = P2pConnManager::filter_converged_eager_targets(
+            &op_cold,
+            &key,
+            &state_v2,
+            &mut eager,
+            op_cold.ring.time_source.now(),
+        );
+        assert_eq!(
+            skipped, 0,
+            "stale summary cache entry must not suppress newer state"
+        );
+        assert_eq!(eager.len(), 1);
+
+        // Case C: summary_cache matches state_v1, but peer has no cached summary -> keep.
+        let peer_no_sum = PeerKeyLocation::new(
+            TransportPublicKey::from_bytes([5u8; 32]),
+            "127.0.0.1:48105".parse::<SocketAddr>().unwrap(),
+        );
+        op_cold.interest_manager.register_peer_interest(
+            &key,
+            PeerKey::from(peer_no_sum.pub_key().clone()),
+            None,
+            false,
+        );
+        let mut eager = vec![peer_no_sum];
+        let skipped = P2pConnManager::filter_converged_eager_targets(
+            &op_cold,
+            &key,
+            &state_v1,
+            &mut eager,
+            op_cold.ring.time_source.now(),
+        );
+        assert_eq!(skipped, 0);
+        assert_eq!(eager.len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn filter_converged_eager_targets_preserves_peer_with_live_verify_soon_forced_mark() {
+        use super::P2pConnManager;
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+        use crate::ring::{PeerKey, PeerKeyLocation};
+        use crate::transport::TransportPublicKey;
+        use freenet_stdlib::prelude::{
+            CodeHash, ContractInstanceId, ContractKey, StateSummary, WrappedState,
+        };
+        use std::net::SocketAddr;
+
+        let op_manager = make_broadcast_filter_test_op_manager("filter-forced").await;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xE5; 32]),
+            CodeHash::new([0xF6; 32]),
+        );
+        let state = WrappedState::new(b"forced-state".to_vec());
+        let summary = StateSummary::from(b"forced-summary".to_vec());
+        op_manager.ring.host_contract(
+            key,
+            state.size() as u64,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+        install_test_summary(&op_manager, key, &state, summary.clone());
+
+        let forced_peer = PeerKeyLocation::new(
+            TransportPublicKey::from_bytes([6u8; 32]),
+            "127.0.0.1:48106".parse::<SocketAddr>().unwrap(),
+        );
+        let forced_key = PeerKey::from(forced_peer.pub_key().clone());
+        let unforced_peer = PeerKeyLocation::new(
+            TransportPublicKey::from_bytes([66u8; 32]),
+            "127.0.0.1:48166".parse::<SocketAddr>().unwrap(),
+        );
+        let unforced_key = PeerKey::from(unforced_peer.pub_key().clone());
+        op_manager.interest_manager.register_peer_interest(
+            &key,
+            forced_key.clone(),
+            Some(summary.clone()),
+            false,
+        );
+        op_manager.interest_manager.register_peer_interest(
+            &key,
+            unforced_key,
+            Some(summary),
+            false,
+        );
+
+        let now = op_manager.ring.time_source.now();
+        op_manager
+            .verify_soon
+            .arm_forced_for_test(key, forced_key, now);
+
+        // 1. Single forced peer: bypassed completely.
+        let mut eager_single = vec![forced_peer.clone()];
+        assert_eq!(
+            P2pConnManager::filter_converged_eager_targets(
+                &op_manager,
+                &key,
+                &state,
+                &mut eager_single,
+                now,
+            ),
+            0,
+            "peer with live verify_soon forced mark must bypass pre-enqueue convergence skip"
+        );
+        assert_eq!(eager_single.len(), 1);
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(key.id())
+                .get(Ev::SkipPreEnqueueConverged),
+            0
+        );
+
+        // 2. Mixed 2-peer fan-out: unforced converged peer IS skipped while forced peer stays.
+        let mut eager_two = vec![forced_peer.clone(), unforced_peer.clone()];
+        let skipped = P2pConnManager::filter_converged_eager_targets(
+            &op_manager,
+            &key,
+            &state,
+            &mut eager_two,
+            now,
+        );
+        assert_eq!(skipped, 1, "unforced converged peer must still be skipped");
+        assert_eq!(eager_two.len(), 1);
+        assert_eq!(eager_two[0].pub_key(), forced_peer.pub_key());
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(key.id())
+                .get(Ev::SkipPreEnqueueConverged),
+            1
+        );
+
+        // 3. After FORCE_TTL elapses, the expired mark no longer exempts forced_peer.
+        let after_ttl = now
+            + crate::operations::update::verify_soon::FORCE_TTL
+            + std::time::Duration::from_secs(1);
+        let skipped_expired = P2pConnManager::filter_converged_eager_targets(
+            &op_manager,
+            &key,
+            &state,
+            &mut eager_two,
+            after_ttl,
+        );
+        assert_eq!(
+            skipped_expired, 1,
+            "peer whose verify_soon forced mark expired must be filtered as converged"
+        );
+        assert!(eager_two.is_empty());
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(key.id())
+                .get(Ev::SkipPreEnqueueConverged),
+            2
+        );
+    }
+
+    #[test]
+    fn handle_broadcast_state_change_filters_converged_eager_targets_before_enqueue_pin() {
+        let fn_start = BROADCAST_SRC
+            .find("pub(super) async fn handle_broadcast_state_change(")
+            .expect("handle_broadcast_state_change");
+        let heal_start = BROADCAST_SRC
+            .find("pub(super) async fn handle_sync_state_to_peer(")
+            .expect("handle_sync_state_to_peer");
+        let heal_end = BROADCAST_SRC[heal_start..]
+            .find("async fn broadcast_state_to_peers(")
+            .map(|offset| heal_start + offset)
+            .expect("broadcast_state_to_peers after handle_sync_state_to_peer");
+
+        let fanout_body = &BROADCAST_SRC[fn_start..heal_start];
+        let heal_body = &BROADCAST_SRC[heal_start..heal_end];
+
+        let partition_at = fanout_body
+            .find("partition_targets(")
+            .expect("partition_targets call");
+        let fanout_at = fanout_body
+            .find("let fanout: super::super::broadcast_queue::FanoutTargets =")
+            .expect("CoveredPeers fanout construction");
+        let filter_needle = concat!("filter_converged_", "eager_targets(");
+        let filter_at = fanout_body
+            .find(filter_needle)
+            .expect("filter_converged_eager_targets call");
+        let meter_at = fanout_body
+            .find(concat!("ResourceType::", "Broadcast", "MessagesSent"))
+            .expect("BroadcastMessagesSent meter report");
+        let enqueue_at = fanout_body
+            .find("self.broadcast_queue\n                    .enqueue(")
+            .expect("broadcast_queue.enqueue call");
+
+        assert!(
+            partition_at < fanout_at
+                && fanout_at < filter_at
+                && filter_at < meter_at
+                && meter_at < enqueue_at,
+            "CoveredPeers fanout must be built after partition_targets and BEFORE filter_converged_eager_targets, which must run before BroadcastMessagesSent and broadcast_queue.enqueue"
+        );
+        assert!(
+            !heal_body.contains(filter_needle),
+            "handle_sync_state_to_peer must NOT pre-filter converged targets (targeted heals and verify_soon forced legs must reach broadcast_to_single_peer)"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn filter_converged_eager_targets_skips_unbroadcastable_contract_without_refreshing_ttl()
+    {
+        use super::P2pConnManager;
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+        use crate::ring::{PeerKey, PeerKeyLocation};
+        use crate::transport::TransportPublicKey;
+        use freenet_stdlib::prelude::{
+            CodeHash, ContractInstanceId, ContractKey, StateSummary, WrappedState,
+        };
+        use std::net::SocketAddr;
+        use std::time::Duration;
+
+        let op_manager = make_broadcast_filter_test_op_manager("filter-unhosted").await;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0x71; 32]),
+            CodeHash::new([0x72; 32]),
+        );
+        let state = WrappedState::new(b"unhosted-state".to_vec());
+        let summary = StateSummary::from(b"unhosted-summary".to_vec());
+        // Deliberately do NOT host `key` on `op_manager.ring`.
+        assert!(
+            !crate::node::network_bridge::broadcast_queue::should_broadcast_contract(
+                &op_manager,
+                &key
+            ),
+            "precondition: contract must not be broadcastable"
+        );
+        install_test_summary(&op_manager, key, &state, summary.clone());
+
+        let peer = PeerKeyLocation::new(
+            TransportPublicKey::from_bytes([7u8; 32]),
+            "127.0.0.1:48107".parse::<SocketAddr>().unwrap(),
+        );
+        let peer_key = PeerKey::from(peer.pub_key().clone());
+        op_manager.interest_manager.register_peer_interest(
+            &key,
+            peer_key.clone(),
+            Some(summary),
+            false,
+        );
+
+        tokio::time::advance(Duration::from_secs(12 * 60)).await;
+        let mut eager = vec![peer];
+        let skipped = P2pConnManager::filter_converged_eager_targets(
+            &op_manager,
+            &key,
+            &state,
+            &mut eager,
+            op_manager.ring.time_source.now(),
+        );
+        assert_eq!(skipped, 0, "unbroadcastable contract must not skip");
+        assert_eq!(eager.len(), 1);
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(key.id())
+                .get(Ev::SkipPreEnqueueConverged),
+            0,
+            "unbroadcastable contract must not record SkipPreEnqueueConverged"
+        );
+
+        // Advance another 10 min (> 20 min INTEREST_TTL): peer interest must expire
+        // because the filter did NOT refresh its TTL.
+        tokio::time::advance(Duration::from_secs(10 * 60)).await;
+        let expired = op_manager.interest_manager.sweep_expired_interests();
+        assert!(
+            expired.iter().any(|(k, p)| k == &key && p == &peer_key),
+            "unbroadcastable contract must not refresh peer interest TTL"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn filter_converged_eager_targets_bypasses_states_above_async_hash_threshold() {
+        use super::P2pConnManager;
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+        use crate::operations::update::stream_offer::ASYNC_HASH_OFFLOAD_THRESHOLD;
+        use crate::ring::{PeerKey, PeerKeyLocation};
+        use crate::transport::TransportPublicKey;
+        use freenet_stdlib::prelude::{
+            CodeHash, ContractInstanceId, ContractKey, StateSummary, WrappedState,
+        };
+        use std::net::SocketAddr;
+
+        let op_manager = make_broadcast_filter_test_op_manager("filter-oversized").await;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0x81; 32]),
+            CodeHash::new([0x82; 32]),
+        );
+        let big_state = WrappedState::new(vec![0x5Au8; ASYNC_HASH_OFFLOAD_THRESHOLD + 1]);
+        let summary = StateSummary::from(b"big-summary".to_vec());
+        op_manager.ring.host_contract(
+            key,
+            big_state.size() as u64,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+        install_test_summary(&op_manager, key, &big_state, summary.clone());
+
+        let peer = PeerKeyLocation::new(
+            TransportPublicKey::from_bytes([8u8; 32]),
+            "127.0.0.1:48108".parse::<SocketAddr>().unwrap(),
+        );
+        let peer_key = PeerKey::from(peer.pub_key().clone());
+        op_manager
+            .interest_manager
+            .register_peer_interest(&key, peer_key, Some(summary), false);
+
+        let mut eager = vec![peer];
+        let skipped = P2pConnManager::filter_converged_eager_targets(
+            &op_manager,
+            &key,
+            &big_state,
+            &mut eager,
+            op_manager.ring.time_source.now(),
+        );
+        assert_eq!(
+            skipped, 0,
+            "states above ASYNC_HASH_OFFLOAD_THRESHOLD must bypass inline event-loop hashing"
+        );
+        assert_eq!(eager.len(), 1);
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(key.id())
+                .get(Ev::SkipPreEnqueueConverged),
+            0
+        );
+
+        // Exact threshold boundary (== ASYNC_HASH_OFFLOAD_THRESHOLD) IS eligible.
+        let op_exact = make_broadcast_filter_test_op_manager("filter-exact-threshold").await;
+        let exact_state = WrappedState::new(vec![
+            0x22u8;
+            crate::operations::update::stream_offer::ASYNC_HASH_OFFLOAD_THRESHOLD
+        ]);
+        let exact_summary = StateSummary::from(b"exact-summary".to_vec());
+        op_exact.ring.host_contract(
+            key,
+            exact_state.size() as u64,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+        install_test_summary(&op_exact, key, &exact_state, exact_summary.clone());
+        op_exact.interest_manager.register_peer_interest(
+            &key,
+            PeerKey::from(eager[0].pub_key().clone()),
+            Some(exact_summary),
+            false,
+        );
+        let skipped_exact = P2pConnManager::filter_converged_eager_targets(
+            &op_exact,
+            &key,
+            &exact_state,
+            &mut eager,
+            op_exact.ring.time_source.now(),
+        );
+        assert_eq!(
+            skipped_exact, 1,
+            "states at exact ASYNC_HASH_OFFLOAD_THRESHOLD must be filtered"
+        );
+        assert!(eager.is_empty());
+        assert_eq!(
+            op_exact
+                .update_propagation_stats
+                .events_for_test(key.id())
+                .get(Ev::SkipPreEnqueueConverged),
+            1
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn filter_converged_eager_targets_bypasses_oversized_cached_summary() {
+        use super::P2pConnManager;
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+        use crate::ring::{PeerKey, PeerKeyLocation};
+        use crate::transport::TransportPublicKey;
+        use freenet_stdlib::prelude::{
+            CodeHash, ContractInstanceId, ContractKey, StateSummary, WrappedState,
+        };
+        use std::net::SocketAddr;
+
+        let op_manager = make_broadcast_filter_test_op_manager("filter-big-summary").await;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0x83; 32]),
+            CodeHash::new([0x84; 32]),
+        );
+        let small_state = WrappedState::new(b"small-state".to_vec());
+        let huge_summary = StateSummary::from(vec![
+            0x5Au8;
+            crate::operations::update::stream_offer::ASYNC_HASH_OFFLOAD_THRESHOLD
+                + 1
+        ]);
+        op_manager.ring.host_contract(
+            key,
+            small_state.size() as u64,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+        install_test_summary(&op_manager, key, &small_state, huge_summary.clone());
+
+        assert!(
+            op_manager
+                .cached_summary_for_state(&key, &small_state)
+                .is_none(),
+            "cached_summary_for_state must refuse summaries above ASYNC_HASH_OFFLOAD_THRESHOLD"
+        );
+
+        let peer = PeerKeyLocation::new(
+            TransportPublicKey::from_bytes([88u8; 32]),
+            "127.0.0.1:48188".parse::<SocketAddr>().unwrap(),
+        );
+        op_manager.interest_manager.register_peer_interest(
+            &key,
+            PeerKey::from(peer.pub_key().clone()),
+            Some(huge_summary),
+            false,
+        );
+
+        let mut eager = vec![peer];
+        let skipped = P2pConnManager::filter_converged_eager_targets(
+            &op_manager,
+            &key,
+            &small_state,
+            &mut eager,
+            op_manager.ring.time_source.now(),
+        );
+        assert_eq!(skipped, 0);
+        assert_eq!(eager.len(), 1);
+        assert_eq!(
+            op_manager
+                .update_propagation_stats
+                .events_for_test(key.id())
+                .get(Ev::SkipPreEnqueueConverged),
+            0
+        );
+    }
+
+    // `BroadcastQueue` is compiled out under `simulation_tests`.
+    #[cfg(not(feature = "simulation_tests"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn filter_converged_eager_targets_prevents_broadcast_queue_overflow_evictions() {
+        use super::P2pConnManager;
+        use crate::node::network_bridge::broadcast_queue::{BroadcastQueue, no_fanout};
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+        use crate::ring::{PeerKey, PeerKeyLocation};
+        use crate::transport::TransportPublicKey;
+        use freenet_stdlib::prelude::{
+            CodeHash, ContractInstanceId, ContractKey, StateSummary, WrappedState,
+        };
+        use std::net::SocketAddr;
+
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0x91; 32]),
+            CodeHash::new([0x92; 32]),
+        );
+        let state = WrappedState::new(b"burst-state-v1".to_vec());
+        let summary_cur = StateSummary::from(b"summary-cur".to_vec());
+        let summary_stale = StateSummary::from(b"summary-stale".to_vec());
+
+        // 10 already-converged peers + 2 genuinely stale peers competing for a
+        // capacity-4 BroadcastQueue.
+        let mut converged_peers = Vec::new();
+        for i in 0u8..10 {
+            converged_peers.push(PeerKeyLocation::new(
+                TransportPublicKey::from_bytes([10 + i; 32]),
+                format!("127.0.0.1:{}", 48200 + i as u16)
+                    .parse::<SocketAddr>()
+                    .unwrap(),
+            ));
+        }
+        let stale_peers: Vec<PeerKeyLocation> = (0u8..2)
+            .map(|i| {
+                PeerKeyLocation::new(
+                    TransportPublicKey::from_bytes([40 + i; 32]),
+                    format!("127.0.0.1:{}", 48300 + i as u16)
+                        .parse::<SocketAddr>()
+                        .unwrap(),
+                )
+            })
+            .collect();
+
+        // Baseline WITHOUT pre-enqueue filtering: stale peers enqueued first are
+        // evicted from the depth-4 queue by the 10 converged peers behind them.
+        let op_unfiltered = make_broadcast_filter_test_op_manager("filter-q-unfiltered").await;
+        op_unfiltered.ring.host_contract(
+            key,
+            state.size() as u64,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+        install_test_summary(&op_unfiltered, key, &state, summary_cur.clone());
+        let q_unfiltered = BroadcastQueue::new().with_max_queue_depth(4);
+        let all_targets: Vec<PeerKeyLocation> = stale_peers
+            .iter()
+            .chain(converged_peers.iter())
+            .cloned()
+            .collect();
+        for target in &all_targets {
+            q_unfiltered
+                .enqueue(
+                    &op_unfiltered,
+                    key,
+                    target.clone(),
+                    state.clone(),
+                    no_fanout(),
+                )
+                .await;
+        }
+        assert_eq!(
+            op_unfiltered
+                .update_propagation_stats
+                .events_for_test(key.id())
+                .get(Ev::SkipEvicted),
+            8,
+            "baseline: 12 targets into depth-4 queue must evict 8 entries (including stale peers)"
+        );
+        for p in &stale_peers {
+            assert!(
+                !q_unfiltered.has_pending_for(&key, &PeerKey::from(p.pub_key().clone())),
+                "baseline: stale peer must actually be evicted when converged peers flood the queue"
+            );
+        }
+
+        // With `filter_converged_eager_targets` before enqueue: the 10 converged
+        // peers never enter the depth-4 queue, so 0 evictions occur and both stale
+        // peers remain queued.
+        let op_filtered = make_broadcast_filter_test_op_manager("filter-q-filtered").await;
+        op_filtered.ring.host_contract(
+            key,
+            state.size() as u64,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+        install_test_summary(&op_filtered, key, &state, summary_cur.clone());
+        for p in &converged_peers {
+            op_filtered.interest_manager.register_peer_interest(
+                &key,
+                PeerKey::from(p.pub_key().clone()),
+                Some(summary_cur.clone()),
+                false,
+            );
+        }
+        for p in &stale_peers {
+            op_filtered.interest_manager.register_peer_interest(
+                &key,
+                PeerKey::from(p.pub_key().clone()),
+                Some(summary_stale.clone()),
+                false,
+            );
+        }
+
+        let mut eager = all_targets;
+        let skipped = P2pConnManager::filter_converged_eager_targets(
+            &op_filtered,
+            &key,
+            &state,
+            &mut eager,
+            op_filtered.ring.time_source.now(),
+        );
+        assert_eq!(skipped, 10);
+        assert_eq!(eager.len(), 2);
+
+        let q_filtered = BroadcastQueue::new().with_max_queue_depth(4);
+        for target in &eager {
+            q_filtered
+                .enqueue(
+                    &op_filtered,
+                    key,
+                    target.clone(),
+                    state.clone(),
+                    no_fanout(),
+                )
+                .await;
+        }
+        let counts = op_filtered
+            .update_propagation_stats
+            .events_for_test(key.id());
+        assert_eq!(
+            counts.get(Ev::SkipEvicted),
+            0,
+            "filtered burst must cause zero BroadcastQueue overflow evictions"
+        );
+        assert_eq!(counts.get(Ev::SkipPreEnqueueConverged), 10);
+        for p in &stale_peers {
+            assert!(
+                q_filtered.has_pending_for(&key, &PeerKey::from(p.pub_key().clone())),
+                "genuinely stale peer must remain queued"
+            );
+        }
     }
 }

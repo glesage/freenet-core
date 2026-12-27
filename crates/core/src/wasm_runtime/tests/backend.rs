@@ -225,3 +225,29 @@ async fn backends_refuse_each_others_artifacts() -> Result<(), Box<dyn std::erro
     assert!(results.windows(2).all(|pair| pair[0] == pair[1]));
     Ok(())
 }
+
+/// Delegates run on the backend the node was configured with: deriving the
+/// delegate engine must not fall back to the target's default backend.
+#[test]
+fn delegate_engine_keeps_the_chosen_backend() -> Result<(), Box<dyn std::error::Error>> {
+    use super::super::engine::MemoryReservation;
+
+    for backend in available_backends() {
+        let time = std::sync::Arc::new(crate::util::time_source::InstantTimeSrc::new());
+        let contracts = Engine::create_backend_engine(
+            &RuntimeConfig {
+                wasm_backend: backend,
+                ..Default::default()
+            },
+            time.clone(),
+        )?;
+        let delegates =
+            contracts.for_delegates_with_reservation(time, MemoryReservation::GuardElided)?;
+        assert_eq!(
+            delegates.engine().is_pulley(),
+            backend == WasmBackend::Pulley,
+            "delegates left the {backend} backend"
+        );
+    }
+    Ok(())
+}

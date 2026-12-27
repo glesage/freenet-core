@@ -42,7 +42,33 @@ use super::{
 /// and notifications can never show on mobile (where the page-level
 /// `Notification` constructor is unsupported). `worker-src 'self'` is the
 /// minimal directive that permits the same-origin worker.
-const SHELL_PAGE_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; frame-src 'self'; style-src 'unsafe-inline'; img-src data:; connect-src 'self' ws: wss:; worker-src 'self'; frame-ancestors 'none'";
+///
+/// `frame-src` lists `blob:` because Firefox and WebKit check a
+/// `<a download href="blob:...">` clicked inside the app frame against THIS
+/// directive and drop it silently otherwise (#6629). It also lets the app frame
+/// navigate itself to a `blob:` document, which gains nothing: the iframe's
+/// `sandbox` attribute still applies, so the origin stays opaque. Do not add
+/// `data:` or any remote source.
+const SHELL_PAGE_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; frame-src 'self' blob:; style-src 'unsafe-inline'; img-src data:; connect-src 'self' ws: wss:; worker-src 'self'; frame-ancestors 'none'";
+
+/// [`SHELL_PAGE_CSP`], with the identity-handoff source origins added to
+/// `frame-src` when the shell may load the handoff pages. The origins are
+/// validated (`https://` + hostname + optional port), so they cannot add a
+/// directive; if they ever failed to form a header value the plain policy is
+/// served, and the handoff iframes are then refused (a fresh key is minted).
+pub(super) fn shell_page_csp(handoff_sources: &[String]) -> axum::http::HeaderValue {
+    if handoff_sources.is_empty() {
+        return axum::http::HeaderValue::from_static(SHELL_PAGE_CSP);
+    }
+    let sources = handoff_sources.join(" ");
+    let csp = SHELL_PAGE_CSP.replacen(
+        "frame-src 'self' blob:;",
+        &format!("frame-src 'self' blob: {sources};"),
+        1,
+    );
+    axum::http::HeaderValue::from_str(&csp)
+        .unwrap_or_else(|_| axum::http::HeaderValue::from_static(SHELL_PAGE_CSP))
+}
 
 /// The notification service worker, served at `/freenet-notify-sw.js`. See the
 /// file header for why a service worker is required: mobile browsers reject the
@@ -99,8 +125,8 @@ const CONTRACT_DOCUMENT_SANDBOX_CSP: &str = "sandbox";
 
 /// Content-Security-Policy served with the sandboxed iframe that actually
 /// runs a webapp. The iframe has an opaque (null) origin because the
-/// sandbox attribute omits `allow-same-origin`, so CSP `'self'` would not
-/// match the local API server's origin. We therefore interpolate the
+/// sandbox attribute omits `allow-same-origin`, and WebKit does not match CSP
+/// `'self'` against the local API server there. We therefore interpolate the
 /// concrete origin derived from the request Host header.
 ///
 /// Prefixed with `CONTRACT_CONTENT_SANDBOX_CSP` so the opaque origin survives
@@ -130,8 +156,12 @@ fn sandbox_csp_for_origin(origin: &str) -> String {
 ///   by default) while preserving the original in `X-Forwarded-Host`.
 ///
 /// A direct connection carries neither forwarded header and falls back to the
-/// previous behavior: `http://<Host>`. `'self'` only as a last resort when no
-/// host is available at all.
+/// previous behavior: `http://<Host>`. `'self'` is returned when no host is
+/// available or when the host is a bracketed IPv6 literal (e.g. `[::1]:7509`),
+/// which browsers reject in CSP source expressions. `'self'` then lets Chromium
+/// and Firefox load contract subresources. WebKit (Safari) does not match
+/// `'self'` in the opaque-origin iframe, so apps stay broken there on `[::1]`;
+/// the sources WebKit accepts would widen CSP to other hosts.
 ///
 /// Note: the forwarded headers are client-spoofable through a careless proxy,
 /// but the CSP is defence-in-depth, not a trust boundary — a mismatched origin
@@ -155,18 +185,21 @@ fn sandbox_origin_from_headers(headers: &axum::http::HeaderMap) -> String {
         // host; using the whole list would yield an invalid CSP origin like
         // `https://public.example, proxy.internal` and re-break the app.
         .map(|host| host.split(',').next().unwrap_or(host).trim())
-        .filter(|host| !host.is_empty())
+        .filter(|host| !host.is_empty() && !host.starts_with('['))
         .map(|host| format!("{scheme}://{host}"))
         .unwrap_or_else(|| "'self'".to_string())
 }
 
 pub(crate) mod app_grants;
 pub(crate) mod bandwidth_limit;
+pub(crate) mod hosted_admission;
 pub(crate) mod hosted_export;
 pub(crate) mod hosted_import;
 pub(crate) mod hosted_migrate;
 mod permission_prompts;
+pub(crate) mod telemetry;
 mod v1;
+pub use v1::{FREENET_INSTANCE_HEADER, FREENET_NODE_HEADER};
 mod v2;
 
 pub(crate) use permission_prompts::is_origin_trusted;
@@ -299,6 +332,14 @@ pub struct HttpClientApi {
     /// opened with each grant. Shared (same `Arc`) with the router's
     /// `Extension`; the WebSocket router gets it from `server.rs`.
     app_grants: app_grants::AppGrantState,
+    /// The webapp cache's node identity, filled by `set_op_manager` so the
+    /// gateway's fetches and the node's GET driver name the same node when they
+    /// share a progress cell (`util::get_progress`).
+    webapp_node_key: Arc<std::sync::OnceLock<crate::util::get_progress::NodeKey>>,
+    /// The cache the router's handlers use, for the test that checks the node
+    /// and the gateway name the same node.
+    #[cfg(test)]
+    webapp_cache: path_handlers::WebappCache,
 }
 
 /// Set `HostedMode(false)` on a request that has no `HostedMode`; keep one set
@@ -323,7 +364,7 @@ impl HttpClientApi {
     /// `HostedMode`, because the permission routes refuse a request without
     /// one, and it leaves a flag set by an outer layer as it is.
     pub fn as_router(socket: &SocketAddr) -> (Self, Router) {
-        let origin_contracts = Arc::new(DashMap::new());
+        let origin_contracts = Arc::new(crate::util::compact_dashmap());
         let (api, router) = Self::as_router_with_origin_contracts(
             socket,
             origin_contracts,
@@ -366,6 +407,9 @@ impl HttpClientApi {
         let (proxy_request_sender, request_to_server) = mpsc::channel(1);
 
         let config = Config::new(localhost, webapp_cache_dir);
+        let webapp_node_key = config.webapp_cache.node_key_handle();
+        #[cfg(test)]
+        let webapp_cache_for_test = config.webapp_cache.clone();
 
         // Per-node route to the executor for the hosted-mode export endpoint.
         // The SAME handle is injected as a request `Extension` (read by the
@@ -393,8 +437,17 @@ impl HttpClientApi {
                 "/contract/{key}",
                 axum::routing::get(home_page::contract_detail),
             )
-            // Applies to the four dashboard routes above only.
+            // Applies to the dashboard routes above only.
             .route_layer(axum::middleware::from_fn(require_trusted_host))
+            // The dashboard's fonts and logo: public static files with no node
+            // data in them, so they sit outside the Host check. The connecting
+            // page (errors/assets/connecting.html) uses the logo and is served
+            // on contract requests, which can arrive on a hosted custom domain
+            // that the check would refuse.
+            .route(
+                "/dashboard-assets/{file}",
+                axum::routing::get(home_page::dashboard_asset),
+            )
             // Notification service worker, served at the origin root so its
             // default scope (`/`) covers every contract shell page. The shell
             // registers it to show notifications via showNotification() — the
@@ -409,6 +462,12 @@ impl HttpClientApi {
             .route(
                 "/hosted/import",
                 axum::routing::get(hosted_migrate::import_page),
+            )
+            // Hosted identity handoff source page. 404 unless the handoff is
+            // configured and the request is for its source host.
+            .route(
+                crate::server::identity_handoff::HANDOFF_PATH,
+                axum::routing::get(crate::server::identity_handoff::handoff_page),
             )
             .merge(v1::routes(config.clone()))
             .merge(v2::routes(config))
@@ -432,6 +491,9 @@ impl HttpClientApi {
             // Live upload bandwidth cap control from the local dashboard (#6375).
             .merge(bandwidth_limit::routes(ApiVersion::V1))
             .merge(bandwidth_limit::routes(ApiVersion::V2))
+            // Local dashboard telemetry opt-in/opt-out control (#6516).
+            .merge(telemetry::routes(ApiVersion::V1))
+            .merge(telemetry::routes(ApiVersion::V2))
             .merge(permission_prompts::routes())
             // User-approved app grants for native clients (#5264).
             .merge(app_grants::routes())
@@ -449,6 +511,9 @@ impl HttpClientApi {
                 response_channels: HashMap::new(),
                 export_op_manager,
                 app_grants,
+                webapp_node_key,
+                #[cfg(test)]
+                webapp_cache: webapp_cache_for_test,
             },
             router,
         )
@@ -504,7 +569,7 @@ impl Config {
 /// are content-hashed.
 ///
 /// Assets are deliberately not touched. Hashed assets are safe to cache, and
-/// the reverse proxy in front of try.freenet.org (its `@assets` matcher) adds
+/// the reverse proxy in front of web.freenet.org (its `@assets` matcher) adds
 /// `Cache-Control: public, max-age=31536000, immutable` to files directly under
 /// `assets/`. It passes the node's own `Cache-Control` through
 /// alongside, so a `no-store` from here would cancel that in the browser.
@@ -599,6 +664,9 @@ async fn web_home(
     source_addr: Option<std::net::SocketAddr>,
     host_trusted: bool,
     origin_contracts: Option<&OriginContractMap>,
+    custom_domain: Option<&crate::server::custom_domains::CustomDomainRequest>,
+    handoff_sources: &[String],
+    admission: Option<&hosted_admission::HostedAdmission>,
 ) -> Result<axum::response::Response, WebSocketApiError> {
     // Check if this is the sandboxed iframe requesting its content
     let is_sandbox = query_string
@@ -620,6 +688,7 @@ async fn web_home(
     }
 
     // Root document load: render the shell that wraps the contract root.
+    let gate = shell_gate(admission, &req_headers, &key, origin_contracts, source_addr);
     render_shell_response(
         key,
         &config,
@@ -631,6 +700,9 @@ async fn web_home(
         source_addr,
         host_trusted,
         origin_contracts,
+        custom_domain,
+        handoff_sources,
+        gate,
     )
     .await
 }
@@ -661,6 +733,14 @@ async fn render_shell_response(
     // Result of [`request_host_trusted`] for this request.
     host_trusted: bool,
     origin_contracts: Option<&OriginContractMap>,
+    // Set when the request arrived on a verified custom domain.
+    custom_domain: Option<&crate::server::custom_domains::CustomDomainRequest>,
+    // Set when this request is for an identity-handoff receiving origin: the
+    // source origins the shell asks for an existing access key. Empty otherwise.
+    handoff_sources: &[String],
+    // Hosted-mode admission control (#5773). `None` outside hosted mode or
+    // when the active-user cap is disabled.
+    admission: Option<hosted_admission::ShellGate<'_>>,
 ) -> Result<axum::response::Response, WebSocketApiError> {
     use headers::{Header, HeaderMapExt};
 
@@ -670,6 +750,29 @@ async fn render_shell_response(
     // refused request leaves no token behind.
     if !host_trusted {
         return Ok(untrusted_host_response());
+    }
+
+    // A hosted node at its active-user cap serves the busy page instead of
+    // the shell. Checked before the contract fetch and the token mint, so a
+    // turned-away visitor costs one small response. A refused request always
+    // gets the busy page: falling through would fetch the contract before the
+    // sub-path is validated. Its local link drops a sub-path or key that does
+    // not validate, down to the visitor's own node home page.
+    if let Some(gate) = admission.filter(|_| hosted_mode) {
+        if !gate
+            .admission
+            .admits_visitor(gate.returning_visitor, gate.source)
+        {
+            let local_path = hosted_admission::busy_page_local_path(
+                &key,
+                api_version,
+                sub_path,
+                query_string.as_deref(),
+            )
+            .or_else(|| hosted_admission::busy_page_local_path(&key, api_version, None, None))
+            .unwrap_or_else(|| "/".to_string());
+            return Ok(hosted_admission::busy_page_response(&local_path));
+        }
     }
 
     // Shell page: generate auth token, serve iframe wrapper with CSP.
@@ -687,6 +790,8 @@ async fn render_shell_response(
         sub_path,
         hosted_mode,
         &config.webapp_cache,
+        custom_domain,
+        handoff_sources,
     )
     .await?;
 
@@ -709,6 +814,7 @@ async fn render_shell_response(
             contract_id = %instance_id,
             peer_addr = ?source_addr,
             api_version = %api_version.prefix(),
+            custom_domain = custom_domain.map(|c| c.host.as_str()),
             "Issued app-identity auth token for a contract shell page"
         );
     }
@@ -728,9 +834,11 @@ async fn render_shell_response(
     //     seconds and the permission-prompt overlay never appears.
     //   - ws: / wss: so the bridge can open the real WebSocket on behalf of
     //     the sandboxed iframe.
+    //   - on an identity-handoff receiving origin, frame-src also names the
+    //     handoff source origins, whose pages the shell loads in hidden iframes.
     response.headers_mut().insert(
         axum::http::header::CONTENT_SECURITY_POLICY,
-        axum::http::HeaderValue::from_static(SHELL_PAGE_CSP),
+        shell_page_csp(handoff_sources),
     );
     // Shell page must not be framed itself
     response.headers_mut().insert(
@@ -762,6 +870,29 @@ async fn render_shell_response(
 /// still installs the real `Extension`, so hosted mode works there.
 fn hosted_mode_or_default(ext: Option<Extension<crate::server::HostedMode>>) -> bool {
     ext.map(|Extension(hm)| hm.0).unwrap_or(false)
+}
+
+/// The page gate's input for a shell load: the admission state, and whether
+/// the request presents a still-registered shell token for this same app (a
+/// reload or an in-app navigation by a visitor already let in).
+fn shell_gate<'a>(
+    admission: Option<&'a hosted_admission::HostedAdmission>,
+    headers: &axum::http::HeaderMap,
+    key: &str,
+    origin_contracts: Option<&OriginContractMap>,
+    peer: Option<std::net::SocketAddr>,
+) -> Option<hosted_admission::ShellGate<'a>> {
+    let admission = admission?;
+    let returning_visitor = match (origin_contracts, ContractInstanceId::from_base58(key)) {
+        (Some(map), Ok(contract)) => hosted_import::presented_tokens(headers, None)
+            .any(|token| map.get(&token).is_some_and(|o| o.contract_id == contract)),
+        _ => false,
+    };
+    Some(hosted_admission::ShellGate {
+        admission,
+        returning_visitor,
+        source: hosted_admission::client_source(peer.map(|p| p.ip()), headers),
+    })
 }
 
 /// The cookie carrying a shell page's app-identity token.
@@ -851,6 +982,9 @@ async fn web_subpages(
     source_addr: Option<std::net::SocketAddr>,
     host_trusted: bool,
     origin_contracts: Option<&OriginContractMap>,
+    custom_domain: Option<&crate::server::custom_domains::CustomDomainRequest>,
+    handoff_sources: &[String],
+    admission: Option<&hosted_admission::HostedAdmission>,
 ) -> Result<axum::response::Response, WebSocketApiError> {
     let is_sandbox = query_string
         .as_ref()
@@ -898,6 +1032,7 @@ async fn web_subpages(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if should_serve_shell_for_subpage(is_sandbox, &last_path, fetch_dest) {
+        let gate = shell_gate(admission, &req_headers, &key, origin_contracts, source_addr);
         return render_shell_response(
             key,
             config,
@@ -909,6 +1044,9 @@ async fn web_subpages(
             source_addr,
             host_trusted,
             origin_contracts,
+            custom_domain,
+            handoff_sources,
+            gate,
         )
         .await;
     }
@@ -1322,6 +1460,7 @@ impl ClientEventsProxy for HttpClientApi {
                                 "Stored assigned token in origin_contracts map"
                             );
                         }
+                        self.response_channels.retain(|_, ch| !ch.is_closed());
                         self.response_channels.insert(cli_id, callbacks);
                         continue;
                     }
@@ -1363,7 +1502,7 @@ impl ClientEventsProxy for HttpClientApi {
         .boxed()
     }
 
-    #[instrument(level = "debug", skip(self))]
+    #[instrument(level = "debug", skip(self, result))]
     fn send(
         &mut self,
         id: ClientId,
@@ -1376,7 +1515,11 @@ impl ClientEventsProxy for HttpClientApi {
                     .map_err(|err| matches!(err.kind(), ErrorKind::Disconnect))
                     .err()
                     .unwrap_or(false);
-                match ch.try_send(HostCallbackResult::Result { id, result }) {
+                match ch.try_send(HostCallbackResult::Result {
+                    id,
+                    result,
+                    delegate_origin: None,
+                }) {
                     Ok(()) if !should_rm => {
                         // still alive connection, keep it
                         self.response_channels.insert(id, ch);
@@ -1409,6 +1552,14 @@ impl ClientEventsProxy for HttpClientApi {
         // out of the public `ClientEventsProxy` signature; downcast it here.
         if let Some(op_manager) = op_manager.downcast_ref::<Arc<crate::node::OpManager>>() {
             self.export_op_manager.set(op_manager);
+            // Write-once like the export handle; a repeat is the same node.
+            if self
+                .webapp_node_key
+                .set(crate::util::get_progress::NodeKey::of(op_manager))
+                .is_err()
+            {
+                tracing::debug!("webapp node key already set; ignoring repeat wiring");
+            }
         } else {
             tracing::error!(
                 "HttpClientApi::set_op_manager called with a non-OpManager argument; \
@@ -1423,12 +1574,37 @@ mod tests {
     use super::*;
     use freenet_stdlib::client_api::ClientRequest;
 
+    /// The gateway's fetches and the node's GET driver share a progress cell by
+    /// naming the same node. The node names itself to the server when it wires
+    /// its `OpManager` in; until then the server has no identity to register
+    /// under.
+    #[tokio::test]
+    async fn the_node_names_itself_to_the_gateway_when_it_wires_its_op_manager() {
+        use crate::client_events::ClientEventsProxy;
+        use crate::util::get_progress::NodeKey;
+        let (api, _router) = HttpClientApi::as_router(&"127.0.0.1:0".parse().unwrap());
+        assert!(api.webapp_node_key.get().is_none(), "unwired at first");
+        let (op_manager, _rx, _peers, _guards, _store) =
+            crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store(
+                "gateway-node-key",
+                0,
+            )
+            .await;
+        api.set_op_manager(&op_manager);
+        // The key the router's own cache registers fetches under is the one
+        // `start_client_get` scopes the driver with (`NodeKey::of(&op_manager)`).
+        assert_eq!(
+            api.webapp_cache.node_key_for_test(),
+            Some(NodeKey::of(&op_manager))
+        );
+    }
+
     /// The HTTP handlers register a transient client with the node and send a
     /// `Disconnect` after waiting on it. Hyper drops the handler future when
     /// the browser aborts the load, which used to skip that `Disconnect`, so
     /// the response channel (and the subscription under the client id) leaked.
     /// Drives the real `HttpClientApi` and drops the handler mid-wait.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn aborted_handler_still_releases_its_client() {
         use crate::client_events::ClientEventsProxy;
         let (mut api, _router) = HttpClientApi::as_router(&"127.0.0.1:0".parse().unwrap());
@@ -1466,10 +1642,34 @@ mod tests {
             handler.abort();
             assert!(handler.await.unwrap_err().is_cancelled());
 
-            let last = tokio::time::timeout(std::time::Duration::from_secs(5), api.recv())
-                .await
-                .expect("an aborted handler must still send Disconnect")
-                .expect("recv must not fail");
+            // The presence query's client is released by the dropped handler at
+            // once. A contract fetch is shared and outlives the handler that
+            // started it (#6639), so its client is released when the fetch
+            // ends: here, at the stall timeout with nothing arriving, and not
+            // before.
+            let aborted_at = tokio::time::Instant::now();
+            let wait = if presence_query {
+                std::time::Duration::from_secs(5)
+            } else {
+                std::time::Duration::from_secs(40)
+            };
+            let last = loop {
+                let msg = tokio::time::timeout(wait, api.recv())
+                    .await
+                    .expect("an aborted handler must still release its client")
+                    .expect("recv must not fail");
+                // The fetch carries on after the handler: its Get still follows.
+                if matches!(*msg.request, ClientRequest::Disconnect { .. }) {
+                    break msg;
+                }
+            };
+            if !presence_query {
+                assert!(
+                    aborted_at.elapsed() >= std::time::Duration::from_secs(25),
+                    "a shared fetch must keep its client until it ends, released after {:?}",
+                    aborted_at.elapsed()
+                );
+            }
             assert!(matches!(*last.request, ClientRequest::Disconnect { .. }));
             assert!(
                 api.response_channels.is_empty(),
@@ -1835,6 +2035,20 @@ mod tests {
         );
     }
 
+    /// Regression #6629: Firefox and WebKit check a `<a download href="blob:">`
+    /// clicked in the app frame against the SHELL's `frame-src`, and drop it
+    /// silently unless `blob:` is listed. The widening stops there: no `data:`,
+    /// no wildcard, no remote scheme.
+    #[test]
+    fn shell_page_csp_frame_src_allows_self_and_blob_only() {
+        let frame_src = SHELL_PAGE_CSP
+            .split(';')
+            .map(str::trim)
+            .find(|d| d.starts_with("frame-src"))
+            .expect("frame-src directive present");
+        assert_eq!(frame_src, "frame-src 'self' blob:");
+    }
+
     /// `GET /freenet-notify-sw.js` must serve the notification service worker as
     /// JavaScript. The worker is the only way to show notifications on mobile
     /// (the page-level `Notification` constructor is unsupported there), and it
@@ -2017,8 +2231,8 @@ mod tests {
     }
 
     /// The sandbox iframe has an opaque (null) origin because the sandbox
-    /// attribute omits `allow-same-origin`, so CSP `'self'` wouldn't match
-    /// the local API server. `sandbox_csp_for_origin` must interpolate the
+    /// attribute omits `allow-same-origin`, so WebKit doesn't match CSP `'self'`
+    /// against the local API server. `sandbox_csp_for_origin` must interpolate the
     /// explicit origin into BOTH `default-src` and `connect-src`, otherwise
     /// the webapp inside the sandbox can't load its own resources or talk
     /// to the local API — the same class of bug as #3842, different page.
@@ -2303,6 +2517,9 @@ mod tests {
                     None,
                     true,
                     None,
+                    None,
+                    &[],
+                    None,
                 )
                 .await
                 .map(|_| ())
@@ -2340,6 +2557,9 @@ mod tests {
             None,
             true,
             None,
+            None,
+            &[],
+            None,
         )
         .await
         .expect("sandbox document load must redirect, not error");
@@ -2362,6 +2582,9 @@ mod tests {
             false,
             None,
             true,
+            None,
+            None,
+            &[],
             None,
         )
         .await;
@@ -2406,6 +2629,9 @@ mod tests {
             None,
             false,
             None,
+            None,
+            &[],
+            None,
         )
         .await
         .expect("a refused shell is a response, not an error");
@@ -2427,6 +2653,9 @@ mod tests {
             None,
             false,
             None,
+            None,
+            &[],
+            None,
         )
         .await
         .expect("a refused shell is a response, not an error");
@@ -2435,6 +2664,329 @@ mod tests {
             rx.try_recv().is_err(),
             "deep-link shell must not reach the node"
         );
+    }
+
+    /// A hosted node at its active-user cap (#5773) serves the busy page in
+    /// place of the shell to a NEW visitor, on both shell entry points, without
+    /// minting a token or reaching the node. Everything else goes on to the
+    /// node: a returning visitor (live shell token for the same app), the
+    /// sandbox iframe and asset loads an admitted user's app depends on, a node
+    /// below the cap, and a node that is not hosted.
+    ///
+    /// An address holding its share of active users is refused the shell too.
+    ///
+    /// FALSIFY: remove the admission check in `render_shell_response` (the
+    /// busy arms reach the node); gate before the sandbox/asset branches (those
+    /// arms get 503); ignore `returning_visitor` (the returning arms get 503);
+    /// drop the `hosted_mode` filter (the not-hosted arms get 503); pass
+    /// `ClientSource(None)` to the page gate (the per-address arm reaches the
+    /// node).
+    #[tokio::test]
+    async fn a_hosted_node_at_capacity_serves_the_busy_page_instead_of_the_shell() {
+        use hosted_admission::HostedAdmission;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Load {
+            Root,
+            Deep,
+            SandboxRoot,
+            SandboxDeep,
+            Asset,
+            BadDeep,
+        }
+        #[derive(Debug)]
+        enum Outcome {
+            Busy(String),
+            ReachedNode,
+        }
+
+        async fn load(
+            what: Load,
+            key: String,
+            hosted: bool,
+            admission: HostedAdmission,
+            origin: OriginContractMap,
+            cookie: Option<String>,
+            client_ip: Option<&'static str>,
+        ) -> Outcome {
+            let (tx, mut rx) = mpsc::channel(4);
+            let rs = HttpClientApiRequest::from_sender(tx);
+            let mut headers = axum::http::HeaderMap::new();
+            if let Some(cookie) = cookie {
+                headers.insert(axum::http::header::COOKIE, cookie.parse().unwrap());
+            }
+            // As the TLS proxy delivers it: from loopback, naming the client.
+            let peer = client_ip.map(|ip| {
+                headers.insert(hosted_admission::CLIENT_IP_HEADER, ip.parse().unwrap());
+                std::net::SocketAddr::from(([127, 0, 0, 1], 40000))
+            });
+            // What a browser sends: the shell is a document, the app frame an
+            // iframe; an asset fetch is left without the header.
+            match what {
+                Load::Root | Load::Deep | Load::BadDeep => {
+                    headers.insert("sec-fetch-dest", "document".parse().unwrap());
+                }
+                Load::SandboxRoot | Load::SandboxDeep => {
+                    headers.insert("sec-fetch-dest", "iframe".parse().unwrap());
+                }
+                Load::Asset => {}
+            }
+            let mut call = tokio::spawn(async move {
+                let admission = Some(&admission);
+                let origin = Some(&origin);
+                let config = localhost_config();
+                let resp = match what {
+                    Load::Root | Load::SandboxRoot => {
+                        web_home(
+                            Path(key),
+                            Extension(rs),
+                            axum::extract::State(config),
+                            headers,
+                            ApiVersion::V1,
+                            match what {
+                                Load::SandboxRoot => Some("__sandbox=1".to_string()),
+                                Load::Root
+                                | Load::Deep
+                                | Load::SandboxDeep
+                                | Load::Asset
+                                | Load::BadDeep => Some("invitation=abc".to_string()),
+                            },
+                            hosted,
+                            peer,
+                            true,
+                            origin,
+                            None,
+                            &[],
+                            admission,
+                        )
+                        .await
+                    }
+                    Load::Deep | Load::SandboxDeep | Load::Asset | Load::BadDeep => {
+                        web_subpages(
+                            key,
+                            match what {
+                                Load::Asset => "app.js".to_string(),
+                                // Rejected by the sub-path validation.
+                                Load::BadDeep => "a b".to_string(),
+                                Load::Root | Load::Deep | Load::SandboxRoot | Load::SandboxDeep => {
+                                    "page2".to_string()
+                                }
+                            },
+                            ApiVersion::V2,
+                            matches!(what, Load::SandboxDeep).then(|| "__sandbox=1".to_string()),
+                            headers,
+                            &config,
+                            rs,
+                            hosted,
+                            peer,
+                            true,
+                            origin,
+                            None,
+                            &[],
+                            admission,
+                        )
+                        .await
+                    }
+                };
+                resp.expect("a response, not an error")
+            });
+            // Biased so a finished call is read first: it drops the node
+            // sender as it returns, which also makes `rx.recv()` ready (None).
+            tokio::select! {
+                biased;
+                done = &mut call => {
+                    let resp = done.unwrap();
+                    assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE, "{what:?}");
+                    assert_eq!(resp.headers()[axum::http::header::RETRY_AFTER], "120");
+                    assert!(
+                        resp.headers().get(axum::http::header::SET_COOKIE).is_none(),
+                        "{what:?}: the busy page sets no token cookie"
+                    );
+                    assert!(rx.try_recv().is_err(), "{what:?}: a busy page never reaches the node");
+                    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                    Outcome::Busy(String::from_utf8(bytes.to_vec()).unwrap())
+                }
+                reached = rx.recv() => {
+                    assert!(reached.is_some(), "{what:?}");
+                    call.abort();
+                    Outcome::ReachedNode
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {
+                    panic!("{what:?}: neither a response nor a request to the node")
+                }
+            }
+        }
+
+        let key = valid_contract_key_b58();
+        let contract = ContractInstanceId::from_base58(&key).unwrap();
+        let full = HostedAdmission::new(1).unwrap(); // page cap 1, connection cap 2
+        let _active = full
+            .admit_connection(crate::wasm_runtime::UserId::new([7; 32]), None)
+            .unwrap();
+        let origin: OriginContractMap = Arc::new(crate::util::compact_dashmap());
+        let mine = AuthToken::generate();
+        let elsewhere = AuthToken::generate();
+        origin.insert(
+            mine.clone(),
+            OriginContract::new(contract, ClientId::next()),
+        );
+        origin.insert(
+            elsewhere.clone(),
+            OriginContract::new(ContractInstanceId::new([9; 32]), ClientId::next()),
+        );
+        let cookie = |t: &AuthToken| Some(format!("authorization=Bearer {}", t.as_str()));
+        let unknown = AuthToken::generate();
+
+        // A new visitor at the cap gets the busy page on both entry points,
+        // linking the same app on their own peer.
+        let run_from = |what, hosted, adm: &HostedAdmission, cookie, client_ip| {
+            load(
+                what,
+                key.clone(),
+                hosted,
+                adm.clone(),
+                origin.clone(),
+                cookie,
+                client_ip,
+            )
+        };
+        let run =
+            |what, hosted, adm: &HostedAdmission, cookie| run_from(what, hosted, adm, cookie, None);
+        let Outcome::Busy(html) = run(Load::Root, true, &full, None).await else {
+            panic!("a new visitor at the cap gets the busy page");
+        };
+        assert!(
+            html.contains(&format!(
+                "http://127.0.0.1:7509/v1/contract/web/{key}/?invitation=abc"
+            )),
+            "links the same app on the visitor's own peer"
+        );
+        let Outcome::Busy(html) = run(Load::Deep, true, &full, None).await else {
+            panic!("a deep link at the cap gets the busy page");
+        };
+        assert!(
+            html.contains(&format!(
+                "http://127.0.0.1:7509/v2/contract/web/{key}/page2"
+            )),
+            "a deep link keeps its version and path"
+        );
+        // A sub-path the shell would reject still gets the busy page rather
+        // than falling through to a contract fetch; its local link is the
+        // app's root.
+        let Outcome::Busy(html) = run(Load::BadDeep, true, &full, None).await else {
+            panic!("an invalid sub-path at the cap gets the busy page");
+        };
+        assert!(
+            html.contains(&format!("http://127.0.0.1:7509/v2/contract/web/{key}/\"")),
+            "the local link falls back to the app root: {html}"
+        );
+        for token in [&elsewhere, &unknown] {
+            assert!(
+                matches!(
+                    run(Load::Root, true, &full, cookie(token)).await,
+                    Outcome::Busy(_)
+                ),
+                "a token for another app, or one the node never issued, is no pass"
+            );
+        }
+
+        assert_eq!(origin.len(), 2, "a busy page registers no token");
+
+        // Everything below goes on to the node.
+        let open = HostedAdmission::new(5).unwrap();
+        let cases = [
+            (
+                Load::Root,
+                true,
+                &full,
+                cookie(&mine),
+                "returning visitor, root",
+            ),
+            (
+                Load::Deep,
+                true,
+                &full,
+                cookie(&mine),
+                "returning visitor, deep link",
+            ),
+            (Load::SandboxRoot, true, &full, None, "sandbox iframe, root"),
+            (
+                Load::SandboxDeep,
+                true,
+                &full,
+                None,
+                "sandbox iframe, sub-page",
+            ),
+            (Load::Asset, true, &full, None, "app asset"),
+            (Load::Root, true, &open, None, "below the cap, root"),
+            (Load::Deep, true, &open, None, "below the cap, deep link"),
+            (Load::Root, false, &full, None, "not hosted, root"),
+            (Load::Deep, false, &full, None, "not hosted, deep link"),
+        ];
+        for (what, hosted, adm, cookie, label) in cases {
+            assert!(
+                matches!(run(what, hosted, adm, cookie).await, Outcome::ReachedNode),
+                "{label}: must reach the node"
+            );
+        }
+
+        // An address holding its share of active users (4 at a cap of 40) is
+        // refused the shell, new or returning, as its connection would be: a
+        // visitor the connection gate turned away reloads onto the busy page
+        // rather than a shell that cannot connect. Other addresses go on.
+        let shared = HostedAdmission::new(40).unwrap();
+        let _office: Vec<_> = (1..=4u8)
+            .map(|n| {
+                shared
+                    .admit_connection(
+                        crate::wasm_runtime::UserId::new([n; 32]),
+                        Some("203.0.113.1".parse().unwrap()),
+                    )
+                    .unwrap()
+            })
+            .collect();
+        for cookie in [None, cookie(&mine)] {
+            assert!(
+                matches!(
+                    run_from(
+                        Load::Root,
+                        true,
+                        &shared,
+                        cookie.clone(),
+                        Some("203.0.113.1")
+                    )
+                    .await,
+                    Outcome::Busy(_)
+                ),
+                "an address at its share gets the busy page (cookie: {})",
+                cookie.is_some()
+            );
+            assert!(
+                matches!(
+                    run_from(
+                        Load::Root,
+                        true,
+                        &shared,
+                        cookie.clone(),
+                        Some("203.0.113.2")
+                    )
+                    .await,
+                    Outcome::ReachedNode
+                ),
+                "another address is unaffected (cookie: {})",
+                cookie.is_some()
+            );
+        }
+
+        // At the connection cap even a returning visitor gets the busy page,
+        // so the shell's recovery reload after a refused connection shows it.
+        let _second = full
+            .admit_connection(crate::wasm_runtime::UserId::new([8; 32]), None)
+            .unwrap();
+        assert!(matches!(
+            run(Load::Root, true, &full, cookie(&mine)).await,
+            Outcome::Busy(_)
+        ));
     }
 
     /// `request_host_trusted` applies the node's Host allowlist, and with no
@@ -2450,7 +3002,7 @@ mod tests {
             h
         }
         let mut layered = axum::http::Extensions::new();
-        layered.insert::<crate::server::AllowedHosts>(Arc::new(
+        layered.insert::<crate::server::AllowedHosts>(crate::server::AllowedHosts::from(
             crate::server::build_allowed_hosts(
                 std::net::Ipv4Addr::LOCALHOST.into(),
                 7509,
@@ -2511,6 +3063,506 @@ mod tests {
             &bare
         ));
         assert!(!request_host_trusted(&headers(Some("evil.example")), &bare));
+    }
+
+    /// Custom domains, end to end through the real assembled router: the real
+    /// v1/v2 + WebSocket routes, the production extension layers, and
+    /// `custom_domains::wrap_router` in front, with a stub node and static DNS.
+    /// Asserts on what the pipeline emits: the shell rendered for a clean path,
+    /// clean-URL mode only on the custom host, the clean `Location`, cross-app
+    /// isolation before the node is reached, and the WebSocket Origin check.
+    #[tokio::test]
+    async fn custom_domain_serves_its_contract_through_the_real_router() {
+        use freenet_stdlib::client_api::{ClientRequest, ContractRequest, ContractResponse};
+        use freenet_stdlib::prelude::{
+            ContractCode, ContractContainer, ContractWasmAPIVersion, Parameters, WrappedContract,
+            WrappedState,
+        };
+        use futures::FutureExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tower::ServiceExt;
+
+        use super::super::custom_domains::{CustomDomains, DnsAnswer, DnsError, DnsResolver};
+
+        let mut archive = tar::Builder::new(std::io::Cursor::new(Vec::new()));
+        for (name, body) in [
+            ("index.html", &b"<html><body>root-cdom</body></html>"[..]),
+            ("page2", b"<html><body>page2-cdom</body></html>"),
+            ("style.css", b"body{color:#123}"),
+            ("app.js", b"console.log('cdom');"),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            archive.append_data(&mut header, name, body).unwrap();
+        }
+        let state = WrappedState::new(
+            super::super::app_packaging::WebApp::from_data(Vec::new(), archive)
+                .unwrap()
+                .pack()
+                .unwrap(),
+        );
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            Arc::new(ContractCode::from(b"cdom-custom-domain-e2e".to_vec())),
+            Parameters::from(vec![]),
+        )));
+        let key = contract.key().id().to_string();
+        let other = ContractInstanceId::new([42u8; 32]).to_string();
+
+        /// DNS: app.example.com -> this contract and other.example.com -> the
+        /// other contract, both pointing at the target.
+        struct StaticDns(String, String);
+        impl DnsResolver for StaticDns {
+            fn lookup_txt(
+                &self,
+                name: String,
+            ) -> BoxFuture<'static, Result<DnsAnswer<Vec<Vec<u8>>>, DnsError>> {
+                let id = match name.as_str() {
+                    "_freenet.app.example.com" => Some(&self.0),
+                    "_freenet.other.example.com" => Some(&self.1),
+                    _ => None,
+                };
+                let r = match id {
+                    Some(id) => Ok(DnsAnswer {
+                        data: vec![format!("contract={id}").into_bytes()],
+                        ttl: std::time::Duration::from_secs(300),
+                    }),
+                    None => Err(DnsError::NotFound),
+                };
+                async move { r }.boxed()
+            }
+            fn lookup_ip(
+                &self,
+                name: String,
+            ) -> BoxFuture<'static, Result<DnsAnswer<Vec<std::net::IpAddr>>, DnsError>>
+            {
+                let r = if ["app.example.com", "other.example.com", "try.freenet.org"]
+                    .contains(&name.as_str())
+                {
+                    Ok(DnsAnswer {
+                        data: vec!["203.0.113.1".parse().unwrap()],
+                        ttl: std::time::Duration::from_secs(300),
+                    })
+                } else {
+                    Err(DnsError::NotFound)
+                };
+                async move { r }.boxed()
+            }
+        }
+
+        let cache_root = tempfile::tempdir().unwrap();
+        let origin_contracts: OriginContractMap = Arc::new(DashMap::new());
+        let (mut api, gw_router) = HttpClientApi::as_router_with_origin_contracts(
+            &"127.0.0.1:0".parse().unwrap(),
+            origin_contracts.clone(),
+            crate::contract::user_input::pending_prompts(),
+            cache_root.path().to_path_buf(),
+        );
+        let (_ws_proxy, ws_router) =
+            crate::client_events::websocket::WebSocketProxy::create_router_with_origin_contracts(
+                gw_router,
+                origin_contracts,
+            );
+        let new_connections = Arc::new(AtomicUsize::new(0));
+        // Every contract the node is asked for: the custom host must only
+        // ever reach its own.
+        let requested = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let node = {
+            let new_connections = new_connections.clone();
+            let requested = requested.clone();
+            tokio::spawn(async move {
+                let mut clients = HashMap::new();
+                while let Some(msg) = api.proxy_server_request.recv().await {
+                    match msg {
+                        ClientConnection::NewConnection { callbacks, .. } => {
+                            new_connections.fetch_add(1, Ordering::SeqCst);
+                            let id = ClientId::next();
+                            if callbacks.try_send(HostCallbackResult::NewId { id }).is_ok() {
+                                clients.insert(id, callbacks);
+                            }
+                        }
+                        ClientConnection::Request { client_id, req, .. } => {
+                            let Some(callbacks) = clients.get(&client_id) else {
+                                continue;
+                            };
+                            if let ClientRequest::ContractOp(ContractRequest::Get {
+                                key: requested_key,
+                                ..
+                            }) = *req
+                            {
+                                requested.lock().push(requested_key.to_string());
+                                let _sent = callbacks
+                                    .try_send(HostCallbackResult::Result {
+                                        id: client_id,
+                                        result: Ok(HostResponse::ContractResponse(
+                                            ContractResponse::GetResponse {
+                                                key: contract.key(),
+                                                contract: Some(contract.clone()),
+                                                state: state.clone(),
+                                            },
+                                        )),
+                                        delegate_origin: None,
+                                    })
+                                    .is_ok();
+                            }
+                        }
+                    }
+                }
+            })
+        };
+
+        let static_hosts = crate::server::build_allowed_hosts(
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            7530,
+            &["try.freenet.org".to_string()],
+        );
+        let domains = Arc::new(
+            CustomDomains::new(
+                &["try.freenet.org".to_string()],
+                Arc::new(static_hosts.clone()),
+                Arc::new(StaticDns(key.clone(), other.clone())),
+            )
+            .unwrap(),
+        );
+        let allowed_hosts =
+            crate::server::AllowedHosts::new(static_hosts).with_custom_domains(domains.clone());
+        // The production layer stack (server.rs, loopback bind). Custom domains
+        // require hosted mode.
+        let router = ws_router
+            .layer(Extension(crate::server::HostedMode(true)))
+            .layer(Extension(allowed_hosts));
+        let unwrapped = crate::server::apply_outer_layers(
+            router.clone(),
+            false,
+            crate::server::AllowedSourceCidrs::default(),
+        );
+        // Feature off: without the wrapper the verification page does not
+        // exist; the real router 404s it.
+        for path in [
+            "/v1/hosted/domains",
+            "/v1/hosted/domains/check?domain=a.example.com",
+        ] {
+            let req = axum::http::Request::builder()
+                .uri(path)
+                .header(axum::http::header::HOST, "try.freenet.org")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let resp = unwrapped.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND, "{path}");
+        }
+        let router = crate::server::apply_outer_layers(
+            super::super::custom_domains::wrap_router(router, domains),
+            false,
+            crate::server::AllowedSourceCidrs::default(),
+        );
+        // Feature on: served on the public host.
+        let req = axum::http::Request::builder()
+            .uri("/v1/hosted/domains")
+            .header(axum::http::header::HOST, "try.freenet.org")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+
+        let send = |host: &str, uri: &str, document: bool| {
+            let mut req = axum::http::Request::builder()
+                .uri(uri)
+                .header(axum::http::header::HOST, host);
+            if document {
+                req = req.header("sec-fetch-dest", "document");
+            }
+            let req = req.body(axum::body::Body::empty()).unwrap();
+            let router = router.clone();
+            async move {
+                let resp =
+                    tokio::time::timeout(std::time::Duration::from_secs(30), router.oneshot(req))
+                        .await
+                        .expect("request hung")
+                        .unwrap();
+                let status = resp.status();
+                let headers = resp.headers().clone();
+                let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, headers, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+        let bearer = |headers: &axum::http::HeaderMap| {
+            headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(str::to_string)
+                .expect("the shell carries its token")
+        };
+        let clean_opts = r#"{"cleanUrls":true,"publicOrigin":"https://try.freenet.org"}"#;
+
+        // `/` on the custom host is the contract's shell, not the dashboard.
+        let (status, headers, body) = send("app.example.com", "/", true).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        let token = bearer(&headers);
+        assert!(
+            body.contains(&format!(
+                "freenetBridge(\"{token}\", __freenet_user_token, true, {clean_opts});"
+            )),
+            "clean-URL bridge call: {body}"
+        );
+        assert!(body.contains(&format!("data-src=\"/v1/contract/web/{key}/?__sandbox=1\"")));
+
+        // A deep link renders the shell on that page.
+        let (status, _, body) = send("app.example.com", "/page2?invite=x", true).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert!(
+            body.contains(&format!(
+                "data-src=\"/v1/contract/web/{key}/page2?__sandbox=1&amp;invite=x\""
+            )),
+            "{body}"
+        );
+        assert!(body.contains(clean_opts));
+
+        // The no-slash canonicalising redirect lands on the clean root.
+        let (status, headers, _) =
+            send("app.example.com", &format!("/v1/contract/web/{key}"), false).await;
+        assert_eq!(status, axum::http::StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(headers.get(axum::http::header::LOCATION).unwrap(), "/");
+
+        // A `__sandbox` URL opened top-level redirects to the clean sub-page.
+        let (status, headers, _) =
+            send("app.example.com", "/page2?__sandbox=1&invite=x", true).await;
+        assert!(status.is_redirection(), "{status}");
+        assert_eq!(
+            headers.get(axum::http::header::LOCATION).unwrap(),
+            "/page2?invite=x"
+        );
+
+        // The public host: unchanged prefixed shell, no clean-URL options.
+        let (status, headers, body) =
+            send("try.freenet.org", &format!("/v1/contract/web/{key}/"), true).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        let token = bearer(&headers);
+        assert!(
+            body.contains(&format!(
+                "freenetBridge(\"{token}\", __freenet_user_token, true);"
+            )),
+            "{body}"
+        );
+        assert!(!body.contains(clean_opts) && !body.contains(r#""cleanUrls":true"#));
+        let (_, headers, _) =
+            send("try.freenet.org", &format!("/v1/contract/web/{key}"), false).await;
+        assert_eq!(
+            headers
+                .get(axum::http::header::LOCATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            format!("/v1/contract/web/{key}/")
+        );
+
+        // Static assets through the contract's sub-page route, with their
+        // content types, and a missing one is a 404.
+        for (path, ty, body_part) in [
+            ("/style.css", "text/css", "color:#123"),
+            ("/app.js", "javascript", "console.log"),
+        ] {
+            let (status, headers, body) = send("app.example.com", path, false).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{path}: {body}");
+            let ct = headers
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            assert!(ct.contains(ty), "{path}: content-type {ct}");
+            assert!(body.contains(body_part), "{path}: {body}");
+        }
+        let (status, _, _) = send("app.example.com", "/missing.css", false).await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+        // The shell's iframe request (`?__sandbox=1`, Sec-Fetch-Dest: iframe)
+        // gets the app's own HTML.
+        let req = axum::http::Request::builder()
+            .uri("/page2?__sandbox=1")
+            .header(axum::http::header::HOST, "app.example.com")
+            .header("sec-fetch-dest", "iframe")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("page2-cdom"));
+
+        // Another contract never reaches the node on the custom host. A
+        // followed link (top-level navigation) is sent to the public origin;
+        // anything else is a 404.
+        let before = new_connections.load(Ordering::SeqCst);
+        for uri in [
+            format!("/v1/contract/web/{other}/"),
+            format!("/v2/contract/web/{other}/page2?x=1"),
+        ] {
+            let (status, headers, _) = send("app.example.com", &uri, true).await;
+            assert_eq!(status, axum::http::StatusCode::FOUND, "{uri}");
+            assert_eq!(
+                headers.get(axum::http::header::LOCATION).unwrap(),
+                &format!("https://try.freenet.org{uri}"),
+            );
+            let (status, headers, _) = send("app.example.com", &uri, false).await;
+            assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{uri}");
+            assert!(headers.get(axum::http::header::LOCATION).is_none());
+        }
+        assert_eq!(new_connections.load(Ordering::SeqCst), before);
+
+        // Traversal and odd paths on the custom host never reach another
+        // contract: whatever they are, the only contract the node is asked
+        // for is the mapped one.
+        let long = "a/".repeat(4000);
+        let long_query = format!("/?q={}", "b".repeat(16_000));
+        let odd = [
+            format!("/../v1/contract/web/{other}/"),
+            format!("/../../v1/contract/web/{other}/page2"),
+            format!("/%2e%2e/v1/contract/web/{other}/"),
+            format!("/%2E%2E%2Fv1%2Fcontract%2Fweb%2F{other}%2F"),
+            format!("//v1/contract/web/{other}/"),
+            format!("/./v1/contract/web/{other}/"),
+            format!("/v1/contract/web/./{other}/"),
+            format!("/v1/contract/web/{key}/../{other}/"),
+            format!("/v1/contract/web/{key}/%2e%2e/{other}/"),
+            format!("/..%5cv1%5ccontract%5cweb%5c{other}%5c"),
+            format!("/%5c%5cevil.example/{other}/"),
+            format!("/%00/v1/contract/web/{other}/"),
+            "/page2%00.html".to_string(),
+            format!("/{long}"),
+            long_query,
+        ];
+        for uri in &odd {
+            for document in [true, false] {
+                let (status, headers, body) = send("app.example.com", uri, document).await;
+                let short: String = uri.chars().take(80).collect();
+                assert!(
+                    !body.contains(&other),
+                    "{short}: response mentions the other contract ({status})"
+                );
+                if let Some(loc) = headers.get(axum::http::header::LOCATION) {
+                    let loc = loc.to_str().unwrap();
+                    assert!(
+                        !loc.starts_with("//") && !loc.starts_with("/\\"),
+                        "{short}: protocol-relative Location {loc}"
+                    );
+                    if loc.contains(&other) {
+                        // Only the explicit cross-contract hop, and only to
+                        // the public origin.
+                        assert!(
+                            loc.starts_with("https://try.freenet.org/"),
+                            "{short}: {loc}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            requested.lock().iter().all(|k| *k == key),
+            "the custom host reached another contract: {:?}",
+            requested.lock()
+        );
+
+        // An unmapped host gets the not-set-up page and never reaches the node.
+        let before = new_connections.load(Ordering::SeqCst);
+        let (status, _, body) = send("unmapped.example.com", "/", true).await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+        assert!(body.contains("not set up for Freenet"));
+        assert_eq!(new_connections.load(Ordering::SeqCst), before);
+
+        // WebSocket upgrade over a real socket, so the positive case is the
+        // actual 101. The Origin must be the custom host itself: another
+        // verified custom host is refused like any foreign origin.
+        let (status, _, _) = send("other.example.com", "/", true).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "other host verified");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = {
+            let app = router
+                .clone()
+                .into_make_service_with_connect_info::<std::net::SocketAddr>();
+            tokio::spawn(async move { axum::serve(listener, app).await })
+        };
+        let real_ws = |host: &'static str, origin: &'static str| async move {
+            use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+            // As relayed by the TLS proxy: hosted mode requires a user token
+            // and refuses one that did not arrive over https.
+            let mut req = format!(
+                "ws://{addr}/v1/contract/command?encodingProtocol=native&userToken=cdom-user"
+            )
+            .into_client_request()
+            .unwrap();
+            req.headers_mut()
+                .insert("x-forwarded-proto", "https".parse().unwrap());
+            req.headers_mut()
+                .insert(axum::http::header::HOST, host.parse().unwrap());
+            req.headers_mut()
+                .insert(axum::http::header::ORIGIN, origin.parse().unwrap());
+            match tokio_tungstenite::connect_async(req).await {
+                Ok((_stream, resp)) => resp.status().as_u16(),
+                Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => resp.status().as_u16(),
+                Err(other) => panic!("unexpected handshake failure: {other}"),
+            }
+        };
+        assert_eq!(
+            real_ws("app.example.com", "https://app.example.com").await,
+            101
+        );
+        assert_eq!(
+            real_ws("app.example.com", "https://other.example.com").await,
+            403,
+            "another verified custom host's origin"
+        );
+        assert_eq!(
+            real_ws("app.example.com", "https://evil.example.com").await,
+            403
+        );
+        assert_eq!(
+            real_ws("unmapped.example.com", "https://unmapped.example.com").await,
+            404,
+            "an unmapped host never reaches the WebSocket route"
+        );
+        server.abort();
+
+        // The same checks through the in-process router.
+        let ws = |origin: &str| {
+            axum::http::Request::builder()
+                .uri("/v1/contract/command?encodingProtocol=native")
+                .header(axum::http::header::HOST, "app.example.com")
+                .header(axum::http::header::ORIGIN, origin)
+                .header(axum::http::header::UPGRADE, "websocket")
+                .header(axum::http::header::CONNECTION, "upgrade")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        let refused = |resp: axum::response::Response| async move {
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            status == axum::http::StatusCode::FORBIDDEN
+                && String::from_utf8_lossy(&body).contains("origin are not allowed")
+        };
+        let resp = router
+            .clone()
+            .oneshot(ws("https://app.example.com"))
+            .await
+            .unwrap();
+        assert!(
+            !refused(resp).await,
+            "verified custom origin must pass the Origin check"
+        );
+        let resp = router
+            .clone()
+            .oneshot(ws("https://evil.example.com"))
+            .await
+            .unwrap();
+        assert!(refused(resp).await, "a foreign origin must be refused");
+
+        node.abort();
     }
 
     /// Wiring: the real v1/v2 routes feed the request's `Host` and the
@@ -2589,6 +3641,7 @@ mod tests {
                                                 state: state.clone(),
                                             },
                                         )),
+                                        delegate_origin: None,
                                     })
                                     .is_ok();
                             }
@@ -2599,7 +3652,7 @@ mod tests {
         };
 
         let allowed_hosts: crate::server::AllowedHosts =
-            Arc::new(crate::server::build_allowed_hosts(
+            crate::server::AllowedHosts::from(crate::server::build_allowed_hosts(
                 std::net::Ipv4Addr::LOCALHOST.into(),
                 7509,
                 &["try.freenet.org".to_string()],
@@ -2670,13 +3723,88 @@ mod tests {
         node.abort();
     }
 
+    /// The dashboard's static assets are served through the real router, with
+    /// the right type and caching, and nothing outside the allowlist is.
+    /// Exercises the route registration itself, which the allowlist unit test
+    /// in `home_page.rs` cannot see.
+    #[tokio::test]
+    async fn dashboard_assets_are_served_by_the_router() {
+        use tower::ServiceExt;
+        let allowed_hosts: crate::server::AllowedHosts = crate::server::AllowedHosts::from(
+            crate::server::build_allowed_hosts(std::net::Ipv4Addr::LOCALHOST.into(), 7509, &[]),
+        );
+        for ((file, expected), host) in [
+            ("inter-latin.woff2", Some("font/woff2")),
+            ("ibm-plex-mono-400-latin.woff2", Some("font/woff2")),
+            ("ibm-plex-mono-600-latin.woff2", Some("font/woff2")),
+            ("freenet-logo.svg", Some("image/svg+xml")),
+            ("style.css", None),
+            ("OFL-Inter.txt", None),
+            ("..%2Fhome_page.rs", None),
+        ]
+        .into_iter()
+        // An untrusted Host too: the connecting page loads the logo on
+        // contract requests, which can come in on a hosted custom domain.
+        .flat_map(|case| [(case, "127.0.0.1:7509"), (case, "other.example:7509")])
+        {
+            let (_api, router) = HttpClientApi::as_router(&"127.0.0.1:0".parse().unwrap());
+            let router = router
+                .layer(Extension(allowed_hosts.clone()))
+                .layer(Extension(crate::server::AllowedSourceCidrs::default()));
+            let req = axum::http::Request::builder()
+                .uri(format!("/dashboard-assets/{file}"))
+                .header(axum::http::header::HOST, host)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let resp =
+                tokio::time::timeout(std::time::Duration::from_secs(10), router.oneshot(req))
+                    .await
+                    .unwrap_or_else(|_| panic!("{file} hung"))
+                    .unwrap();
+            match expected {
+                Some(content_type) => {
+                    assert_eq!(
+                        resp.status(),
+                        axum::http::StatusCode::OK,
+                        "{file} via {host}"
+                    );
+                    let header = |name| {
+                        resp.headers()
+                            .get(name)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_string()
+                    };
+                    assert_eq!(
+                        header(axum::http::header::CONTENT_TYPE),
+                        content_type,
+                        "{file}"
+                    );
+                    assert!(
+                        header(axum::http::header::CACHE_CONTROL).contains("max-age"),
+                        "{file} should be cacheable"
+                    );
+                    assert_eq!(
+                        header(axum::http::header::X_CONTENT_TYPE_OPTIONS),
+                        "nosniff"
+                    );
+                }
+                None => assert_eq!(
+                    resp.status(),
+                    axum::http::StatusCode::NOT_FOUND,
+                    "{file} must not be served"
+                ),
+            }
+        }
+    }
+
     /// The node dashboard pages (`/`, `/peer/..`, `/routing`, `/contract/..`) show the
     /// node's identity, peers and hosted contracts, and are reached by
     /// navigation (no `Origin`), so they get the same Host check as the shell.
     #[tokio::test]
     async fn dashboard_routes_refuse_untrusted_host() {
         use tower::ServiceExt;
-        let allowed_hosts: crate::server::AllowedHosts = Arc::new(
+        let allowed_hosts: crate::server::AllowedHosts = crate::server::AllowedHosts::from(
             crate::server::build_allowed_hosts(std::net::Ipv4Addr::LOCALHOST.into(), 7509, &[]),
         );
         for uri in [
@@ -2745,6 +3873,40 @@ mod tests {
     /// The token cookie is `HttpOnly` (script on another localhost port could
     /// otherwise read it; cookies are not port-isolated), and keeps its
     /// existing scoping.
+    /// The page gate recognises a returning visitor by the cookie the shell
+    /// sets, so the two must agree on its name and value format.
+    #[test]
+    fn the_page_gate_recognises_the_shell_s_own_cookie() {
+        let key = valid_contract_key_b58();
+        let contract = ContractInstanceId::from_base58(&key).unwrap();
+        let token = AuthToken::generate();
+        let origin: OriginContractMap = Arc::new(crate::util::compact_dashmap());
+        origin.insert(
+            token.clone(),
+            OriginContract::new(contract, ClientId::next()),
+        );
+        let admission = hosted_admission::HostedAdmission::new(1).unwrap();
+        let cookie = shell_token_cookie(&token, &key, ApiVersion::V1, false);
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::COOKIE,
+            format!("{}={}", cookie.name(), cookie.value())
+                .parse()
+                .unwrap(),
+        );
+        let gate = shell_gate(Some(&admission), &headers, &key, Some(&origin), None).unwrap();
+        assert!(gate.returning_visitor);
+        let gate = shell_gate(
+            Some(&admission),
+            &axum::http::HeaderMap::new(),
+            &key,
+            Some(&origin),
+            None,
+        )
+        .unwrap();
+        assert!(!gate.returning_visitor, "no cookie, no pass");
+    }
+
     #[test]
     fn shell_token_cookie_is_http_only() {
         let token = AuthToken::from("tok".to_owned());
@@ -2798,6 +3960,9 @@ mod tests {
             false,
             None,
             true,
+            None,
+            None,
+            &[],
             None,
         )
         .await
@@ -2880,6 +4045,9 @@ mod tests {
                     false,
                     None,
                     true,
+                    None,
+                    None,
+                    &[],
                     None,
                 )
                 .await
@@ -3307,6 +4475,27 @@ mod tests {
         assert_eq!(sandbox_origin_from_headers(&hdrs(&[])), "'self'");
     }
 
+    /// Bracketed IPv6 literal hosts (`[::1]:7509`, `[::1]`) are invalid in CSP3
+    /// host-source expressions across browsers; returning `'self'` avoids
+    /// emitting an ignored source token without widening CSP to `http:`.
+    #[test]
+    fn sandbox_origin_bracketed_ipv6_falls_back_to_self() {
+        for headers in [
+            hdrs(&[("host", "[::1]:7509")]),
+            hdrs(&[("host", "[::1]")]),
+            hdrs(&[
+                ("host", "127.0.0.1:7509"),
+                ("x-forwarded-host", "[::1]:8443"),
+            ]),
+        ] {
+            let origin = sandbox_origin_from_headers(&headers);
+            assert_eq!(origin, "'self'");
+            let csp = sandbox_csp_for_origin(&origin);
+            assert!(csp.contains("'self'"), "{csp}");
+            assert!(!csp.contains("[::1]"), "{csp}");
+        }
+    }
+
     /// Multi-proxy: comma-separated `X-Forwarded-Host`/`-Proto` must use the
     /// first (client-facing) entry, not the whole list (which is an invalid
     /// CSP origin that would re-break the app).
@@ -3329,7 +4518,7 @@ mod tests {
     /// (shell page, sandboxed HTML, raw HTML through `ServeFile`), and a header
     /// wired into only some of them would pass a handler-level test while the
     /// rest stayed cacheable. The asset cases pin the other half: a `no-store`
-    /// there would cancel try.freenet.org's immutable caching of hashed assets.
+    /// there would cancel web.freenet.org's immutable caching of hashed assets.
     /// Each case asserts a 200 and a body only its pipeline produces, so an
     /// early error response (which carries `no-store` of its own) cannot stand
     /// in for the success path it was meant to exercise.
@@ -3413,6 +4602,7 @@ mod tests {
                                             state: state.clone(),
                                         },
                                     )),
+                                    delegate_origin: None,
                                 })
                                 .is_ok();
                         }
@@ -3578,22 +4768,20 @@ mod tests {
         }
 
         // Routes outside the contract subtree keep their own cache policy. The
-        // node's homepage is HTML, so it is the case that catches the layer
-        // being widened to the whole router; the node's own pages are out of
-        // scope (#4289). The notification worker is deliberately cacheable.
+        // notification worker is deliberately cacheable. The homepage used to be
+        // the case that caught the layer being widened to the whole router. It
+        // now sends `no-store` itself (`dashboard_html_response`), as the node's
+        // other pages do, so widening the layer would no longer change them;
+        // `no_store_html`'s own test pins that it wraps only its routes.
         // (Whether the 404 fallback is wrapped depends on merge order here, so
         // `no_store_html`'s own test pins that.)
         let resp = get("/freenet-notify-sw.js".to_string(), None).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(cache_control(&resp).as_deref(), Some("max-age=3600"));
-        for (uri, status) in [("/", StatusCode::OK), ("/v1/version", StatusCode::OK)] {
+        for (uri, expected) in [("/", Some("no-store")), ("/v1/version", None)] {
             let resp = get(uri.to_string(), None).await;
-            assert_eq!(resp.status(), status, "{uri}");
-            assert_ne!(
-                cache_control(&resp).as_deref(),
-                Some("no-store"),
-                "{uri} is outside the contract subtree and must not get its no-store"
-            );
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            assert_eq!(cache_control(&resp).as_deref(), expected, "{uri}");
         }
 
         node.abort();
@@ -3723,6 +4911,7 @@ mod tests {
                                     result: Ok(HostResponse::ContractResponse(
                                         ContractResponse::NotFound { instance_id: key },
                                     )),
+                                    delegate_origin: None,
                                 })
                                 .is_ok();
                         }
@@ -3837,6 +5026,7 @@ mod tests {
                                             state: state.clone(),
                                         },
                                     )),
+                                    delegate_origin: None,
                                 })
                                 .is_ok();
                         }
@@ -4161,5 +5351,92 @@ mod tests {
             api.response_channels.is_empty(),
             "neither aborted nor disconnected client should remain registered"
         );
+    }
+
+    #[tokio::test]
+    async fn new_connection_reaps_response_channels_dropped_after_new_id() {
+        use crate::client_events::ClientEventsProxy;
+        use std::time::Duration;
+
+        let (mut api, _router) = HttpClientApi::as_router(&"127.0.0.1:0".parse().unwrap());
+        let (tx, rx) = mpsc::channel(16);
+        api.proxy_server_request = rx;
+
+        // Pre-existing live client L stays connected across client B's NewConnection.
+        let (l_tx, mut l_rx) = mpsc::channel(4);
+        tx.send(ClientConnection::NewConnection {
+            callbacks: l_tx,
+            assigned_token: None,
+            evict: None,
+        })
+        .await
+        .unwrap();
+
+        // Client A receives NewId, then aborts/times out BEFORE creating
+        // DisconnectOnDrop (dropping its receiver without sending Disconnect).
+        let (a_tx, mut a_rx) = mpsc::channel(4);
+        tx.send(ClientConnection::NewConnection {
+            callbacks: a_tx,
+            assigned_token: None,
+            evict: None,
+        })
+        .await
+        .unwrap();
+
+        let (b_tx, mut b_rx) = mpsc::channel(4);
+        let client = async {
+            let Some(HostCallbackResult::NewId { id: id_l }) = l_rx.recv().await else {
+                panic!("client L must receive NewId");
+            };
+            let Some(HostCallbackResult::NewId { id: id_a }) = a_rx.recv().await else {
+                panic!("client A must receive NewId");
+            };
+            // Client A drops its callback receiver without sending Disconnect.
+            drop(a_rx);
+
+            // Client B connects and cleanly disconnects; processing B's
+            // NewConnection must prune A's now-closed sender while keeping L.
+            tx.send(ClientConnection::NewConnection {
+                callbacks: b_tx,
+                assigned_token: None,
+                evict: None,
+            })
+            .await
+            .unwrap();
+            let Some(HostCallbackResult::NewId { id: id_b }) = b_rx.recv().await else {
+                panic!("client B must receive NewId");
+            };
+            tx.send(ClientConnection::Request {
+                client_id: id_b,
+                req: Box::new(ClientRequest::Disconnect { cause: None }),
+                auth_token: None,
+                origin_contract: None,
+                connection_scope: crate::client_events::ConnectionScope::Local,
+                user_context: None,
+                api_version: Default::default(),
+            })
+            .await
+            .unwrap();
+            (id_l, id_a)
+        };
+
+        let (res, (id_l, id_a)) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(2), api.recv()),
+            client
+        );
+        let open_req = res.expect("recv must not hang").expect("recv must succeed");
+        assert!(matches!(
+            *open_req.request,
+            ClientRequest::Disconnect { .. }
+        ));
+        assert!(
+            !api.response_channels.contains_key(&id_a),
+            "client A's closed response channel must be pruned on subsequent NewConnection"
+        );
+        assert!(
+            api.response_channels.contains_key(&id_l) && api.response_channels.len() == 1,
+            "pre-existing live client L must survive retain on subsequent NewConnection"
+        );
+        drop(l_rx);
     }
 }

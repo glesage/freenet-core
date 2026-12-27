@@ -511,9 +511,16 @@ impl Drop for RouteAttemptRecorder {
 /// [`AttemptHopGuard`] removes the slot on every exit, including cancellation.
 /// `record_hop` never inserts, so a late relay cannot leak an entry: the
 /// registry holds at most one entry per in-flight attempt.
-#[derive(Default)]
 pub(crate) struct AttemptHopRegistry {
     slots: DashMap<Transaction, AttemptSlot>,
+}
+
+impl Default for AttemptHopRegistry {
+    fn default() -> Self {
+        Self {
+            slots: crate::util::compact_dashmap(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -772,8 +779,75 @@ pub(crate) mod driver_test_support {
         store_rejections().insert(id.to_string());
     }
 
+    fn store_losses() -> &'static dashmap::DashSet<String> {
+        static LOSSES: std::sync::OnceLock<dashmap::DashSet<String>> = std::sync::OnceLock::new();
+        LOSSES.get_or_init(dashmap::DashSet::new)
+    }
+
+    /// Make the stub contract handler of the test node built with `id` accept
+    /// every store and keep none, as if each contract were evicted at once.
+    pub(crate) fn lose_stores(id: &str) {
+        store_losses().insert(id.to_string());
+    }
+
     fn rejects_stores(id: &str) -> bool {
         store_rejections().contains(id)
+    }
+
+    fn stored_contracts()
+    -> &'static dashmap::DashMap<String, freenet_stdlib::prelude::ContractContainer> {
+        static CONTRACTS: std::sync::OnceLock<
+            dashmap::DashMap<String, freenet_stdlib::prelude::ContractContainer>,
+        > = std::sync::OnceLock::new();
+        CONTRACTS.get_or_init(dashmap::DashMap::new)
+    }
+
+    fn evict_contract_logs()
+    -> &'static dashmap::DashMap<String, Vec<(freenet_stdlib::prelude::ContractKey, u64)>> {
+        static EVICTS: std::sync::OnceLock<
+            dashmap::DashMap<String, Vec<(freenet_stdlib::prelude::ContractKey, u64)>>,
+        > = std::sync::OnceLock::new();
+        EVICTS.get_or_init(dashmap::DashMap::new)
+    }
+
+    /// Return every `(key, expected_generation)` received via `EvictContract`
+    /// by the stub contract handler of node `id`.
+    pub(crate) fn recorded_evict_contracts(
+        id: &str,
+    ) -> Vec<(freenet_stdlib::prelude::ContractKey, u64)> {
+        evict_contract_logs()
+            .get(id)
+            .map(|v| v.clone())
+            .unwrap_or_default()
+    }
+
+    fn put_state_changed_overrides() -> &'static dashmap::DashMap<String, bool> {
+        static OVERRIDES: std::sync::OnceLock<dashmap::DashMap<String, bool>> =
+            std::sync::OnceLock::new();
+        OVERRIDES.get_or_init(dashmap::DashMap::new)
+    }
+
+    /// Override `PutResponse.state_changed` returned by the stub contract
+    /// handler of node `id` on successful `PutQuery` stores.
+    pub(crate) fn set_put_state_changed(id: &str, state_changed: bool) {
+        put_state_changed_overrides().insert(id.to_string(), state_changed);
+    }
+
+    /// Configure the contract code returned by the stub handler of node `id`
+    /// when a `GetQuery` requests `return_contract_code: true` and the stored
+    /// key matches.
+    pub(crate) fn set_stored_contract(
+        id: &str,
+        contract: Option<freenet_stdlib::prelude::ContractContainer>,
+    ) {
+        match contract {
+            Some(c) => {
+                stored_contracts().insert(id.to_string(), c);
+            }
+            None => {
+                stored_contracts().remove(id);
+            }
+        }
     }
 
     fn missing_related_set() -> &'static dashmap::DashSet<String> {
@@ -853,6 +927,22 @@ pub(crate) mod driver_test_support {
         store_delays().insert(id.to_string(), delay);
     }
 
+    fn get_delays() -> &'static dashmap::DashMap<String, std::time::Duration> {
+        static DELAYS: std::sync::OnceLock<dashmap::DashMap<String, std::time::Duration>> =
+            std::sync::OnceLock::new();
+        DELAYS.get_or_init(dashmap::DashMap::new)
+    }
+
+    /// The stub of node `id` takes `delay` to answer a local `GetQuery`.
+    pub(crate) fn slow_gets(id: &str, delay: std::time::Duration) {
+        get_delays().insert(id.to_string(), delay);
+    }
+
+    /// Clear any configured `GetQuery` delay on node `id`.
+    pub(crate) fn clear_slow_gets(id: &str) {
+        get_delays().remove(id);
+    }
+
     /// The provenance of every store the stub of node `id` was asked for, in order.
     pub(crate) fn put_origins(id: &str) -> Vec<crate::contract::PutOrigin> {
         put_origin_log()
@@ -893,6 +983,11 @@ pub(crate) mod driver_test_support {
     /// client lane is full.
     pub(crate) fn overload_client_lane(id: &str) {
         lane_overloads().insert((id.to_string(), crate::contract::Priority::ClientLocal));
+    }
+
+    /// As [`overload_relay_lane`], for queries sent without naming a priority.
+    pub(crate) fn overload_default_lane(id: &str) {
+        lane_overloads().insert((id.to_string(), crate::contract::Priority::DEFAULT));
     }
 
     fn summary_answerers() -> &'static dashmap::DashSet<String> {
@@ -952,6 +1047,10 @@ pub(crate) mod driver_test_support {
         PeerDisconnected,
         /// Wake the waiter with `PeerDisconnected` for some OTHER peer.
         PeerDisconnectedFor(SocketAddr),
+        /// Hold the attempt without answering for this long, then wake the
+        /// waiter with `PeerDisconnected` for the hop: a peer that went
+        /// silent and whose connection was then closed (#6637).
+        PeerDisconnectedAfter(std::time::Duration),
         /// Never answer, so the attempt times out.
         Never,
         /// Drop the waiter without an answer: the driver sees a local
@@ -1038,6 +1137,22 @@ pub(crate) mod driver_test_support {
         (op_manager, rx, guards, store)
     }
 
+    /// A node with `peers` ring connections and `gateways` configured (#4166).
+    pub(crate) async fn op_manager_with_peers_and_gateways(
+        id: &str,
+        peers: usize,
+        gateways: &[PeerKeyLocation],
+    ) -> (
+        Arc<OpManager>,
+        tokio::sync::mpsc::Receiver<OpExecutionPayload>,
+        Vec<PeerKeyLocation>,
+        Box<dyn std::any::Any>,
+    ) {
+        let (op_manager, rx, peers, guards, _store) =
+            build_op_manager(id, peers, None, gateways).await;
+        (op_manager, rx, peers, guards)
+    }
+
     // The stub contract handler answers two events and leaves every other
     // variant unanswered on purpose, so its wildcard arm is the point.
     #[allow(clippy::wildcard_enum_match_arm)]
@@ -1118,16 +1233,34 @@ pub(crate) mod driver_test_support {
                             )
                             .await;
                     }
-                    ContractHandlerEvent::GetQuery { instance_id, .. } => {
+                    ContractHandlerEvent::GetQuery {
+                        instance_id,
+                        return_contract_code,
+                        ..
+                    } => {
+                        let delay = get_delays().get(&node_id).map(|d| *d);
+                        if let Some(delay) = delay {
+                            tokio::time::sleep(delay).await;
+                        }
                         let stored = handler_store
                             .lock()
                             .clone()
                             .filter(|(key, _)| *key.id() == instance_id);
+                        let stored_contract = if return_contract_code {
+                            stored.as_ref().and_then(|(key, _)| {
+                                stored_contracts()
+                                    .get(&node_id)
+                                    .map(|c| c.clone())
+                                    .filter(|c| c.key() == *key)
+                            })
+                        } else {
+                            None
+                        };
                         let response = ContractHandlerEvent::GetResponse {
                             key: stored.as_ref().map(|(key, _)| *key),
                             response: Ok(StoreResponse {
                                 state: stored.map(|(_, state)| state),
-                                contract: None,
+                                contract: stored_contract,
                             }),
                         };
                         let _answered = ch_channel.send_to_sender(id, response).await;
@@ -1161,14 +1294,33 @@ pub(crate) mod driver_test_support {
                                 "store refused by the test"
                             )))
                         } else {
-                            *handler_store.lock() = Some((key, state.clone()));
+                            if !store_losses().contains(&node_id) {
+                                *handler_store.lock() = Some((key, state.clone()));
+                            }
                             Ok(state)
+                        };
+                        let state_changed = if refused {
+                            false
+                        } else {
+                            put_state_changed_overrides()
+                                .get(&node_id)
+                                .map(|v| *v)
+                                .unwrap_or(true)
                         };
                         let response = ContractHandlerEvent::PutResponse {
                             new_value,
-                            state_changed: !refused,
+                            state_changed,
                         };
                         let _answered = ch_channel.send_to_sender(id, response).await;
+                    }
+                    ContractHandlerEvent::EvictContract {
+                        key,
+                        expected_generation,
+                    } => {
+                        evict_contract_logs()
+                            .entry(node_id.clone())
+                            .or_default()
+                            .push((key, expected_generation));
                     }
                     ContractHandlerEvent::GetSummaryQuery { key }
                         if summary_answerers().contains(&node_id) =>
@@ -1288,6 +1440,19 @@ pub(crate) mod driver_test_support {
                         reply_tx
                             .try_send(WaiterReply::PeerDisconnected { peer })
                             .expect("the attempt's waiter accepts the disconnect");
+                    }
+                    Answer::PeerDisconnectedAfter(delay) => {
+                        let peer = step
+                            .hop
+                            .as_ref()
+                            .and_then(|h| h.socket_addr())
+                            .unwrap_or_else(|| "127.0.0.1:1".parse().unwrap());
+                        tokio::spawn(async move {
+                            tokio::time::sleep(delay).await;
+                            // The driver may have stopped waiting (a test that
+                            // ends first): nothing to wake then.
+                            let _woken = reply_tx.try_send(WaiterReply::PeerDisconnected { peer });
+                        });
                     }
                     Answer::PeerDisconnectedFor(peer) => {
                         reply_tx

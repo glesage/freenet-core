@@ -5,7 +5,7 @@ use super::PeerKeyLocation;
 #[derive(Clone, Debug)]
 pub struct Connection {
     pub(crate) location: PeerKeyLocation,
-    /// Timestamp when this connection was established.
+    /// Timestamp when this connection was established (tokio clock).
     /// Used to calculate connection duration for disconnect events.
     pub(crate) connected_at: Instant,
     /// The peer's per-address wire-byte totals `(sent, received)` when this

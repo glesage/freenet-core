@@ -67,7 +67,7 @@
 //! and the receivers' `rx_*` counts across the fleet.
 //!
 //! A client update whose legs were all skipped as converged
-//! (`skip_summary_equal` and the like) is suspect: it changed this node's
+//! (`skip_summary_equal`, `skip_pre_enqueue_converged`, and the like) is suspect: it changed this node's
 //! state, so no peer can already hold it, and the skip says this node's
 //! belief about the peer is wrong. (The #6143 root cause was transport stream
 //! ids, #6269. A belief poisoned by lost legs is what the verify-soon check's
@@ -102,16 +102,16 @@ const TOP_K: usize = 8;
 /// capacity, rather than letting a key churn grow the map without bound.
 /// 4096 is comfortably above the active-contract count of a busy gateway.
 /// Each entry is at most [`MAX_COUNTERS_SIZE`] plus its key (pinned by
-/// `a_tracked_contract_stays_within_its_memory_bound`), about 1.9 MB of
+/// `a_tracked_contract_stays_within_its_memory_bound`), about 2.0 MB of
 /// entries at the cap. A hash table holds 4096 entries in 8192 buckets
 /// (hashbrown's 7/8 load factor rounds up to the next power of two), so the
-/// map is about 3.9 MB at the cap.
+/// map is about 4.1 MB at the cap.
 const MAX_TRACKED_CONTRACTS: usize = 4096;
 
 /// Upper bound on `size_of::<ContractCounters>()` and
 /// `size_of::<ContractSummary>()`, for the memory estimate above.
 #[cfg(test)]
-const MAX_COUNTERS_SIZE: usize = 448;
+const MAX_COUNTERS_SIZE: usize = 464;
 
 /// One countable thing that happened to an UPDATE's propagation for a
 /// contract, other than the fan-out target resolution `record_broadcast`
@@ -202,8 +202,12 @@ pub(crate) enum PropagationEvent {
     /// Receiver: an inbound broadcast skipped by the merge-failure backoff
     /// (per-sender cooldown or a known-failed payload).
     RxBackoff,
-    /// Receiver: an inbound broadcast skipped because this node does not host
-    /// the contract (`Ring::may_merge_relayed_update`), so it was not merged.
+    /// Receiver: an inbound broadcast not merged because this node does not
+    /// host the contract (`Ring::may_merge_relayed_update`). Counted at the
+    /// gate before the merge, and also when the contract was evicted after
+    /// the gate and the merge then failed for missing parameters (#5809,
+    /// `OpError::RelayedApplyLostContract`): the two are one outcome reached
+    /// at different moments, and are not told apart.
     RxNotHosted,
     /// Verify-soon (#6143): an originated write scheduled a check of its fan-out
     /// targets (`verify_soon`). A write coalesced into an existing check is
@@ -269,12 +273,21 @@ pub(crate) enum PropagationEvent {
     /// episode because its token bucket went into debt, deferring queued legs
     /// to coalesce until tokens refill.
     BudgetDeferred,
+    /// Pre-enqueue convergence filter skipped an eager broadcast target
+    /// before entering `BroadcastQueue` because the shared summary cache and
+    /// `InterestManager` already showed the peer converged with the new state.
+    SkipPreEnqueueConverged,
+    /// Fresh `PutOrigin::GetCacheWrite` install suppressed its network
+    /// `BroadcastStateChange` leg because the contract was newly installed,
+    /// byte-identical to the fetched payload, and had no local or downstream
+    /// subscribers (`!ring.contract_in_use`).
+    SuppressedFreshInstallBroadcast,
 }
 
 impl PropagationEvent {
     /// Every event, in reporting order. Kept in lockstep with
     /// [`Self::index`] by `propagation_events_are_densely_indexed`.
-    pub(crate) const ALL: [PropagationEvent; 47] = [
+    pub(crate) const ALL: [PropagationEvent; 49] = [
         PropagationEvent::ClientOriginated,
         PropagationEvent::SentDelta,
         PropagationEvent::SentFull,
@@ -322,6 +335,8 @@ impl PropagationEvent {
         PropagationEvent::VerifyNotForcedPeerFailed,
         PropagationEvent::SkipLazyOffered,
         PropagationEvent::BudgetDeferred,
+        PropagationEvent::SkipPreEnqueueConverged,
+        PropagationEvent::SuppressedFreshInstallBroadcast,
     ];
 
     pub(crate) const COUNT: usize = Self::ALL.len();
@@ -375,6 +390,8 @@ impl PropagationEvent {
             PropagationEvent::VerifyNotForcedPeerFailed => 44,
             PropagationEvent::SkipLazyOffered => 45,
             PropagationEvent::BudgetDeferred => 46,
+            PropagationEvent::SkipPreEnqueueConverged => 47,
+            PropagationEvent::SuppressedFreshInstallBroadcast => 48,
         }
     }
 
@@ -456,6 +473,10 @@ impl PropagationEvent {
             PropagationEvent::VerifyNotForcedPeerFailed => "verify_not_forced_peer_failed",
             PropagationEvent::SkipLazyOffered => "skip_lazy_offered",
             PropagationEvent::BudgetDeferred => "budget_deferred",
+            PropagationEvent::SkipPreEnqueueConverged => "skip_pre_enqueue_converged",
+            PropagationEvent::SuppressedFreshInstallBroadcast => {
+                "suppressed_fresh_install_broadcast"
+            }
         }
     }
 }
@@ -704,7 +725,7 @@ pub(crate) struct UpdatePropagationStats {
 impl UpdatePropagationStats {
     pub(crate) fn new() -> Self {
         Self {
-            contracts: DashMap::new(),
+            contracts: crate::util::compact_dashmap(),
             rx_not_hosted: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -1017,6 +1038,19 @@ impl UpdatePropagationStats {
             );
         }
 
+        let skip_pre_enqueue_converged = e.get(PropagationEvent::SkipPreEnqueueConverged);
+        let suppressed_fresh_install_broadcast =
+            e.get(PropagationEvent::SuppressedFreshInstallBroadcast);
+        if skip_pre_enqueue_converged > 0 || suppressed_fresh_install_broadcast > 0 {
+            tracing::info!(
+                skip_pre_enqueue_converged,
+                suppressed_fresh_install_broadcast,
+                window_s = SUMMARY_WINDOW.as_secs(),
+                phase = "summary_broadcast_filter",
+                "update_propagation_summary broadcast_filter"
+            );
+        }
+
         for c in &summary.top {
             let e = &c.events;
             tracing::info!(
@@ -1054,6 +1088,17 @@ impl UpdatePropagationStats {
                 phase = "summary_contract",
                 "update_propagation_summary contract detail"
             );
+            let c_skip_pre_enqueue = e.get(PropagationEvent::SkipPreEnqueueConverged);
+            let c_suppressed_fresh = e.get(PropagationEvent::SuppressedFreshInstallBroadcast);
+            if c_skip_pre_enqueue > 0 || c_suppressed_fresh > 0 {
+                tracing::info!(
+                    contract = %format!("{:.8}", c.contract),
+                    skip_pre_enqueue_converged = c_skip_pre_enqueue,
+                    suppressed_fresh_install_broadcast = c_suppressed_fresh,
+                    phase = "summary_contract_broadcast_filter",
+                    "update_propagation_summary contract broadcast_filter"
+                );
+            }
         }
 
         if summary.others > 0 {
@@ -2173,6 +2218,7 @@ mod tests {
             include_str!("../../node/network_bridge/p2p_protoc.rs"),
             include_str!("../../node/network_bridge/p2p_protoc/broadcast.rs"),
             include_str!("../../node/op_state_manager.rs"),
+            include_str!("../../contract/executor/runtime/executor_impl.rs"),
             include_str!("../update.rs"),
             include_str!("op_ctx_task.rs"),
             include_str!("verify_soon.rs"),

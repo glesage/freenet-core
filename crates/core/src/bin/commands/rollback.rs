@@ -25,16 +25,38 @@
 //! DEPLOY WATCH (accepted tradeoff): an OOM-kill (SIGKILL/137) of the
 //! probationary version during the probation window counts toward rollback.
 //! This is intentional — a real memory-regression OOM is exactly the kind of
-//! bad release we want to roll back. But the production peer cap is 2 GB
-//! (`MemoryMax=2G`), so a legitimately memory-heavy-but-fine release could be
-//! OOM-killed on a capped peer and rolled back. After deploying a release that
-//! changes the memory profile, watch the 2 GB-capped peers for rollback churn
+//! bad release we want to roll back. But production peers are capped by the
+//! unit's `MemoryMax` (3/4 of RAM between 2 and 4 GiB, see
+//! `service::linux::unit_memory_max`; 2 GiB on units written before that), so
+//! a legitimately memory-heavy-but-fine release could be OOM-killed on a
+//! capped peer and rolled back. After deploying a release that changes the memory
+//! profile, watch the capped peers for rollback churn
 //! and bump the cap (or fix the regression) rather than letting good releases
 //! bounce. The probation window is short (until first 60s-healthy boot), so a
 //! release that survives its first minute on a capped peer is not affected.
 //!
 //! It deliberately does NOT count as a crash:
 //!   * exit 0 (graceful shutdown), 43 (another instance already running),
+//!     47 (`EXIT_CODE_PORT_IN_USE`: client API port held by a non-Freenet process),
+//!   * exit 46 (`EXIT_CODE_UPDATE_TASK_ENDED`): the update-check task
+//!     panicked (#5974). A panic there can be caused by the environment, such
+//!     as a malformed GitHub response or a corrupt state file read before the
+//!     startup jitter. It then recurs on every start whatever the release, so
+//!     counting it would roll back and pin a good release on every node that
+//!     sees that environment. Every supervisor still restarts the node with
+//!     its usual backoff. The systemd unit, the macOS wrapper script, the nix
+//!     wrapper and (unless auto-update is disabled there) the Docker wrapper
+//!     also run `freenet update` after every 46, so a release that fixes the
+//!     panic installs. The in-process wrapper (Windows, the macOS app) runs it
+//!     only during probation or at 3, 6, 12, 24 and 48 consecutive failures.
+//!     The cost: a release whose OWN update code panics is not rolled back by
+//!     this mechanism. With no newer release to install, the in-process
+//!     wrapper restarts it about 50 times with backoff (roughly 4 hours) and
+//!     then gives up, where exit 1 would have rolled it back (if the crashes
+//!     fell inside probation). A panic that comes only after 300 s or more of
+//!     runtime resets the wrapper's failure count on every run, so it never
+//!     gives up and runs `freenet update` for a 46 only during probation. See
+//!     `commands::auto_update::EXIT_CODE_UPDATE_TASK_ENDED`.
 //!   * exit 42. Under a systemd unit or the macOS launchd CLI wrapper (both set
 //!     [`SYSTEMD_FAST_CRASH_ENV_VAR`]) a real sub-60s crash uses 45, so a 42 is
 //!     the node *voluntarily* stepping forward to a newer release: counting it
@@ -67,7 +89,9 @@
 //!    #5244); the marker then stays armed, nothing retries within the process,
 //!    and [`commit_announcement`] says so rather than reporting a disarm that
 //!    did not happen. A marker naming a DIFFERENT version is also removed here,
-//!    and that removal can fail the same way — but it is a materially different
+//!    unless it was installed at or after this process started (#6739): that
+//!    marker protects the binary that replaced this one and is left for it.
+//!    The removal can fail the same way — but it is a materially different
 //!    situation (that marker could never have rolled this node back, see step
 //!    3), so the two failures are distinct outcomes with distinct wording.
 //! 3. **Detect + revert**: a crash during probation increments the marker's
@@ -75,6 +99,18 @@
 //!    [`ROLLBACK_CRASH_THRESHOLD`]th crash the previous binary is restored
 //!    (after verifying its integrity), the bad version is pinned
 //!    ([`pin_known_bad_at`]), and the marker is cleared.
+//!
+//!    The post-stop run is the binary ON DISK, which after a manual install
+//!    is not the binary of the process that stopped. A node that systemd
+//!    starts directly records its version and the unit's invocation ID at
+//!    start ([`record_running_node`]); the post-stop run of the same
+//!    invocation reads that record once, and does not count a crash of a
+//!    process that ran another version and started before the install
+//!    (#6700). Three limits. It protects only upgrades FROM a version that
+//!    writes the record, i.e. one containing #6700. A missing, unknown,
+//!    overwritten, unreadable or unconsumable record counts the crash, as
+//!    before. And the record is a hint, never authoritative: nothing may use
+//!    it to ADD a count, roll back, or decide anything but this one skip.
 //! 4. **Pin**: a pinned version is refused by both the installer
 //!    (`commands::update`) and the node's update checks
 //!    (`commands::auto_update`) so we never loop update -> crash -> revert ->
@@ -97,8 +133,13 @@
 //!   binary). The known-bad pin is persisted BEFORE the restore; if it can't
 //!   be persisted the restore is abandoned (no restore-then-loop oscillation).
 //! * Marker is age-bounded: a probation older than [`PROBATION_MAX_AGE_SECS`]
-//!   is treated as stale (committed) so a never-cleared marker cannot roll back
-//!   a long-healthy version much later (GC discipline, AGENTS.md).
+//!   ([`probation_expired`]) is treated as stale (committed) so a never-cleared
+//!   marker cannot roll back a long-healthy version much later (GC discipline,
+//!   AGENTS.md). Every post-stop run clears a stale marker whatever the stop
+//!   status, and re-stamps one dated more than a day in the future
+//!   ([`PROBATION_RESTAMP_AHEAD_SECS`]) so it cannot stay fresh forever; every
+//!   reader, including the in-process wrapper's gate, ignores an
+//!   expired one (#6667).
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -233,10 +274,30 @@ pub(crate) enum PostStopOutcome {
     /// Not a probation crash (clean/voluntary stop, no probation, or a stale
     /// marker): the caller should run the normal update flow.
     Proceed,
+    /// The node exited with [`super::auto_update::EXIT_CODE_PORT_IN_USE`] (47),
+    /// meaning another (non-Freenet) program holds the client API port.
+    ///
+    /// Neither probation crash accounting nor a normal network update check
+    /// should run: previously deployed supervisors that do not yet skip 47 in
+    /// their post-stop hook still invoke `FREENET_POST_STOP_EXIT_CODE=47 freenet update`
+    /// after self-updating into a binary that emits 47, so `freenet update`
+    /// itself must bail out cleanly without hitting GitHub or reinstalling.
+    PortInUse,
     /// A probation crash was recorded but the rollback threshold is not yet
     /// reached. The caller must NOT perform a normal update this cycle; the
     /// supervisor will restart the same (probationary) binary.
     CrashRecorded { crash_count: u32 },
+    /// A crash attributed to a process that predates the install of the
+    /// probationary version (#6700): its record names another version and a
+    /// start no later than the install. The attribution is inferred from that
+    /// record, and also covers a version that was itself on probation when a
+    /// newer one was installed over it. Not counted, and the marker is left as
+    /// it was. The caller exits exactly as after a recorded crash: no update
+    /// check and no install.
+    NotChargedToProbation {
+        stopped_version: String,
+        probation_version: String,
+    },
     /// The previous binary was restored. The caller should exit "success" so
     /// the supervisor restarts the now-rolled-back binary.
     RolledBack {
@@ -293,22 +354,49 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// [`atomic_write`] for the update records (#5799), which the node, the
-/// updater and a tray "Check for Updates" can write at once: each write uses
+/// [`atomic_write`] for the records in [`RECORD_FILES`]: the update records
+/// (#5799), which the node, the updater and a tray "Check for Updates" can
+/// write at once, and the #3934 lockout files (`UPDATE_FAILURES_FILE`,
+/// `LOCKOUT_RETRY_FILE`) written from `auto_update` (#5763), and the
+/// auto-update opt-out record (#6664). Each write uses
 /// its own temporary name, so one never renames another's half-written bytes
 /// into place. The crash-loop rollback files keep [`atomic_write`]'s fixed
 /// name, which their writers never share.
-fn atomic_write_record(path: &Path, bytes: &[u8]) -> Result<()> {
+///
+/// The record is left mode 0644 so whoever read the old one can read the new
+/// one. The chmod is best-effort: a filesystem that refuses it (vfat, exfat,
+/// some NFS/FUSE mounts) still gets the record, with whatever mode it gives.
+pub(crate) fn atomic_write_record(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
-    atomic_write_record_with(path, bytes, |file, bytes| file.write_all(bytes))
+    atomic_write_record_with(
+        path,
+        bytes,
+        |file, bytes| file.write_all(bytes),
+        set_record_mode,
+    )
 }
 
-/// [`atomic_write_record`] with the write injected, so the cleanup is
-/// testable.
+/// Mode 0644 on a record temporary (a no-op off unix).
+fn set_record_mode(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o644))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Ok(())
+    }
+}
+
+/// [`atomic_write_record`] with the write and the chmod injected, so the
+/// cleanup and the chmod's best-effort handling are testable.
 fn atomic_write_record_with(
     path: &Path,
     bytes: &[u8],
     write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+    chmod: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
 ) -> Result<()> {
     let dir = path.parent().context("path has no parent directory")?;
     std::fs::create_dir_all(dir).ok();
@@ -322,6 +410,27 @@ fn atomic_write_record_with(
     let written = std::fs::File::create(&tmp)
         .context("create temp for atomic write")
         .and_then(|mut f| {
+            // The temporary replaces the record, so it must be readable by
+            // whoever read the old one. `File::create` gives `0666 & ~umask`
+            // and the writer's uid: under `sudo -E freenet update` with a
+            // 077 umask that would turn the user's record into a root-owned
+            // 0600 file their node cannot read, and an unreadable failure
+            // counter reads as a lockout (#4196 does the same for the
+            // service file). Ownership is not changed: a root writer in a
+            // directory owned by someone else still leaves a root-owned,
+            // world-readable record.
+            //
+            // Best-effort: a filesystem that refuses chmod must not fail
+            // every record write. The cooldown and download budget have no
+            // fallback, and a failed cooldown write exits the node each
+            // check with no backoff.
+            if let Err(e) = chmod(&f) {
+                tracing::debug!(
+                    path = %tmp.display(),
+                    error = %e,
+                    "could not set mode of record temp; keeping the default"
+                );
+            }
             write(&mut f, bytes).context("write temp for atomic write")?;
             f.sync_all().context("fsync temp for atomic write")
         });
@@ -340,8 +449,18 @@ fn atomic_write_record_with(
 
 /// Every file [`atomic_write_record`] writes in the state directory. Only
 /// their temporaries are swept; `record_writes_name_only_swept_files` keeps
-/// this list complete.
-const RECORD_FILES: [&str; 2] = [UPDATE_COOLDOWN_FILE, DOWNLOAD_BUDGET_FILE];
+/// this list complete. Two are the #3934 lockout files, written from
+/// `auto_update` (#5763), then the auto-update opt-out record written by
+/// `freenet network` (#6664), and last the running-node record a node started
+/// by systemd writes for its post-stop run (#6700).
+const RECORD_FILES: [&str; 6] = [
+    UPDATE_COOLDOWN_FILE,
+    DOWNLOAD_BUDGET_FILE,
+    super::auto_update::UPDATE_FAILURES_FILE,
+    super::auto_update::LOCKOUT_RETRY_FILE,
+    super::auto_update::AUTO_UPDATE_OPT_OUT_FILE,
+    RUNNING_NODE_FILE,
+];
 /// How old a temporary must be before the sweep removes it: far longer than
 /// any write takes, so a write in progress in another process is never hit.
 const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
@@ -537,10 +656,8 @@ pub(crate) fn prepare_known_good_for_install_at(
         // so the CURRENT binary is the real known-good. Without this, the next
         // update would carry forward the stale older blob/label and a later
         // rollback would skip over the actual immediately-previous good version.
-        let fresh_enough =
-            now_unix().saturating_sub(existing.installed_at_unix) <= PROBATION_MAX_AGE_SECS;
         if existing.new_version == current_version
-            && fresh_enough
+            && !probation_expired(&existing, now_unix())
             && dir.join(KNOWN_GOOD_BINARY_FILE).exists()
         {
             return Ok((
@@ -615,6 +732,12 @@ pub(crate) fn begin_probation_at(
 
 /// Read the current probation marker, if any. A missing or unparseable marker
 /// is reported as "no probation" (we cannot safely act on a corrupt marker).
+///
+/// Test-only: production code that decides whether probation is ACTIVE reads
+/// [`read_unexpired_probation`] instead (#6667). Its one caller is a
+/// `#[cfg(unix)]` test in `auto_update.rs`, so it is gated the same way or the
+/// Windows test build fails on dead code.
+#[cfg(all(test, unix))]
 pub(crate) fn read_probation() -> Option<ProbationState> {
     read_probation_at(state_dir()?.as_path())
 }
@@ -622,6 +745,44 @@ pub(crate) fn read_probation() -> Option<ProbationState> {
 pub(crate) fn read_probation_at(dir: &Path) -> Option<ProbationState> {
     let raw = std::fs::read_to_string(dir.join(PROBATION_FILE)).ok()?;
     serde_json::from_str(&raw).ok()
+}
+
+/// Whether a marker is more than [`PROBATION_MAX_AGE_SECS`] old. The one age
+/// test every reader of the marker uses (#6667). A future-dated marker (clock
+/// stepped back after the install) is NOT expired, so it keeps rollback
+/// protection. One dated more than [`PROBATION_RESTAMP_AHEAD_SECS`] ahead is
+/// re-stamped by [`handle_post_stop_at`] so it cannot stay fresh forever; one
+/// less than that ahead keeps its real install time.
+pub(crate) fn probation_expired(state: &ProbationState, now_unix_secs: u64) -> bool {
+    now_unix_secs.saturating_sub(state.installed_at_unix) > PROBATION_MAX_AGE_SECS
+}
+
+/// How far ahead of the clock an install time must be before
+/// [`handle_post_stop_at`] treats it as implausible and re-stamps it to now.
+///
+/// A day, not a minute: ordinary RTC, timezone and dual-boot skew (up to about
+/// 14 h) must keep the real install time, so the marker stays live through the
+/// skew and has its correct age once NTP corrects the clock. Re-stamping such
+/// a marker to the skewed "now" would make it read as hours old after the
+/// correction and end probation early. Residual: a clock more than a day
+/// behind (an RTC reset to 1970 on a board with none) is re-stamped, and can
+/// lose rollback once NTP corrects it; the crash count is kept, so a loop that
+/// reaches the threshold before the clock syncs still rolls back.
+const PROBATION_RESTAMP_AHEAD_SECS: u64 = 24 * 3600;
+
+/// The probation marker, unless it has expired ([`probation_expired`]).
+///
+/// The in-process wrapper's probation gate reads this (#6667). It does not
+/// check the version: the wrapper's own version is not the stopped binary's
+/// when its post-update re-exec failed. The `freenet update` the gate starts
+/// runs the on-disk binary, and [`handle_post_stop_at`] clears a marker for
+/// another version there, on every stop status.
+pub(crate) fn read_unexpired_probation() -> Option<ProbationState> {
+    read_unexpired_probation_at(state_dir()?.as_path())
+}
+
+pub(crate) fn read_unexpired_probation_at(dir: &Path) -> Option<ProbationState> {
+    read_probation_at(dir).filter(|state| !probation_expired(state, now_unix()))
 }
 
 fn write_probation_at(dir: &Path, state: &ProbationState) -> Result<()> {
@@ -738,17 +899,38 @@ pub(crate) fn commit_announcement(
              which will also block capturing a rollback target for the next update. Check its \
              permissions and free space."
         )),
+        // Not silent: the commit timer otherwise announces every outcome that
+        // touches the marker, and an operator reading the journal after a
+        // manual update should see why this one did not.
+        CommitOutcome::KeptForLaterInstall { marker_version } => Some(format!(
+            "Freenet {current_version}: left the post-update probation marker for \
+             {marker_version} in place; it was installed after this process started, so it \
+             protects the binary that replaced this one (#6739)."
+        )),
         CommitOutcome::Nothing => None,
     }
 }
 
 /// Clear probation if the running version matches the marker (it has proven
 /// healthy). A marker for a DIFFERENT version is stale (e.g. an external install
-/// replaced the binary, or two binaries share a `$HOME`) and is also removed.
+/// replaced the binary, or two binaries share a `$HOME`) and is also removed,
+/// unless it was written after this process started (#6739): then this process
+/// is the one an install replaced, and the marker protects the new binary.
 ///
-/// Both outcomes DISARM rollback for the marker's version, so both are announced
-/// on stderr as well as through `tracing` — see [`commit_announcement`] for why
-/// stderr specifically.
+/// Committing and clearing a stale marker both DISARM rollback for the marker's
+/// version, so both are announced on stderr as well as through `tracing` — see
+/// [`commit_announcement`] for why stderr specifically. Keeping a later install's
+/// marker disarms nothing and is announced so the operator is not left guessing.
+///
+/// The #6739 keep only helps when the process making the decision has this
+/// fix: an older release still running when a fixed release is installed
+/// clears the new marker as before, so the fix protects upgrades FROM a release
+/// that contains it, as the #6700 record does.
+///
+/// The start time is this process's own ([`note_process_start`]), not the #6700
+/// `running_node.json` record's: that record is written only under systemd and
+/// is consumed or overwritten by other starts, while this decision is needed on
+/// every platform and concerns only this process.
 ///
 /// Reached only from the node's commit timer, so "survived the window ⇒
 /// committed" holds for a process that actually ran the network. A node parked
@@ -759,6 +941,14 @@ pub(crate) fn commit_announcement(
 /// evidence the mechanism does not have.
 pub fn commit_probation(current_version: &str) {
     if let Some(dir) = state_dir() {
+        commit_probation_in(dir.as_path(), current_version);
+    }
+}
+
+/// [`commit_probation`] for a given state directory, with this process's
+/// recorded start time. Split out so a test can drive the real wiring.
+fn commit_probation_in(dir: &Path, current_version: &str) {
+    {
         // Ordering: transition, then log, then announce. The stderr write goes
         // LAST because it is the only step that can fail or block.
         //
@@ -777,7 +967,7 @@ pub fn commit_probation(current_version: &str) {
         // The message is built up front because the `match` below consumes
         // `outcome`; building a string cannot fail, so doing it early costs
         // nothing.
-        let outcome = commit_probation_at(dir.as_path(), current_version);
+        let outcome = commit_probation_at(dir, current_version, process_started_at_unix());
         let announcement = commit_announcement(&outcome, current_version);
         match outcome {
             CommitOutcome::Committed => tracing::info!(
@@ -812,6 +1002,12 @@ pub fn commit_probation(current_version: &str) {
                 "A stale probation marker for another version could not be removed; rollback is \
                  not armed for the running version, but the state directory is not writable."
             ),
+            CommitOutcome::KeptForLaterInstall { marker_version } => tracing::info!(
+                running = current_version,
+                marker = %marker_version,
+                "Left the probation marker of a version installed after this process started \
+                 (#6739)."
+            ),
             CommitOutcome::Nothing => {}
         }
         if let Some(line) = announcement {
@@ -826,8 +1022,8 @@ pub fn commit_probation(current_version: &str) {
 /// error (EPIPE once the supervisor's reader is gone; a Windows child that
 /// inherited invalid standard handles), and [`commit_probation`] runs on a
 /// tokio worker. An observability line must never be able to take the process
-/// down: `panic = "abort"` sits commented out in `crates/core/Cargo.toml`, and
-/// under it an EPIPE at t=60s would abort the node, which exits non-zero, which
+/// down: if someone ever enabled `panic = "abort"` in `[profile.release]`,
+/// an EPIPE at t=60s would abort the node, which exits non-zero, which
 /// the post-stop handler scores as a probation CRASH. Three of those roll the
 /// node back, so the announcement of a successful commit would itself have
 /// caused the rollback it reports disarming.
@@ -871,11 +1067,19 @@ pub(crate) enum CommitOutcome {
         marker_version: String,
         error: String,
     },
+    /// A marker for a DIFFERENT version was left in place because it was
+    /// installed after this process started (#6739): this process is the one
+    /// the install replaced, and the marker protects the binary now on disk.
+    KeptForLaterInstall { marker_version: String },
     /// No probation marker present.
     Nothing,
 }
 
-pub(crate) fn commit_probation_at(dir: &Path, current_version: &str) -> CommitOutcome {
+pub(crate) fn commit_probation_at(
+    dir: &Path,
+    current_version: &str,
+    process_started_at_unix: Option<u64>,
+) -> CommitOutcome {
     match read_probation_at(dir) {
         Some(state) if state.new_version == current_version => match remove_probation_at(dir) {
             Ok(()) => CommitOutcome::Committed,
@@ -884,9 +1088,26 @@ pub(crate) fn commit_probation_at(dir: &Path, current_version: &str) -> CommitOu
                 error: e.to_string(),
             },
         },
+        // #6739: a marker for another version written AFTER this process
+        // started belongs to an install that replaced this process's binary
+        // while it ran (a manual `freenet update` inside the first
+        // COMMIT_HEALTHY_UPTIME_SECS). It protects the binary on disk, which
+        // has not run yet, so it is not stale. Equal seconds keep it: keeping a
+        // stale marker costs at most its PROBATION_MAX_AGE_SECS TTL, removing a
+        // live one leaves that release with no rollback at all. An unknown
+        // start time clears it as before.
+        Some(state)
+            if process_started_at_unix
+                .is_some_and(|started| started <= state.installed_at_unix) =>
+        {
+            CommitOutcome::KeptForLaterInstall {
+                marker_version: state.new_version,
+            }
+        }
         Some(state) => {
-            // Running a different version healthily than the marker describes:
-            // the marker can no longer protect anything, so drop it.
+            // Running a different version healthily than the marker describes,
+            // and this process started after that marker was written: the
+            // marker can no longer protect anything, so drop it.
             match remove_probation_at(dir) {
                 Ok(()) => CommitOutcome::ClearedStale {
                     marker_version: state.new_version,
@@ -1270,7 +1491,7 @@ const RECORD_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(1
 /// [`RECORD_LOCK_FILE`]. Unlocked, concurrent writers lose each other's
 /// increments. Fails open: if the lock cannot be taken within
 /// [`RECORD_LOCK_WAIT`], or at all, `f` runs anyway.
-fn with_record_lock<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+pub(crate) fn with_record_lock<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
     // Serialises this process's writers, which a record lock cannot, and
     // keeps at most one descriptor of the lock file open here: closing a
     // second one would release the lock.
@@ -1739,62 +1960,366 @@ pub(crate) fn classify_stop(status: &str) -> StopClass {
         // 42 is ambiguous and we choose not-a-crash to avoid a spurious
         // backward rollback (see module docs).
         "42" => StopClass::NotCrash,
+        // 46 = EXIT_CODE_UPDATE_TASK_ENDED: the update-check task panicked
+        // (#5974). Not a crash: such a panic can come from the environment (a
+        // malformed GitHub response, a corrupt state file) and would then recur
+        // on every start of a good release, so counting it could roll back and
+        // pin that release. Supervisors still restart the node with backoff;
+        // where a post-stop `freenet update` runs for it (not after every exit
+        // under the in-process wrapper, see the module docs), it takes the
+        // ordinary update flow.
+        "46" => StopClass::NotCrash,
+        // 47 = EXIT_CODE_PORT_IN_USE: the client API port is held by another
+        // (non-Freenet) program on the host. Not a crash of this release: an
+        // environment port conflict would otherwise roll back and pin a good
+        // release during probation.
+        "47" => StopClass::NotCrash,
         // 45 (fast crash), 1, 101, 134/137/139, signal names (SEGV/ABRT/KILL),
         // or any other/unrecognized status -> a crash.
         _ => StopClass::Crash,
     }
 }
 
-/// Handle a post-stop `freenet update` invocation for crash-loop rollback.
+// ── Version of the process that stopped (#6700) ────────────────────────────
+
+/// The environment variable systemd sets to a unit's invocation ID (systemd
+/// 232 and later). systemd assigns a new ID every time it starts the unit,
+/// including each automatic restart, and the unit's `ExecStopPost` commands
+/// run with the ID of the main process that just stopped (measured on systemd
+/// 255 with a `Restart=on-failure` unit: every restart had a fresh ID, and
+/// each `ExecStopPost` saw the ID of the run it followed).
+pub(crate) const INVOCATION_ID_ENV_VAR: &str = "INVOCATION_ID";
+
+/// Record of the `freenet network` process a systemd unit started directly,
+/// written by that process at start ([`record_running_node`]) and read once by
+/// the post-stop `freenet update` of the same unit run
+/// ([`take_running_node_record_at`]).
 ///
-/// `status` is the forwarded `$EXIT_STATUS`; `current_version` is the version of
-/// the binary that just stopped. No network call is made, so the crash count is
-/// recorded even when GitHub is unreachable.
-pub(crate) fn handle_post_stop(status: &str, current_version: &str) -> PostStopOutcome {
-    match state_dir() {
-        Some(dir) => handle_post_stop_at(dir.as_path(), status, current_version),
-        None => PostStopOutcome::Proceed,
+/// It exists because the post-stop run is the binary now ON DISK, which is not
+/// the stopped process's binary after a manual `freenet update` replaced it
+/// (#6700). Without it, a crash of the old process counts against the new
+/// version's probation. Written with [`atomic_write_record`] (unique temporary
+/// names) because two units sharing a state directory may both write it.
+///
+/// Two departures from the sibling records, both deliberate and both failing
+/// toward counting the crash:
+/// - It is written as the first act of `freenet network`, BEFORE the node
+///   learns whether it holds its port, so that a crash anywhere in startup
+///   finds a record. A duplicate start that loses with exit 43 therefore
+///   replaces the running instance's record (unlike the #6664 opt-out record,
+///   which a losing start must not write). The running instance's later crash
+///   then finds no matching record and is counted, as before #6700.
+/// - Removing it, at start and when the post-stop run consumes it, does not
+///   take the record lock. Every interleaving of two units sharing a state
+///   directory ends with a missing or non-matching record, which counts.
+const RUNNING_NODE_FILE: &str = "running_node.json";
+
+/// The contents of [`RUNNING_NODE_FILE`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RunningNodeRecord {
+    /// `build_info::VERSION` of the process that wrote the record, the same
+    /// string the probation marker's `new_version` is compared with.
+    pub version: String,
+    /// The systemd invocation ID of the unit run that started the process.
+    pub invocation_id: String,
+    /// Unix seconds when the process wrote the record.
+    pub started_at_unix: u64,
+}
+
+/// Whether `id` looks like a systemd invocation ID: 32 LOWERCASE hex digits,
+/// the only form systemd writes (`sd_id128_to_string`). Anything else,
+/// including uppercase, is treated as no ID, so nothing is recorded or
+/// matched and the crash counts as before.
+fn is_invocation_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether a node start should write [`RUNNING_NODE_FILE`]: only when systemd
+/// started this process directly as a unit's main process (its parent is
+/// `systemd`, the system manager or a user manager) and gave it an invocation
+/// ID.
+///
+/// The parent check is what makes the invocation ID identify ONE process. A
+/// shell supervisor inside a unit (`nix/freenet-node.sh`) restarts the node
+/// many times within one unit run, so every node it starts carries the same
+/// ID, and a record left by an earlier node would be indistinguishable from
+/// one written by the node that just stopped. Those supervisors write nothing
+/// and keep the pre-#6700 behaviour. The match is on the parent's process
+/// name, exactly `systemd`: a parent named `systemd-run` or any other
+/// `systemd*` name does not qualify. (A node started BY `systemd-run` has the
+/// manager as its parent and does qualify; its transient unit has no
+/// `ExecStopPost`, so the record is never read, and the next qualifying start
+/// removes it.)
+pub(crate) fn should_record_running_node(
+    invocation_id: Option<&str>,
+    parent_name: Option<&str>,
+) -> bool {
+    invocation_id.is_some_and(is_invocation_id) && parent_name == Some("systemd")
+}
+
+/// A process name as read from `/proc/<pid>/comm`: the file ends in one
+/// newline, which is not part of the name. Only the Linux parent lookup reads
+/// `/proc`; the tests exercise it on every platform.
+#[cfg(any(target_os = "linux", test))]
+fn parse_comm(raw: &str) -> &str {
+    raw.strip_suffix('\n').unwrap_or(raw)
+}
+
+/// The command name of this process's parent (`/proc/<ppid>/comm`), Linux only.
+fn parent_process_name() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let ppid = std::os::unix::process::parent_id();
+        let comm = std::fs::read_to_string(format!("/proc/{ppid}/comm")).ok()?;
+        Some(parse_comm(&comm).to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
     }
 }
 
+/// Record this `freenet network` process's version for the post-stop run of
+/// the same systemd unit run (#6700). A no-op unless
+/// [`should_record_running_node`] holds.
+///
+/// Best effort: a missing record makes the post-stop run count a crash
+/// exactly as it did before this record existed, so a failed write can only
+/// fall back to that behaviour. The failure goes to stderr (the journal under
+/// systemd) because this runs before the node installs its logger, where a
+/// `tracing` event would be dropped.
+pub fn record_running_node(version: &str) {
+    let invocation_id = std::env::var(INVOCATION_ID_ENV_VAR).ok();
+    let Some(dir) = state_dir() else {
+        return;
+    };
+    if let Err(e) = record_running_node_with(
+        &dir,
+        version,
+        invocation_id.as_deref(),
+        parent_process_name().as_deref(),
+        now_unix(),
+    ) {
+        announce(
+            &mut std::io::stderr(),
+            &format!(
+                "Freenet {version}: could not record the running version for the update run \
+                 systemd starts after this node stops ({e:#}). A crash of this process after \
+                 a manual update will count against the newly installed version's \
+                 post-update probation (#6700). Check the permissions and free space on the \
+                 Freenet state directory."
+            ),
+        );
+    }
+}
+
+/// [`record_running_node`] with its inputs explicit. `Ok(false)` when this
+/// process does not qualify ([`should_record_running_node`]) and nothing was
+/// touched, `Ok(true)` when the record was written.
+///
+/// Any record already present is removed BEFORE the new one is written. It
+/// cannot be this process's own, and a record that a clean stop left behind
+/// (the unit's `ExecStopPost` skips statuses 0, 43, and 47 and an operator stop,
+/// so nothing consumes it) must not outlive a start. Removing it first means
+/// that when the write fails, which a full disk does while an unlink still
+/// succeeds, the post-stop run finds no record and counts the crash, rather
+/// than a stale one that could match if systemd ever reused an invocation ID.
+/// A PID check against `$MAINPID` would also close that, but systemd does not
+/// set `$MAINPID` for `ExecStopPost` (measured on systemd 255), so it is not
+/// available where the record is read.
+pub(crate) fn record_running_node_with(
+    dir: &Path,
+    version: &str,
+    invocation_id: Option<&str>,
+    parent_name: Option<&str>,
+    now_unix_secs: u64,
+) -> Result<bool> {
+    let Some(invocation_id) =
+        invocation_id.filter(|_| should_record_running_node(invocation_id, parent_name))
+    else {
+        return Ok(false);
+    };
+    replace_running_node_record(dir, || {
+        record_running_node_at(dir, version, invocation_id, now_unix_secs)
+    })?;
+    Ok(true)
+}
+
+/// Remove any existing running-node record, then run `write`. Split out so a
+/// failed write is testable: the old record must be gone even then.
+fn replace_running_node_record(dir: &Path, write: impl FnOnce() -> Result<()>) -> Result<()> {
+    match std::fs::remove_file(dir.join(RUNNING_NODE_FILE)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("remove the previous running-node record"),
+    }
+    write()
+}
+
+pub(crate) fn record_running_node_at(
+    dir: &Path,
+    version: &str,
+    invocation_id: &str,
+    now_unix_secs: u64,
+) -> Result<()> {
+    let record = RunningNodeRecord {
+        version: version.to_string(),
+        invocation_id: invocation_id.to_string(),
+        started_at_unix: now_unix_secs,
+    };
+    let raw = serde_json::to_vec(&record).context("serialize running-node record")?;
+    atomic_write_record(&dir.join(RUNNING_NODE_FILE), &raw)
+}
+
+/// The record of the process that just stopped, if `dir` holds one written
+/// under `invocation_id`, the post-stop run's own systemd invocation ID.
+///
+/// A missing, unreadable or corrupt record, a record from another unit run, or
+/// no invocation ID at all, all return `None`: the stopped process's version
+/// is unknown and the caller counts the stop as before. A matching record is
+/// removed (consumed), so it can describe at most one stop; if the removal
+/// fails this also returns `None`, because a record that cannot be consumed
+/// could be matched again.
+///
+/// The record is a hint, never authoritative: it can only stop a crash from
+/// being counted, and only under the two conditions in [`handle_post_stop_at`].
+pub(crate) fn take_running_node_record_at(
+    dir: &Path,
+    invocation_id: Option<&str>,
+) -> Option<RunningNodeRecord> {
+    let invocation_id = invocation_id.filter(|id| is_invocation_id(id))?;
+    let path = dir.join(RUNNING_NODE_FILE);
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let record: RunningNodeRecord = serde_json::from_str(&raw).ok()?;
+    if record.invocation_id != invocation_id {
+        return None;
+    }
+    std::fs::remove_file(&path).ok()?;
+    Some(record)
+}
+
+/// Handle a post-stop `freenet update` invocation for crash-loop rollback.
+///
+/// `status` is the forwarded `$EXIT_STATUS`; `current_version` is the version
+/// of the binary now on disk, which is the stopped process's binary unless an
+/// install replaced it while that process ran (#6700). No network call is
+/// made, so the crash count is recorded even when GitHub is unreachable.
+fn is_port_in_use_status(status: &str) -> bool {
+    status.trim() == super::auto_update::EXIT_CODE_PORT_IN_USE.to_string()
+}
+
+pub(crate) fn handle_post_stop(status: &str, current_version: &str) -> PostStopOutcome {
+    match state_dir() {
+        Some(dir) => handle_post_stop_with(
+            dir.as_path(),
+            std::env::var(INVOCATION_ID_ENV_VAR).ok().as_deref(),
+            status,
+            current_version,
+        ),
+        None => {
+            if is_port_in_use_status(status) {
+                PostStopOutcome::PortInUse
+            } else {
+                PostStopOutcome::Proceed
+            }
+        }
+    }
+}
+
+/// [`handle_post_stop`] with the state dir and this run's invocation ID
+/// explicit: takes (consumes) the stopped process's record, on every stop
+/// status, then decides.
+pub(crate) fn handle_post_stop_with(
+    dir: &Path,
+    invocation_id: Option<&str>,
+    status: &str,
+    current_version: &str,
+) -> PostStopOutcome {
+    let stopped = take_running_node_record_at(dir, invocation_id);
+    handle_post_stop_at(dir, status, current_version, stopped.as_ref())
+}
+
+/// `stopped` is the record the stopped process wrote at start
+/// ([`take_running_node_record_at`]), or `None` when its version is unknown.
 pub(crate) fn handle_post_stop_at(
     dir: &Path,
     status: &str,
     current_version: &str,
+    stopped: Option<&RunningNodeRecord>,
 ) -> PostStopOutcome {
+    // Stale-marker GC runs BEFORE the crash classification, on every stop
+    // status (#6667): the in-process wrapper starts this run whenever an
+    // unexpired marker exists, so a stale marker kept by a not-a-crash stop
+    // would send every later stop down the probation path.
+    let mut marker = read_probation_at(dir);
+    if let Some(state) = &mut marker {
+        let now = now_unix();
+        // A marker for a different version than the one that just stopped is
+        // stale (e.g. an external install changed the binary). GC discipline
+        // (S5): one past the max age means the version has been around far
+        // longer than any boot-wedge would survive, so a much-later transient
+        // crash must not roll it back.
+        //
+        // A failed unlink is tolerable HERE, unlike in `commit_probation_at`:
+        // nothing is announced, and the next stop re-reads the marker and takes
+        // this same branch again, so the removal effectively retries. Reporting
+        // it would need an output channel this process does not have — see #5244.
+        if state.new_version != current_version || probation_expired(state, now) {
+            let _retried_next_stop = remove_probation_at(dir);
+            return if is_port_in_use_status(status) {
+                PostStopOutcome::PortInUse
+            } else {
+                PostStopOutcome::Proceed
+            };
+        }
+        // An install time implausibly far ahead of the clock (a corrupt value,
+        // or a clock reset by more than a day) is re-stamped to now, keeping the
+        // crash count and rollback target: protection lasts at most one more max
+        // age, not forever. Best effort; a failed write is retried on the next
+        // stop. See PROBATION_RESTAMP_AHEAD_SECS for why the bar is a day.
+        if state.installed_at_unix > now.saturating_add(PROBATION_RESTAMP_AHEAD_SECS) {
+            state.installed_at_unix = now;
+            let _retried_next_stop = write_probation_at(dir, state);
+        }
+    }
+
+    // Port occupied by another program (exit 47): never a crash and never a
+    // reason to hit GitHub or reinstall, even when invoked by a pre-PR
+    // supervisor that does not yet skip 47 in its post-stop hook.
+    if is_port_in_use_status(status) {
+        return PostStopOutcome::PortInUse;
+    }
+
     // A clean or voluntary-update stop is never a crash: run the normal flow
     // (which, for a real update-needed 42, performs the forward update).
     if classify_stop(status) == StopClass::NotCrash {
         return PostStopOutcome::Proceed;
     }
 
-    let Some(mut state) = read_probation_at(dir) else {
+    let Some(mut state) = marker else {
         // Crash of a version that is NOT on probation (e.g. a long-running,
         // committed version hit a transient fault): let the caller run the
         // ordinary update flow (#4549 self-heal), don't roll back.
         return PostStopOutcome::Proceed;
     };
 
-    if state.new_version != current_version {
-        // The marker describes a different version than the one that just
-        // stopped — stale (e.g. an external install changed the binary). Drop
-        // it and fall through to the normal flow rather than acting on it.
-        //
-        // A failed unlink is tolerable HERE, unlike in `commit_probation_at`:
-        // nothing is announced, and the next stop re-reads the marker and takes
-        // this same branch again, so the removal effectively retries. Reporting
-        // it would need an output channel this process does not have — see #5244.
-        let _retried_next_stop = remove_probation_at(dir);
-        return PostStopOutcome::Proceed;
-    }
-
-    // GC discipline (S5): a marker older than the max age means the version has
-    // been around far longer than any boot-wedge would survive. Treat as
-    // committed/stale so a much-later transient crash can't trigger a rollback.
-    if now_unix().saturating_sub(state.installed_at_unix) > PROBATION_MAX_AGE_SECS {
-        // Same as above: not announced, and re-attempted on the next stop.
-        let _retried_next_stop = remove_probation_at(dir);
-        return PostStopOutcome::Proceed;
+    // #6700: `current_version` is the binary on disk. After an install that
+    // replaced a RUNNING process, the process that stopped is the old one, and
+    // its crash says nothing about the version on probation, which never ran.
+    // Both conditions must hold: the stopped process ran another version, and
+    // it started no later than the install (the process an install replaces
+    // started before it). Anything else, including no record at all, counts
+    // the crash as before. The marker is left untouched so the new version's
+    // own probation proceeds normally.
+    if let Some(stopped) = stopped {
+        if stopped.version != state.new_version
+            && stopped.started_at_unix <= state.installed_at_unix
+        {
+            return PostStopOutcome::NotChargedToProbation {
+                stopped_version: stopped.version.clone(),
+                probation_version: state.new_version,
+            };
+        }
     }
 
     // In probation and the probationary version crashed without committing →
@@ -1984,6 +2509,29 @@ fn set_executable(path: &Path) {
     }
 }
 
+/// When this process started, for [`commit_probation`] (#6739). Set once by
+/// [`note_process_start`]; unset means "unknown", which keeps the behaviour
+/// from before #6739.
+static PROCESS_STARTED_AT_UNIX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// Record this process's start time. Called first in `freenet_main`, so an
+/// install that lands after it is always seen as later than this process. The
+/// first call wins. A clock that cannot be read leaves the time unknown rather
+/// than 0, since 0 would keep every other-version marker.
+///
+/// A clock that is wrong when the process starts (behind real time and then
+/// stepped forward) can keep a marker that is really stale. That costs at most
+/// the marker's TTL, and the next post-stop run by another version removes it.
+pub fn note_process_start() {
+    if let Ok(since_epoch) = SystemTime::now().duration_since(UNIX_EPOCH) {
+        let _already = PROCESS_STARTED_AT_UNIX.set(since_epoch.as_secs());
+    }
+}
+
+fn process_started_at_unix() -> Option<u64> {
+    PROCESS_STARTED_AT_UNIX.get().copied()
+}
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2032,9 +2580,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_update_task_end_is_not_a_crash() {
+        // #5974: the node exits this code when its update-check task panics.
+        // A panic caused by the environment recurs on every start, so counting
+        // it would roll back and pin a good release.
+        let code = super::super::auto_update::EXIT_CODE_UPDATE_TASK_ENDED;
+        assert_eq!(code, 46);
+        assert_eq!(
+            classify_stop(&code.to_string()),
+            StopClass::NotCrash,
+            "exit {code}"
+        );
+        // It must stay distinct from every other node and updater code, so
+        // no supervisor branch meant for one of those catches it.
+        for taken in [0, 1, 2, 42, 43, 44, 45, 47, 101] {
+            assert_ne!(code, taken);
+        }
+    }
+
+    #[test]
+    fn port_in_use_is_not_a_crash() {
+        let code = super::super::auto_update::EXIT_CODE_PORT_IN_USE;
+        assert_eq!(code, 47);
+        assert_eq!(
+            classify_stop(&code.to_string()),
+            StopClass::NotCrash,
+            "exit {code}"
+        );
+        for taken in [0, 1, 2, 42, 43, 44, 45, 46, 101] {
+            assert_ne!(code, taken);
+        }
+    }
+
+    #[test]
     fn classify_stop_crash_vs_not() {
         // Clean / voluntary-update / already-running: never a crash.
-        for s in ["0", "2", "42", "43", "44", " 42 ", "0\n"] {
+        for s in ["0", "2", "42", "43", "44", "46", "47", " 42 ", "0\n"] {
             assert_eq!(classify_stop(s), StopClass::NotCrash, "status {s:?}");
         }
         // Fast crash, panics, signals (numeric and name), early errors, unknown.
@@ -2061,10 +2642,16 @@ pub(crate) mod tests {
         assert_eq!(state.rollback_sha256.len(), 64);
 
         // Committing the matching version clears the marker.
-        assert_eq!(commit_probation_at(dir, "0.2.84"), CommitOutcome::Committed);
+        assert_eq!(
+            commit_probation_at(dir, "0.2.84", None),
+            CommitOutcome::Committed
+        );
         assert!(read_probation_at(dir).is_none());
         // Idempotent.
-        assert_eq!(commit_probation_at(dir, "0.2.84"), CommitOutcome::Nothing);
+        assert_eq!(
+            commit_probation_at(dir, "0.2.84", None),
+            CommitOutcome::Nothing
+        );
     }
 
     /// Both marker-clearing outcomes MUST announce themselves, and `Nothing`
@@ -2198,7 +2785,7 @@ pub(crate) mod tests {
         };
         begin_probation_at(dir.path(), "0.2.133", "0.2.132", &live, &meta).unwrap();
         assert_eq!(
-            handle_post_stop_at(dir.path(), "101", "0.2.134"),
+            handle_post_stop_at(dir.path(), "101", "0.2.134", None),
             PostStopOutcome::Proceed,
             "a crash of a version the marker does not name must not be counted; if this ever \
              changes, the StaleClearFailed wording above becomes the lie it was written to remove"
@@ -2215,9 +2802,9 @@ pub(crate) mod tests {
     /// `commit_probation` runs on a tokio worker from `bin/freenet.rs`'s commit
     /// timer, and the panicking form this replaced (`eprintln!`) would unwind it
     /// on EPIPE — which happens once a supervisor's reader is gone, and on a
-    /// Windows child that inherited invalid standard handles. With
-    /// `panic = "abort"` (commented out one line away in `crates/core/
-    /// Cargo.toml`) that unwind becomes a process abort at t=60s: a non-zero
+    /// Windows child that inherited invalid standard handles. If someone ever
+    /// enabled `panic = "abort"` in `[profile.release]`, that unwind would
+    /// become a process abort at t=60s: a non-zero
     /// exit, scored by `handle_post_stop_at` as a probation crash, three of
     /// which roll the node back. The line announcing a successful commit would
     /// have caused the rollback it reports disarming.
@@ -2337,7 +2924,7 @@ pub(crate) mod tests {
             "a missing marker means the post-condition already holds"
         );
         assert_eq!(
-            commit_probation_at(dir.path(), "0.2.123"),
+            commit_probation_at(dir.path(), "0.2.123", None),
             CommitOutcome::Nothing
         );
     }
@@ -2380,10 +2967,10 @@ pub(crate) mod tests {
         perms.set_mode(0o555);
         std::fs::set_permissions(dir.path(), perms).unwrap();
 
-        let outcome = commit_probation_at(dir.path(), "0.2.123");
+        let outcome = commit_probation_at(dir.path(), "0.2.123", None);
         // Same locked directory, same unremovable marker, but now the marker
         // names a version we are NOT running — the stale arm.
-        let stale_outcome = commit_probation_at(dir.path(), "0.2.124");
+        let stale_outcome = commit_probation_at(dir.path(), "0.2.124", None);
 
         // Restore before asserting so a failure cannot leave an undeletable
         // tempdir behind.
@@ -2398,6 +2985,7 @@ pub(crate) mod tests {
             other @ (CommitOutcome::Committed
             | CommitOutcome::ClearedStale { .. }
             | CommitOutcome::CommitFailed { .. }
+            | CommitOutcome::KeptForLaterInstall { .. }
             | CommitOutcome::Nothing) => panic!(
                 "an unremovable marker for ANOTHER version must report as StaleClearFailed: \
                  reporting it as CommitFailed announces a probation this version never sat and \
@@ -2419,6 +3007,7 @@ pub(crate) mod tests {
             other @ (CommitOutcome::Committed
             | CommitOutcome::ClearedStale { .. }
             | CommitOutcome::StaleClearFailed { .. }
+            | CommitOutcome::KeptForLaterInstall { .. }
             | CommitOutcome::Nothing) => panic!(
                 "an unremovable marker must NOT report as committed — rollback is still armed. \
                  Got: {other:?}"
@@ -2474,12 +3063,154 @@ pub(crate) mod tests {
         let dir = tmp.path();
         setup_probation(dir, "0.2.84", "0.2.83");
         // A different version is running healthily → stale marker removed.
-        let CommitOutcome::ClearedStale { marker_version } = commit_probation_at(dir, "0.2.85")
+        let CommitOutcome::ClearedStale { marker_version } =
+            commit_probation_at(dir, "0.2.85", None)
         else {
             panic!("expected ClearedStale");
         };
         assert_eq!(marker_version, "0.2.84");
         assert!(read_probation_at(dir).is_none());
+    }
+
+    /// #6739: the commit timer of the OLD process fires after an install of a
+    /// newer version landed inside its first window. It must leave that
+    /// version's marker armed, so the new version's own crash loop still rolls
+    /// back. Before the fix this returned `ClearedStale` and the rollback below
+    /// found no marker.
+    #[test]
+    fn an_old_process_keeps_the_marker_of_a_version_installed_while_it_ran() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let live = setup_probation(dir, "0.2.84", "0.2.83");
+        let installed = read_probation_at(dir).unwrap().installed_at_unix;
+        // Started before the install, and in the same second (kept: a stale
+        // marker costs at most its TTL, a removed live one costs the rollback).
+        for started in [installed - 30, installed] {
+            assert_eq!(
+                commit_probation_at(dir, "0.2.83", Some(started)),
+                CommitOutcome::KeptForLaterInstall {
+                    marker_version: "0.2.84".to_string()
+                },
+                "started {started}, installed {installed}"
+            );
+        }
+        let marker = read_probation_at(dir).expect("the marker for 0.2.84 must survive");
+        assert_eq!(marker.new_version, "0.2.84");
+        assert_eq!(marker.crash_count, 0);
+
+        for expected in 1..ROLLBACK_CRASH_THRESHOLD {
+            assert_eq!(
+                handle_post_stop_at(dir, "101", "0.2.84", None),
+                PostStopOutcome::CrashRecorded {
+                    crash_count: expected
+                }
+            );
+        }
+        assert!(matches!(
+            handle_post_stop_at(dir, "101", "0.2.84", None),
+            PostStopOutcome::RolledBack { .. }
+        ));
+        assert_eq!(std::fs::read(&live).unwrap(), b"GOOD-BINARY");
+    }
+
+    /// The stale case #6739 must not break: a process of another version that
+    /// started AFTER the marker was written (an external install over the new
+    /// binary, two binaries sharing a state directory) still clears it, and an
+    /// unknown start time keeps the behaviour from before #6739.
+    #[test]
+    fn a_marker_older_than_the_process_or_of_unknown_age_is_still_cleared() {
+        // Started this many seconds after the install, or unknown.
+        for after_install in [Some(1u64), Some(PROBATION_MAX_AGE_SECS), None] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            setup_probation(dir, "0.2.84", "0.2.83");
+            let installed = read_probation_at(dir).unwrap().installed_at_unix;
+            let started = after_install.map(|secs| installed + secs);
+            assert_eq!(
+                commit_probation_at(dir, "0.2.85", started),
+                CommitOutcome::ClearedStale {
+                    marker_version: "0.2.84".to_string()
+                },
+                "{started:?}"
+            );
+            assert!(read_probation_at(dir).is_none());
+        }
+    }
+
+    /// The real wiring: `note_process_start` records a start time between two
+    /// clock reads and keeps the first one, and `commit_probation_in` (what the
+    /// node's commit timer reaches) decides with it. The only test that touches
+    /// the process-global start time, so plain `cargo test` cannot race it.
+    #[test]
+    fn the_commit_timer_decides_with_the_recorded_process_start() {
+        let before = now_unix();
+        note_process_start();
+        let after = now_unix();
+        let started = process_started_at_unix().expect("start time recorded");
+        assert!(
+            (before..=after).contains(&started),
+            "{before} <= {started} <= {after}"
+        );
+        note_process_start();
+        assert_eq!(process_started_at_unix(), Some(started), "first call wins");
+
+        // Installed at or after the start: kept for the new binary.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        setup_probation(dir, "0.2.84", "0.2.83");
+        set_installed_at(dir, started);
+        commit_probation_in(dir, "0.2.85");
+        assert_eq!(
+            read_probation_at(dir).map(|m| m.new_version),
+            Some("0.2.84".to_string()),
+            "a marker installed after this process started must be kept"
+        );
+
+        // Installed before the start: stale, cleared as before.
+        set_installed_at(dir, started - 1);
+        commit_probation_in(dir, "0.2.85");
+        assert!(
+            read_probation_at(dir).is_none(),
+            "an older marker is cleared"
+        );
+    }
+
+    /// The version on probation commits whatever its start time says: #6739
+    /// only changes the other-version arm.
+    #[test]
+    fn the_running_version_commits_whatever_its_start_time() {
+        for offset in [None, Some(-30i64), Some(0), Some(30)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            setup_probation(dir, "0.2.84", "0.2.83");
+            let installed = read_probation_at(dir).unwrap().installed_at_unix;
+            let started = offset.map(|o| installed.saturating_add_signed(o));
+            assert_eq!(
+                commit_probation_at(dir, "0.2.84", started),
+                CommitOutcome::Committed,
+                "{offset:?}"
+            );
+            assert!(read_probation_at(dir).is_none());
+        }
+    }
+
+    #[test]
+    fn a_kept_marker_is_announced_without_claiming_a_change() {
+        let line = commit_announcement(
+            &CommitOutcome::KeptForLaterInstall {
+                marker_version: "0.2.84".to_string(),
+            },
+            "0.2.83",
+        )
+        .expect("announced");
+        assert!(
+            line.contains("0.2.84") && line.contains("in place"),
+            "{line}"
+        );
+        assert!(
+            !line.contains("discarded") && !line.contains("disarmed"),
+            "{line}"
+        );
     }
 
     #[test]
@@ -2492,7 +3223,7 @@ pub(crate) mod tests {
         // exit code (101) to confirm the broadened crash detection (M1).
         for expected in 1..ROLLBACK_CRASH_THRESHOLD {
             let PostStopOutcome::CrashRecorded { crash_count } =
-                handle_post_stop_at(dir, "101", "0.2.84")
+                handle_post_stop_at(dir, "101", "0.2.84", None)
             else {
                 panic!("expected CrashRecorded({expected})");
             };
@@ -2506,7 +3237,7 @@ pub(crate) mod tests {
         let PostStopOutcome::RolledBack {
             restored_version,
             bad_version,
-        } = handle_post_stop_at(dir, "SEGV", "0.2.84")
+        } = handle_post_stop_at(dir, "SEGV", "0.2.84", None)
         else {
             panic!("expected RolledBack");
         };
@@ -2521,6 +3252,533 @@ pub(crate) mod tests {
         assert!(known_good_path(dir).exists());
     }
 
+    const INVOCATION: &str = "0123456789abcdef0123456789abcdef";
+
+    /// The record a node with `version` writes at start, `secs_before_install`
+    /// seconds before the probation marker in `dir` was written.
+    fn running_record(dir: &Path, version: &str, secs_before_install: i64) -> RunningNodeRecord {
+        let installed = read_probation_at(dir).unwrap().installed_at_unix;
+        RunningNodeRecord {
+            version: version.to_string(),
+            invocation_id: INVOCATION.to_string(),
+            started_at_unix: installed.saturating_add_signed(-secs_before_install),
+        }
+    }
+
+    /// #6700 regression. Under systemd a manual `freenet update` installs
+    /// 0.2.84 and arms its probation while the old 0.2.83 process is still
+    /// running. When that old process crashes, the unit's post-stop run is the
+    /// NEW binary, so `current_version` is 0.2.84 and matches the marker. The
+    /// crash must not be counted against 0.2.84, which never ran.
+    #[test]
+    fn a_crash_of_the_process_an_install_replaced_is_not_charged_to_the_new_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let live = setup_probation(dir, "0.2.84", "0.2.83");
+        let old = running_record(dir, "0.2.83", 600);
+
+        // More crashes than the threshold: none may count, none may roll back.
+        for _ in 0..=ROLLBACK_CRASH_THRESHOLD {
+            assert_eq!(
+                handle_post_stop_at(dir, "101", "0.2.84", Some(&old)),
+                PostStopOutcome::NotChargedToProbation {
+                    stopped_version: "0.2.83".to_string(),
+                    probation_version: "0.2.84".to_string(),
+                }
+            );
+        }
+        let marker = read_probation_at(dir).expect("the marker for 0.2.84 must survive");
+        assert_eq!(marker.new_version, "0.2.84");
+        assert_eq!(marker.crash_count, 0);
+        assert_eq!(std::fs::read(&live).unwrap(), b"BAD-BINARY");
+        assert!(read_known_bad_at(dir).is_none());
+
+        // 0.2.84's probation is intact: its own crashes still roll it back at
+        // the threshold, exactly as if the old process had never crashed.
+        let new = running_record(dir, "0.2.84", -5);
+        for expected in 1..ROLLBACK_CRASH_THRESHOLD {
+            assert_eq!(
+                handle_post_stop_at(dir, "101", "0.2.84", Some(&new)),
+                PostStopOutcome::CrashRecorded {
+                    crash_count: expected
+                }
+            );
+        }
+        assert!(matches!(
+            handle_post_stop_at(dir, "101", "0.2.84", Some(&new)),
+            PostStopOutcome::RolledBack { .. }
+        ));
+        assert!(is_version_pinned_bad_at(dir, "0.2.84"));
+        assert_eq!(std::fs::read(&live).unwrap(), b"GOOD-BINARY");
+    }
+
+    /// The opposite direction: 0.2.84 is running (here still inside its own
+    /// probation), a manual install of 0.2.85 re-arms probation for 0.2.85, and
+    /// the 0.2.84 process crashes. That crash belongs to neither marker: 0.2.85
+    /// never ran, and 0.2.84 is no longer the installed version.
+    #[test]
+    fn a_crash_of_the_running_version_after_a_newer_install_is_charged_to_neither() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        setup_probation(dir, "0.2.85", "0.2.84");
+        let running = running_record(dir, "0.2.84", 30);
+        assert!(matches!(
+            handle_post_stop_at(dir, "SEGV", "0.2.85", Some(&running)),
+            PostStopOutcome::NotChargedToProbation { .. }
+        ));
+        assert_eq!(read_probation_at(dir).unwrap().crash_count, 0);
+    }
+
+    /// The new version's own crash loop, with each run's record present (it
+    /// wrote one before crashing), rolls back at the threshold. A crash before
+    /// the record was written is the `None` case, covered by
+    /// `crash_during_probation_records_then_rolls_back_and_pins`.
+    #[test]
+    fn the_new_version_s_own_crash_loop_still_rolls_back_with_its_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        setup_probation(dir, "0.2.84", "0.2.83");
+        // Started in the same second as the install: equal versions decide.
+        let own = running_record(dir, "0.2.84", 0);
+        for expected in 1..ROLLBACK_CRASH_THRESHOLD {
+            assert_eq!(
+                handle_post_stop_at(dir, "45", "0.2.84", Some(&own)),
+                PostStopOutcome::CrashRecorded {
+                    crash_count: expected
+                }
+            );
+        }
+        assert!(matches!(
+            handle_post_stop_at(dir, "45", "0.2.84", Some(&own)),
+            PostStopOutcome::RolledBack { .. }
+        ));
+    }
+
+    /// A record naming another version but written AFTER the install cannot be
+    /// the process the install replaced (that one started before it). Some
+    /// other binary wrote it, so the stopped version is not established and the
+    /// crash counts, as it did before #6700.
+    #[test]
+    fn a_record_of_another_version_written_after_the_install_still_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        setup_probation(dir, "0.2.84", "0.2.83");
+        let later = running_record(dir, "0.2.70", -10);
+        assert_eq!(
+            handle_post_stop_at(dir, "101", "0.2.84", Some(&later)),
+            PostStopOutcome::CrashRecorded { crash_count: 1 }
+        );
+    }
+
+    /// A stop the classifier calls clean is not counted whatever the record
+    /// says, and the record does not change that path.
+    #[test]
+    fn a_clean_stop_with_a_record_of_the_old_version_proceeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        setup_probation(dir, "0.2.84", "0.2.83");
+        let old = running_record(dir, "0.2.83", 600);
+        assert_eq!(
+            handle_post_stop_at(dir, "0", "0.2.84", Some(&old)),
+            PostStopOutcome::Proceed
+        );
+        assert_eq!(read_probation_at(dir).unwrap().crash_count, 0);
+        // Control: the same inputs with a crash status reach the #6700 skip,
+        // so the clean stop above proceeded because it was clean, not because
+        // the record or the marker were unusable.
+        assert!(matches!(
+            handle_post_stop_at(dir, "101", "0.2.84", Some(&old)),
+            PostStopOutcome::NotChargedToProbation { .. }
+        ));
+    }
+
+    /// End to end through the record file: what the node writes at start is
+    /// what the post-stop run of the same invocation reads, and only once.
+    #[test]
+    fn the_record_of_the_stopped_process_is_read_once_by_its_own_invocation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        setup_probation(dir, "0.2.84", "0.2.83");
+        let installed = read_probation_at(dir).unwrap().installed_at_unix;
+        record_running_node_at(dir, "0.2.83", INVOCATION, installed - 60).unwrap();
+
+        let stopped = take_running_node_record_at(dir, Some(INVOCATION));
+        assert_eq!(stopped.as_ref().map(|r| r.version.as_str()), Some("0.2.83"));
+        assert!(matches!(
+            handle_post_stop_at(dir, "101", "0.2.84", stopped.as_ref()),
+            PostStopOutcome::NotChargedToProbation { .. }
+        ));
+        // Consumed: a second stop in the same invocation (a restart systemd
+        // did not give a new ID) whose process crashed before writing finds
+        // nothing, so its crash counts.
+        assert!(!dir.join(RUNNING_NODE_FILE).exists());
+        let again = take_running_node_record_at(dir, Some(INVOCATION));
+        assert!(again.is_none());
+        assert_eq!(
+            handle_post_stop_at(dir, "101", "0.2.84", again.as_ref()),
+            PostStopOutcome::CrashRecorded { crash_count: 1 }
+        );
+    }
+
+    /// Every way the stopped process's version can be unknown falls back to
+    /// counting the crash: no record, a corrupt or truncated record, a record
+    /// from another unit run, and a post-stop run with no (or a malformed)
+    /// invocation ID.
+    #[test]
+    fn an_unknown_missing_or_corrupt_record_falls_back_to_counting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        setup_probation(dir, "0.2.84", "0.2.83");
+        let installed = read_probation_at(dir).unwrap().installed_at_unix;
+        let path = dir.join(RUNNING_NODE_FILE);
+
+        // Missing.
+        assert!(take_running_node_record_at(dir, Some(INVOCATION)).is_none());
+
+        // Corrupt, truncated, or the wrong shape.
+        for junk in [
+            &b"{not json"[..],
+            &b""[..],
+            &b"{\"version\":\"0.2.83\",\"invocation_id\":\"0123"[..],
+            &b"{\"version\":\"0.2.83\"}"[..],
+            &[0xff, 0xfe, 0x00][..],
+        ] {
+            std::fs::write(&path, junk).unwrap();
+            assert!(take_running_node_record_at(dir, Some(INVOCATION)).is_none());
+        }
+
+        // Another unit run's record: not ours, and left in place for its
+        // owner rather than consumed.
+        let other = "fedcba9876543210fedcba9876543210";
+        record_running_node_at(dir, "0.2.83", other, installed - 60).unwrap();
+        assert!(take_running_node_record_at(dir, Some(INVOCATION)).is_none());
+        assert!(path.exists());
+
+        // No invocation ID, or not one systemd would set.
+        record_running_node_at(dir, "0.2.83", INVOCATION, installed - 60).unwrap();
+        for id in [None, Some(""), Some("not-an-id"), Some(&INVOCATION[..31])] {
+            assert!(take_running_node_record_at(dir, id).is_none(), "{id:?}");
+        }
+        assert!(path.exists());
+
+        // And the unknown case counts the crash, through to rollback.
+        for expected in 1..ROLLBACK_CRASH_THRESHOLD {
+            assert_eq!(
+                handle_post_stop_at(dir, "101", "0.2.84", None),
+                PostStopOutcome::CrashRecorded {
+                    crash_count: expected
+                }
+            );
+        }
+        assert!(matches!(
+            handle_post_stop_at(dir, "101", "0.2.84", None),
+            PostStopOutcome::RolledBack { .. }
+        ));
+    }
+
+    /// Only a process systemd started directly, with a well-formed invocation
+    /// ID, writes the record. A shell supervisor that restarts the node inside
+    /// one unit run (`nix/freenet-node.sh`) shares one ID across all its
+    /// nodes, so its nodes must not write.
+    #[test]
+    fn only_a_direct_systemd_child_with_an_invocation_id_records_itself() {
+        assert!(should_record_running_node(
+            Some(INVOCATION),
+            Some("systemd")
+        ));
+        assert!(should_record_running_node(
+            Some(INVOCATION),
+            Some(parse_comm("systemd\n"))
+        ));
+        for (id, parent) in [
+            (None, Some("systemd")),
+            (Some(""), Some("systemd")),
+            (Some("not-an-invocation-id"), Some("systemd")),
+            (Some(INVALID_HEX_32.as_str()), Some("systemd")),
+            (Some(TOO_LONG_33.as_str()), Some("systemd")),
+            (Some(UPPERCASE.as_str()), Some("systemd")),
+            (Some(INVOCATION), Some("sh")),
+            (Some(INVOCATION), Some("bash")),
+            (Some(INVOCATION), Some("freenet")),
+            (Some(INVOCATION), Some("systemd-run")),
+            (Some(INVOCATION), Some("systemd-shim")),
+            (Some(INVOCATION), Some("systemd\n")),
+            (Some(INVOCATION), None),
+        ] {
+            assert!(!should_record_running_node(id, parent), "{id:?} {parent:?}");
+        }
+        // `/proc/<pid>/comm` ends in exactly one newline.
+        assert_eq!(parse_comm("systemd\n"), "systemd");
+        assert_eq!(parse_comm("systemd"), "systemd");
+        assert_eq!(parse_comm("systemd-run\n"), "systemd-run");
+        assert_eq!(parse_comm("systemd\n\n"), "systemd\n");
+    }
+
+    /// 32 characters that are not all hex, 33 hex characters, and uppercase
+    /// hex. systemd writes lowercase only, so uppercase is rejected, which can
+    /// only fall back to counting.
+    static INVALID_HEX_32: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| "g".repeat(32));
+    static TOO_LONG_33: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| format!("{INVOCATION}0"));
+    static UPPERCASE: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| INVOCATION.to_ascii_uppercase());
+
+    /// The take path applies the same ID check: a record stored under a
+    /// malformed ID is never matched, even by the same malformed ID, and is
+    /// not consumed.
+    #[test]
+    fn a_malformed_invocation_id_never_matches_a_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        for id in [&*INVALID_HEX_32, &*TOO_LONG_33, &*UPPERCASE] {
+            record_running_node_at(dir, "0.2.83", id, 1).unwrap();
+            assert!(take_running_node_record_at(dir, Some(id)).is_none(), "{id}");
+            assert!(dir.join(RUNNING_NODE_FILE).exists(), "{id}: not consumed");
+        }
+    }
+
+    /// The node-start writer with its inputs explicit: it writes only for a
+    /// direct systemd child with a well-formed ID, and a qualifying start
+    /// removes an earlier record first, including one a clean stop left behind
+    /// under another ID.
+    #[test]
+    fn the_node_start_writer_records_only_a_direct_systemd_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let path = dir.join(RUNNING_NODE_FILE);
+        let other = "fedcba9876543210fedcba9876543210";
+
+        for (id, parent) in [
+            (None, Some("systemd")),
+            (Some(INVOCATION), Some("sh")),
+            (Some(INVOCATION), Some("systemd-run")),
+            (Some(UPPERCASE.as_str()), Some("systemd")),
+        ] {
+            assert!(!record_running_node_with(dir, "0.2.84", id, parent, 100).unwrap());
+            assert!(!path.exists(), "{id:?} {parent:?}");
+        }
+
+        // A start that does not qualify leaves an existing record alone.
+        record_running_node_at(dir, "0.2.83", other, 50).unwrap();
+        assert!(
+            !record_running_node_with(dir, "0.2.84", Some(INVOCATION), Some("sh"), 100).unwrap()
+        );
+        assert!(take_running_node_record_at(dir, Some(other)).is_some());
+
+        // A qualifying start replaces it.
+        record_running_node_at(dir, "0.2.83", other, 50).unwrap();
+        assert!(
+            record_running_node_with(dir, "0.2.84", Some(INVOCATION), Some("systemd"), 100)
+                .unwrap()
+        );
+        assert!(take_running_node_record_at(dir, Some(other)).is_none());
+        assert_eq!(
+            take_running_node_record_at(dir, Some(INVOCATION)),
+            Some(RunningNodeRecord {
+                version: "0.2.84".to_string(),
+                invocation_id: INVOCATION.to_string(),
+                started_at_unix: 100,
+            })
+        );
+    }
+
+    /// A start whose write fails (a full disk, where an unlink still succeeds)
+    /// leaves NO record, not the one an earlier process left behind.
+    #[test]
+    fn a_failed_write_at_start_leaves_no_stale_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let other = "fedcba9876543210fedcba9876543210";
+        record_running_node_at(dir, "0.2.83", other, 50).unwrap();
+        let result = replace_running_node_record(dir, || anyhow::bail!("disk full"));
+        assert!(result.is_err());
+        assert!(!dir.join(RUNNING_NODE_FILE).exists());
+        assert!(take_running_node_record_at(dir, Some(other)).is_none());
+    }
+
+    /// The record is written by one release and read by another, so its JSON
+    /// shape is fixed. Both directions against a literal.
+    #[test]
+    fn the_running_node_record_json_is_stable() {
+        let literal = r#"{"version":"0.2.83","invocation_id":"0123456789abcdef0123456789abcdef","started_at_unix":1700000000}"#;
+        let record = RunningNodeRecord {
+            version: "0.2.83".to_string(),
+            invocation_id: INVOCATION.to_string(),
+            started_at_unix: 1_700_000_000,
+        };
+        assert_eq!(serde_json::to_string(&record).unwrap(), literal);
+        assert_eq!(
+            serde_json::from_str::<RunningNodeRecord>(literal).unwrap(),
+            record
+        );
+    }
+
+    /// A record that matched but could not be removed is not used: it could be
+    /// matched again by a later stop, so the crash counts (fails closed).
+    #[cfg(unix)]
+    #[test]
+    fn a_record_that_cannot_be_consumed_is_not_used() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root ignores directory permissions, so the unlink would succeed and
+        // the case cannot be set up.
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        setup_probation(dir, "0.2.84", "0.2.83");
+        let installed = read_probation_at(dir).unwrap().installed_at_unix;
+        record_running_node_at(dir, "0.2.83", INVOCATION, installed - 60).unwrap();
+
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let stopped = take_running_node_record_at(dir, Some(INVOCATION));
+        let outcome = handle_post_stop_at(dir, "101", "0.2.84", stopped.as_ref());
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(stopped.is_none(), "an unconsumable record must not be used");
+        assert!(dir.join(RUNNING_NODE_FILE).exists());
+        // The count write also fails in a read-only dir, so the crash reaches
+        // the counting path and is reported as unpersistable, never skipped.
+        assert!(
+            matches!(outcome, PostStopOutcome::RollbackUnavailable { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    /// `handle_post_stop_with`, the path the post-stop run takes, end to end
+    /// through the record file with the invocation ID as a parameter.
+    #[test]
+    fn the_post_stop_path_reads_the_record_of_its_own_invocation() {
+        let other = "fedcba9876543210fedcba9876543210";
+
+        // Matching ID, old version: not charged.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        setup_probation(dir, "0.2.84", "0.2.83");
+        let installed = read_probation_at(dir).unwrap().installed_at_unix;
+        record_running_node_at(dir, "0.2.83", INVOCATION, installed - 60).unwrap();
+        assert!(matches!(
+            handle_post_stop_with(dir, Some(INVOCATION), "101", "0.2.84"),
+            PostStopOutcome::NotChargedToProbation { .. }
+        ));
+        assert!(!dir.join(RUNNING_NODE_FILE).exists());
+
+        // Another invocation's record: counted.
+        record_running_node_at(dir, "0.2.83", other, installed - 60).unwrap();
+        assert_eq!(
+            handle_post_stop_with(dir, Some(INVOCATION), "101", "0.2.84"),
+            PostStopOutcome::CrashRecorded { crash_count: 1 }
+        );
+        // No ID at all: counted.
+        assert_eq!(
+            handle_post_stop_with(dir, None, "101", "0.2.84"),
+            PostStopOutcome::CrashRecorded { crash_count: 2 }
+        );
+
+        // The record is consumed on a clean stop too...
+        record_running_node_at(dir, "0.2.83", INVOCATION, installed - 60).unwrap();
+        assert_eq!(
+            handle_post_stop_with(dir, Some(INVOCATION), "0", "0.2.84"),
+            PostStopOutcome::Proceed
+        );
+        assert!(!dir.join(RUNNING_NODE_FILE).exists());
+
+        // ...and when there is no probation marker at all.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        record_running_node_at(dir, "0.2.83", INVOCATION, 1).unwrap();
+        assert_eq!(
+            handle_post_stop_with(dir, Some(INVOCATION), "101", "0.2.84"),
+            PostStopOutcome::Proceed
+        );
+        assert!(!dir.join(RUNNING_NODE_FILE).exists());
+    }
+
+    /// The start-time bound is inclusive: a process of ANOTHER version that
+    /// started in the same second as the install is the replaced one.
+    #[test]
+    fn another_version_started_in_the_install_second_is_not_charged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        setup_probation(dir, "0.2.84", "0.2.83");
+        let same_second = running_record(dir, "0.2.83", 0);
+        assert!(matches!(
+            handle_post_stop_at(dir, "101", "0.2.84", Some(&same_second)),
+            PostStopOutcome::NotChargedToProbation { .. }
+        ));
+        // One second later is after the install, so it counts.
+        let after = running_record(dir, "0.2.83", -1);
+        assert_eq!(
+            handle_post_stop_at(dir, "101", "0.2.84", Some(&after)),
+            PostStopOutcome::CrashRecorded { crash_count: 1 }
+        );
+    }
+
+    /// The record does not change the #6699 marker handling, which runs first.
+    #[test]
+    fn the_record_does_not_change_stale_expired_or_future_marker_handling() {
+        // A marker for another version than the binary on disk is stale:
+        // removed, and the stop proceeds, whatever the record says.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        setup_probation(dir, "0.2.84", "0.2.83");
+        let old = running_record(dir, "0.2.83", 600);
+        assert_eq!(
+            handle_post_stop_at(dir, "101", "0.2.99", Some(&old)),
+            PostStopOutcome::Proceed
+        );
+        assert!(read_probation_at(dir).is_none());
+
+        // An expired marker: proceeds, removed.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        setup_probation(dir, "0.2.84", "0.2.83");
+        let expired_at = now_unix() - PROBATION_MAX_AGE_SECS - 10;
+        set_installed_at(dir, expired_at);
+        let old = running_record(dir, "0.2.83", 600);
+        assert_eq!(
+            handle_post_stop_at(dir, "101", "0.2.84", Some(&old)),
+            PostStopOutcome::Proceed
+        );
+        assert!(read_probation_at(dir).is_none());
+
+        // A marker more than a day in the future is re-stamped to now before
+        // the record is compared, so a process started a minute ago is the
+        // replaced one.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        setup_probation(dir, "0.2.84", "0.2.83");
+        set_installed_at(dir, now_unix() + PROBATION_RESTAMP_AHEAD_SECS + 3600);
+        let old = RunningNodeRecord {
+            version: "0.2.83".to_string(),
+            invocation_id: INVOCATION.to_string(),
+            started_at_unix: now_unix() - 60,
+        };
+        assert!(matches!(
+            handle_post_stop_at(dir, "101", "0.2.84", Some(&old)),
+            PostStopOutcome::NotChargedToProbation { .. }
+        ));
+        let marker = read_probation_at(dir).unwrap();
+        assert!(marker.installed_at_unix <= now_unix(), "re-stamped");
+        assert_eq!(marker.crash_count, 0);
+    }
+
+    /// N's own record dated BEFORE the install (the clock was behind when N
+    /// started, or stepped back): the versions match, so the crash counts.
+    #[test]
+    fn the_new_version_s_own_record_dated_before_the_install_still_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        setup_probation(dir, "0.2.84", "0.2.83");
+        let own_early = running_record(dir, "0.2.84", 3600);
+        assert_eq!(
+            handle_post_stop_at(dir, "101", "0.2.84", Some(&own_early)),
+            PostStopOutcome::CrashRecorded { crash_count: 1 }
+        );
+    }
+
     #[test]
     fn voluntary_update_exit_42_during_probation_is_not_a_crash() {
         // M2 regression: a healthy node stepping forward to a newer release with
@@ -2533,7 +3791,7 @@ pub(crate) mod tests {
 
         for _ in 0..ROLLBACK_CRASH_THRESHOLD + 2 {
             assert_eq!(
-                handle_post_stop_at(dir, "42", "0.2.84"),
+                handle_post_stop_at(dir, "42", "0.2.84", None),
                 PostStopOutcome::Proceed
             );
             let state = read_probation_at(dir).expect("marker preserved");
@@ -2551,11 +3809,34 @@ pub(crate) mod tests {
         setup_probation(dir, "0.2.84", "0.2.83");
         for s in ["0", "43"] {
             assert_eq!(
-                handle_post_stop_at(dir, s, "0.2.84"),
+                handle_post_stop_at(dir, s, "0.2.84", None),
                 PostStopOutcome::Proceed
             );
             assert_eq!(read_probation_at(dir).unwrap().crash_count, 0);
         }
+        // Exit 47 is also not a crash, AND instructs `freenet update` to skip
+        // normal update checks (for pre-PR supervisors that still invoke
+        // `FREENET_POST_STOP_EXIT_CODE=47 freenet update`).
+        for s in ["47", " 47 "] {
+            assert_eq!(
+                handle_post_stop_at(dir, s, "0.2.84", None),
+                PostStopOutcome::PortInUse
+            );
+            assert_eq!(read_probation_at(dir).unwrap().crash_count, 0);
+        }
+        // Without a probation marker (or with a stale marker), exit 47 still
+        // returns PortInUse so pre-PR supervisors never trigger a network update.
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(
+            handle_post_stop_at(empty.path(), "47", "0.2.84", None),
+            PostStopOutcome::PortInUse
+        );
+        // Stale marker is cleaned up while still returning PortInUse.
+        assert_eq!(
+            handle_post_stop_at(dir, "47", "0.2.99", None),
+            PostStopOutcome::PortInUse
+        );
+        assert!(read_probation_at(dir).is_none());
     }
 
     #[test]
@@ -2587,12 +3868,12 @@ pub(crate) mod tests {
         let dir = tmp.path();
         setup_probation(dir, "0.2.84", "0.2.83");
         for _ in 0..ROLLBACK_CRASH_THRESHOLD {
-            handle_post_stop_at(dir, "101", "0.2.84");
+            handle_post_stop_at(dir, "101", "0.2.84", None);
         }
         assert!(read_probation_at(dir).is_none());
         // Now running the rolled-back version; another crash is a no-op Proceed.
         assert_eq!(
-            handle_post_stop_at(dir, "101", "0.2.83"),
+            handle_post_stop_at(dir, "101", "0.2.83", None),
             PostStopOutcome::Proceed
         );
     }
@@ -2601,7 +3882,7 @@ pub(crate) mod tests {
     fn no_probation_means_proceed() {
         let tmp = tempfile::tempdir().unwrap();
         assert_eq!(
-            handle_post_stop_at(tmp.path(), "101", "0.2.84"),
+            handle_post_stop_at(tmp.path(), "101", "0.2.84", None),
             PostStopOutcome::Proceed
         );
     }
@@ -2613,10 +3894,285 @@ pub(crate) mod tests {
         setup_probation(dir, "0.2.84", "0.2.83");
         // A DIFFERENT version crashed than the marker describes.
         assert_eq!(
-            handle_post_stop_at(dir, "101", "0.2.99"),
+            handle_post_stop_at(dir, "101", "0.2.99", None),
             PostStopOutcome::Proceed
         );
         assert!(read_probation_at(dir).is_none());
+    }
+
+    /// Sets the marker's `installed_at_unix` in a temp dir set up by
+    /// [`setup_probation`].
+    fn set_installed_at(dir: &Path, installed_at_unix: u64) {
+        let mut state = read_probation_at(dir).unwrap();
+        state.installed_at_unix = installed_at_unix;
+        write_probation_at(dir, &state).unwrap();
+    }
+
+    #[test]
+    fn not_a_crash_stop_clears_a_marker_for_another_version() {
+        // #6667: the in-process wrapper gates its probation `freenet update` on
+        // the marker existing, so a stale marker must be cleared on a
+        // not-a-crash stop too, or every such stop keeps taking that path.
+        for status in ["0", "2", "42", "44", "46"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            setup_probation(dir, "0.2.84", "0.2.83");
+            assert_eq!(
+                handle_post_stop_at(dir, status, "0.2.99", None),
+                PostStopOutcome::Proceed,
+                "status {status}"
+            );
+            assert!(read_probation_at(dir).is_none(), "status {status}");
+        }
+    }
+
+    #[test]
+    fn not_a_crash_stop_clears_an_aged_out_marker() {
+        for status in ["0", "2", "42", "44", "46"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            setup_probation(dir, "0.2.84", "0.2.83");
+            set_installed_at(dir, now_unix() - PROBATION_MAX_AGE_SECS - 60);
+            assert_eq!(
+                handle_post_stop_at(dir, status, "0.2.84", None),
+                PostStopOutcome::Proceed,
+                "status {status}"
+            );
+            assert!(read_probation_at(dir).is_none(), "status {status}");
+        }
+    }
+
+    #[test]
+    fn not_a_crash_stop_keeps_a_current_marker() {
+        // A clean stop during live probation must not end probation: the
+        // marker, and its crash count, are kept for the next crash.
+        for status in ["0", "2", "42", "44", "46"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            setup_probation(dir, "0.2.84", "0.2.83");
+            let before = read_probation_at(dir).unwrap();
+            assert_eq!(
+                handle_post_stop_at(dir, status, "0.2.84", None),
+                PostStopOutcome::Proceed,
+                "status {status}"
+            );
+            assert_eq!(read_probation_at(dir), Some(before), "status {status}");
+        }
+    }
+
+    #[test]
+    fn future_dated_marker_still_rolls_back_a_crash_loop() {
+        // #6667 review: a clock stepped back by more than the max age after an
+        // install must not drop rollback for a release that crash-loops.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let live = setup_probation(dir, "0.2.84", "0.2.83");
+        set_installed_at(dir, now_unix().saturating_add(2 * PROBATION_MAX_AGE_SECS));
+        for expected in 1..ROLLBACK_CRASH_THRESHOLD {
+            assert_eq!(
+                handle_post_stop_at(dir, "101", "0.2.84", None),
+                PostStopOutcome::CrashRecorded {
+                    crash_count: expected
+                }
+            );
+        }
+        assert!(matches!(
+            handle_post_stop_at(dir, "101", "0.2.84", None),
+            PostStopOutcome::RolledBack { .. }
+        ));
+        assert_eq!(std::fs::read(&live).unwrap(), b"GOOD-BINARY");
+    }
+
+    #[test]
+    fn marker_far_in_the_future_is_restamped_not_permanently_fresh() {
+        // #6667: an install time more than a day ahead of the clock (a reset
+        // clock, or a corrupt value such as u64::MAX) is re-stamped to now on the
+        // first post-stop run, whatever the status, keeping the crash count.
+        // It then expires PROBATION_MAX_AGE_SECS later instead of never.
+        for status in ["101", "0", "46"] {
+            for ahead in [
+                PROBATION_RESTAMP_AHEAD_SECS + 60,
+                u64::MAX.saturating_sub(now_unix()),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let dir = tmp.path();
+                setup_probation(dir, "0.2.84", "0.2.83");
+                let mut state = read_probation_at(dir).unwrap();
+                state.crash_count = 1;
+                state.installed_at_unix = now_unix().saturating_add(ahead);
+                write_probation_at(dir, &state).unwrap();
+
+                let before = now_unix();
+                handle_post_stop_at(dir, status, "0.2.84", None);
+                let after = now_unix();
+                let state = read_probation_at(dir).expect("marker kept");
+                assert!(
+                    (before..=after).contains(&state.installed_at_unix),
+                    "status {status}, ahead {ahead}: re-stamped to now"
+                );
+                let count = if status == "101" { 2 } else { 1 };
+                assert_eq!(state.crash_count, count, "status {status}, ahead {ahead}");
+            }
+        }
+    }
+
+    #[test]
+    fn restamped_marker_expires_after_max_age() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        setup_probation(dir, "0.2.84", "0.2.83");
+        set_installed_at(dir, u64::MAX);
+        handle_post_stop_at(dir, "0", "0.2.84", None);
+        let stamped = read_probation_at(dir).unwrap();
+        assert!(!probation_expired(&stamped, now_unix()));
+        assert!(probation_expired(
+            &stamped,
+            stamped.installed_at_unix + PROBATION_MAX_AGE_SECS + 1
+        ));
+        // Time passing (simulated by back-dating) ends it on the next stop.
+        set_installed_at(
+            dir,
+            stamped
+                .installed_at_unix
+                .saturating_sub(PROBATION_MAX_AGE_SECS + 60),
+        );
+        assert_eq!(
+            handle_post_stop_at(dir, "101", "0.2.84", None),
+            PostStopOutcome::Proceed
+        );
+        assert!(read_probation_at(dir).is_none());
+    }
+
+    #[test]
+    fn clock_skew_under_a_day_keeps_the_real_install_time() {
+        // #6667 review: a clock some hours behind (RTC, timezone or dual-boot
+        // skew) must not re-stamp the marker. It stays live through the skew,
+        // and once the clock corrects it has its true age, so a crash loop
+        // still rolls back.
+        for skew in [300, 5 * 3600, PROBATION_RESTAMP_AHEAD_SECS - 60] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let live = setup_probation(dir, "0.2.84", "0.2.83");
+            let installed_at = now_unix().saturating_add(skew);
+            set_installed_at(dir, installed_at);
+            assert_eq!(
+                handle_post_stop_at(dir, "101", "0.2.84", None),
+                PostStopOutcome::CrashRecorded { crash_count: 1 },
+                "skew {skew}"
+            );
+            assert_eq!(
+                read_probation_at(dir).unwrap().installed_at_unix,
+                installed_at,
+                "skew {skew}: not re-stamped"
+            );
+
+            // The clock corrects forward to the install time: model it by
+            // moving the marker back by the same skew.
+            set_installed_at(dir, installed_at.saturating_sub(skew));
+            assert!(read_unexpired_probation_at(dir).is_some(), "skew {skew}");
+            for expected in 2..ROLLBACK_CRASH_THRESHOLD {
+                assert_eq!(
+                    handle_post_stop_at(dir, "101", "0.2.84", None),
+                    PostStopOutcome::CrashRecorded {
+                        crash_count: expected
+                    },
+                    "skew {skew}"
+                );
+            }
+            assert!(
+                matches!(
+                    handle_post_stop_at(dir, "101", "0.2.84", None),
+                    PostStopOutcome::RolledBack { .. }
+                ),
+                "skew {skew}"
+            );
+            assert_eq!(std::fs::read(&live).unwrap(), b"GOOD-BINARY");
+        }
+    }
+
+    #[test]
+    fn wrapper_gate_predicate_ignores_only_an_expired_marker() {
+        // #6667: what the in-process wrapper's probation gate reads.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        assert!(read_unexpired_probation_at(dir).is_none(), "no marker");
+
+        setup_probation(dir, "0.2.84", "0.2.83");
+        assert!(read_unexpired_probation_at(dir).is_some(), "current marker");
+
+        // Inside the max age is live and past it is not (margins of 60 s or
+        // more against the real clock; exact boundaries are asserted below).
+        // A future-dated marker stays live: a clock step must not drop
+        // rollback, and the post-stop run re-stamps it.
+        let now = now_unix();
+        set_installed_at(dir, now.saturating_sub(PROBATION_MAX_AGE_SECS - 60));
+        assert!(read_unexpired_probation_at(dir).is_some(), "inside max age");
+        set_installed_at(dir, now.saturating_sub(PROBATION_MAX_AGE_SECS + 60));
+        assert!(read_unexpired_probation_at(dir).is_none(), "past max age");
+        set_installed_at(dir, now.saturating_add(PROBATION_MAX_AGE_SECS + 60));
+        assert!(read_unexpired_probation_at(dir).is_some(), "far future");
+        set_installed_at(dir, u64::MAX);
+        assert!(read_unexpired_probation_at(dir).is_some(), "u64::MAX");
+        set_installed_at(dir, 0);
+        assert!(read_unexpired_probation_at(dir).is_none(), "epoch");
+        // Reading never removes the marker: the wrapper is read-only.
+        assert!(read_probation_at(dir).is_some());
+
+        let state = read_probation_at(dir).unwrap();
+        let at = |t| ProbationState {
+            installed_at_unix: t,
+            ..state.clone()
+        };
+        assert!(!probation_expired(
+            &at(1_000),
+            1_000 + PROBATION_MAX_AGE_SECS
+        ));
+        assert!(probation_expired(
+            &at(1_000),
+            1_000 + PROBATION_MAX_AGE_SECS + 1
+        ));
+        assert!(!probation_expired(
+            &at(1_001 + PROBATION_MAX_AGE_SECS),
+            1_000
+        ));
+        // A clock reading of 0 (`now_unix` on a pre-epoch clock) does not panic.
+        assert!(!probation_expired(&at(u64::MAX), 0));
+    }
+
+    #[test]
+    fn wrapper_probation_gate_uses_the_unexpired_predicate() {
+        // #6667: the wrapper decided probation from the marker's existence
+        // alone. Pin its gate to the shared predicate. Scraped from another
+        // file, so this test's own literals cannot satisfy it.
+        let src = include_str!("service/wrapper.rs");
+        let start = src
+            .match_indices("let probation_crash = ")
+            .find(|(i, _)| {
+                let line_start = src[..*i].rfind('\n').map_or(0, |n| n + 1);
+                src[line_start..*i].trim().is_empty()
+            })
+            .map(|(i, _)| i)
+            .expect("wrapper.rs: `let probation_crash =` not found at statement position");
+        let stmt: String = src[start..start + src[start..].find(';').expect("statement end")]
+            .split_whitespace()
+            .collect();
+        // The decision itself is unit-tested through `is_probation_crash`
+        // (`commands::service::tests`); this pins that the loop calls it with
+        // the unexpired-marker predicate, skipped only while the wrapper itself
+        // is being stopped (#5228).
+        assert_eq!(
+            stmt,
+            "letprobation_crash=!wrapper_terminating&&is_probation_crash(exit_code,is_port_conflict,\
+             super::super::rollback::read_unexpired_probation().is_some(),)",
+            "the wrapper's probation gate must be is_probation_crash over \
+             read_unexpired_probation (#6667)"
+        );
+        for raw in ["rollback::read_probation()", "read_probation_at("] {
+            assert!(
+                !src.contains(raw),
+                "wrapper.rs must not read the probation marker without the expiry check (#6667)"
+            );
+        }
     }
 
     #[test]
@@ -2633,7 +4189,7 @@ pub(crate) mod tests {
         write_probation_at(dir, &state).unwrap();
 
         assert_eq!(
-            handle_post_stop_at(dir, "101", "0.2.84"),
+            handle_post_stop_at(dir, "101", "0.2.84", None),
             PostStopOutcome::Proceed
         );
         assert!(read_probation_at(dir).is_none(), "stale marker cleared");
@@ -2653,10 +4209,10 @@ pub(crate) mod tests {
         std::fs::write(known_good_path(dir), b"TRUNC").unwrap();
 
         for _ in 0..ROLLBACK_CRASH_THRESHOLD - 1 {
-            handle_post_stop_at(dir, "101", "0.2.84");
+            handle_post_stop_at(dir, "101", "0.2.84", None);
         }
         let PostStopOutcome::RollbackUnavailable { reason } =
-            handle_post_stop_at(dir, "101", "0.2.84")
+            handle_post_stop_at(dir, "101", "0.2.84", None)
         else {
             panic!("expected RollbackUnavailable");
         };
@@ -2681,10 +4237,10 @@ pub(crate) mod tests {
         std::fs::create_dir(dir.join(KNOWN_BAD_FILE)).unwrap();
 
         for _ in 0..ROLLBACK_CRASH_THRESHOLD - 1 {
-            handle_post_stop_at(dir, "101", "0.2.84");
+            handle_post_stop_at(dir, "101", "0.2.84", None);
         }
         let PostStopOutcome::RollbackUnavailable { reason } =
-            handle_post_stop_at(dir, "101", "0.2.84")
+            handle_post_stop_at(dir, "101", "0.2.84", None)
         else {
             panic!("expected RollbackUnavailable");
         };
@@ -2702,10 +4258,10 @@ pub(crate) mod tests {
         std::fs::remove_file(known_good_path(dir)).unwrap();
 
         for _ in 0..ROLLBACK_CRASH_THRESHOLD - 1 {
-            handle_post_stop_at(dir, "101", "0.2.84");
+            handle_post_stop_at(dir, "101", "0.2.84", None);
         }
         assert!(matches!(
-            handle_post_stop_at(dir, "101", "0.2.84"),
+            handle_post_stop_at(dir, "101", "0.2.84", None),
             PostStopOutcome::RollbackUnavailable { .. }
         ));
         assert_eq!(std::fs::read(&live).unwrap(), b"BAD-BINARY");
@@ -2730,11 +4286,11 @@ pub(crate) mod tests {
         std::fs::create_dir(&known_good).unwrap();
 
         for _ in 0..ROLLBACK_CRASH_THRESHOLD - 1 {
-            handle_post_stop_at(dir, "101", "0.2.84");
+            handle_post_stop_at(dir, "101", "0.2.84", None);
         }
         for attempt in 0..2 {
             let PostStopOutcome::RollbackUnavailable { reason } =
-                handle_post_stop_at(dir, "101", "0.2.84")
+                handle_post_stop_at(dir, "101", "0.2.84", None)
             else {
                 panic!("expected RollbackUnavailable at attempt {attempt}");
             };
@@ -2747,7 +4303,7 @@ pub(crate) mod tests {
         std::fs::remove_dir(&known_good).unwrap();
         std::fs::write(&known_good, &blob).unwrap();
         assert!(matches!(
-            handle_post_stop_at(dir, "101", "0.2.84"),
+            handle_post_stop_at(dir, "101", "0.2.84", None),
             PostStopOutcome::RolledBack { .. }
         ));
         assert_eq!(std::fs::read(&live).unwrap(), b"GOOD-BINARY");
@@ -2866,7 +4422,7 @@ pub(crate) mod tests {
         let orig = std::fs::metadata(dir).unwrap().permissions();
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
 
-        let outcome = handle_post_stop_at(dir, "101", "0.2.84");
+        let outcome = handle_post_stop_at(dir, "101", "0.2.84", None);
 
         // Restore perms before any assertion so tempdir cleanup always works.
         std::fs::set_permissions(dir, orig).unwrap();
@@ -2907,7 +4463,7 @@ pub(crate) mod tests {
         std::fs::write(dir.join(PROBATION_FILE), "{not valid json").unwrap();
         assert!(read_probation_at(dir).is_none());
         assert_eq!(
-            handle_post_stop_at(dir, "101", "0.2.84"),
+            handle_post_stop_at(dir, "101", "0.2.84", None),
             PostStopOutcome::Proceed
         );
     }
@@ -3032,9 +4588,12 @@ pub(crate) mod tests {
     fn a_failed_atomic_write_leaves_no_temp_file() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        let failed = atomic_write_record_with(&dir.join(UPDATE_COOLDOWN_FILE), b"x", |_, _| {
-            Err(std::io::Error::other("disk full"))
-        });
+        let failed = atomic_write_record_with(
+            &dir.join(UPDATE_COOLDOWN_FILE),
+            b"x",
+            |_, _| Err(std::io::Error::other("disk full")),
+            set_record_mode,
+        );
         assert!(failed.is_err());
         assert_eq!(temp_files(dir), Vec::<String>::new());
         // A failed rename (onto a non-empty directory) too.
@@ -3045,6 +4604,25 @@ pub(crate) mod tests {
         assert_eq!(temp_files(dir), Vec::<String>::new());
         assert!(atomic_write(&target, b"x").is_err());
         assert_eq!(temp_files(dir), Vec::<String>::new());
+    }
+
+    /// A filesystem that refuses chmod (vfat, exfat, some NFS/FUSE) must not
+    /// fail the record write: the cooldown and download budget have no
+    /// fallback.
+    #[test]
+    fn a_refused_chmod_does_not_fail_the_record_write() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(UPDATE_COOLDOWN_FILE);
+        atomic_write_record_with(
+            &path,
+            b"123",
+            |f, b| f.write_all(b),
+            |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        )
+        .expect("a refused chmod must not fail the write");
+        assert_eq!(std::fs::read(&path).unwrap(), b"123");
+        assert_eq!(temp_files(tmp.path()), Vec::<String>::new());
     }
 
     /// Concurrent writers (the node, the updater, a tray "Check for Updates")
@@ -3882,6 +5460,11 @@ pub(crate) mod tests {
         let swept = [
             format!(".{UPDATE_COOLDOWN_FILE}.123.0.tmp"),
             format!(".{DOWNLOAD_BUDGET_FILE}.9.41.tmp"),
+            format!(
+                ".{}.5.7.tmp",
+                super::super::auto_update::UPDATE_FAILURES_FILE
+            ),
+            format!(".{}.5.8.tmp", super::super::auto_update::LOCKOUT_RETRY_FILE),
         ];
         let kept = [
             ".unrelated.json.123.0.tmp".to_string(),
@@ -3916,6 +5499,55 @@ pub(crate) mod tests {
         assert_eq!(left, expected);
     }
 
+    /// The file-name constants `writer(..)` is called with in `flat` (source
+    /// with all whitespace removed). The first argument is either
+    /// `&dir.join(NAME)` or a variable bound earlier by
+    /// `let var = ...join(NAME)`. A call whose argument cannot be resolved
+    /// panics, so a new call shape fails the test instead of being skipped.
+    fn files_written_by(flat: &str, writer: &str) -> Vec<String> {
+        let needle = format!("{writer}(");
+        let mut out = Vec::new();
+        for (at, _) in flat.match_indices(&needle) {
+            // Skip the definition (`fn writer(`).
+            if flat[..at].ends_with("fn") {
+                continue;
+            }
+            let rest = &flat[at + needle.len()..];
+            let mut depth = 0i32;
+            let mut end = rest.len();
+            for (i, c) in rest.char_indices() {
+                match c {
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' if depth == 0 => {
+                        end = i;
+                        break;
+                    }
+                    ')' | ']' | '}' => depth -= 1,
+                    ',' if depth == 0 => {
+                        end = i;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let arg = rest[..end].trim_start_matches('&');
+            let join_name = |expr: &str| -> Option<String> {
+                let i = expr.find(".join(")?;
+                let name = &expr[i + ".join(".len()..];
+                Some(name[..name.find(')')?].to_string())
+            };
+            let name = join_name(arg).or_else(|| {
+                // A variable: find its binding before the call.
+                let binding = format!("let{arg}=");
+                let bound = flat[..at].rfind(&binding)?;
+                let expr = &flat[bound + binding.len()..at];
+                join_name(&expr[..expr.find(';')?])
+            });
+            out.push(name.unwrap_or_else(|| panic!("unresolved argument `{arg}` to {writer}")));
+        }
+        out
+    }
+
     /// Which writer each file uses is discovered from the source, not
     /// trusted: the update records go through `atomic_write_record`, whose
     /// temporaries the sweep knows, and the crash-loop rollback files through
@@ -3928,19 +5560,47 @@ pub(crate) mod tests {
             .unwrap()
             .0;
         let flat: String = production.split_whitespace().collect();
-        let written = |writer: &str| -> Vec<String> {
-            let needle = format!("{writer}(&dir.join(");
-            flat.match_indices(&needle)
-                .map(|(at, _)| {
-                    let name = &flat[at + needle.len()..];
-                    name[..name.find(')').unwrap()].to_string()
-                })
-                .collect()
-        };
+        let written = |writer: &str| -> Vec<String> { files_written_by(&flat, writer) };
         let mut records = written(concat!("atomic_write", "_record"));
         records.sort();
-        assert_eq!(records, ["DOWNLOAD_BUDGET_FILE", "UPDATE_COOLDOWN_FILE"]);
-        assert_eq!(RECORD_FILES, [UPDATE_COOLDOWN_FILE, DOWNLOAD_BUDGET_FILE]);
+        assert_eq!(
+            records,
+            [
+                "DOWNLOAD_BUDGET_FILE",
+                "RUNNING_NODE_FILE",
+                "UPDATE_COOLDOWN_FILE"
+            ]
+        );
+        // auto_update.rs writes the lockout files through the same writer
+        // (#5763); their temporaries must be swept too.
+        let au = include_str!("auto_update.rs").replace("\r\n", "\n");
+        let au_production: String = au
+            .split_once(concat!("#[cfg(test)]\n", "mod tests {"))
+            .unwrap()
+            .0
+            .split_whitespace()
+            .collect();
+        let mut au_records = files_written_by(&au_production, concat!("atomic_write", "_record"));
+        au_records.sort();
+        assert_eq!(
+            au_records,
+            [
+                "AUTO_UPDATE_OPT_OUT_FILE",
+                "LOCKOUT_RETRY_FILE",
+                "UPDATE_FAILURES_FILE"
+            ]
+        );
+        assert_eq!(
+            RECORD_FILES,
+            [
+                UPDATE_COOLDOWN_FILE,
+                DOWNLOAD_BUDGET_FILE,
+                super::super::auto_update::UPDATE_FAILURES_FILE,
+                super::super::auto_update::LOCKOUT_RETRY_FILE,
+                super::super::auto_update::AUTO_UPDATE_OPT_OUT_FILE,
+                RUNNING_NODE_FILE,
+            ]
+        );
         let mut rollback_files = written(concat!("atomic", "_write"));
         rollback_files.sort();
         assert_eq!(

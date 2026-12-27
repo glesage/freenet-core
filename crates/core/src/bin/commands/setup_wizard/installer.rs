@@ -17,8 +17,10 @@ use crate::commands::update;
 
 const FDEV_ASSET_NAME: &str = "fdev-x86_64-pc-windows-msvc.zip";
 const FDEV_BINARY_NAME: &str = "fdev.exe";
-const CHECKSUMS_MANIFEST_NAME: &str = "SHA256SUMS.txt";
-const CHECKSUMS_SIGNATURE_NAME: &str = "SHA256SUMS.txt.sig";
+// The same asset names the updater looks the manifest and its hybrid
+// signature set up by (#6564).
+const CHECKSUMS_MANIFEST_NAME: &str = update::MANIFEST_ASSET;
+const CHECKSUMS_SIGNATURE_NAME: &str = update::SIGSET_ASSET;
 const RELEASE_DOWNLOAD_BASE_URL: &str = "https://github.com/freenet/freenet-core/releases/download";
 const MAX_ZIP_ENTRIES: usize = 1024;
 
@@ -150,8 +152,8 @@ pub fn run_install(progress: impl Fn(InstallProgress) + Send) -> Result<()> {
 /// Download and verify `fdev.exe` from the GitHub release matching the current
 /// package version.
 ///
-/// Fails closed if `SHA256SUMS.txt` or `SHA256SUMS.txt.sig` is missing, if the
-/// Ed25519 manifest signature does not verify against the baked-in release key,
+/// Fails closed if `SHA256SUMS.txt` or `SHA256SUMS.txt.sigset` is missing, if
+/// the hybrid manifest signature does not verify against a baked-in key set,
 /// if `fdev-x86_64-pc-windows-msvc.zip` is absent or ambiguous in the manifest,
 /// or if the downloaded archive's SHA-256 digest does not match.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -203,11 +205,11 @@ fn download_fdev_blocking(
 }
 
 /// Fetch, authenticate, verify, and atomically install `fdev.exe` from a
-/// release base URL serving `SHA256SUMS.txt`, `SHA256SUMS.txt.sig`, and
+/// release base URL serving `SHA256SUMS.txt`, `SHA256SUMS.txt.sigset`, and
 /// `fdev-x86_64-pc-windows-msvc.zip`.
 ///
 /// Reuses the updater's hardened HTTP downloaders (OS root trust, redirect
-/// policy, timeouts, and streaming caps), Ed25519 manifest signature check,
+/// policy, timeouts, and streaming caps), hybrid manifest signature check,
 /// fail-closed checksum lookup, SHA-256 verification, and atomic binary
 /// replacement. Never installs or modifies `fdev.exe` on any error path.
 async fn download_fdev_from_base_url(
@@ -245,7 +247,7 @@ async fn download_fdev_from_base_url_in(
         .context("Failed to download SHA256SUMS.txt")?;
     let signature_bytes = update::download_optional_bytes(&signature_url)
         .await
-        .context("Failed to download SHA256SUMS.txt.sig")?;
+        .with_context(|| format!("Failed to download {CHECKSUMS_SIGNATURE_NAME}"))?;
     update::verify_release_manifest_signature(&manifest_bytes, signature_bytes.as_deref(), true)?;
 
     // 2. Parse the authenticated manifest bytes and look up the fdev archive
@@ -332,8 +334,8 @@ fn extract_fdev_from_zip(
 
     for i in 0..archive.len() {
         let entry = archive.by_index(i).context("Failed to read zip entry")?;
-        let raw_name = entry.name();
-        validate_zip_entry_name(raw_name)?;
+        let raw_name = entry.name().context("Failed to decode zip entry name")?;
+        validate_zip_entry_name(&raw_name)?;
         let Some(enclosed) = entry.enclosed_name() else {
             anyhow::bail!("Security error: zip archive contains unsafe entry path '{raw_name}'");
         };
@@ -416,6 +418,13 @@ fn extract_fdev_from_zip(
 /// Add a directory to the user's PATH environment variable via the registry.
 /// Preserves the existing registry value type (REG_EXPAND_SZ) to avoid
 /// breaking PATH entries that use `%VARIABLE%` expansion.
+///
+/// Leaves PATH untouched and returns the error if the current value cannot
+/// be read for any reason other than it not existing (#6885).
+///
+/// Only the first-install wizard (`run_install`) calls this, and it treats an
+/// error as non-fatal. The in-place upgrade and `freenet update` never touch
+/// PATH.
 #[cfg(target_os = "windows")]
 fn add_to_user_path(dir: &Path) -> Result<()> {
     #[rustfmt::skip] // CI and local rustfmt disagree on ordering
@@ -424,57 +433,24 @@ fn add_to_user_path(dir: &Path) -> Result<()> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let env = hkcu.open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE)?;
 
-    // Read as raw value to preserve REG_EXPAND_SZ type
-    let raw_val = env
-        .get_raw_value("Path")
-        .unwrap_or_else(|_| winreg::RegValue {
-            bytes: std::borrow::Cow::Owned(Vec::new()),
-            vtype: REG_EXPAND_SZ,
-        });
-
-    // Decode the wide string from the registry
-    let current_path = String::from_utf16_lossy(
-        &raw_val
-            .bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect::<Vec<u16>>(),
-    )
-    .trim_end_matches('\0')
-    .to_string();
-
-    let dir_str = dir.to_string_lossy();
-
-    // Check if already in PATH: compare individual entries, not substrings
-    let already_present = current_path
-        .split(';')
-        .any(|entry| entry.trim().eq_ignore_ascii_case(dir_str.as_ref()));
-
-    if already_present {
-        return Ok(());
-    }
-
-    // Append to PATH
-    let new_path = if current_path.is_empty() {
-        dir_str.to_string()
-    } else {
-        format!("{current_path};{dir_str}")
+    // Read as raw value to preserve REG_EXPAND_SZ type. A missing value means
+    // the user has no PATH yet; a new one is created as REG_EXPAND_SZ.
+    let existing = registry_value_if_set(env.get_raw_value("Path"))
+        .context("Could not read the user PATH from the registry; leaving it unchanged")?;
+    let (current_bytes, vtype) = match existing {
+        Some(val) => (val.bytes.into_owned(), val.vtype),
+        None => (Vec::new(), REG_EXPAND_SZ),
     };
 
-    // Write back preserving the original value type (typically REG_EXPAND_SZ)
-    let mut new_bytes: Vec<u8> = new_path
-        .encode_utf16()
-        .chain(Some(0)) // null terminator
-        .flat_map(|c| c.to_le_bytes())
-        .collect();
-    // Ensure double-null termination for REG_EXPAND_SZ
-    new_bytes.extend_from_slice(&[0, 0]);
+    let Some(new_bytes) = user_path_with_dir(&current_bytes, &dir.to_string_lossy()) else {
+        return Ok(());
+    };
 
     env.set_raw_value(
         "Path",
         &winreg::RegValue {
             bytes: std::borrow::Cow::Owned(new_bytes),
-            vtype: raw_val.vtype, // preserve original type
+            vtype, // preserve original type
         },
     )?;
 
@@ -482,6 +458,66 @@ fn add_to_user_path(dir: &Path) -> Result<()> {
     broadcast_environment_change();
 
     Ok(())
+}
+
+/// Treat a registry read that failed because the value does not exist as
+/// "not set", and pass every other error through.
+///
+/// Only `NotFound` says the user has no `Path`. Access denied or a transient
+/// registry error says nothing about its contents, and writing back after one
+/// would replace the user's whole PATH with the Freenet directory (#6885).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn registry_value_if_set<T>(read: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Return the new raw value for a user `Path` whose current raw value is
+/// `current` (UTF-16LE, as stored in the registry), with `dir` appended as a
+/// new entry, or `None` if `dir` is already one of its entries.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn user_path_with_dir(current: &[u8], dir: &str) -> Option<Vec<u8>> {
+    // Decode the wide string from the registry
+    let current_path = String::from_utf16_lossy(
+        &current
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect::<Vec<u16>>(),
+    )
+    .trim_end_matches('\0')
+    .to_string();
+
+    // Check if already in PATH: compare individual entries, not substrings
+    let already_present = current_path
+        .split(';')
+        .any(|entry| entry.trim().eq_ignore_ascii_case(dir));
+
+    if already_present {
+        return None;
+    }
+
+    // Append to PATH
+    let new_path = if current_path.is_empty() {
+        dir.to_string()
+    } else {
+        format!("{current_path};{dir}")
+    };
+
+    // Encode back, preserving the original value type at the call site
+    // (typically REG_EXPAND_SZ)
+    let mut new_bytes: Vec<u8> = new_path
+        .encode_utf16()
+        .chain(Some(0)) // null terminator
+        .flat_map(|c| c.to_le_bytes())
+        .collect();
+    // Ensure double-null termination for REG_EXPAND_SZ
+    new_bytes.extend_from_slice(&[0, 0]);
+    Some(new_bytes)
 }
 
 /// Broadcast WM_SETTINGCHANGE so other processes pick up the PATH change.
@@ -512,15 +548,24 @@ fn broadcast_environment_change() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::{Signer as _, SigningKey};
+    use crate::commands::update::test_signing::{self, TestSigner};
     use httptest::{Expectation, Server, matchers::*, responders::*};
     use sha2::{Digest as _, Sha256};
     use std::io::Write as _;
 
-    fn test_keypair(seed: u8) -> (SigningKey, [u8; 32]) {
-        let signing = SigningKey::from_bytes(&[seed; 32]);
-        let pubkey = signing.verifying_key().to_bytes();
-        (signing, pubkey)
+    /// A throwaway hybrid signer and the key sets that trust it.
+    fn test_keypair(
+        seed: u8,
+    ) -> (
+        TestSigner,
+        Vec<(
+            crate::commands::update::release_keys_for_tests::TrustedKeyset,
+            freenet_crypto::VerifyingKeySet,
+        )>,
+    ) {
+        let signing = TestSigner::new(seed);
+        let keysets = test_signing::release_only(&signing);
+        (signing, keysets)
     }
 
     fn sha256_hex(bytes: &[u8]) -> String {
@@ -547,9 +592,9 @@ mod tests {
         cursor.into_inner()
     }
 
-    fn signed_manifest_for(signing: &SigningKey, archive_bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    fn signed_manifest_for(signing: &TestSigner, archive_bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
         let manifest = format!("{}  {FDEV_ASSET_NAME}\n", sha256_hex(archive_bytes)).into_bytes();
-        let sig = signing.sign(&manifest).to_bytes().to_vec();
+        let sig = signing.sign(&manifest);
         (manifest, sig)
     }
 
@@ -581,8 +626,11 @@ mod tests {
                 .respond_with(status_code(200).body(manifest)),
         );
         server.expect(
-            Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                .respond_with(status_code(200).body(sig)),
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v0.2.171/SHA256SUMS.txt.sigset",
+            ))
+            .respond_with(status_code(200).body(sig)),
         );
         server.expect(
             Expectation::matching(request::method_path(
@@ -594,8 +642,8 @@ mod tests {
 
         let install_dir = tempfile::tempdir().expect("temp install dir");
         let staging_root = tempfile::tempdir().expect("temp staging root");
-        update::with_test_release_pubkey(
-            pubkey,
+        update::with_test_release_keysets(
+            pubkey.clone(),
             download_fdev_from_base_url_in(
                 install_dir.path(),
                 Some(staging_root.path()),
@@ -635,8 +683,11 @@ mod tests {
                 .respond_with(status_code(200).body(manifest)),
         );
         server.expect(
-            Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                .respond_with(status_code(200).body(sig)),
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v0.2.171/SHA256SUMS.txt.sigset",
+            ))
+            .respond_with(status_code(200).body(sig)),
         );
         server.expect(
             Expectation::matching(request::method_path(
@@ -650,8 +701,8 @@ mod tests {
         std::fs::write(install_dir.path().join(FDEV_BINARY_NAME), b"MZ-old-fdev-v1")
             .expect("seed existing fdev");
 
-        update::with_test_release_pubkey(
-            pubkey,
+        update::with_test_release_keysets(
+            pubkey.clone(),
             download_fdev_from_base_url(
                 install_dir.path(),
                 &server.url_str("/v0.2.171"),
@@ -678,6 +729,15 @@ mod tests {
         let (signing, pubkey) = test_keypair(0x22);
         let zip_bytes = build_zip(&[(FDEV_BINARY_NAME, b"MZ-fdev")]);
         let (manifest, _sig) = signed_manifest_for(&signing, &zip_bytes);
+        // The legacy raw-Ed25519 `.sig` (what every release before #6564
+        // published) is served and valid, and must not stand in for the set.
+        let legacy_sig = {
+            use ed25519_dalek::Signer as _;
+            ed25519_dalek::SigningKey::from_bytes(&[0x22; 32])
+                .sign(&manifest)
+                .to_bytes()
+                .to_vec()
+        };
 
         let server = Server::run();
         server.expect(
@@ -685,15 +745,23 @@ mod tests {
                 .respond_with(status_code(200).body(manifest)),
         );
         server.expect(
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v0.2.171/SHA256SUMS.txt.sigset",
+            ))
+            .respond_with(status_code(404)),
+        );
+        server.expect(
             Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                .respond_with(status_code(404)),
+                .times(0..)
+                .respond_with(status_code(200).body(legacy_sig)),
         );
         // Archive endpoint intentionally has no expectation: download must abort
         // before requesting the archive.
 
         let install_dir = tempfile::tempdir().expect("temp install dir");
-        let err = update::with_test_release_pubkey(
-            pubkey,
+        let err = update::with_test_release_keysets(
+            pubkey.clone(),
             download_fdev_from_base_url(
                 install_dir.path(),
                 &server.url_str("/v0.2.171"),
@@ -706,7 +774,7 @@ mod tests {
 
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("SHA256SUMS.txt.sig"),
+            msg.contains("SHA256SUMS.txt.sigset"),
             "error should mention missing signature, got: {msg}"
         );
         assert!(
@@ -729,13 +797,16 @@ mod tests {
                 .respond_with(status_code(200).body(manifest.clone())),
         );
         server.expect(
-            Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                .respond_with(status_code(200).body(forged_sig)),
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v0.2.171/SHA256SUMS.txt.sigset",
+            ))
+            .respond_with(status_code(200).body(forged_sig)),
         );
 
         let install_dir = tempfile::tempdir().expect("temp install dir");
-        let err = update::with_test_release_pubkey(
-            pubkey,
+        let err = update::with_test_release_keysets(
+            pubkey.clone(),
             download_fdev_from_base_url(
                 install_dir.path(),
                 &server.url_str("/v0.2.171"),
@@ -760,12 +831,19 @@ mod tests {
                 .respond_with(status_code(200).body(manifest)),
         );
         server_bad_len.expect(
-            Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                .respond_with(status_code(200).body(vec![0u8; 16])),
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v0.2.171/SHA256SUMS.txt.sigset",
+            ))
+            .respond_with(status_code(200).body({
+                // A genuine signature set from the trusted signer, cut short.
+                let (_, full) = signed_manifest_for(&good_signing, &zip_bytes);
+                full[..full.len() / 2].to_vec()
+            })),
         );
 
-        let err = update::with_test_release_pubkey(
-            pubkey,
+        let err = update::with_test_release_keysets(
+            pubkey.clone(),
             download_fdev_from_base_url(
                 install_dir.path(),
                 &server_bad_len.url_str("/v0.2.171"),
@@ -776,8 +854,8 @@ mod tests {
         .await
         .expect_err("truncated signature must fail closed");
         assert!(
-            format!("{err:#}").contains("wrong length"),
-            "error should mention wrong length, got: {err:#}"
+            format!("{err:#}").contains("is not a valid signature set"),
+            "error should say the signature set is malformed, got: {err:#}"
         );
         assert!(list_dir_entries(install_dir.path()).is_empty());
 
@@ -794,12 +872,15 @@ mod tests {
                 .respond_with(status_code(200).body(tampered_manifest)),
         );
         server_tampered.expect(
-            Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                .respond_with(status_code(200).body(valid_sig)),
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v0.2.171/SHA256SUMS.txt.sigset",
+            ))
+            .respond_with(status_code(200).body(valid_sig)),
         );
 
-        let err = update::with_test_release_pubkey(
-            pubkey,
+        let err = update::with_test_release_keysets(
+            pubkey.clone(),
             download_fdev_from_base_url(
                 install_dir.path(),
                 &server_tampered.url_str("/v0.2.171"),
@@ -818,9 +899,9 @@ mod tests {
 
     #[tokio::test]
     async fn download_fdev_uses_baked_in_release_pubkey_by_default() {
-        // Without `with_test_release_pubkey`, `verify_release_manifest_signature`
-        // verifies against the baked-in `FREENET_RELEASE_PUBKEY`, so a manifest
-        // signed by a random key must be rejected.
+        // Without `with_test_release_keysets`, `verify_release_manifest_signature`
+        // verifies against the baked-in key sets, so a manifest signed by a
+        // random key set must be rejected.
         let (random_signing, _random_pubkey) = test_keypair(0x39);
         let zip_bytes = build_zip(&[(FDEV_BINARY_NAME, b"MZ-fdev")]);
         let (manifest, sig) = signed_manifest_for(&random_signing, &zip_bytes);
@@ -831,8 +912,11 @@ mod tests {
                 .respond_with(status_code(200).body(manifest)),
         );
         server.expect(
-            Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                .respond_with(status_code(200).body(sig)),
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v0.2.171/SHA256SUMS.txt.sigset",
+            ))
+            .respond_with(status_code(200).body(sig)),
         );
 
         let install_dir = tempfile::tempdir().expect("temp install dir");
@@ -862,7 +946,7 @@ mod tests {
             sha256_hex(b"other-asset")
         )
         .into_bytes();
-        let missing_sig = signing.sign(&missing_manifest).to_bytes().to_vec();
+        let missing_sig = signing.sign(&missing_manifest);
 
         let server = Server::run();
         server.expect(
@@ -870,13 +954,16 @@ mod tests {
                 .respond_with(status_code(200).body(missing_manifest)),
         );
         server.expect(
-            Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                .respond_with(status_code(200).body(missing_sig)),
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v0.2.171/SHA256SUMS.txt.sigset",
+            ))
+            .respond_with(status_code(200).body(missing_sig)),
         );
 
         let install_dir = tempfile::tempdir().expect("temp install dir");
-        let err = update::with_test_release_pubkey(
-            pubkey,
+        let err = update::with_test_release_keysets(
+            pubkey.clone(),
             download_fdev_from_base_url(
                 install_dir.path(),
                 &server.url_str("/v0.2.171"),
@@ -899,7 +986,7 @@ mod tests {
             sha256_hex(b"second"),
         )
         .into_bytes();
-        let dup_sig = signing.sign(&dup_manifest).to_bytes().to_vec();
+        let dup_sig = signing.sign(&dup_manifest);
 
         let server_dup = Server::run();
         server_dup.expect(
@@ -907,12 +994,15 @@ mod tests {
                 .respond_with(status_code(200).body(dup_manifest)),
         );
         server_dup.expect(
-            Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                .respond_with(status_code(200).body(dup_sig)),
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v0.2.171/SHA256SUMS.txt.sigset",
+            ))
+            .respond_with(status_code(200).body(dup_sig)),
         );
 
-        let err = update::with_test_release_pubkey(
-            pubkey,
+        let err = update::with_test_release_keysets(
+            pubkey.clone(),
             download_fdev_from_base_url(
                 install_dir.path(),
                 &server_dup.url_str("/v0.2.171"),
@@ -942,8 +1032,11 @@ mod tests {
                 .respond_with(status_code(200).body(manifest)),
         );
         server.expect(
-            Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                .respond_with(status_code(200).body(sig)),
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v0.2.171/SHA256SUMS.txt.sigset",
+            ))
+            .respond_with(status_code(200).body(sig)),
         );
         server.expect(
             Expectation::matching(request::method_path(
@@ -958,8 +1051,8 @@ mod tests {
         std::fs::write(install_dir.path().join(FDEV_BINARY_NAME), existing_bytes)
             .expect("seed existing fdev");
 
-        let err = update::with_test_release_pubkey(
-            pubkey,
+        let err = update::with_test_release_keysets(
+            pubkey.clone(),
             download_fdev_from_base_url(
                 install_dir.path(),
                 &server.url_str("/v0.2.171"),
@@ -998,8 +1091,11 @@ mod tests {
                 .respond_with(status_code(200).body(manifest)),
         );
         server.expect(
-            Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                .respond_with(status_code(200).body(sig)),
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v0.2.171/SHA256SUMS.txt.sigset",
+            ))
+            .respond_with(status_code(200).body(sig)),
         );
         server.expect(
             Expectation::matching(request::method_path(
@@ -1011,8 +1107,8 @@ mod tests {
 
         let install_dir = tempfile::tempdir().expect("temp install dir");
         let staging_root = tempfile::tempdir().expect("temp staging root");
-        let err = update::with_test_release_pubkey(
-            pubkey,
+        let err = update::with_test_release_keysets(
+            pubkey.clone(),
             download_fdev_from_base_url_in(
                 install_dir.path(),
                 Some(staging_root.path()),
@@ -1074,8 +1170,11 @@ mod tests {
                 .respond_with(status_code(200).body(manifest)),
         );
         server.expect(
-            Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                .respond_with(status_code(200).body(sig)),
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v0.2.171/SHA256SUMS.txt.sigset",
+            ))
+            .respond_with(status_code(200).body(sig)),
         );
         server.expect(
             Expectation::matching(request::method_path(
@@ -1087,8 +1186,8 @@ mod tests {
 
         let install_dir = tempfile::tempdir().expect("temp install dir");
         let staging_root = tempfile::tempdir().expect("temp staging root");
-        let err = update::with_test_release_pubkey(
-            pubkey,
+        let err = update::with_test_release_keysets(
+            pubkey.clone(),
             download_fdev_from_base_url_in(
                 install_dir.path(),
                 Some(staging_root.path()),
@@ -1112,8 +1211,10 @@ mod tests {
     #[tokio::test]
     async fn download_fdev_rejects_forged_header_zip_bomb_via_streaming_cap() {
         // Forged zip headers claim 512 bytes uncompressed (under the 4096-byte
-        // cap), while the deflate stream expands to 64 KiB. Must be stopped by
-        // the streaming `Read::take` guard, not the header precheck.
+        // cap), while the deflate stream expands to 64 KiB. The header precheck
+        // cannot see this; it must be stopped while streaming. The zip crate
+        // (9.x on) fails the read once output exceeds the declared size, ahead
+        // of our own `Read::take` cap, which remains as a second guard.
         let (signing, pubkey) = test_keypair(0x63);
         let large_payload = vec![0u8; 64 * 1024];
         let mut zip_bytes = build_zip(&[(FDEV_BINARY_NAME, &large_payload)]);
@@ -1126,8 +1227,11 @@ mod tests {
                 .respond_with(status_code(200).body(manifest)),
         );
         server.expect(
-            Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                .respond_with(status_code(200).body(sig)),
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v0.2.171/SHA256SUMS.txt.sigset",
+            ))
+            .respond_with(status_code(200).body(sig)),
         );
         server.expect(
             Expectation::matching(request::method_path(
@@ -1139,8 +1243,8 @@ mod tests {
 
         let install_dir = tempfile::tempdir().expect("temp install dir");
         let staging_root = tempfile::tempdir().expect("temp staging root");
-        let err = update::with_test_release_pubkey(
-            pubkey,
+        let err = update::with_test_release_keysets(
+            pubkey.clone(),
             download_fdev_from_base_url_in(
                 install_dir.path(),
                 Some(staging_root.path()),
@@ -1154,8 +1258,8 @@ mod tests {
 
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("Extracted fdev.exe exceeds the 4096-byte cap"),
-            "expected streaming extraction cap error, got: {msg}"
+            msg.contains("larger than its declared uncompressed size"),
+            "expected streaming size rejection, got: {msg}"
         );
         assert!(
             !msg.contains("advertises"),
@@ -1237,8 +1341,11 @@ mod tests {
                     .respond_with(status_code(200).body(manifest)),
             );
             server.expect(
-                Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                    .respond_with(status_code(200).body(sig)),
+                Expectation::matching(request::method_path(
+                    "GET",
+                    "/v0.2.171/SHA256SUMS.txt.sigset",
+                ))
+                .respond_with(status_code(200).body(sig)),
             );
             server.expect(
                 Expectation::matching(request::method_path(
@@ -1248,8 +1355,8 @@ mod tests {
                 .respond_with(status_code(200).body(zip_bytes)),
             );
 
-            let err = update::with_test_release_pubkey(
-                pubkey,
+            let err = update::with_test_release_keysets(
+                pubkey.clone(),
                 download_fdev_from_base_url(
                     &install_dir,
                     &server.url_str("/v0.2.171"),
@@ -1388,8 +1495,11 @@ mod tests {
                 .respond_with(status_code(200).body(manifest)),
         );
         server.expect(
-            Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                .respond_with(status_code(200).body(sig)),
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v0.2.171/SHA256SUMS.txt.sigset",
+            ))
+            .respond_with(status_code(200).body(sig)),
         );
         // Spawn a raw HTTP/1.1 chunked responder with no Content-Length header
         // so the streaming cap (not just the Content-Length precheck) is exercised.
@@ -1432,7 +1542,7 @@ mod tests {
         });
 
         // Redirect from the httptest server to the raw chunked server so
-        // SHA256SUMS.txt + .sig come from `server` and the archive streams chunked.
+        // SHA256SUMS.txt + .sigset come from `server` and the archive streams chunked.
         server.expect(
             Expectation::matching(request::method_path(
                 "GET",
@@ -1446,8 +1556,8 @@ mod tests {
 
         let install_dir = tempfile::tempdir().expect("temp install dir");
         let staging_root = tempfile::tempdir().expect("temp staging root");
-        let err = update::with_test_release_pubkey(
-            pubkey,
+        let err = update::with_test_release_keysets(
+            pubkey.clone(),
             download_fdev_from_base_url_in(
                 install_dir.path(),
                 Some(staging_root.path()),
@@ -1561,5 +1671,86 @@ mod tests {
                 "installer.rs must reuse {required}"
             );
         }
+    }
+
+    /// Encode `s` the way `RegQueryValueExW` returns a REG_EXPAND_SZ value:
+    /// UTF-16LE with a NUL terminator.
+    fn reg_sz(s: &str) -> Vec<u8> {
+        s.encode_utf16()
+            .chain(Some(0))
+            .flat_map(|c| c.to_le_bytes())
+            .collect()
+    }
+
+    /// #6885: a `Path` read that fails for any reason other than the value
+    /// not existing must be an error, so `add_to_user_path` returns before
+    /// writing a `Path` that holds only the Freenet directory.
+    #[test]
+    fn registry_read_error_other_than_not_found_is_not_treated_as_unset() {
+        use std::io::{Error, ErrorKind};
+
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::InvalidData,
+            ErrorKind::Interrupted,
+            ErrorKind::Other,
+        ] {
+            let err = registry_value_if_set::<Vec<u8>>(Err(Error::from(kind)))
+                .expect_err("a non-NotFound read error must propagate");
+            assert_eq!(err.kind(), kind);
+        }
+        // ERROR_ACCESS_DENIED, as winreg reports it on Windows.
+        #[cfg(target_os = "windows")]
+        assert!(registry_value_if_set::<Vec<u8>>(Err(Error::from_raw_os_error(5))).is_err());
+    }
+
+    #[test]
+    fn registry_read_not_found_means_unset_and_ok_passes_value_through() {
+        use std::io::{Error, ErrorKind};
+
+        assert_eq!(
+            registry_value_if_set::<Vec<u8>>(Err(Error::from(ErrorKind::NotFound))).unwrap(),
+            None
+        );
+        // ERROR_FILE_NOT_FOUND, which winreg returns for a missing value.
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            registry_value_if_set::<Vec<u8>>(Err(Error::from_raw_os_error(2))).unwrap(),
+            None
+        );
+        assert_eq!(
+            registry_value_if_set(Ok(vec![1u8, 2])).unwrap(),
+            Some(vec![1u8, 2])
+        );
+    }
+
+    #[test]
+    fn user_path_with_dir_appends_and_skips_existing_entry() {
+        let dir = r"C:\Users\u\AppData\Local\Freenet\bin";
+        let mut expected_new = reg_sz(dir);
+        expected_new.extend_from_slice(&[0, 0]);
+
+        // Unset or empty PATH: the new value holds just the directory.
+        assert_eq!(user_path_with_dir(&[], dir), Some(expected_new.clone()));
+        assert_eq!(user_path_with_dir(&reg_sz(""), dir), Some(expected_new));
+
+        // Existing entries are kept, including `%VAR%` references.
+        let current = r"%USERPROFILE%\bin;C:\Tools";
+        let mut expected = reg_sz(&format!("{current};{dir}"));
+        expected.extend_from_slice(&[0, 0]);
+        assert_eq!(user_path_with_dir(&reg_sz(current), dir), Some(expected));
+
+        // Already present (case-insensitive, whole entry): no write.
+        let present = format!("C:\\Tools; {} ;C:\\Other", dir.to_uppercase());
+        assert_eq!(user_path_with_dir(&reg_sz(&present), dir), None);
+
+        // The double-NUL value this function writes reads back as present, so
+        // a second install does not append the directory again.
+        let written = user_path_with_dir(&reg_sz(current), dir).unwrap();
+        assert_eq!(user_path_with_dir(&written, dir), None);
+
+        // A substring match is not an entry match.
+        let prefixed = format!("{dir}2");
+        assert!(user_path_with_dir(&reg_sz(&prefixed), dir).is_some());
     }
 }

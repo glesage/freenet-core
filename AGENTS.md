@@ -150,9 +150,11 @@ Any condition that exempts an entry from garbage collection
 A condition the entry can renew for itself (re-sending a request,
 refreshing a lease) does not bound it.
 
-A connection that is held open indefinitely is not yet bounded at the
-connection level (#5922). An entry bounded only by connection close inherits that
-gap; say so where the entry is defined.
+A client WebSocket connection is closed once its client has left pings
+unanswered for WEBSOCKET_CLIENT_IDLE_DEADLINE (#5922). A client that keeps
+answering, and a peer connection, can still be held open indefinitely. An
+entry bounded only by connection close inherits that; say so where the entry
+is defined.
 
 WHY: Unbounded exemptions create permanent GC blind spots.
 This is a recurring meta-pattern where a fix introduces cleanup with
@@ -160,6 +162,37 @@ exemptions, then a follow-up discovers the exemptions themselves are
 buggy (permanently refreshable, missing TTL enforcement).
 Exemptions in GC deserve the same scrutiny as the original bug.
 ```
+
+### WHEN triaging or ranking an issue
+
+```
+Does Freenet fail to install, update, or run as a service on a stock
+Linux, macOS or Windows setup?
+  → YES: label it A-installer and P-high. To rank it lower, say why in a
+    comment on the issue.
+
+None of these is a reason to rank it lower:
+  ✗ "It only prints a warning." If the node then runs without a service
+    or stops auto-updating, that is a failure.
+  ✗ "Few people run that." A maintained distribution with its default
+    init system and security policy is stock: Alpine, Void and Devuan
+    count, and so does Fedora with SELinux enforcing.
+  ✗ "It was filed as a question." Rank what happens to the node, not how
+    the report is worded.
+
+Not covered: end-of-life OS versions, failures that only affect CI or the
+gateways the project runs, and a service or auto-update that the user
+chose to turn off.
+
+P-high sets the rank only. A new feature still needs an approved issue.
+```
+
+WHY: without a service, a node exits when it detects a new release and nothing
+restarts it. A node that keeps running an old version eventually falls below
+the network's minimum compatible version and cannot connect. The warnings are
+easy to miss. #5125 (no service without systemd) was labeled a question because
+of its wording, and ranked low because the installer fell back to a warning and
+few people were thought to be affected. It sat for four months.
 
 ### WHEN you discover outdated or missing documentation
 
@@ -284,27 +317,68 @@ still pushes, opens and auto-merges a version-bump PR (#5936).
 once triggered. The `RELEASE_PAT` section above is the prerequisite for the
 cascade to fire automatically.
 
-## Release artifact signing (`FREENET_RELEASE_SIGNING_KEY`)
+## Release artifact signing (`FREENET_RELEASE_SIGNING_KEY`, `FREENET_RELEASE_PQ_SIGNING_SEED`)
 
-`cross-compile.yml` signs the release `SHA256SUMS.txt` with an ed25519 key
-(`FREENET_RELEASE_SIGNING_KEY` repo secret) and uploads `SHA256SUMS.txt.sig`.
-The auto-updater (`crates/core/src/bin/commands/update.rs`, with
-`REQUIRE_RELEASE_SIGNATURE = true`) verifies that signature against the public
-key baked into the binary (`FREENET_RELEASE_PUBKEY`) before trusting the
-checksum manifest. Rotating the key means updating the secret AND every copy of
-the public key: the baked-in `FREENET_RELEASE_PUBKEY`,
-`docker/freenet-node/release-signing-key.der`,
+`cross-compile.yml` publishes three signatures over the release `SHA256SUMS.txt`:
+
+- `SHA256SUMS.txt.sigset` (#6564): a signature set that must verify under ONE
+  key set baked into the binary for BOTH Ed25519 and ML-DSA-87
+  (`crates/core/src/bin/commands/update/release_keys.rs`, `REQUIRED`). The
+  auto-updater, the staging cache and the setup wizard read ONLY this
+  (`REQUIRE_RELEASE_SIGNATURE = true`). The **release** key set
+  (`release-keys/release-keyset.bin`) is the Ed25519 key of
+  `FREENET_RELEASE_SIGNING_KEY` plus an ML-DSA-87 key derived from
+  `FREENET_RELEASE_PQ_SIGNING_SEED`. The **recovery** key set
+  (`recovery-keyset.bin`) comes from a separate offline seed Ian holds and is
+  used only if the release key material is lost (`docs/RELEASING.md`,
+  "Recovery signing" and "Rotation after a loss").
+- `SHA256SUMS.txt.sshsig`: the same Ed25519 key's OpenSSH SSHSIG signature
+  (namespace `freenet-release`, `scripts/release-sshsig-sign.sh`), which
+  `scripts/install.sh` verifies with `ssh-keygen -Y verify` when OpenSSL >= 3.0
+  is unavailable.
+- `SHA256SUMS.txt.sig`: the raw Ed25519 signature, for nodes older than #6564,
+  `scripts/install.sh`, `scripts/install.ps1`, `scripts/gateway-auto-update.sh`,
+  the Docker builds, and `.github/workflows/install-e2e.yml`. Keep it published
+  and correct: rolling back to a pre-#6564 release means Ed25519-only checks.
+
+**Main refuses every release until the key ceremony is done.** While
+`release-keys/PLACEHOLDER-KEYS-DO-NOT-RELEASE` exists or a committed key set is
+a public placeholder, `scripts/check-release-keys.sh` fails `release.yml` and
+`attach-to-release`. The ceremony is in `docs/RELEASING.md`.
+
+Rules that are easy to break:
+
+- **The Ed25519 release key signs only release manifests, or the
+  non-installable fixture manifest.** Its framed `.sigset` message is also a
+  valid manifest to old nodes (`Checksums::parse` is lenient).
+- **Every future signature set must fit the 0.1.0 decoder** the fleet runs: no
+  reserved id `0x0000`, at most 16 entries, unknown entries at most 64 KiB.
+- **`freenet verify-release <dir> --expect <release|recovery>` is a stable
+  interface**: later releases run it on older binaries.
+
+Rotating the Ed25519 key means updating the secret AND every copy of the public
+key: the baked-in `FREENET_RELEASE_PUBKEY`, the Ed25519 entry of
+`release-keyset.bin` (re-derive it, then re-sign `release-keys/fixture/release`
+through the `verify-signing-key` job), `docker/freenet-node/release-signing-key.der` (also read by `.github/workflows/install-e2e.yml`),
 `docker/freenet-gateway/release-signing-key.der`, `RELEASE_PUBKEY_HEX` in
-`scripts/gateway-auto-update.sh`, `RELEASE_PUBKEY_HEX` in `scripts/install.sh`,
+`scripts/gateway-auto-update.sh`, `RELEASE_PUBKEY_HEX` and `RELEASE_PUBKEY_SSH_ED25519` in `scripts/install.sh`,
 `$releasePubkeyHex` in `scripts/install.ps1`, and `EXPECTED_PUBKEY_HEX` in
 `.github/workflows/cross-compile.yml` (plus syncing the mirrored copies of
-`install.sh` and `install.ps1` in `freenet/web` under `hugo-site/static/`). A
-mismatch makes clients, image builds, installers, or gateway updates refuse the
-release; tests in `update.rs`, `scripts/test-install-sh.sh`, and
-`scripts/release-agent/gateway-auto-update_test.sh` fail if the in-repo copies
-drift. To verify the secret matches the baked-in key without cutting a release,
-run `cross-compile.yml` via `workflow_dispatch` and check the
-`verify-signing-key` job. The full prerequisites table is in `docs/RELEASING.md`.
+`install.sh` and `install.ps1` in `freenet/web` under `hugo-site/static/`;
+`.github/workflows/website-installers.yml` fails daily, and posts to the dev
+room, when freenet.org serves `install.sh`, `install.ps1` or `uninstall.sh`
+more than a day behind the latest release; sync from the release tag, not from main).
+Rotating the PQ seed means a new `release-keyset.bin` and a re-signed release
+fixture. A key set baked into a binary cannot be changed for nodes already
+running it: a release signed only with new key material is refused by every
+node that does not trust it, so rotate in a release still signed with the old
+keys. A mismatch makes clients, image builds, installers, or gateway updates
+refuse the release; tests in `update.rs`, `release_keys.rs`,
+`scripts/test-install-sh.sh`, and `scripts/release-agent/gateway-auto-update_test.sh`
+fail if the in-repo copies drift. To verify the secrets match the baked-in keys
+without cutting a release, run `cross-compile.yml` via `workflow_dispatch` and
+check the `verify-signing-key` job. The full prerequisites table is in
+`docs/RELEASING.md`.
 
 ### Reserved offline revocation key (`FREENET_REVOCATION_PUBKEY`)
 
@@ -332,10 +406,11 @@ Operator-facing documentation (encryption model, migration matrix,
 ## Two independent telemetry pipelines
 
 `telemetry-enabled` / `telemetry-endpoint` feed the project's central dashboard
-(`tracing/telemetry.rs`). `otel-telemetry-enabled` / `otel-endpoint` are a
-**separate, unrelated** OpenTelemetry SDK metrics pipeline (`tracing/otel.rs`):
-no shared config, no shared endpoint, no fallback in either direction, and
-`otel-endpoint` must never default to the dashboard collector.
+(`tracing/telemetry.rs`). Central telemetry is **opt-in** (default `false`) and
+sends over HTTPS to `https://telemetry.freenet.org` when enabled. `otel-telemetry-enabled`
+/ `otel-endpoint` are a **separate, unrelated** OpenTelemetry SDK metrics pipeline
+(`tracing/otel.rs`): no shared config, no shared endpoint, no fallback in either
+direction, and `otel-endpoint` must never default to the dashboard collector.
 
 Rules when touching `tracing/otel.rs`:
 

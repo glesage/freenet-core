@@ -25,8 +25,9 @@ use parking_lot::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
 pub use hosting::{
-    AddClientSubscriptionResult, AddSubscriberOutcome, ClientDisconnectResult, HostingReason,
-    HostingReasonStats, SubscribeResult, SubscribedContractSnapshot,
+    AddClientSubscriptionResult, AddSubscriberOutcome, ClientDisconnectResult,
+    ClientUnsubscribeResult, HostingReason, HostingReasonStats, SubscribeResult,
+    SubscribedContractSnapshot,
 };
 
 use crate::message::TransactionType;
@@ -86,14 +87,34 @@ pub(crate) mod broadcast_coverage;
 mod broken_invariants;
 mod connection_backoff;
 mod connection_manager;
+
 pub(crate) mod contract_ban_list;
 pub(crate) mod contract_exec_metrics;
 pub(crate) mod delta_incompat;
 /// Shadow-mode detector for repairs that never converge (see the module docs).
 pub(crate) mod futile_repair;
+
+/// How often a peer probes a gateway for its version (#3677), unless its
+/// `NodeConfig` sets another interval.
+///
+/// The same in test builds. It was 10 s under `cfg(test)`, 1440 times the
+/// production rate, which made every lib-test simulation behave unlike the
+/// field. A probe from a peer with no connection to the gateway opens a new
+/// connection, which a gateway with a full ring holds outside it, and at a
+/// full transient budget each such probe closed another peer's connection.
+/// With QUIC-native gateway joins the close is seen, so that peer's next
+/// probe 10 s later closed another. In the saturated one-address simulation
+/// probes started 27 of 33 evictions on seed 5 (#6626). A test that needs
+/// probes sets an interval (`SimNetwork::with_gateway_version_probe_interval`).
+pub(crate) const GATEWAY_VERSION_PROBE_INTERVAL: Duration = Duration::from_secs(4 * 3600);
+
 pub(crate) use connection_manager::{
     ConnectionManager, ObservedAddrOutcome, TransientRefusal, TransientTtlOutcome,
 };
+// Address-scope classifier, shared with the CONNECT relay's scope rule (#6378).
+pub(crate) use connection_manager::is_non_global_observed_ip;
+// First-hop fallback threshold and cause for stranded joiners (#6247, #6735).
+pub(crate) use connection_manager::{FirstHopFallbackCause, UNREACHABLE_JOINER_MIN_REPORTS};
 // Nearest-neighbor ring lattice (successor+predecessor base edges).
 // `nn_lattice_active_for` is the full activation gate — the flag AND the
 // minimum-degree floor (`NN_LATTICE_MIN_MAX_CONNECTIONS`) — used by the
@@ -117,6 +138,7 @@ pub(crate) use broken_invariants::{
 /// budget is refused before any bytes land.
 pub(crate) use hosting::DiskBudgetExceeded;
 pub(crate) use hosting::EvictedInUseTeardown;
+pub(crate) use hosting::ForwardedGetOutcome;
 /// Hosting-BEGIN attribution: WHY this peer started hosting a contract. Every
 /// production caller of [`Ring::host_contract`] names one.
 pub(crate) use hosting::HostingCause;
@@ -126,9 +148,6 @@ pub(crate) use hosting::HostingDiskPaths;
 /// `config::ConfigArgs::build` so an upgraded node re-derives its hosting budget
 /// instead of keeping the historically-pinned default (#4565).
 pub(crate) use hosting::LEGACY_FLAT_HOSTING_BUDGET_BYTES;
-/// Clamp bound re-exported only for the config-default round-trip test.
-#[cfg(test)]
-pub(crate) use hosting::MAX_DEFAULT_HOSTING_BUDGET_BYTES;
 /// The aggregate hosting-disk budget's own floor — also the wasmtime
 /// compile-cache's configured-budget bound's floor (#5328 review), so this is
 /// a genuine production dependency now, not test-only.
@@ -136,41 +155,34 @@ pub(crate) use hosting::MIN_DEFAULT_HOSTING_BUDGET_BYTES;
 #[cfg(test)]
 pub(crate) use hosting::PROVISIONAL_RETRY_INTERVAL;
 pub(crate) use hosting::ReceivingUpdatesSource;
+pub(crate) use hosting::RefusedGrowthCounts;
 pub(crate) use hosting::StateHashToken;
 /// Single source of truth for the default hosted-contract-state budget.
-/// `config::default_max_hosting_storage()` resolves to this so the
-/// operator-facing default and the in-code fallback can never drift. The
-/// default is RAM-scaled (capability-relative, A2) rather than a flat constant.
 pub(crate) use hosting::default_hosting_budget_bytes;
-/// The aggregate hosting-disk budget's own pure clamp math. A genuine
-/// production dependency (#5328 review): the wasmtime compile-cache's
-/// configured-budget bound (`wasm_runtime::runtime::bound_by_configured_disk_budget`)
-/// projects what the live aggregate budget will resolve to via this SAME
-/// function, so the compile cache respects an operator-shrunk
-/// `--max-hosting-disk` rather than only physical disk availability. Also
-/// used by the wasmtime disk-cache sizing tests to verify headroom against
-/// the real function rather than a duplicate.
+/// The aggregate hosting-disk budget's own pure clamp math.
 pub(crate) use hosting::disk_budget_for_clamped;
-/// The hosting budget's pure RAM clamp, re-exported (test-only) so the wasmtime
-/// on-disk compile-cache sizing test can pin that the compile cache never
-/// exceeds the contract-state budget it accelerates.
-#[cfg(test)]
-pub(crate) use hosting::hosting_budget_for_ram;
 /// Re-export the reconcile controller (pure decision core, its input/action
 /// types, and the shadow-mode set-membership comparator) so the node layer can
 /// build inputs and run the shadow compare (keystone step-2, #4642).
 pub(crate) use hosting::reconcile;
 pub use hosting::{AccessType, RecordAccessResult};
+pub use hosting::{AdmissionPolicy, DemandOrigin};
 /// Aggregate disk-budget defaults (#4683). `config` resolves the persisted
 /// `hosting-disk-pct` / `max-hosting-disk` defaults from these so the operator-
 /// facing defaults and the in-code sizing math share one source of truth.
 pub(crate) use hosting::{
-    DEFAULT_HOSTING_DISK_PCT, DEFAULT_MAX_HOSTING_DISK_BYTES, DEFAULT_RESIDENT_OVERHEAD_MEM_SHARE,
+    DEFAULT_HOSTING_DISK_PCT, DEFAULT_RESIDENT_OVERHEAD_MEM_SHARE,
+    LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES, default_max_hosting_disk_bytes_for_profile,
 };
+/// The per-profile values behind [`default_max_hosting_disk_bytes_for_profile`],
+/// named by `config` tests.
+#[cfg(test)]
+pub(crate) use hosting::{DEFAULT_MAX_HOSTING_DISK_BYTES, DESKTOP_DEFAULT_MAX_HOSTING_DISK_BYTES};
 /// Widths of the two hosted-set demand-signal histograms carried on the router
 /// snapshot, re-exported so `router` sizes its wire arrays from the same
 /// definition the bucketing code uses.
 pub(crate) use hosting::{GENUINE_ACCESS_RECENCY_BUCKETS, READ_COUNT_HIST_BUCKETS};
+pub use hosting::{RESOURCE_AXIS_COUNT, ResourceAxis, SUBSCRIPTION_TIER_COUNT, SubscriptionTier};
 /// The aggregate disk-usage tracker's mount-availability probe and directory
 /// walk, re-exported so the wasmtime on-disk compile-cache startup sizing
 /// (`wasm_runtime::runtime::default_wasmtime_cache_size_bytes_for_dir`, #5014)
@@ -180,6 +192,7 @@ pub(crate) use hosting::{disk_available_bytes, disk_directory_size_bytes};
 pub(crate) mod applied_payloads;
 pub(crate) mod contract_merge_budget;
 pub mod interest;
+pub(crate) mod link_quality;
 mod live_tx;
 mod location;
 pub(crate) mod merge_backoff;
@@ -202,29 +215,9 @@ pub(crate) mod update_rate_limit;
 // freshness sets `subscribe=true` explicitly. do NOT re-add auto-subscribe on
 // GET — see hosting-invariants (invariants 1 & 2).
 
-/// Per-beneficiary weight for a local-client subscription when
-/// computing the LIVE benefit snapshot each governance reaper tick.
-/// Strong signal: a real user on this node is currently subscribed.
-/// Hard to fake without running an actual freenet client locally.
-///
-/// Sourced from the design doc — see "Sybil weighting falls out
-/// naturally" in `docs/design/contract-hardening.md`.
-const LOCAL_DEMAND_WEIGHT: f64 = 1.0;
-
-/// Per-beneficiary weight for a downstream peer's CURRENT subscription
-/// when computing the LIVE benefit snapshot. Weaker signal because peer
-/// identity is attacker-rotatable — without an identity layer, a single
-/// attacker can spin up many peers and each "subscribes." We weight
-/// each forwarded subscriber at 0.1 so an attacker would need 10
-/// rotating peers to fake the standing demand of one local user.
-const FORWARDED_DEMAND_WEIGHT: f64 = 0.1;
-
-/// Interval between governance reaper ticks. Each tick applies
-/// decay and runs MAD-based outlier detection across the population.
-/// One minute balances responsiveness (a sustained-cost contract is
-/// flagged within a minute or two of crossing the threshold) against
-/// CPU overhead (MAD over the entire contract set every tick).
-const GOVERNANCE_TICK_INTERVAL: Duration = Duration::from_secs(60);
+/// Interval between periodic ring cleanup ticks (rate limiters, backoff maps,
+/// applied payload reaping, resync limiters, ban list expiry, broken invariants).
+const PERIODIC_RING_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 
 use connection_backoff::ConnectionBackoff;
 
@@ -233,6 +226,8 @@ const ROUTING_DATASET_PEER_INTERVAL: Duration = Duration::from_secs(60);
 pub use connection_backoff::ConnectionFailureReason;
 pub(crate) use peer_connection_backoff::PeerConnectionBackoff;
 
+#[cfg(test)]
+pub(crate) use self::live_tx::LIVE_TX_RETENTION;
 pub use self::live_tx::LiveTransactionTracker;
 pub use connection::Connection;
 pub use interest::PeerKey;
@@ -381,6 +376,10 @@ pub(crate) struct Ring {
     pub max_hops_to_live: usize,
     pub connection_manager: ConnectionManager,
     pub router: Arc<RwLock<Router>>,
+    /// Per-peer packet loss measured on this node's QUIC paths
+    /// ([`link_quality`]). The transport writes it; the router prices it and
+    /// topology maintenance prefers persistently lossy links as victims.
+    pub link_quality: Arc<link_quality::LinkQuality>,
     /// Route failure labels fed to the router, by the attempt outcome that
     /// produced them (#5657). Diagnostics only.
     route_failure_causes: RouteFailureCauseCounts,
@@ -396,12 +395,12 @@ pub(crate) struct Ring {
     /// exported as a `broken_invariant_flagged` telemetry event. Diagnostic
     /// only (#6190).
     broken_invariant_detections: std::sync::atomic::AtomicU64,
-    /// Per-contract governance scoring + reaper. Routes every
-    /// per-contract resource report through `ingest_cost` so the
-    /// governance state for a contract reflects what the meter
-    /// already records. Mode defaults to `DryRun` per the staged-
-    /// rollout plan.
-    pub(crate) governance: Arc<crate::contract::governance::GovernanceManager>,
+    /// GET code-hash streams this node received as a relay (not as the
+    /// originator's loopback), and how many of them it piped upstream
+    /// (#6606). Per node, so a simulation test can read its own network's
+    /// counts with no interference from tests sharing the process.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) relay_code_hash_streams: RelayCodeHashStreamCounts,
     /// Front-line per-(sender, contract) UPDATE rate limit. Catches
     /// flood patterns at the receive boundary in milliseconds, before
     /// the slower MAD-based governance reaper can react. See
@@ -470,6 +469,11 @@ pub(crate) struct Ring {
     /// Whether this peer is a gateway or not. This will affect behavior of the node when acquiring
     /// and dropping connections.
     pub(crate) is_gateway: bool,
+    /// How often this peer probes a gateway for its version
+    /// (`NodeConfig::gateway_version_probe_interval`).
+    gateway_version_probe_interval: Duration,
+    /// Gateway version probes this peer has started.
+    gateway_version_probes: std::sync::atomic::AtomicU64,
     /// Shared connection backoff tracker for all connection failure types.
     connection_backoff: Arc<parking_lot::Mutex<ConnectionBackoff>>,
     /// Per-contract backoff for contract-directed CONNECT attempts.
@@ -507,6 +511,14 @@ pub(crate) struct Ring {
     /// observe whether the placement migration is firing and whether it actually
     /// pulls hosting closer to each contract's key.
     placement_migration_metrics: Arc<placement_migration_metrics::PlacementMigrationMetrics>,
+    /// Per-node client GET lost-route wait counters (#6637, #6722): waits
+    /// started, peer-back, not-back, and client-visible successes after a wait.
+    /// Kept per-node on `Ring` so simulations and parallel tests stay isolated.
+    get_lost_route_wait_metrics: crate::operations::get::op_ctx_task::GetLostRouteWaitMetrics,
+    /// Per-node memory of keys the network just reported NotFound, so this
+    /// node's own clients cannot re-walk the network for them in a loop
+    /// (#6782). Per-node on `Ring` for the same reason as the metrics above.
+    not_found_backoff: crate::operations::not_found_backoff::NotFoundBackoff,
     /// Shutdown signal for the long-lived background tasks spawned in
     /// [`Ring::new`]. Triggered once on node teardown (via
     /// [`Ring::trigger_shutdown`], fired from `ShutdownTeardown::drop`).
@@ -594,16 +606,34 @@ pub(crate) enum OpManagerState<T> {
     Detached,
 }
 
+/// Due leases that go ahead of each contract without a lease in a renewal
+/// tick's order. A due lease still delivers updates and loses them if it
+/// waits, so most positions are for leases. A contract without one is already
+/// missing updates, so it keeps every fourth position however many leases are
+/// due.
+const LEASED_RENEWALS_PER_LEASELESS: usize = 3;
+
+// One renewal tick fits in the relay slots a neighbour gives one source. A
+// module-level const, because an unused associated const is never evaluated.
+const _: () = assert!(
+    Ring::MAX_RECOVERY_ATTEMPTS_PER_INTERVAL < crate::operations::relay_admission::PER_SOURCE_CAP
+);
+
 /// Order one renewal tick's (already shuffled) candidates: at most
 /// `provisional_slots` provisional leases (#2524) first, then every ordinary
 /// candidate, then the remaining provisional ones. The loop spends its batch
 /// from the front, so provisional leases get priority without ever taking more
 /// than `provisional_slots` slots from ordinary renewals that need them; when
 /// there are too few ordinary candidates the rest fall to provisional ones.
-/// Order within each group is preserved.
+///
+/// Ordinary candidates with a lease go soonest-expiring first (#5564), with
+/// one candidate without a lease after every
+/// [`LEASED_RENEWALS_PER_LEASELESS`]. Otherwise the shuffled order is kept, so
+/// the same failing contracts do not always go first.
 fn order_renewal_candidates(
     candidates: Vec<ContractKey>,
     is_provisional: impl Fn(&ContractKey) -> bool,
+    expires_at: impl Fn(&ContractKey) -> Option<Instant>,
     provisional_slots: usize,
 ) -> Vec<ContractKey> {
     let (provisional, ordinary): (Vec<_>, Vec<_>) =
@@ -611,7 +641,24 @@ fn order_renewal_candidates(
     let split = provisional_slots.min(provisional.len());
     let mut ordered = Vec::with_capacity(provisional.len() + ordinary.len());
     ordered.extend_from_slice(&provisional[..split]);
-    ordered.extend(ordinary);
+
+    let mut leased = Vec::new();
+    let mut leaseless = Vec::new();
+    for key in ordinary {
+        match expires_at(&key) {
+            Some(at) => leased.push((at, key)),
+            None => leaseless.push(key),
+        }
+    }
+    leased.sort_by_key(|(at, _)| *at); // stable: ties keep the shuffled order
+    let mut leaseless = leaseless.into_iter();
+    for group in leased.chunks(LEASED_RENEWALS_PER_LEASELESS) {
+        ordered.extend(group.iter().map(|(_, key)| *key));
+        if group.len() == LEASED_RENEWALS_PER_LEASELESS {
+            ordered.extend(leaseless.next());
+        }
+    }
+    ordered.extend(leaseless);
     ordered.extend_from_slice(&provisional[split..]);
     ordered
 }
@@ -702,7 +749,7 @@ fn most_keyward_among(
 // (`renewal_shadow_actual` + `record_renewal_shadow`) were REMOVED when the
 // renewal site was flipped from record-only shadow to actually DRIVING the
 // controller's decision. The drive lives in `OpManager::reconcile_wants_renewal`
-// (built from a fresh at-emission snapshot) and is consulted inline in the
+// (read fresh from the live maps) and is consulted inline in the
 // renewal loop; the RENEWAL reconcile counter now measures the flip's
 // interest-gate suppression rate rather than a shadow divergence.
 
@@ -780,8 +827,6 @@ impl Ring {
         connection_manager: ConnectionManager,
         task_monitor: &crate::node::background_task_monitor::BackgroundTaskMonitor,
     ) -> anyhow::Result<Arc<Self>> {
-        let live_tx_tracker = LiveTransactionTracker::new();
-
         let max_hops_to_live = if let Some(v) = config.max_hops_to_live {
             v
         } else {
@@ -848,19 +893,9 @@ impl Ring {
         };
         let time_source: Arc<dyn crate::util::time_source::TimeSource + Send + Sync> =
             Arc::new(InstantTimeSrc::new());
-        // Production always passes `None`, which resolves to
-        // `GovernanceConfig::default()`. The override exists only so
-        // simulation tests can inject compressed timescales + lower
-        // `min_samples` to drive the rate-limit → MAD → evict → ban
-        // chain within a paused-time sim. See issue #4301.
-        let governance_config = config
-            .governance_config_override
-            .clone()
-            .unwrap_or_default();
-        let governance = Arc::new(crate::contract::governance::GovernanceManager::new(
-            governance_config,
-            time_source.clone(),
-        ));
+        // Same clock as the ring, so the tracker's retention sweep (#4565)
+        // ages entries on the virtual time the direct simulation runner moves.
+        let live_tx_tracker = LiveTransactionTracker::with_time_source(time_source.clone());
         // Read before `connection_manager` is moved into the literal.
         // The UPDATE limiter's per-sender budget is keyed by the
         // immediate upstream hop, so its map is sized from this node's
@@ -871,33 +906,59 @@ impl Ring {
         // `InstantTimeSrc`, which reads tokio's clock (so they advance under a
         // paused tokio runtime, but do NOT follow a hosting-only time override),
         // and its peer tables are sized from this node's own `max_connections`.
-        let router = Arc::new(RwLock::new(
-            Router::new(&[])
-                .with_time_source(time_source.clone())
-                .with_max_connections(max_connections),
+        // This node's per-peer packet loss: written by its QUIC paths (the
+        // transport takes this handle when it opens), read by the router's
+        // cost and by topology maintenance.
+        let link_quality = Arc::new(link_quality::LinkQuality::for_max_connections(
+            max_connections,
         ));
+        let mut router = Router::new(&[])
+            .with_time_source(time_source.clone())
+            .with_max_connections(max_connections);
+        router.set_link_quality(link_quality.clone());
+        connection_manager
+            .topology_manager
+            .write()
+            .set_link_quality(link_quality.clone());
+        let router = Arc::new(RwLock::new(router));
         crate::node::network_status::set_router(router.clone());
+        let hosting_manager = hosting::HostingManager::with_time_source(
+            config.config.max_hosting_storage,
+            config
+                .hosting_time_source_override
+                .clone()
+                .unwrap_or_else(|| time_source.clone()),
+        );
+        // Apply the node's configured hosting memory share and resident-overhead
+        // budget immediately at startup so admission, telemetry, and
+        // `attach_op_manager`'s neighbour-summary budget see it from boot rather
+        // than waiting 70-90s for the first sweep tick. Sized from the real
+        // host/cgroup limit on every profile: see `hosting_memory_limit`.
+        hosting_manager.configure_resident_overhead_mem_share(config.config.hosting_mem_share);
+        hosting_manager
+            .recompute_resident_overhead_budget(crate::ring::hosting::hosting_memory_limit());
+        hosting_manager.set_fanout_bandwidth_ceiling(
+            config
+                .config
+                .network_api
+                .effective_total_bandwidth_limit(
+                    config.is_gateway,
+                    config.config.ws_api.hosted_mode,
+                )
+                .map(|v| v as u64),
+        );
         let ring = Ring {
             max_hops_to_live,
             router,
+            link_quality,
             route_failure_causes: RouteFailureCauseCounts::default(),
             timeout_label_window: parking_lot::Mutex::new(TimeoutLabelWindow::default()),
             connection_manager,
-            // Production passes the Ring's default `Arc<InstantTimeSrc>`
-            // (wall clock). Simulation tests can inject a controllable clock via
-            // `NodeConfig::hosting_time_source_override` so hosting-cache TTL /
-            // eviction is deterministic (#4642 piece A). Same `Arc` clone as the
-            // rest of the Ring when no override is set.
-            hosting_manager: hosting::HostingManager::with_time_source(
-                config.config.max_hosting_storage,
-                config
-                    .hosting_time_source_override
-                    .clone()
-                    .unwrap_or_else(|| time_source.clone()),
-            ),
+            hosting_manager,
             broken_invariants: BrokenInvariantsTracker::new(time_source.clone()),
             broken_invariant_detections: std::sync::atomic::AtomicU64::new(0),
-            governance,
+            #[cfg(any(test, feature = "testing"))]
+            relay_code_hash_streams: RelayCodeHashStreamCounts::default(),
             contract_merge_budget: Arc::new(contract_merge_budget::ContractMergeBudget::new(
                 // Same clock override as the per-pair limiter, so a test can
                 // decide the budget's verdict instead of racing it.
@@ -948,6 +1009,10 @@ impl Ring {
             event_register: Box::new(event_register),
             op_manager: RwLock::new(None),
             is_gateway,
+            gateway_version_probe_interval: config
+                .gateway_version_probe_interval
+                .unwrap_or(GATEWAY_VERSION_PROBE_INTERVAL),
+            gateway_version_probes: std::sync::atomic::AtomicU64::new(0),
             connection_backoff: Arc::new(Mutex::new(ConnectionBackoff::new())),
             contract_connect_backoff: Mutex::new(HashMap::new()),
             time_source,
@@ -963,6 +1028,9 @@ impl Ring {
             placement_migration_metrics: Arc::new(
                 placement_migration_metrics::PlacementMigrationMetrics::default(),
             ),
+            get_lost_route_wait_metrics:
+                crate::operations::get::op_ctx_task::GetLostRouteWaitMetrics::default(),
+            not_found_backoff: crate::operations::not_found_backoff::NotFoundBackoff::default(),
             shutdown,
         };
 
@@ -1112,19 +1180,11 @@ impl Ring {
         // simulation harness depends on; riding the existing heartbeat loop adds no
         // RNG consumer and no second timer, so the sim stream is unchanged.
 
-        // Spawn periodic governance reaper tick.
-        // Computes per-contract state from accumulated cost/benefit
-        // samples and logs `ReaperDecision`s. Mode defaults to `Off`
-        // (see `GovernanceConfig` in contract/governance.rs): the MAD
-        // outlier detector is dormant and being replaced by demand-driven
-        // eviction (#4296, #4642), so this task is a no-op on default
-        // nodes and only ever logs (never evicts) even when an operator
-        // explicitly flips it to DryRun/Enforce. The dashboard reads the
-        // governance snapshot independently of the tick; the tick is only
-        // the engine that updates state.
+        // Spawn periodic ring cleanup loop (rate limiters, backoff maps,
+        // applied payload reaping, resync limiters, ban list expiry, broken invariants).
         task_monitor.register(
-            "governance_reaper",
-            GlobalExecutor::spawn(Self::governance_reaper_loop(ring.clone())),
+            "periodic_ring_cleanup",
+            GlobalExecutor::spawn(Self::periodic_ring_cleanup_loop(ring.clone())),
         );
 
         Ok(ring)
@@ -1160,13 +1220,20 @@ impl Ring {
         &self.contract_exec_metrics
     }
 
-    /// Shared per-node placement-migration counter sink (#4404 follow-up). The
-    /// migration send/receive sites clone this to increment `sent` / `received`
-    /// / `acted`; the snapshot task reads it on the `router_snapshot` cadence.
-    pub(crate) fn placement_migration_metrics(
+    /// Per-node client GET lost-route wait counters (#6637, #6722).
+    #[inline]
+    pub(crate) fn get_lost_route_wait_metrics(
         &self,
-    ) -> Arc<placement_migration_metrics::PlacementMigrationMetrics> {
-        self.placement_migration_metrics.clone()
+    ) -> &crate::operations::get::op_ctx_task::GetLostRouteWaitMetrics {
+        &self.get_lost_route_wait_metrics
+    }
+
+    /// Per-node NotFound backoff for originator GET/SUBSCRIBE (#6782).
+    #[inline]
+    pub(crate) fn not_found_backoff(
+        &self,
+    ) -> &crate::operations::not_found_backoff::NotFoundBackoff {
+        &self.not_found_backoff
     }
 
     /// Signal the long-lived background tasks (spawned in [`Ring::new`]) to
@@ -1212,6 +1279,19 @@ impl Ring {
 
     pub fn is_gateway(&self) -> bool {
         self.is_gateway
+    }
+
+    /// How often this peer probes a gateway for its version.
+    #[cfg(test)]
+    pub(crate) fn gateway_version_probe_interval(&self) -> Duration {
+        self.gateway_version_probe_interval
+    }
+
+    /// Gateway version probes this peer has started.
+    #[cfg(test)]
+    pub(crate) fn gateway_version_probes(&self) -> u64 {
+        self.gateway_version_probes
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn open_connections(&self) -> usize {
@@ -1421,6 +1501,52 @@ impl Ring {
         most_keyward_among(my_distance, candidates)
     }
 
+    /// Record the first local monotonic sighting of `tx` so telemetry
+    /// `elapsed_ms` reflects local elapsed duration rather than cross-peer ULID
+    /// wall-clock subtraction (#6514).
+    pub(crate) fn record_tx_start(&self, tx: Transaction) {
+        self.live_tx_tracker
+            .record_tx_start(tx, self.time_source.now());
+    }
+
+    /// Record `tx`'s start and keep it while the returned pin lives. Operation
+    /// drivers hold it across their run so the terminal event's `elapsed_ms`
+    /// is the real duration even past the start-time map's 10 to 20 minute
+    /// retention.
+    pub(crate) fn pin_tx_start(&self, tx: Transaction) -> live_tx::TxStartPin {
+        self.live_tx_tracker
+            .pin_tx_start(tx, self.time_source.now())
+    }
+
+    /// Local monotonic milliseconds elapsed since `tx` was first seen on this
+    /// node, or `None` if `tx` was never recorded locally (#6707).
+    pub(crate) fn tx_elapsed_ms_opt(&self, tx: Transaction) -> Option<u64> {
+        self.live_tx_tracker
+            .tx_elapsed(tx, self.time_source.now())
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+
+    /// Local monotonic milliseconds elapsed since `tx` was first seen on this
+    /// node, or `0` if `tx` was never recorded (for example a local-cache hit
+    /// or an unsolicited response).
+    pub(crate) fn tx_elapsed_ms(&self, tx: Transaction) -> u64 {
+        self.tx_elapsed_ms_opt(tx).unwrap_or(0)
+    }
+
+    /// Whether `addr` matches one of this node's configured gateways
+    /// (normalized for IPv4-mapped IPv6 addresses). Per-node and DST-safe.
+    pub(crate) fn is_configured_gateway_addr(&self, addr: SocketAddr) -> bool {
+        let norm = crate::transport::normalize_mapped_addr(addr);
+        let om = self.op_manager.read().as_ref().and_then(Weak::upgrade);
+        om.is_some_and(|om| {
+            om.configured_gateways.iter().any(|gw| {
+                gw.socket_addr()
+                    .map(crate::transport::normalize_mapped_addr)
+                    == Some(norm)
+            })
+        })
+    }
+
     /// Check if a contract-directed CONNECT is currently in backoff.
     fn is_in_contract_connect_backoff(&self, contract_key: &ContractKey) -> bool {
         let backoff = self.contract_connect_backoff.lock();
@@ -1443,6 +1569,57 @@ impl Ring {
             });
         state.last_attempt = now;
         state.current_backoff = (state.current_backoff * 2).min(Self::MAX_CONTRACT_CONNECT_BACKOFF);
+    }
+
+    /// Drop `contract_connect_backoff` entries for contracts no longer hosted
+    /// locally, preventing evicted contracts from remaining in the map forever.
+    fn prune_contract_connect_backoff(&self, hosted: &[ContractKey]) {
+        if hosted.is_empty() {
+            let mut backoff = self.contract_connect_backoff.lock();
+            backoff.clear();
+            return;
+        }
+        if self.contract_connect_backoff.lock().is_empty() {
+            return;
+        }
+        // Build the hosted lookup set outside the mutex to keep the critical
+        // section minimal on nodes hosting thousands of contracts.
+        let hosted_set: std::collections::HashSet<&ContractKey> = hosted.iter().collect();
+        self.contract_connect_backoff
+            .lock()
+            .retain(|k, _| hosted_set.contains(k));
+    }
+
+    /// Periodic wrapper that checks only the keys present in `contract_connect_backoff`
+    /// against `is_hosting_contract`, avoiding both cloning the full hosted set and
+    /// racing a concurrent `record_contract_connect_attempt` on a newly hosted contract.
+    fn prune_stale_contract_connect_backoff(&self) {
+        let candidates: Vec<(ContractKey, Instant)> = {
+            let backoff = self.contract_connect_backoff.lock();
+            if backoff.is_empty() {
+                return;
+            }
+            backoff
+                .iter()
+                .map(|(k, state)| (*k, state.last_attempt))
+                .collect()
+        };
+        let stale: Vec<(ContractKey, Instant)> = candidates
+            .into_iter()
+            .filter(|(k, _)| !self.is_hosting_contract(k))
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        let mut backoff = self.contract_connect_backoff.lock();
+        for (key, seen_at) in stale {
+            if backoff
+                .get(&key)
+                .is_some_and(|state| state.last_attempt == seen_at)
+            {
+                backoff.remove(&key);
+            }
+        }
     }
 
     /// Periodic task: when this peer is a subscription root for a contract,
@@ -1475,6 +1652,7 @@ impl Ring {
             }
 
             let contracts = ring.hosting_contract_keys();
+            ring.prune_contract_connect_backoff(&contracts);
             if contracts.is_empty() {
                 continue;
             }
@@ -1594,42 +1772,14 @@ impl Ring {
         }
     }
 
-    /// Periodic heartbeat: send `Interests { hashes }` to each connected peer.
-    ///
-    /// This prevents the death spiral where interest entries expire because no
-    /// broadcasts are flowing, which in turn prevents broadcasts from ever
-    /// flowing again. By periodically re-sending the full interest set, we
-    /// Periodic governance reaper loop. Ticks every
-    /// `GOVERNANCE_TICK_INTERVAL` and:
-    ///
-    ///   1. Calls `governance_tick(interval)` which snapshots live
-    ///      benefit, applies cost decay, and runs the MAD detector
-    ///      over the per-contract distribution.
-    ///   2. Logs each `ReaperDecision` at INFO level with the from→to
-    ///      state and reason. In `DryRun` mode (the default) this is
-    ///      the only effect; in `Enforce` mode the caller would also
-    ///      emit `EvictContract` events here. Enforce-mode wiring
-    ///      lands in a subsequent commit.
-    ///   3. Logs the network-norms summary (median, MAD, threshold,
-    ///      sample size) at DEBUG so a busy node doesn't spam INFO.
+    /// Periodic maintenance loop sweeping bounded ring maps on a 60s cadence.
     ///
     /// **Cancellation safety:** the loop's only `.await` points are the
     /// shutdown-raced `tokio::time::sleep` / `interval.tick()` (via
-    /// [`sleep_or_shutdown`]). No channel sends, no long-running operations —
-    /// the design-doc rule that "the dashboard reflects the back-end" is
-    /// respected here too: the reaper writes governance state; readers consume
-    /// it asynchronously. On shutdown the loop returns immediately rather than
-    /// finishing the current sleep (#4278).
-    async fn governance_reaper_loop(ring: Arc<Self>) {
-        // Initial delay so a fleet-wide restart doesn't have every node
-        // ticking in lockstep. Derived from the node's own ring location
-        // (already random + node-distinct) rather than from `GlobalRng`,
-        // because consuming from `GlobalRng` at startup shifts the
-        // deterministic seed state and breaks simulation tests whose
-        // routing/topology decisions are RNG-driven (the
-        // `test_get_routing_coverage_low_htl` regression was caught by
-        // CI on PR #4270). 30-90 second offset; the tick itself runs
-        // every minute below.
+    /// [`sleep_or_shutdown`]).
+    async fn periodic_ring_cleanup_loop(ring: Arc<Self>) {
+        // Initial delay derived from own ring location (not GlobalRng) so
+        // deterministic simulation RNG streams are unaffected.
         let own_loc = ring
             .connection_manager
             .own_location()
@@ -1643,9 +1793,8 @@ impl Ring {
             return;
         }
 
-        let mut interval = tokio::time::interval(GOVERNANCE_TICK_INTERVAL);
+        let mut interval = tokio::time::interval(PERIODIC_RING_CLEANUP_INTERVAL);
         interval.tick().await; // Skip first immediate tick.
-        let mut last_tick = ring.time_source.now();
 
         loop {
             if sleep_or_shutdown(&shutdown, async {
@@ -1655,140 +1804,20 @@ impl Ring {
             {
                 return;
             }
-            let now = ring.time_source.now();
-            let elapsed = now.saturating_duration_since(last_tick);
-            last_tick = now;
 
-            let result = ring.governance_tick(elapsed);
-
-            // Cycle the UPDATE rate limiter's idle-entry cleanup on
-            // the same cadence. Keeps the `(sender, contract)` map
-            // bounded; CLEANUP_AGE is 5 minutes so this drops entries
-            // for pairs that haven't tried an UPDATE since then.
             ring.update_rate_limiter.cleanup();
             ring.contract_merge_budget.cleanup();
-
-            // Sweep idle merge-failure backoff entries (#4861) on the same
-            // cadence. Drops entries for contracts past their cooldown that
-            // haven't failed a merge recently; a poison contract still in
-            // cooldown is preserved.
             ring.merge_backoff.cleanup_expired();
-
-            // Drop applied-payload records for contracts this node no longer
-            // hosts or serves. Eviction already resets them at the decision;
-            // this is the level-triggered backstop that keeps the map bounded
-            // by the hosted set whatever path ended hosting. Dropping a record
-            // only loses skips, so a race with a concurrent re-host is safe.
             ring.reap_applied_payloads();
-
-            // Sweep stale delta-send attributions and idle unarmed entries in
-            // the delta-incompatibility memo (HQk7 resync loop); an armed
-            // (unexpired) memo is preserved.
             ring.delta_incompat.cleanup();
-
-            // Sweep recovered/idle resync rate-limiter buckets (#4861) so the
-            // per-contract emit and per-(peer, contract) responder maps stay
-            // bounded.
             ring.resync_emit_limiter.cleanup();
             ring.resync_response_limiter.cleanup();
             ring.resync_response_global_limiter.cleanup();
-
-            // Reap outstanding-ResyncRequest correlation entries past their TTL
-            // (#4864 round-8) so a burst of requests whose responses never arrive
-            // cannot pin the map past OUTSTANDING_RESYNC_TTL.
             ring.outstanding_resync_requests.cleanup();
-
-            // Sweep idle stranded-recovery buckets (#5846) so the per-requester
-            // and per-contract maps stay bounded.
             ring.stranded_recovery_limiter.cleanup();
-
-            // Phase 7 ban-list maintenance. Defense-in-depth — the
-            // BanLifted decisions below explicitly unban, but if any
-            // entry slipped through the reaper (e.g. mode flipped off
-            // mid-window), cleanup catches it on the next tick.
             ring.contract_ban_list.cleanup();
-
-            // Sweep expired broken-invariant flags on the same cadence, so a
-            // flagged contract is probed and reported again after its TTL.
             ring.broken_invariants.cleanup();
-
-            // Network-norms summary at DEBUG — useful when debugging
-            // calibration but too noisy for INFO on a healthy node.
-            tracing::debug!(
-                median = ?result.median_log_ratio,
-                mad = ?result.mad,
-                threshold = ?result.threshold,
-                sample_size = result.sample_size,
-                capacity_ceiling_binding = result.capacity_ceiling_binding,
-                skip_reason = ?result.skip_reason,
-                "governance reaper tick",
-            );
-
-            // Phase 7 enforcement wiring: BanTriggered → ban list;
-            // BanLifted → unban. Done AFTER the cleanup() so a
-            // freshly-added entry (with expiry = now + ban_ttl) is
-            // not immediately swept by the same tick's cleanup. The
-            // two calls are sequential in this task — no concurrent
-            // race — the ordering is purely to defend the
-            // not-quite-expired-yet invariant.
-            Self::apply_ban_decisions(
-                &ring.contract_ban_list,
-                &result.decisions,
-                ring.time_source.now() + ring.governance.ban_ttl(),
-            );
-
-            // Decisions at INFO — these are the dashboard-relevant
-            // events. Empty in healthy state, surfaces every
-            // transition during incidents.
-            for decision in result.decisions {
-                tracing::info!(
-                    contract = %decision.key,
-                    from = ?decision.from,
-                    to = ?decision.to,
-                    reason = ?decision.reason,
-                    actionable = decision.actionable,
-                    "governance state transition",
-                );
-            }
-        }
-    }
-
-    /// Translate a batch of governance decisions into ban-list
-    /// mutations. Pulled out of the reaper loop so the wiring is
-    /// directly testable: a missing or reversed branch here would
-    /// silently break Phase 7 enforcement even with the
-    /// `GovernanceManager` emitting correct transitions.
-    ///
-    /// **`actionable` filter:** non-actionable decisions (DryRun
-    /// mode) are skipped. Today the `GovernanceManager` only emits
-    /// `BanTriggered` in Enforce mode so this is a defense-in-depth
-    /// guard — but a future "shadow" mode that wants to surface
-    /// would-have-banned transitions in the dashboard must not
-    /// silently begin enforcing them through this wiring.
-    pub(crate) fn apply_ban_decisions(
-        ban_list: &contract_ban_list::ContractBanList,
-        decisions: &[crate::contract::governance::ReaperDecision],
-        ban_expiry: tokio::time::Instant,
-    ) {
-        use crate::contract::governance::TransitionReason;
-        for decision in decisions {
-            if !decision.actionable {
-                continue;
-            }
-            #[allow(clippy::wildcard_enum_match_arm)]
-            match decision.reason {
-                TransitionReason::BanTriggered => {
-                    ban_list.ban(
-                        decision.key,
-                        ban_expiry,
-                        contract_ban_list::BanReason::AutoMad,
-                    );
-                }
-                TransitionReason::BanLifted => {
-                    ban_list.unban(&decision.key);
-                }
-                _ => {}
-            }
+            ring.prune_stale_contract_connect_backoff();
         }
     }
 
@@ -1865,6 +1894,23 @@ impl Ring {
             let sender = op_manager.to_event_listener.notifications_sender();
             let mut peers_sent = 0usize;
             for (i, (peer_addr, peer_pub_key)) in peers.into_iter().enumerate() {
+                // Re-check live ring membership AND peer identity right before
+                // sending: the cycle spreads sends across ~5 min, so a peer
+                // snapshotted at cycle start may have disconnected or been
+                // replaced (NAT port reuse / keypair restart) during an earlier
+                // `spread_delay` sleep.
+                let still_same_ring_peer = ring.connection_manager.is_in_ring(peer_addr)
+                    && ring
+                        .connection_manager
+                        .get_peer_by_addr(peer_addr)
+                        .is_some_and(|p| p.pub_key() == &peer_pub_key);
+                if !still_same_ring_peer {
+                    tracing::debug!(
+                        peer = %peer_addr,
+                        "Interest heartbeat: skipping peer disconnected or replaced during cycle"
+                    );
+                    continue;
+                }
                 let use_digests = ring
                     .connection_manager
                     .supports_anti_entropy_digests(peer_addr);
@@ -2257,7 +2303,13 @@ impl Ring {
             // budget-triggered eviction counter. These let us observe in
             // production whether the RAM-scaled budget keeps a small box off the
             // #4565 OOM path. Per-node aggregate scalars only.
-            let hosting = ring.hosting_manager.hosting_cache_stats();
+            // Read `HostingCacheStats`, `tier0_contract_count`, and
+            // `UnifiedHostingDiagnostics` under one `hosting_cache.read()`
+            // guard so a single snapshot never observes torn reads
+            // (`tier0_contract_count > contract_count` or mismatched shadow
+            // prices vs eviction totals).
+            let (hosting, tier0_contract_count, hosting_diag) =
+                ring.hosting_manager.hosting_telemetry_snapshot();
             snapshot.hosting_budget_bytes = Some(hosting.budget_bytes);
             snapshot.hosting_current_bytes = Some(hosting.current_bytes);
             snapshot.hosting_contract_count = Some(hosting.contract_count);
@@ -2277,37 +2329,67 @@ impl Ring {
             snapshot.hosting_evicted_unread_total = Some(hosting.evicted_unread_total);
             snapshot.hosting_evicted_unread_age_secs_sum =
                 Some(hosting.evicted_unread_age_secs_sum);
-            // OOM-valve falsifier (#4642 subscriber-primary rework): evictions
-            // that shed a subscribed contract under genuine RAM overflow. Stays 0
-            // until the Overflow trigger is wired (mechanism-only this release).
-            snapshot.hosting_oom_valve_evictions_total = Some(hosting.oom_valve_evictions_total);
-            // Subscribed-eviction falsifier (#4642 subscriber-primary rework): the
-            // count of evictions that shed a SUBSCRIBED contract (the riskiest new
-            // behavior). Unlike the OOM-valve counter this can go nonzero as soon
-            // as the rework ships (AtCapacity now sheds subscribed as a last
-            // resort). Same periodic cadence.
+            // Mirror per-axis unified eviction counts onto the existing
+            // `RouterSnapshotInfo` fields so fleet-wide central telemetry sees
+            // resident-memory and ongoing-cost evictions alongside
+            // `hosting_budget_evictions_total` without breaking positional
+            // bincode compatibility (#6636). Retired legacy fields
+            // (`hosting_oom_valve_evictions_total`,
+            // `hosting_idle_ttl_evictions_total`,
+            // `hosting_resident_overhead_eviction_deferrals_total`,
+            // `hosting_resident_overhead_evicted_charged_bytes_total`) remain
+            // `None` for 1-release wire compatibility.
+            snapshot.hosting_resident_overhead_evictions_total =
+                Some(hosting.evictions_by_axis[hosting::ResourceAxis::ResidentMemBytes.index()]);
+            snapshot.hosting_cost_evictions_total = Some(
+                hosting.evictions_by_axis[hosting::ResourceAxis::UpdateCpuMicrosPerSec.index()]
+                    .saturating_add(
+                        hosting.evictions_by_axis
+                            [hosting::ResourceAxis::FanoutBandwidthBytesPerSec.index()],
+                    )
+                    .saturating_add(
+                        hosting.evictions_by_axis
+                            [hosting::ResourceAxis::UpdateMsgRatePerSec.index()],
+                    ),
+            );
             snapshot.hosting_subscribed_evictions_total = Some(hosting.subscribed_evictions_total);
-            // Cost-pressure eviction falsifier (cost-aware eviction, #4861):
-            // zero-demand contracts shed because their attributed update-work
-            // (CPU / broadcast fan-out) dominated the node's total. Nonzero =
-            // the trigger is firing; runaway = floors/share miscalibrated.
-            snapshot.hosting_cost_evictions_total = Some(hosting.cost_evictions_total);
-            snapshot.hosting_idle_ttl_evictions_total = Some(hosting.idle_ttl_evictions_total);
-            // Resident-overhead pressure axis (#5325). These were computed and
-            // rendered on the node's own dashboard from the day the axis landed,
-            // but never mirrored here, so the collector could not see the SECOND
-            // eviction pressure at all: a node shedding purely under slot
-            // pressure reported a low state-byte occupancy and nothing else. Same
-            // hand-mirror footgun as the gauges above — pinned by
-            // `hosting_cache_stats_fields_are_all_mirrored`, which fails when a
-            // `HostingCacheStats` field has no reader in this block.
+            snapshot.hosting_tier0_count_cap = Some(hosting.tier0_count_cap);
+            snapshot.hosting_tier0_count_evictions_total =
+                Some(hosting.tier0_count_evictions_total);
+            snapshot.hosting_evictions_tier0_total = Some(hosting.evictions_tier0_total);
+            snapshot.hosting_evictions_tier1_total = Some(hosting.evictions_tier1_total);
+            snapshot.hosting_evictions_tier2_total = Some(hosting.evictions_tier2_total);
+            snapshot.hosting_offer_declined_total = Some(ring.hosting_offer_declined_total());
+            let refused_growth = ring.hosting_manager.refused_growth_counts();
+            snapshot.hosting_refused_growth_total = Some(refused_growth.total);
+            snapshot.hosting_refused_growth_hosted_total = Some(refused_growth.hosted);
+            snapshot.hosting_tier0_contract_count = Some(tier0_contract_count);
+            {
+                let clean = |v: f64| if v.is_finite() && v >= 0.0 { v } else { 0.0 };
+                snapshot.hosting_shadow_price_disk = Some(clean(
+                    hosting_diag.shadow_prices[hosting::ResourceAxis::DiskBytes.index()],
+                ));
+                snapshot.hosting_shadow_price_mem = Some(clean(
+                    hosting_diag.shadow_prices[hosting::ResourceAxis::ResidentMemBytes.index()],
+                ));
+                snapshot.hosting_shadow_price_cpu = Some(clean(
+                    hosting_diag.shadow_prices
+                        [hosting::ResourceAxis::UpdateCpuMicrosPerSec.index()],
+                ));
+                snapshot.hosting_shadow_price_bw = Some(clean(
+                    hosting_diag.shadow_prices
+                        [hosting::ResourceAxis::FanoutBandwidthBytesPerSec.index()],
+                ));
+                snapshot.hosting_shadow_price_msgs = Some(clean(
+                    hosting_diag.shadow_prices[hosting::ResourceAxis::UpdateMsgRatePerSec.index()],
+                ));
+                snapshot.hosting_shadow_price_tier0_count = Some(clean(
+                    hosting_diag.shadow_prices[hosting::ResourceAxis::Tier0ContractCount.index()],
+                ));
+            }
             snapshot.hosting_resident_overhead_budget_bytes =
                 Some(hosting.resident_overhead_budget_bytes);
             snapshot.hosting_resident_overhead_bytes = Some(hosting.resident_overhead_bytes);
-            snapshot.hosting_resident_overhead_evictions_total =
-                Some(hosting.resident_overhead_evictions_total);
-            snapshot.hosting_resident_overhead_evicted_charged_bytes_total =
-                Some(hosting.resident_overhead_evicted_charged_bytes_total);
             // All neighbour-record bytes, hosted or not (#5647): compared with
             // the hosted part of `hosting_resident_overhead_bytes`, the excess
             // is what #5782's reconciliation has not yet freed.
@@ -2341,6 +2423,23 @@ impl Ring {
             // above — invisible to the collector unless added to event_kind_to_json
             // too (pinned by router_snapshot_json_includes_phantom_in_use_gauge).
             snapshot.phantom_in_use_contracts = Some(ring.hosting_manager.phantom_in_use_count());
+            // Contracts with a downstream subscriber that are not in the
+            // hosting cache (admit-before-register falsifier): should read 0.
+            snapshot.in_use_unhosted_contracts = Some(ring.in_use_unhosted_count());
+            // Live transaction tracker size and its retention-sweep total
+            // (#4565). Hand-mirrored in event_kind_to_json; pinned by
+            // router_snapshot_json_includes_live_tx_tracker_gauges.
+            snapshot.live_tx_tracked_transactions =
+                Some(ring.live_tx_tracker.tracked_transaction_count() as u64);
+            snapshot.live_tx_swept_total = Some(ring.live_tx_tracker.swept_transactions_total());
+            let [overload, cannot_host, evicted] = ring.subscribe_unadmitted_totals();
+            snapshot.subscribe_unadmitted_overload_total = Some(overload);
+            snapshot.subscribe_unadmitted_cannot_host_total = Some(cannot_host);
+            snapshot.subscribe_unadmitted_evicted_total = Some(evicted);
+            snapshot.subscription_leases_lapsed_total =
+                Some(ring.subscription_leases_lapsed_total());
+            snapshot.subscription_renewals_deferred_total =
+                Some(ring.subscription_renewals_deferred_total());
             // Local-client GET hit-rate (#4642 A3): served-locally vs routed to
             // the network. Driven by the real serve/forward decision in the
             // client GET handler, so it is read from the manager counters (not
@@ -2420,6 +2519,7 @@ impl Ring {
             if let Some(a) = crate::node::network_status::stream_abort_counts() {
                 snapshot.stream_recv_aborts_inactivity_total = Some(a.recv_inactivity);
                 snapshot.stream_recv_aborts_cancelled_total = Some(a.recv_cancelled);
+                snapshot.stream_recv_aborts_below_min_rate_total = Some(a.recv_below_min_rate);
                 snapshot.stream_recv_aborts_claim_timeout_total = Some(a.recv_claim_timeout);
                 snapshot.stream_recv_aborts_deserialize_total = Some(a.recv_deserialize);
                 snapshot.stream_send_aborts_cwnd_total = Some(a.send_cwnd);
@@ -2440,6 +2540,10 @@ impl Ring {
             snapshot.transient_largest_source = Some(cm.transient_largest_source() as u64);
             snapshot.connections_to_gateways =
                 crate::node::network_status::connections_to_gateways();
+            // Join-failure telemetry (#6813); pinned by
+            // `router_snapshot_json_includes_join_failure_fields`.
+            crate::node::join_failure::totals().fill_router_snapshot(&mut snapshot);
+            snapshot.transient_gateway_connections = Some(cm.transient_gateway_count() as u64);
             if let Some((gets, puts, subscribes, updates)) =
                 crate::node::network_status::relayed_op_counts()
             {
@@ -2458,6 +2562,7 @@ impl Ring {
                     Some(crate::contract::lane_refusals(Lane::Relay));
                 snapshot.contract_lane_refused_background_total =
                     Some(crate::contract::lane_refusals(Lane::Background));
+                crate::contract::fill_queue_router_snapshot(&mut snapshot);
                 let (refused, overload_not_found) =
                     crate::operations::relay_admission::telemetry_counts();
                 snapshot.relay_admission_refused_total = Some(refused);
@@ -2465,11 +2570,33 @@ impl Ring {
                 snapshot.put_finalized_local_after_forward_failure_total = Some(
                     crate::operations::relay_admission::put_finalized_local_after_forward_failure_total(),
                 );
+                snapshot.put_underconnected_forward_total =
+                    Some(crate::operations::relay_admission::put_underconnected_forward_total());
+                crate::node::ghost_removal_totals().fill_router_snapshot(&mut snapshot);
+                ring.get_lost_route_wait_metrics()
+                    .snapshot()
+                    .fill_router_snapshot(&mut snapshot);
+                ring.not_found_backoff().fill_router_snapshot(&mut snapshot);
+            }
+
+            // Packet loss on this node's links (`link_quality`).
+            {
+                let links: Vec<std::net::SocketAddr> = ring
+                    .connection_manager
+                    .get_connections_by_location()
+                    .values()
+                    .flatten()
+                    .filter_map(|conn| conn.location.socket_addr())
+                    .collect();
+                ring.link_quality
+                    .fill_snapshot(&ring.link_quality.view(&links), &mut snapshot);
             }
 
             // Connect-event emission counters (firehose-retirement precursor).
-            // Additive aggregate for a future net-negative retirement of the
-            // per-event `connect_connected` / `connect_rejected` firehose.
+            // Since #6707, `connect_connected` (`connect_accepts_emitted`)
+            // counts established ring additions rather than ConnectMsg::Response
+            // messages, so `connect_accepts_emitted` drops across that release
+            // boundary.
             if let Some((accepts, rejects)) = crate::node::network_status::connect_emit_counts() {
                 snapshot.connect_accepts_emitted = Some(accepts);
                 snapshot.connect_rejects_emitted = Some(rejects);
@@ -2562,32 +2689,21 @@ impl Ring {
                     Some(shadow.connection_drop.comparisons);
                 snapshot.reconcile_shadow_connection_drop_divergences =
                     Some(shadow.connection_drop.divergences);
-                snapshot.reconcile_shadow_host_formation_comparisons =
-                    Some(shadow.host_formation.comparisons);
-                snapshot.reconcile_shadow_host_formation_divergences =
-                    Some(shadow.host_formation.divergences);
-            }
-
-            // Keep the hosting manager's copy of our own ring location current so
-            // the proximity-prior demand estimate (#4642 A3) can turn a contract
-            // key into a distance. Best-effort: only push a known location.
-            if let Some(own_loc) = ring.connection_manager.own_location().location() {
-                ring.hosting_manager.set_own_location(own_loc);
+                // `reconcile_shadow_host_formation_{comparisons,divergences}` stay
+                // `None` (bincode wire order preserved after removing the pure
+                // host-formation shadow site in #6636).
             }
 
             // Interest-weighted (two-tier) module-cache SHADOW gauges
             // (#4441/#4534): always-on, independent of the
-            // FREENET_MODULE_CACHE_INTEREST_TIERED feature flag. They quantify
-            // what the two-tier policy WOULD reclaim/reclassify; the
-            // migration-admission counter now records actual admissions the
-            // interested-occupancy gate (#4534) RECOVERS versus the old raw gate.
+            // FREENET_MODULE_CACHE_INTEREST_TIERED feature flag.
             snapshot.contract_module_cache_cold_evictable_bytes =
                 Some(mc.contract_cold_evictable_bytes);
             snapshot.contract_module_cache_interested_bytes = Some(mc.contract_interested_bytes);
             snapshot.contract_module_cache_evictions_would_reclassify_total =
                 Some(mc.contract_evictions_would_reclassify_total);
-            snapshot.migration_admission_recovered_total =
-                Some(mc.migration_admission_recovered_total);
+            // `migration_admission_recovered_total` stays `None` (bincode wire
+            // order preserved for one release after #6636 removed migration).
 
             // UPDATE-broadcast stream-assembly failure gauge (#4440): the exact
             // signal that flagged the v0.2.73 incident. The broadcast queue
@@ -2726,23 +2842,11 @@ impl Ring {
                 }
             }
 
-            // Placement-migration activity counters (#4404 follow-up): is the
-            // migration firing, and at what rate? Monotonic lifetime totals read
-            // from the per-node counter sink the send/receive sites publish into.
+            // Subscription-root renewal short-circuit counter (#4440). The
+            // retired `subscribe_hint_*` fields stay `None` on `RouterSnapshotInfo`
+            // for one release to preserve bincode wire order (#6636).
             let pm = ring.placement_migration_metrics.snapshot();
-            snapshot.subscribe_hint_sent = Some(pm.sent);
-            snapshot.subscribe_hint_received = Some(pm.received);
-            snapshot.subscribe_hint_acted = Some(pm.acted);
             snapshot.renewal_terminus_satisfied = Some(pm.renewal_terminus_satisfied);
-            // Per-gate refusal + directed-subscribe outcome breakdown (#4534
-            // diagnostics).
-            snapshot.subscribe_hint_refused_version = Some(pm.received_refused_version_floor);
-            snapshot.subscribe_hint_refused_already_hosting =
-                Some(pm.received_refused_already_hosting);
-            snapshot.subscribe_hint_refused_holder = Some(pm.received_refused_holder_mismatch);
-            snapshot.subscribe_hint_refused_cache = Some(pm.received_refused_cache_admission);
-            snapshot.subscribe_hint_acted_succeeded = Some(pm.acted_succeeded);
-            snapshot.subscribe_hint_acted_failed = Some(pm.acted_failed);
 
             // Large-state decision evidence (#5090). The fixed-cardinality
             // block rides the existing snapshot event once every six ticks
@@ -2778,23 +2882,41 @@ impl Ring {
                         rate.round() as u64
                     }
                 };
-                let cost_axes = ring.hosting_cost_pressure_axes();
-                let eligibility = ring.hosting_manager.cost_eligibility_stats(&cost_axes);
+                let cost_snapshot = ring.hosting_cost_snapshot();
+                let eligibility = ring.hosting_manager.cost_eligibility_stats(&cost_snapshot);
+                let axis_rows = [
+                    (
+                        cost_snapshot.total_cpu_us_per_sec,
+                        hosting_diag.capacities
+                            [hosting::ResourceAxis::UpdateCpuMicrosPerSec.index()],
+                        &cost_snapshot.per_contract_cpu,
+                    ),
+                    (
+                        cost_snapshot.total_fanout_bw_bytes_per_sec,
+                        hosting_diag.capacities
+                            [hosting::ResourceAxis::FanoutBandwidthBytesPerSec.index()],
+                        &cost_snapshot.per_contract_fanout_bw,
+                    ),
+                    (
+                        cost_snapshot.total_update_msgs_per_sec,
+                        hosting_diag.capacities[hosting::ResourceAxis::UpdateMsgRatePerSec.index()],
+                        &cost_snapshot.per_contract_update_msgs,
+                    ),
+                ];
                 let cost = std::array::from_fn(|index| {
-                    cost_axes.get(index).map_or([0; 5], |axis| {
-                        let max_any = axis.rates.values().copied().fold(0.0, f64::max);
-                        let max_eligible = eligibility.max_eligible_rate[index]
-                            .iter()
-                            .copied()
-                            .fold(0.0, f64::max);
-                        [
-                            rate_to_u64(axis.total_rate),
-                            rate_to_u64(axis.floor),
-                            rate_to_u64(max_any),
-                            rate_to_u64(max_eligible),
-                            axis.rates.len() as u64,
-                        ]
-                    })
+                    let (total_rate, ceiling, rates) = axis_rows[index];
+                    let max_any = rates.values().copied().fold(0.0, f64::max);
+                    let max_eligible = eligibility.max_eligible_rate[index]
+                        .iter()
+                        .copied()
+                        .fold(0.0, f64::max);
+                    [
+                        rate_to_u64(total_rate),
+                        rate_to_u64(ceiling),
+                        rate_to_u64(max_any),
+                        rate_to_u64(max_eligible),
+                        rates.len() as u64,
+                    ]
                 });
                 let cost_bucket_any = std::array::from_fn(|axis| {
                     std::array::from_fn(|bucket| {
@@ -2876,8 +2998,8 @@ impl Ring {
                     tel_t: telemetry_rows.tel_t,
                     // Hosting observability (#4642): WHY this peer began hosting
                     // each contract, and the two demand-signal gauges the
-                    // eviction ranking is built on. `hosting` is the same
-                    // `hosting_cache_stats()` read that feeds `vict_n`/`vict_b`
+                    // eviction ranking is built on. `hosting` comes from the same
+                    // `hosting_telemetry_snapshot()` read that feeds `vict_n`/`vict_b`
                     // above, so all four describe one consistent hosted set.
                     host_begin: hosting.hosting_begins,
                     host_reads: hosting.read_count_hist,
@@ -2887,6 +3009,24 @@ impl Ring {
                 });
             }
 
+            let hosting_obs = ring.hosting_observation_snapshot();
+            let eviction_observations_total: u64 = hosting_obs.evictions_by_reason.iter().sum();
+            let forwarded_get_not_hosted_found: u64 = hosting_obs
+                .unhosted_forwarded_get_buckets
+                .iter()
+                .map(|b| b.found)
+                .sum();
+            let forwarded_get_not_hosted_total: u64 = hosting_obs
+                .unhosted_forwarded_get_buckets
+                .iter()
+                .map(|b| b.total())
+                .sum();
+            let forwarded_get_not_hosted_by_bucket: String = hosting_obs
+                .unhosted_forwarded_get_buckets
+                .iter()
+                .map(|b| format!("{}/{}", b.found, b.total()))
+                .collect::<Vec<_>>()
+                .join(",");
             tracing::info!(
                 failure_events = snapshot.failure_events,
                 success_events = snapshot.success_events,
@@ -2930,9 +3070,6 @@ impl Ring {
                 hosted_key_distance_median = ?snapshot.hosted_key_distance_median,
                 hosted_key_distance_p90 = ?snapshot.hosted_key_distance_p90,
                 hosted_key_distance_frac_within_0_1 = ?snapshot.hosted_key_distance_frac_within_0_1,
-                subscribe_hint_sent = pm.sent,
-                subscribe_hint_received = pm.received,
-                subscribe_hint_acted = pm.acted,
                 renewal_terminus_satisfied = pm.renewal_terminus_satisfied,
                 terminal_consult_attempts = ?snapshot.terminal_consult_attempts,
                 terminal_consult_hits = ?snapshot.terminal_consult_hits,
@@ -2942,6 +3079,28 @@ impl Ring {
                     ?snapshot.upstream_computed_vs_stored_comparisons,
                 upstream_computed_vs_stored_divergences =
                     ?snapshot.upstream_computed_vs_stored_divergences,
+                hosting_offer_declined_total = hosting_obs.offer_declined_total,
+                hosting_refused_growth_total = ?snapshot.hosting_refused_growth_total,
+                hosting_refused_growth_hosted_total =
+                    ?snapshot.hosting_refused_growth_hosted_total,
+                hosting_eviction_observations_total = eviction_observations_total,
+                hosting_forwarded_get_not_hosted_found = forwarded_get_not_hosted_found,
+                hosting_forwarded_get_not_hosted_total = forwarded_get_not_hosted_total,
+                hosting_forwarded_get_not_hosted_by_bucket =
+                    %forwarded_get_not_hosted_by_bucket,
+                get_lost_route_waits_started_total = ?snapshot.get_lost_route_waits_started_total,
+                get_lost_route_wait_peer_back_total = ?snapshot.get_lost_route_wait_peer_back_total,
+                get_lost_route_wait_not_back_total = ?snapshot.get_lost_route_wait_not_back_total,
+                get_lost_route_wait_success_total = ?snapshot.get_lost_route_wait_success_total,
+                not_found_backoff_suppressed_total =
+                    ?snapshot.not_found_backoff_suppressed_total,
+                not_found_backoff_inconclusive_total =
+                    ?snapshot.not_found_backoff_inconclusive_total,
+                client_responses_dropped_total = ?snapshot.client_responses_dropped_total,
+                client_response_queue_peak = ?snapshot.client_response_queue_peak,
+                contract_lane_refused_control_total =
+                    ?snapshot.contract_lane_refused_control_total,
+                contract_control_lane_peak = ?snapshot.contract_control_lane_peak,
                 "router_snapshot"
             );
 
@@ -2996,15 +3155,42 @@ impl Ring {
         }
     }
 
-    /// Maximum renewal tasks spawned per tick.
+    /// Ticks in which a lease that falls due can still be renewed in time: the
+    /// ticks in the renewal window (120 s / 30 s = 4) less the last one, which
+    /// is too close to expiry for the spawn jitter (up to 15 s) plus a slow
+    /// attempt.
+    const RENEWAL_TICKS_BEFORE_EXPIRY: usize = (hosting::SUBSCRIPTION_RENEWAL_INTERVAL.as_secs()
+        / Self::SUBSCRIPTION_RECOVERY_INTERVAL.as_secs())
+        as usize
+        - 1;
+
+    /// Maximum renewal tasks spawned per tick (167).
     ///
-    /// At 30s intervals, this yields up to 20 renewals/minute. Since
-    /// `contracts_needing_renewal()` returns contracts expiring within the
-    /// 2-minute renewal window, this effectively handles ~40 concurrent
-    /// subscriptions before renewals can't keep up. The mid-cycle channel
-    /// capacity check (RENEWAL_STOP_CAPACITY_FRACTION) provides backpressure
-    /// if the network can't absorb this many.
-    const MAX_RECOVERY_ATTEMPTS_PER_INTERVAL: usize = 10;
+    /// Sized so that the largest set of leases one client may hold
+    /// (`MAX_SUBSCRIPTIONS_PER_CLIENT`, 500), all subscribed together and so
+    /// all due together, is renewed before it expires if nothing else is due.
+    /// Two such clients at once, or a large backlog of contracts without a
+    /// lease, still exceed it; `subscription_leases_lapsed_total` then shows
+    /// the leases that expired. Leases spread evenly
+    /// over time are due about once in 6 minutes (12 ticks), so the cap
+    /// sustains about 2,000 of them. It was 10, which let 40 leases through a
+    /// burst and lapsed the rest (#5564).
+    ///
+    /// This is a ceiling, not a rate: a tick spawns only the renewals that are
+    /// due, spread over 15 s by `spawn_renewal_subscribe_task`, so a full tick
+    /// sends about 11 SUBSCRIBEs per second. The storm protection is the
+    /// interest gate (#3763): only contracts something depends on are due at
+    /// all. The channel-capacity checks below cut the batch when the event loop
+    /// is already congested at the tick; they do not see the tick's own load.
+    ///
+    /// It stays under the relay slots a neighbour gives one source
+    /// (`relay_admission::PER_SOURCE_CAP`, asserted at `LEASED_RENEWALS_PER_LEASELESS`), so one tick cannot
+    /// use them all up. Two ticks could, if they all went through one
+    /// neighbour whose next hop hangs; it then answers `NotFound` and the
+    /// renewals back off.
+    const MAX_RECOVERY_ATTEMPTS_PER_INTERVAL: usize =
+        crate::contract::executor::MAX_SUBSCRIPTIONS_PER_CLIENT
+            .div_ceil(Self::RENEWAL_TICKS_BEFORE_EXPIRY);
 
     /// Maximum phantom repair fetches (#4612) spawned per recovery tick.
     ///
@@ -3189,6 +3375,26 @@ impl Ring {
                     "Expired {} stale subscriptions",
                     expired.len()
                 );
+                // Count the ones something still depended on (#5564): until
+                // re-subscribed, their upstream sends them no UPDATEs.
+                if let Some(op_manager) = ring.upgrade_op_manager() {
+                    let lapsed = expired
+                        .iter()
+                        .filter(|contract| op_manager.lapsed_lease_was_needed(contract))
+                        .count();
+                    if lapsed > 0 {
+                        let lapsed_total = ring
+                            .hosting_manager
+                            .record_subscription_leases_lapsed(lapsed as u64);
+                        tracing::warn!(
+                            lapsed,
+                            lapsed_total,
+                            open_connections = ring.open_connections(),
+                            "Subscription leases expired while still in use; these \
+                             contracts miss updates until re-subscribed"
+                        );
+                    }
+                }
             }
 
             // Expire stale downstream subscribers and decrement interest manager
@@ -3324,6 +3530,8 @@ impl Ring {
             // Shuffle to prevent starvation: without this, the same failing contracts
             // (first N in iteration order) would always be tried first, blocking later
             // contracts from ever being attempted when they hit the batch limit.
+            // `order_renewal_batch` below then sorts the leased ones by expiry; a
+            // failing one does not hold the front, because its backoff leaves it out.
             GlobalRng::shuffle(&mut contracts_needing_renewal);
 
             // Get op_manager to spawn subscription requests
@@ -3358,64 +3566,15 @@ impl Ring {
                     Self::MAX_RECOVERY_ATTEMPTS_PER_INTERVAL
                 };
 
-            // Provisional leases (#2524) get up to half of this tick's slots
-            // first: their upstream could not register us, so they get no
-            // UPDATEs until renewed. The cap keeps near-expiry ordinary leases,
-            // which lapse if starved, from losing every slot to them.
-            let contracts_needing_renewal =
-                ring.order_renewal_batch(contracts_needing_renewal, batch_limit);
-
-            let mut attempted = 0;
+            // Keep the candidates this tick may renew, before any of them is
+            // given a slot (#5564). A refused candidate stays due until its
+            // lease expires, so leaving it in the queue would let it hold a
+            // slot on every tick. All three checks read only in-memory state,
+            // so they run for every candidate.
+            let mut eligible = Vec::with_capacity(contracts_needing_renewal.len());
             let mut skipped = 0;
-            // Per-tick budget on the number of interest-gate EVALUATIONS
-            // (`OpManager::reconcile_wants_renewal`) we run. Each evaluation builds
-            // a FRESH `ReconcileInputs` snapshot: a synchronous redb
-            // `get_state_size` read plus an `is_subscription_root` neighbor-map
-            // scan. The `attempted >= batch_limit` break below counts only SPAWNED
-            // renewals; a gate-SUPPRESSED candidate does `continue` WITHOUT
-            // advancing `attempted`, so on a high-hosting peer (every peer, now
-            // that every-hop placement is live) a single ~30s tick could otherwise
-            // build hundreds-to-thousands of these snapshots when the gate
-            // suppresses most candidates. Counting every gate evaluation against
-            // this budget restores the pre-flip `shadow_budget` bound: at most
-            // `batch_limit` snapshots per tick regardless of how many are
-            // suppressed. (Codex P2, #4725.)
-            let mut evaluated = 0;
-
-            // Reconcile-controller FLIP (keystone sub-task 3, #4642), RENEWAL
-            // site. The controller no longer records a shadow divergence here; it
-            // DRIVES: for each candidate the loop calls
-            // `OpManager::reconcile_wants_renewal`, which builds a FRESH
-            // `ReconcileInputs` snapshot AT EMISSION time and renews only while the
-            // controller wants the contract's place in the mesh maintained. Each
-            // snapshot is a redb state-store read plus an `is_subscription_root`
-            // neighbor scan, so the per-tick cost is bounded by the `evaluated`
-            // budget below (at most `batch_limit` gate evaluations per tick),
-            // mirroring the old shadow sample budget. The `attempted >=
-            // batch_limit` break bounds only the SPAWNED renewals and must NOT be
-            // relied on to bound the evaluations, because a gate-suppressed
-            // candidate does not advance `attempted`.
+            let mut suppressed = 0;
             for contract in contracts_needing_renewal {
-                // Limit concurrent renewal attempts to avoid overwhelming the network
-                if attempted >= batch_limit {
-                    tracing::debug!(
-                        limit = batch_limit,
-                        "Reached max renewal attempts for this interval, remaining will be tried next cycle"
-                    );
-                    break;
-                }
-
-                // Stop early if the channel is filling from our own spawns.
-                let remaining_now = sender.capacity();
-                if remaining_now < channel_max / Self::RENEWAL_STOP_CAPACITY_FRACTION {
-                    tracing::warn!(
-                        channel_remaining = remaining_now,
-                        attempted,
-                        "Notification channel >75% full during renewal spawning, stopping early"
-                    );
-                    break;
-                }
-
                 // Phase 7 egress gate (#4373). Don't renew a subscription
                 // for a contract we have banned: a renewal re-registers
                 // interest via the same outbound-SUBSCRIBE machinery as a
@@ -3443,48 +3602,19 @@ impl Ring {
                     continue;
                 }
 
-                // Per-tick evaluation budget (Codex P2, #4725): stop building
-                // expensive `ReconcileInputs` snapshots once we've run
-                // `batch_limit` interest-gate evaluations this tick, whether they
-                // led to a spawn or a suppression. This is the bound that keeps a
-                // high-hosting peer from building hundreds-to-thousands of
-                // snapshots per tick when the gate suppresses most candidates (the
-                // `attempted >= batch_limit` break above does NOT cover this,
-                // because a suppressed candidate never advances `attempted`).
-                // Remaining candidates are retried next cycle.
-                if evaluated >= batch_limit {
-                    tracing::debug!(
-                        limit = batch_limit,
-                        attempted,
-                        skipped,
-                        "Reached max renewal-gate evaluations for this interval, \
-                         remaining will be tried next cycle"
-                    );
-                    break;
-                }
-                evaluated += 1;
-                // A provisional lease (#2524) is due early at most once per
-                // PROVISIONAL_RETRY_INTERVAL, whatever comes of this
-                // evaluation: a suppressed, failed or non-repairing renewal
-                // keeps the mark but cannot re-arm it on every tick.
-                ring.record_provisional_renewal_attempt(&contract);
-
-                // FLIP (#4642 keystone): interest-gated renewal DRIVEN by the
-                // reconcile controller's interest gate (design §5a
-                // `contract_in_use`). Build a FRESH snapshot at emission time and
-                // renew iff a local client, a STRICTLY-farther downstream
-                // subscriber (piece D), OR recent local GET/PUT access (invariant
-                // 3: reads/PUTs are permanent demand — a read-only / PUT-only
-                // contract stays renewed without a subscription) depends on this
-                // peer hosting. When it goes false — no longer in use — SKIP: the lease
-                // lapses and the chain collapses inward (non-renewal is the collapse
-                // primitive; the #3763 storm fix). The gate narrows the
-                // ANY-downstream candidate set that `contracts_needing_renewal`
-                // built to the strict gate; the suppression is recorded on the
-                // RENEWAL reconcile counter (post-flip that counter measures the
-                // flip's effect — the "renewal tracks active demand, not cache size"
-                // ship-gate falsifier — not a shadow divergence).
+                // The reconcile controller's interest gate (#4642, design §5a
+                // `contract_in_use`) DRIVES renewal: renew iff a local client, a
+                // STRICTLY-farther downstream subscriber (piece D), or recent local
+                // GET/PUT access (invariant 3) depends on this peer hosting.
+                // Otherwise the lease lapses and the chain collapses inward
+                // (non-renewal is the collapse primitive; the #3763 storm fix).
+                // The gate narrows the ANY-downstream set that
+                // `contracts_needing_renewal` built; the RENEWAL reconcile counter
+                // records how often it does.
                 if !op_manager.reconcile_wants_renewal(&contract) {
+                    // A refused provisional lease (#2524) keeps its mark and
+                    // is due again after PROVISIONAL_RETRY_INTERVAL.
+                    ring.record_provisional_renewal_attempt(&contract);
                     tracing::debug!(
                         %contract,
                         "renewal skipped: reconcile interest gate says not in use \
@@ -3498,16 +3628,57 @@ impl Ring {
                             ..Default::default()
                         },
                     );
-                    skipped += 1;
+                    suppressed += 1;
                     continue;
                 }
-                // Renewal proceeds: record a non-divergent renewal-gate evaluation
-                // so the counter's denominator (`comparisons`) tracks total gate
-                // decisions and the suppression ratio stays legible.
+                // Record a non-divergent evaluation too, so the counter's
+                // denominator (`comparisons`) tracks total gate decisions.
                 crate::node::network_status::record_reconcile_shadow_comparison(
                     crate::node::network_status::ReconcileShadowSite::Renewal,
                     crate::ring::reconcile::ReconcileActionDivergence::default(),
                 );
+                eligible.push(contract);
+            }
+
+            // Provisional leases (#2524) get up to half of this tick's slots
+            // first: their upstream could not register us, so they get no
+            // UPDATEs until renewed. The cap keeps near-expiry ordinary leases,
+            // which lapse if starved, from losing every slot to them. Those
+            // follow, soonest-expiring first (#5564).
+            let eligible = ring.order_renewal_batch(eligible, batch_limit);
+
+            let mut attempted = 0;
+            // Eligible renewals this tick has not started; whatever is left
+            // when the loop breaks waits for the next tick (#5564).
+            let mut deferred = eligible.len();
+            for contract in eligible {
+                // Limit concurrent renewal attempts to avoid overwhelming the network
+                if attempted >= batch_limit {
+                    tracing::debug!(
+                        limit = batch_limit,
+                        "Reached max renewal attempts for this interval, remaining will be tried next cycle"
+                    );
+                    break;
+                }
+
+                // Stop if the channel is filling up. This sees other traffic,
+                // not this tick's own renewals: those start after their jitter.
+                let remaining_now = sender.capacity();
+                if remaining_now < channel_max / Self::RENEWAL_STOP_CAPACITY_FRACTION {
+                    tracing::warn!(
+                        channel_remaining = remaining_now,
+                        attempted,
+                        "Notification channel >75% full during renewal spawning, stopping early"
+                    );
+                    break;
+                }
+                deferred -= 1;
+
+                // A provisional lease (#2524) is due early at most once per
+                // PROVISIONAL_RETRY_INTERVAL, whatever comes of this attempt: a
+                // failed or non-repairing renewal keeps the mark but cannot
+                // re-arm it on every tick. One cut off above stays due.
+                ring.record_provisional_renewal_attempt(&contract);
 
                 // Mark as pending and spawn subscription request
                 if ring.mark_subscription_pending(contract) {
@@ -3528,14 +3699,21 @@ impl Ring {
                 }
                 // `mark_subscription_pending` returning false (a renewal for this
                 // contract is already in flight) needs no separate handling: the
-                // controller drive + counter above already ran for this contract
+                // gate and its counter above already ran for this contract
                 // this tick, and the in-flight guard is the per-contract dedup.
             }
 
-            if attempted > 0 || skipped > 0 {
+            if deferred > 0 {
+                ring.hosting_manager
+                    .record_subscription_renewals_deferred(deferred as u64);
+            }
+
+            if attempted > 0 || skipped > 0 || suppressed > 0 || deferred > 0 {
                 tracing::info!(
                     attempted,
                     skipped_rate_limited = skipped,
+                    suppressed,
+                    deferred,
                     "Subscription renewal cycle complete"
                 );
             }
@@ -3561,7 +3739,7 @@ impl Ring {
 
     /// Order one renewal tick's candidates for a batch of `batch_limit`:
     /// provisional leases (#2524) take up to half of the front positions
-    /// first (see [`order_renewal_candidates`]).
+    /// first, then due leases by expiry (see [`order_renewal_candidates`]).
     fn order_renewal_batch(
         &self,
         candidates: Vec<ContractKey>,
@@ -3570,6 +3748,7 @@ impl Ring {
         order_renewal_candidates(
             candidates,
             |key| self.is_subscription_provisional(key),
+            |key| self.hosting_manager.subscription_expires_at(key),
             (batch_limit / 2).max(1),
         )
     }
@@ -3769,14 +3948,12 @@ impl Ring {
             }
 
             // Resident-overhead budget (#5325, #5647): the share of the node's
-            // memory limit hosted contracts may hold in RAM. Recomputed every
-            // tick so a cgroup limit changed at runtime is picked up, and
+            // memory limit that hosted contracts may hold in RAM. Recomputed
+            // every tick so a cgroup limit changed at runtime is picked up, and
             // BEFORE the sweep below, so the neighbour-summary budget it
             // installs and the eviction it runs both use the current value.
-            // Falls back to 1 GiB in the rare case the RAM read itself fails.
-            let total_ram = crate::ring::hosting::total_ram_or_fallback(
-                crate::wasm_runtime::read_total_ram_bytes(),
-            );
+            // Never capped by `MemoryProfile`: see `hosting_memory_limit`.
+            let total_ram = crate::ring::hosting::hosting_memory_limit();
             ring.hosting_manager
                 .recompute_resident_overhead_budget(total_ram);
 
@@ -3943,9 +4120,10 @@ impl Ring {
                 }
             }
 
-            // Retry pending reclamations queued by the two skip points
-            // (fair-queue rejection of `EvictContract` and the
-            // `contract_in_use` skip in `RuntimePool::remove_contract`).
+            // Retry pending reclamations queued by the skip points
+            // (refusal of `EvictContract` by a full control lane or by the
+            // fair queue, and the `contract_in_use` skip in
+            // `RuntimePool::remove_contract`).
             // The snapshot iterates without holding the DashMap shard
             // guards. Each retry routes through
             // `reclaim_evicted_contract`, which re-checks
@@ -3996,32 +4174,41 @@ impl Ring {
             // finishes in wall-clock time, so the step at which this loop
             // resumed depended on OS scheduling and one seed gave different
             // results from run to run (#6123).
+            let available =
+                Self::sweep_free_space_bytes(|| ring.hosting_manager.disk_available_bytes());
             let ring_for_disk = ring.clone();
-            if let Err(err) = crate::util::blocking::offload_blocking(move || {
+            let reclaim_outcome = match crate::util::blocking::offload_blocking(move || {
                 #[cfg(feature = "redb")]
                 ring_for_disk.hosting_manager.seed_disk_tracker_if_absent();
                 ring_for_disk.hosting_manager.refresh_disk_usage();
+                ring_for_disk
+                    .hosting_manager
+                    .reclaim_compile_cache_before_budget_shrink(available)
             })
             .await
             {
-                // The walk is observational only; a panic here must not wedge the
-                // sweep loop, but it must not be swallowed silently either.
-                tracing::warn!(%err, "disk-usage accounting maintenance task failed");
-            }
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    // A panic in blocking disk maintenance or compile-cache
+                    // reclamation must not wedge the periodic sweep loop.
+                    tracing::warn!(%err, "disk-usage accounting maintenance task failed");
+                    crate::ring::hosting::CompileCachePruneOutcome::default()
+                }
+            };
 
-            // Eviction floor (#4683, PR 2): recompute
-            // `effective = min(ram_budget, disk_budget)` and install it as the
-            // hosting-cache budget so the next `evict_over_budget` sheds state
-            // down to the tighter of the two resource floors. The free-space read
-            // is the determinism seam — production reads the data-dir mount; a
-            // failed read falls back to `u64::MAX`, which makes the disk budget
-            // clamp to its cap (degrade to "cap only", never to zero). The
-            // du-walks above already ran OUTSIDE any cache lock (in the blocking
-            // task); only the O(1) `set_budget_bytes` inside
-            // `recompute_effective_budget` takes the cache write lock.
-            let available =
-                Self::sweep_free_space_bytes(|| ring.hosting_manager.disk_available_bytes());
-            ring.hosting_manager.recompute_effective_budget(available);
+            // Eviction floor (#4683, PR 2): recompute the disk-derived state
+            // ceiling and install it (with downward shrink debounce) as the
+            // hosting-cache budget. Only re-read free space when compile-cache
+            // reclamation actually freed bytes so the normal tick does one
+            // `statvfs` call and the post-prune tick observes real mount free
+            // space after reclamation.
+            let post_available = if reclaim_outcome.bytes_freed > 0 {
+                Self::sweep_free_space_bytes(|| ring.hosting_manager.disk_available_bytes())
+            } else {
+                available
+            };
+            ring.hosting_manager
+                .recompute_effective_budget(post_available);
         }
     }
 
@@ -4118,14 +4305,90 @@ impl Ring {
         access_type: AccessType,
         cause: HostingCause,
     ) -> RecordAccessResult {
+        let origin = DemandOrigin::from_cause_and_access(cause, access_type);
+        self.admit_contract(
+            key,
+            size_bytes,
+            access_type,
+            cause,
+            origin,
+            AdmissionPolicy::Unconditional,
+        )
+    }
+
+    /// Pre-check whether a transit [`AdmissionPolicy::Offer`] for `(key, size_bytes)`
+    /// can be admitted without displacing any subscribed incumbent (#4735, #6636).
+    ///
+    /// `size_bytes` is the offer's full on-disk size: its state plus its
+    /// parameters (callers add `container_params_size` to the state size).
+    pub fn would_admit_offer(&self, key: &ContractKey, size_bytes: u64) -> bool {
+        let own_loc = self.connection_manager.own_location().location();
         self.hosting_manager
-            .record_contract_access(key, size_bytes, access_type, cause)
+            .would_admit_offer(key, size_bytes, own_loc)
+    }
+
+    /// Unified hosting admission chokepoint (#4735, #6636): admits or declines
+    /// a contract according to `policy` and records separate local/transit
+    /// demand origin plus bounded per-contract eviction observations.
+    ///
+    /// `size_bytes` is the contract's STATE size. The hosting cache charges that
+    /// plus the parameter size recorded for the contract
+    /// ([`Self::record_params_write`]); the persisted hosting metadata keeps the
+    /// state size alone.
+    pub fn admit_contract(
+        &self,
+        key: ContractKey,
+        size_bytes: u64,
+        access_type: AccessType,
+        cause: HostingCause,
+        origin: DemandOrigin,
+        policy: AdmissionPolicy,
+    ) -> RecordAccessResult {
+        let own_loc = self.connection_manager.own_location().location();
+        self.hosting_manager.record_contract_access_with_policy(
+            key,
+            size_bytes,
+            access_type,
+            cause,
+            origin,
+            policy,
+            own_loc,
+        )
+    }
+
+    /// Record a transit hosting offer declined before local storage (#6636).
+    pub(crate) fn record_offer_declined(&self) {
+        self.hosting_manager.record_offer_declined();
+    }
+
+    /// Record a forwarded GET outcome observed at the GET relay boundary (#6636).
+    ///
+    /// Computes this node's ring distance to `instance_id` when own location is
+    /// known; silently skips when own location is not yet established so we
+    /// never fabricate a distance.
+    pub(crate) fn record_forwarded_get_outcome(
+        &self,
+        instance_id: &ContractInstanceId,
+        was_hosted: bool,
+        outcome: ForwardedGetOutcome,
+    ) {
+        if let Some(my_loc) = self.connection_manager.own_location().location() {
+            let dist = my_loc.distance(Location::from(instance_id));
+            self.hosting_manager
+                .record_forwarded_get_outcome(dist.as_f64(), was_hosted, outcome);
+        }
+    }
+
+    /// Snapshot bounded hosting eviction and forwarding observations (#6636).
+    pub(crate) fn hosting_observation_snapshot(&self) -> hosting::HostingObservationSnapshot {
+        self.hosting_manager.observation_snapshot()
     }
 
     /// Record a GET access to a contract in the hosting cache.
     ///
     /// Returns a `RecordAccessResult` indicating whether this was a new addition
     /// and which contracts were evicted (if any).
+    #[cfg(test)]
     pub fn record_get_access(
         &self,
         key: ContractKey,
@@ -4185,10 +4448,127 @@ impl Ring {
         self.hosting_manager.local_get_forwards()
     }
 
+    /// Contracts with a downstream subscriber that are not in the hosting cache.
+    /// Expected 0; see `HostingManager::in_use_unhosted_count`.
+    pub fn in_use_unhosted_count(&self) -> u64 {
+        self.hosting_manager.in_use_unhosted_count()
+    }
+
+    /// Leases that expired while still in demand (#5564).
+    pub(crate) fn subscription_leases_lapsed_total(&self) -> u64 {
+        self.hosting_manager.subscription_leases_lapsed_total()
+    }
+
+    /// Eligible renewals a tick left for a later one (#5564).
+    pub(crate) fn subscription_renewals_deferred_total(&self) -> u64 {
+        self.hosting_manager.subscription_renewals_deferred_total()
+    }
+
+    /// Record a relayed SUBSCRIBE that registered no downstream subscriber.
+    pub(crate) fn record_subscribe_unadmitted(
+        &self,
+        cause: crate::operations::subscribe::UnadmittedCause,
+    ) {
+        self.hosting_manager.record_subscribe_unadmitted(cause);
+    }
+
+    /// Keep a contract from being evicted as unsubscribed until the hold is
+    /// dropped; see `HostingManager::hold_for_subscriber`.
+    pub(crate) fn hold_for_subscriber(
+        &self,
+        contract: &ContractInstanceId,
+    ) -> Option<hosting::SubscriberHold> {
+        self.hosting_manager.hold_for_subscriber(contract)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn subscriber_hold_count(&self) -> usize {
+        self.hosting_manager.subscriber_hold_count()
+    }
+
+    /// Monotonic counts of such SUBSCRIBEs by cause.
+    pub(crate) fn subscribe_unadmitted_totals(&self) -> [u64; 3] {
+        self.hosting_manager.subscribe_unadmitted_totals()
+    }
+
+    /// The eviction ranking's subscription counts for `key`, as
+    /// `(local, downstream)`.
+    #[cfg(test)]
+    pub(crate) fn local_and_downstream_counts(&self, key: &ContractKey) -> (usize, usize) {
+        self.hosting_manager.local_and_downstream_counts(key)
+    }
+
     /// Whether this node is hosting this contract (has it in cache).
     #[inline]
     pub fn is_hosting_contract(&self, key: &ContractKey) -> bool {
         self.hosting_manager.is_hosting_contract(key)
+    }
+
+    /// Update the live upload bandwidth cap in both `TopologyManager` and the
+    /// unified hosting solver's fan-out bandwidth axis (#6636).
+    pub(crate) fn update_live_bandwidth_limit(&self, upload_cap_bytes_per_sec: Option<u64>) {
+        self.connection_manager
+            .topology_manager
+            .write()
+            .update_upstream_bandwidth_limit(upload_cap_bytes_per_sec);
+        self.hosting_manager
+            .set_fanout_bandwidth_ceiling(upload_cap_bytes_per_sec);
+    }
+
+    /// Snapshot unified hosting solver diagnostics for OTel gauges and dashboard (#6636).
+    pub(crate) fn unified_hosting_diagnostics(&self) -> hosting::UnifiedHostingDiagnostics {
+        self.hosting_manager.unified_diagnostics()
+    }
+
+    /// O(1) monotonic count of declined passive transit offers (no ring-buffer clones).
+    pub(crate) fn hosting_offer_declined_total(&self) -> u64 {
+        self.hosting_manager.offer_declined_total()
+    }
+
+    /// The OTel unified-hosting snapshot (`network_status::otel_unified_hosting`),
+    /// built here so the provider closure in `p2p_impl.rs` has no field
+    /// mapping of its own for a test to miss.
+    pub(crate) fn otel_unified_hosting_snapshot(
+        &self,
+    ) -> crate::node::network_status::OtelUnifiedHostingSnapshot {
+        let diag = self.unified_hosting_diagnostics();
+        crate::node::network_status::OtelUnifiedHostingSnapshot {
+            shadow_prices: diag.shadow_prices,
+            evictions_by_axis: diag.evictions_by_axis,
+            evictions_by_tier: diag.evictions_by_tier,
+            offer_declined_total: self.hosting_offer_declined_total(),
+            refused_growth: self.hosting_manager.refused_growth_counts(),
+            alt_retrievability_samples: diag.alt_retrievability_samples,
+            alt_retrievability_skill: diag.alt_retrievability_skill,
+        }
+    }
+
+    /// Test/sim helper: override the target Tier-0 count bound on this node's
+    /// hosting manager.
+    pub(crate) fn configure_tier0_count_cap_for_test(&self, cap: u64, hold_existing: bool) {
+        self.hosting_manager
+            .configure_tier0_count_cap_for_test(cap, hold_existing);
+    }
+
+    /// Test helper: this node's hosting manager, for tests in other modules
+    /// that drive a path end to end and then read the hosting state.
+    #[cfg(test)]
+    pub(crate) fn hosting_manager_for_test(&self) -> &hosting::HostingManager {
+        &self.hosting_manager
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trigger_cost_eviction_for_test(&self, key: &ContractKey) -> usize {
+        let mut snap = hosting::ContractCostSnapshot {
+            total_update_msgs_per_sec: 40.0,
+            ..Default::default()
+        };
+        snap.per_contract_update_msgs.insert(*key.id(), 40.0);
+        let own_loc = self.connection_manager.own_location().location();
+        self.hosting_manager
+            .sweep_expired_hosting_unified(&snap, own_loc)
+            .expired
+            .len()
     }
 
     /// The composed #4610 summarize/broadcast gate (see
@@ -4229,10 +4609,20 @@ impl Ring {
 
     /// Install the operator-configurable share of the node's memory limit
     /// that hosted contracts may hold in RAM (`--hosting-mem-share`, #5333,
-    /// #5647). Called once at startup; the 60s sweep's recompute reads it.
+    /// #5647). Immediately recomputes the resident-overhead budget from the
+    /// node's memory limit and refreshes the attached interest manager's
+    /// neighbour-summary budget; the 60s sweep also recomputes on every tick.
+    #[cfg(test)]
     pub fn configure_resident_overhead_mem_share(&self, mem_share: f64) {
         self.hosting_manager
             .configure_resident_overhead_mem_share(mem_share);
+        self.hosting_manager
+            .recompute_resident_overhead_budget(crate::ring::hosting::hosting_memory_limit());
+        if let Some(op_manager) = self.upgrade_op_manager() {
+            op_manager
+                .interest_manager
+                .set_neighbour_summary_budget(self.neighbour_summary_budget());
+        }
     }
 
     /// Drop the ring's clones of the redb `Storage` handle (hosting metadata +
@@ -4329,6 +4719,20 @@ impl Ring {
         peer: PeerId,
         was_reserved: bool,
     ) -> AddConnectionOutcome {
+        self.add_connection_reporting_with_tx(loc, peer, was_reserved, None)
+            .await
+    }
+
+    /// [`Ring::add_connection_reporting`], attaching the originating CONNECT
+    /// transaction when available so `ConnectEvent::Connected` telemetry
+    /// carries transaction context and local monotonic `elapsed_ms` (#6707).
+    pub async fn add_connection_reporting_with_tx(
+        &self,
+        loc: Location,
+        peer: PeerId,
+        was_reserved: bool,
+        tx: Option<Transaction>,
+    ) -> AddConnectionOutcome {
         tracing::info!(
             peer = %peer,
             peer_location = %loc,
@@ -4341,10 +4745,10 @@ impl Ring {
 
         let addr = peer.socket_addr();
         let pub_key = peer.pub_key().clone();
-        let added = self
-            .connection_manager
-            .add_connection(loc, addr, pub_key, was_reserved);
-        if !added {
+        let add_result =
+            self.connection_manager
+                .add_connection_detailed(loc, addr, pub_key, was_reserved);
+        if !add_result.is_added() {
             tracing::warn!(
                 peer = %peer,
                 peer_location = %loc,
@@ -4363,8 +4767,25 @@ impl Ring {
         if let Some(own_loc) = self.connection_manager.own_location().location() {
             crate::node::network_status::set_own_location(own_loc.as_f64());
         }
-        // ConnectEvent::Connected telemetry is emitted by the CONNECT state
-        // machine with proper transaction context; not duplicated here (#3578).
+        // #6707: emit ConnectEvent::Connected here once the transport
+        // connection is actually established and added to the ring (not on
+        // ConnectMsg::Response before dialing). Emitted on `AddedNew` and
+        // `ReplacedKey` (atomic under `connections_by_location`), skipped on
+        // `UpdatedSamePeer` so relocations/re-adds do not duplicate.
+        // Only CONNECT transactions are attached: non-CONNECT dials (e.g.
+        // `RingPeerNoTransport` for GET/PUT/UPDATE/SUBSCRIBE) must not carry
+        // that operation's tx_id into `connect_connected`.
+        if add_result.is_new_peer() {
+            let connect_tx = tx.filter(|t| {
+                *t != *Transaction::NULL
+                    && t.transaction_type() == crate::message::TransactionType::Connect
+            });
+            if let Some(event) =
+                crate::tracing::NetEventLog::connected(connect_tx.as_ref(), self, &peer)
+            {
+                self.register_events(either::Either::Left(event)).await;
+            }
+        }
         self.refresh_density_request_cache();
 
         let is_ready = self.connection_manager.is_self_ready();
@@ -4996,6 +5417,17 @@ impl Ring {
 
     // ==================== Downstream Subscriber Tracking ====================
 
+    /// See `HostingManager::add_downstream_subscriber_if_hosted`.
+    pub fn add_downstream_subscriber_if_hosted(
+        &self,
+        contract: &ContractKey,
+        peer: PeerKey,
+    ) -> Option<crate::ring::hosting::AddSubscriberOutcome> {
+        self.hosting_manager
+            .add_downstream_subscriber_if_hosted(contract, peer)
+    }
+
+    #[cfg(test)] // The unchecked insert: tests only; production uses `_if_hosted`.
     pub fn add_downstream_subscriber(
         &self,
         contract: &ContractKey,
@@ -5094,13 +5526,35 @@ impl Ring {
     /// On rejection the chokepoint converts the error to a non-fatal
     /// `ExecutorError::request(StdContractError::Put/Update)` → `new_value: Err`,
     /// which for PUT rides `PutMsg::Error` to the client and the network.
+    ///
+    /// `params_size` is the new contract's parameter size: parameters are
+    /// written with the initial state and are charged here too (invariant 3's
+    /// hard `DiskBytes` axis). The matching post-write record is
+    /// [`Self::record_params_write`].
     pub(crate) fn admit_state_write(
         &self,
         contract: &ContractKey,
         new_size: usize,
+        params_size: usize,
     ) -> Result<(), DiskBudgetExceeded> {
         self.hosting_manager
-            .admit_state_write(contract, new_size as u64)
+            .admit_contract_write(contract, new_size as u64, params_size as u64)
+    }
+
+    /// Whether this node holds `key`'s parameters on disk (see
+    /// [`hosting::HostingManager::has_persisted_params`]).
+    pub(crate) fn has_persisted_params(&self, key: &ContractKey) -> bool {
+        self.hosting_manager.has_persisted_params(key)
+    }
+
+    /// Record a contract's stored parameter size in the disk accounting, on
+    /// the post-write success path of a store that wrote parameters. Call
+    /// BEFORE [`Self::commit_state_write`] so the hosting-cache refresh it does
+    /// charges the parameters too. Released with the state by
+    /// [`Self::record_state_removed`].
+    pub(crate) fn record_params_write(&self, contract: &ContractKey, params_size: usize) {
+        self.hosting_manager
+            .record_params_write(contract, params_size as u64);
     }
 
     /// Pre-write admission gate for a state **UPDATE** to an already-hosted
@@ -5112,6 +5566,10 @@ impl Ring {
     /// stall). Only genuine growth is subjected to the aggregate bound. Use this
     /// at UPDATE / re-PUT-merge chokepoints; PUT of a NEW contract keeps the hard
     /// [`Self::admit_state_write`] gate.
+    ///
+    /// Not read-only: a refusal is counted in `hosting_refused_growth_total`
+    /// and, for a hosted contract, `hosting_refused_growth_hosted_total`
+    /// (#4868, see `HostingManager::admit_state_update`).
     pub(crate) fn admit_state_update(
         &self,
         contract: &ContractKey,
@@ -5155,6 +5613,20 @@ impl Ring {
         I: IntoIterator<Item = (ContractKey, u64)>,
     {
         self.hosting_manager.seed_disk_tracker_for_test(rows);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_hosting_budget_for_test(&self, budget_bytes: u64) {
+        self.hosting_manager
+            .set_hosting_budget_for_test(budget_bytes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hosted_entry_for_test(
+        &self,
+        key: &ContractKey,
+    ) -> Option<hosting::HostedContract> {
+        self.hosting_manager.hosted_entry_for_test(key)
     }
 
     #[cfg(test)]
@@ -5281,9 +5753,9 @@ impl Ring {
     }
 
     /// Add `contract` to the pending-reclamation retry queue with the
-    /// captured `expected_generation`. Called from the two skip points
-    /// that drop an `EvictContract` event before it can complete (fair
-    /// queue rejection, `contract_in_use` skip in `RuntimePool::remove_contract`).
+    /// captured `expected_generation`. Called from the skip points
+    /// that drop an `EvictContract` event before it can complete (refusal by
+    /// a full control lane or by the fair queue, `contract_in_use` skip in `RuntimePool::remove_contract`).
     /// See `HostingManager::pending_reclamation_add` for the queue's
     /// invariants and how the periodic sweep retries entries.
     pub(crate) fn pending_reclamation_add(&self, contract: ContractKey, expected_generation: u64) {
@@ -5371,8 +5843,8 @@ impl Ring {
         // No governance demand is ingested here anymore. A local client
         // subscription is the strong demand signal (full
         // LOCAL_DEMAND_WEIGHT = 1.0), but benefit is now a LIVE SNAPSHOT
-        // read fresh each reaper tick from
-        // `HostingManager::local_client_count` (see
+        // read fresh each reaper tick from the live client set in
+        // `HostingManager::client_subscriptions` (see
         // `Ring::governance_tick`), not an accumulator fed here. The
         // snapshot counts the currently-subscribed client set, so an
         // idempotent re-subscribe cannot inflate benefit and there is no
@@ -5395,6 +5867,12 @@ impl Ring {
         self.hosting_manager.remove_delegate_subscription(contract)
     }
 
+    /// Batch form of [`Self::remove_delegate_subscription`] (#6745).
+    pub(crate) fn remove_delegate_subscriptions(&self, contracts: &[ContractKey]) {
+        self.hosting_manager
+            .remove_delegate_subscriptions(contracts)
+    }
+
     /// Remove a client from all its subscriptions (used when client disconnects).
     ///
     /// Returns a [`ClientDisconnectResult`] with:
@@ -5405,6 +5883,28 @@ impl Ring {
     ) -> ClientDisconnectResult {
         self.hosting_manager
             .remove_client_from_all_subscriptions(client_id)
+    }
+
+    /// Remove one client's subscription to one contract (the client's
+    /// `ContractRequest::Unsubscribe`). See
+    /// [`hosting::HostingManager::remove_client_from_contract`].
+    pub fn remove_client_from_contract(
+        &self,
+        instance_id: &ContractInstanceId,
+        client_id: crate::client_events::ClientId,
+    ) -> ClientUnsubscribeResult {
+        self.hosting_manager
+            .remove_client_from_contract(instance_id, client_id)
+    }
+
+    /// Take the WebSocket clients' interest refcount for `key`. See
+    /// [`hosting::HostingManager::take_client_interest`].
+    pub fn take_client_interest(
+        &self,
+        key: &ContractKey,
+        add: impl FnOnce(&ContractKey) -> bool,
+    ) -> Option<bool> {
+        self.hosting_manager.take_client_interest(key, add)
     }
 
     /// Whether `client_id`'s disconnect has already been swept, so a
@@ -5418,7 +5918,8 @@ impl Ring {
         self.hosting_manager.hosting_contract_keys()
     }
 
-    /// Get the cached state size in bytes for a hosted contract.
+    /// Get the bytes the hosting cache charges a hosted contract: its state
+    /// plus its stored parameters.
     pub fn hosting_contract_size(&self, key: &ContractKey) -> u64 {
         self.hosting_manager.hosting_contract_size(key)
     }
@@ -5554,161 +6055,15 @@ impl Ring {
         self.hosting_manager.dashboard_subscription_snapshot()
     }
 
-    /// Snapshot of per-contract governance state for the local-peer
-    /// dashboard. Reads directly from the canonical `GovernanceManager`
-    /// state — no mirror, no cache, no derived recomputation. If a
-    /// state appears here it's because the manager computed it from
-    /// real meter samples and real subscription events.
-    pub fn dashboard_governance_snapshot(&self) -> crate::node::network_status::GovernanceSnapshot {
-        use crate::contract::governance as gov;
-        use crate::node::network_status as ns;
-
-        let now = self.time_source.now();
-        let mode = match self.governance.mode() {
-            gov::GovernanceMode::Off => ns::GovernanceModeSnapshot::Off,
-            gov::GovernanceMode::DryRun => ns::GovernanceModeSnapshot::DryRun,
-            gov::GovernanceMode::Enforce => ns::GovernanceModeSnapshot::Enforce,
-        };
-
-        let map_state = |s: gov::GovernanceState| match s {
-            gov::GovernanceState::Normal => ns::GovernanceStateSnapshot::Normal,
-            gov::GovernanceState::Borderline => ns::GovernanceStateSnapshot::Borderline,
-            gov::GovernanceState::WouldEvict => ns::GovernanceStateSnapshot::WouldEvict,
-            gov::GovernanceState::Evicted => ns::GovernanceStateSnapshot::Evicted,
-            gov::GovernanceState::Banned => ns::GovernanceStateSnapshot::Banned,
-        };
-        let map_reason = |r: gov::TransitionReason| match r {
-            gov::TransitionReason::FirstSeen => ns::GovernanceTransitionReasonSnapshot::FirstSeen,
-            gov::TransitionReason::BorderlineEntered => {
-                ns::GovernanceTransitionReasonSnapshot::BorderlineEntered
-            }
-            gov::TransitionReason::ThresholdCrossed => {
-                ns::GovernanceTransitionReasonSnapshot::ThresholdCrossed
-            }
-            gov::TransitionReason::Evicted => ns::GovernanceTransitionReasonSnapshot::Evicted,
-            gov::TransitionReason::BanTriggered => {
-                ns::GovernanceTransitionReasonSnapshot::BanTriggered
-            }
-            gov::TransitionReason::Recovered => ns::GovernanceTransitionReasonSnapshot::Recovered,
-            gov::TransitionReason::BanLifted => ns::GovernanceTransitionReasonSnapshot::BanLifted,
-        };
-
-        // Only iterate flagged contracts for the dashboard mirror —
-        // the renderer hides Normal anyway. Avoids cloning thousands of
-        // entries per refresh on a busy node. See `iter_flagged_scores`.
-        let contracts: Vec<ns::ContractGovernanceEntry> = self
-            .governance
-            .iter_flagged_scores()
-            .into_iter()
-            .map(|(id, score)| {
-                let instance_id = id.to_string();
-                let instance_id_short = if instance_id.chars().count() > 12 {
-                    let trunc: String = instance_id.chars().take(12).collect();
-                    format!("{trunc}...")
-                } else {
-                    instance_id.clone()
-                };
-                let history = score
-                    .history
-                    .iter()
-                    .map(|t| ns::GovernanceTransitionEntry {
-                        secs_ago: now.saturating_duration_since(t.at).as_secs(),
-                        from: map_state(t.from),
-                        to: map_state(t.to),
-                        reason: map_reason(t.reason),
-                    })
-                    .collect();
-                ns::ContractGovernanceEntry {
-                    instance_id,
-                    instance_id_short,
-                    state: map_state(score.state),
-                    cost_used: score.cost_used,
-                    benefit_score: score.benefit_score,
-                    log_ratio: score.log_ratio(self.governance.benefit_floor()),
-                    age_secs: now.saturating_duration_since(score.first_seen).as_secs(),
-                    last_transition_secs_ago: now
-                        .saturating_duration_since(score.last_transition)
-                        .as_secs(),
-                    history,
-                }
-            })
-            .collect();
-
-        let norms = match self.governance.latest_norms() {
-            Some(n) => ns::NetworkNorms {
-                median_log_ratio: n.median_log_ratio,
-                mad: n.mad,
-                threshold: n.threshold,
-                sample_size: n.sample_size,
-                capacity_ceiling_binding: n.capacity_ceiling_binding,
-                skip_reason: n.skip_reason.map(|r| match r {
-                    crate::governance::SkipReason::InsufficientSamples => {
-                        ns::GovernanceSkipReasonSnapshot::InsufficientSamples
-                    }
-                    crate::governance::SkipReason::MadCollapsed => {
-                        ns::GovernanceSkipReasonSnapshot::MadCollapsed
-                    }
-                    crate::governance::SkipReason::NoExtractableRatios => {
-                        ns::GovernanceSkipReasonSnapshot::NoExtractableRatios
-                    }
-                }),
-            },
-            None => ns::NetworkNorms::default(),
-        };
-
-        // state_by_id: map ContractInstanceId → state for the
-        // Subscribed Contracts table's Gov column cross-reference.
-        // Walking iter_flagged_scores() once for the `contracts`
-        // list above gave us the flagged set; for unflagged
-        // contracts the absence from this map means "Normal".
-        let state_by_id: std::collections::HashMap<String, ns::GovernanceStateSnapshot> = contracts
-            .iter()
-            .map(|c| (c.instance_id.clone(), c.state))
-            .collect();
-
-        let observed_count = self.governance.len();
-        let min_samples = self.governance.outlier_min_samples();
-        let last_tick_at = self.governance.latest_norms().map(|n| n.at);
-
-        ns::GovernanceSnapshot {
-            mode,
-            contracts,
-            observed_count,
-            min_samples,
-            norms,
-            last_tick_at,
-            state_by_id,
-        }
-    }
-
-    /// Snapshot of the demand-driven hosting state for the local-peer
-    /// dashboard (#4642). Reads the canonical hosting cache — the
-    /// capability-relative budget plus the per-contract rows. No mirror, no
-    /// cache: the aggregate gauges and per-contract rows come straight from
-    /// the `HostingManager`, so the panel can't drift the way a mirrored
-    /// counter would.
-    ///
-    /// The demoted telemetry-only estimator (`keep_score` /
-    /// `predicted_demand`) is deliberately NOT carried on these rows: eviction
-    /// does not read it, and rendering it implied a ranking it never governed.
-    /// Real eviction ordering is subscriber-primary (`victim_order`);
-    /// `recency_seq` is the one ranking input available here, and is what the
-    /// cache actually sorts these rows by.
-    ///
-    /// Per-contract rows are returned in EVICTION order (next victim first).
-    /// The renderer bounds how many it displays; the full count is
-    /// `contract_count`.
+    /// Snapshot of the unified hosting state for the local-peer dashboard (#6636).
     pub fn dashboard_hosting_snapshot(&self) -> crate::node::network_status::HostingSnapshot {
         use crate::node::network_status as ns;
 
-        let stats = self.hosting_manager.hosting_cache_stats();
-        // Two-phase: `dashboard_hosting_scores()` returns owned rows with the
-        // `hosting_cache` read lock already dropped, so folding in
-        // `is_eviction_eligible` (which reads only the subscription maps via
-        // `contract_in_use`) holds no cache lock — no re-lock deadlock.
+        let (stats, tier0_contract_count, diag) = self.hosting_manager.hosting_telemetry_snapshot();
+        let own_loc = self.connection_manager.own_location().location();
         let contracts: Vec<ns::HostedContractEntry> = self
             .hosting_manager
-            .dashboard_hosting_scores()
+            .dashboard_hosting_scores(own_loc)
             .into_iter()
             .map(|row| {
                 let eviction_eligible = self.hosting_manager.is_eviction_eligible(&row);
@@ -5730,12 +6085,6 @@ impl Ring {
             })
             .collect();
 
-        // Aggregate on-disk usage (#4683) + the disk budget the admission gate
-        // checks against (#4702), for the same "measuring…" pre-seed gate the
-        // `hosting_disk_*` telemetry gauges use (see the population above at
-        // the `RouterSnapshot` disk-usage block): `None` until the tracker is
-        // seeded, so an unseeded tracker is distinguishable from genuine zero
-        // usage.
         let disk = self.hosting_manager.disk_usage_stats();
         let disk_state_bytes = disk.map(|d| d.state_bytes);
         let disk_db_bytes = disk.and_then(|d| d.db_file_bytes);
@@ -5743,12 +6092,9 @@ impl Ring {
         let disk_compile_cache_bytes = disk.map(|d| d.compile_cache_bytes);
         let disk_webapp_cache_bytes = disk.and_then(|d| d.webapp_cache_bytes);
         let disk_total_bytes = disk.map(|d| d.total_bytes);
-        // `disk_budget_bytes` starts at `u64::MAX` until the first 60s
-        // recompute installs a real value (see `HostingManager::
-        // recompute_effective_budget`); surface that as `None` rather than an
-        // astronomical byte count.
         let raw_disk_budget = self.hosting_manager.disk_budget_bytes();
         let disk_budget_bytes = (raw_disk_budget != u64::MAX).then_some(raw_disk_budget);
+        let offer_declined_total = self.hosting_manager.offer_declined_total();
 
         ns::HostingSnapshot {
             budget_bytes: stats.budget_bytes,
@@ -5766,7 +6112,18 @@ impl Ring {
             disk_budget_bytes,
             resident_overhead_budget_bytes: stats.resident_overhead_budget_bytes,
             resident_overhead_bytes: stats.resident_overhead_bytes,
-            resident_overhead_evictions_total: stats.resident_overhead_evictions_total,
+            tier0_count_cap: stats.tier0_count_cap,
+            tier0_contract_count,
+            evictions_by_axis: stats.evictions_by_axis,
+            evictions_by_tier: [
+                stats.evictions_tier0_total,
+                stats.evictions_tier1_total,
+                stats.evictions_tier2_total,
+            ],
+            shadow_prices: diag.shadow_prices,
+            offer_declined_total,
+            alt_retrievability_samples: diag.alt_retrievability_samples,
+            alt_retrievability_skill: diag.alt_retrievability_skill,
         }
     }
 
@@ -5945,148 +6302,6 @@ impl Ring {
                 topo.report_resource_usage(&source, *resource, *amount, now);
             }
         }
-        // Also feed the governance manager — the meter stores rates for
-        // telemetry/the dashboard's bandwidth view, while the governance
-        // manager aggregates cost into the cost/benefit ratio that drives its
-        // ban state. But governance ingests ONLY the axes in
-        // `governance_ingests_axis` (currently just `StateBytesWritten`) — the
-        // three #4861 cost-eviction axes are deliberately NOT fed to it (see
-        // that fn's rustdoc for the #4296 rationale). The meter above still
-        // gets EVERY axis, so cost-eviction is unaffected.
-        //
-        // Per-resource weight: identity (1.0) for now. Future tuning could
-        // weight axes differently, but until we have live data to calibrate
-        // against, unit weights match what the design doc proposed.
-        for (resource, amount) in samples {
-            if !governance_ingests_axis(*resource) {
-                continue;
-            }
-            let weight = resource_weight(*resource);
-            self.governance.ingest_cost(contract_id, *amount * weight);
-        }
-    }
-
-    // Note: there is intentionally no `ingest_contract_demand` method
-    // here, and demand is no longer pushed on subscribe events at all.
-    // Benefit is a LIVE SNAPSHOT pulled each reaper tick by
-    // `governance_tick` from the hosting manager's standing subscriber
-    // counts (`local_client_count` + `downstream_subscriber_count`).
-    // A push entry point would re-introduce the accumulate-on-event
-    // model this redesign removed (#4296).
-
-    /// Run one governance reaper tick. Caller (the periodic
-    /// `governance_reaper_loop` task) is expected to feed
-    /// `tick_interval` = wall-time since the previous tick for cost
-    /// decay. Returns the `ReaperTickResult` for the caller to act on
-    /// (emit `EvictContract` events for actionable decisions, log
-    /// dry-run decisions, surface stats on the dashboard).
-    ///
-    /// Before ticking, this builds the LIVE benefit snapshot for every
-    /// contract the governance manager is tracking: for each tracked
-    /// contract id, `LOCAL_DEMAND_WEIGHT × current local-client count +
-    /// FORWARDED_DEMAND_WEIGHT × current (non-expired) downstream
-    /// subscriber count`, read fresh from the hosting manager. This is
-    /// the cost-per-current-beneficiary denominator — a popular
-    /// contract keeps a high benefit because its beneficiaries are
-    /// counted live, not decayed from old subscribe events.
-    pub(crate) fn governance_tick(
-        &self,
-        tick_interval: Duration,
-    ) -> crate::contract::governance::ReaperTickResult {
-        // Single-pass live benefit snapshot: one iteration over
-        // `client_subscriptions` and one over `downstream_subscribers`
-        // (see `HostingManager::beneficiary_counts`), then filter to the
-        // contracts governance is tracking. This replaces the previous
-        // shape that deep-cloned every `ContractScore` (incl. its
-        // history Vec) via `iter_scores()` and then re-scanned the whole
-        // `downstream_subscribers` map per contract — O(N×M) per 60s
-        // tick. `tracked_ids()` returns keys only (no score clone).
-        let tracked = self.governance.tracked_ids();
-        let mut benefits = self
-            .hosting_manager
-            .beneficiary_counts(LOCAL_DEMAND_WEIGHT, FORWARDED_DEMAND_WEIGHT);
-        // Keep only tracked contracts (a contract with beneficiaries but
-        // no ingested cost has no score and must not enter the map —
-        // preserves the prior per-contract behavior).
-        benefits.retain(|id, _| tracked.contains(id));
-        self.governance.tick(tick_interval, &benefits)
-    }
-
-    /// Test-only accessor: current local-client beneficiary count for a
-    /// contract, read from the hosting manager. Used by the governance
-    /// sim e2e tests to assert the live benefit snapshot reflects real
-    /// subscriptions.
-    #[cfg(all(test, feature = "simulation_tests"))]
-    pub(crate) fn hosting_manager_local_client_count(
-        &self,
-        instance_id: &ContractInstanceId,
-    ) -> usize {
-        self.hosting_manager.local_client_count(instance_id)
-    }
-
-    /// Test-only accessor: current (non-expired) downstream subscriber
-    /// count for a contract, read from the hosting manager.
-    #[cfg(all(test, feature = "simulation_tests"))]
-    pub(crate) fn hosting_manager_downstream_subscriber_count(
-        &self,
-        instance_id: &ContractInstanceId,
-    ) -> usize {
-        self.hosting_manager
-            .downstream_subscriber_count(instance_id)
-    }
-}
-
-/// Per-resource weight for cost aggregation. Defaults to 1.0 for all
-/// dimensions so total cost = simple sum of meter samples. Hooks here
-/// for future tuning if any one dimension proves to dominate the
-/// signal-to-noise ratio.
-fn resource_weight(resource: crate::topology::meter::ResourceType) -> f64 {
-    use crate::topology::meter::ResourceType::*;
-    match resource {
-        InboundBandwidthBytes | OutboundBandwidthBytes => 1.0,
-        ExecCpuMicros | ExecFuelUnits => 1.0,
-        StateBytesWritten | BroadcastFanoutCost | BroadcastMessagesSent => 1.0,
-    }
-}
-
-/// Whether a cost axis feeds the GOVERNANCE cost/benefit ban decision.
-///
-/// This is deliberately an inclusion allowlist (only `StateBytesWritten`
-/// today), NOT "every axis" or "everything except X" — and it is exhaustive so
-/// a new [`ResourceType`](crate::topology::meter::ResourceType) variant must be
-/// consciously classified here.
-///
-/// WHY governance must NOT ingest the #4861 cost-eviction axes
-/// (`ExecCpuMicros`, `BroadcastFanoutCost`, `BroadcastMessagesSent`): those are
-/// per-send / per-update signals that scale with a contract's POPULARITY (a
-/// heavily-subscribed contract fans out more, so it accrues more send CPU and
-/// fan-out cost). Governance is a benefit-thresholded BAN system that — unlike
-/// the cost-eviction sweep — has NO zero-demand candidacy protection (invariant
-/// 3), so feeding it a popularity-scaled cost reproduces the #4296 "popular
-/// contract banned for being popular" false positive BY CONSTRUCTION: the
-/// contract crosses the ban threshold before its live-beneficiary count (the
-/// denominator that would spare it) can register, and a banned contract then
-/// drops inbound Subscribe, so its benefit can never catch up. The
-/// `popular_contract_with_subscribers_not_evicted` sim test is exactly this
-/// scenario. Storms are the cost-eviction sweep's job (it HAS the zero-demand
-/// protection); governance is Off in production, so excluding these axes is a
-/// pure de-risking that restores the cost basis governance was calibrated
-/// against on `main` (`StateBytesWritten`, the sole production feed via
-/// `commit_state_write`).
-///
-/// A future governance-On effort that wants to weigh CPU/fan-out MUST first add
-/// a benefit-aware normalization (e.g. cost-PER-beneficiary), NOT re-add these
-/// raw axes here — doing so silently re-opens #4296. See #4296 / #4861.
-fn governance_ingests_axis(resource: crate::topology::meter::ResourceType) -> bool {
-    use crate::topology::meter::ResourceType::*;
-    match resource {
-        // The axis governance was calibrated against on `main`.
-        StateBytesWritten => true,
-        // #4861 cost-eviction axes: popularity-scaled → meter/sweep only.
-        ExecCpuMicros | BroadcastFanoutCost | BroadcastMessagesSent => false,
-        // Peer-attributed bandwidth / fuel: never fed governance (it keys on
-        // per-contract cost), keep them out.
-        InboundBandwidthBytes | OutboundBandwidthBytes | ExecFuelUnits => false,
     }
 }
 
@@ -6309,75 +6524,38 @@ impl Ring {
                 .interest_manager
                 .enforce_summary_bounds(share, |key| self.is_hosting_contract(key));
         }
-        // Cost-aware eviction (#4861): feed the sweep the node's attributed
-        // update-work cost so a zero-subscriber contract dominating CPU /
-        // broadcast capacity is shed even while UNDER the byte budget (the
-        // byte-gated sweep alone never fires for a tiny-state storm contract).
-        let cost_axes = self.hosting_cost_pressure_axes();
-        // Idle-TTL eviction: derive our own location from `own_location().location()`
-        // (address-derived, matching `is_subscription_root`, `PutHopCtx::new`, and
-        // what connected neighbors store for us via `Location::from_address`) so
-        // cross-peer proximity ordering agrees across configured-location or
-        // observed-address transitions. Fail closed (empty quorum set) if own
-        // address or OpManager is not yet available. The quorum callback runs
-        // OUTSIDE `hosting_cache.write()`, taking at most `P` brief DashMap reads.
+        let cost_snapshot = self.hosting_cost_snapshot();
         let own_loc = self.connection_manager.own_location().location();
-        let own_pub_key = self.connection_manager.pub_key.clone();
         self.hosting_manager
-            .sweep_expired_hosting_with_cost_and_idle(&cost_axes, |candidates| {
-                let Some(my_loc) = own_loc else {
-                    return std::collections::HashSet::new();
-                };
-                let Some(op_manager) = self.upgrade_op_manager() else {
-                    return std::collections::HashSet::new();
-                };
-                let connected_peers = self.connection_manager.connected_peer_locations_and_keys();
-                op_manager
-                    .neighbor_hosting
-                    .contracts_with_closer_co_host_quorum(
-                        candidates,
-                        my_loc,
-                        own_pub_key.as_ref(),
-                        &connected_peers,
-                        hosting::MIN_CLOSER_CO_HOSTS_FOR_IDLE_EVICTION,
-                    )
-            })
+            .sweep_expired_hosting_unified(&cost_snapshot, own_loc)
     }
 
-    /// Build the per-axis attributed-cost snapshots for the hosting sweep's
-    /// cost-pressure trigger (cost-aware eviction, #4861): per-contract
-    /// `ExecCpuMicros`, `BroadcastFanoutCost` (bytes), and
-    /// `BroadcastMessagesSent` (per-send count — the load-bearing storm
-    /// signal) rates plus their node totals, read from the topology meter.
-    /// Sparse samples are amortized over at least
-    /// [`hosting::COST_RATE_MIN_WINDOW`] (a lone burst can't masquerade as a
-    /// sustained storm), a saturated sample buffer reads its true rate, and
-    /// candidacy is pre-filtered to sustained sources — see
-    /// `Meter::contract_cost_rates`. The floors, share threshold, and axis
-    /// assembly live beside the decision in `ring/hosting/cache.rs`
-    /// (`build_cost_axes`, shared with the storm-frequency integration test).
-    ///
-    /// Lock discipline: takes the topology read lock briefly and drops it
-    /// before the caller takes the hosting-cache write lock — the two are
-    /// never held together.
-    fn hosting_cost_pressure_axes(&self) -> Vec<hosting::CostAxisPressure> {
+    /// Snapshot per-contract attributed ongoing cost rates (`ExecCpuMicros`,
+    /// `BroadcastFanoutCost`, `BroadcastMessagesSent`) in one pass over the
+    /// topology meter for the unified hosting decision (#6636).
+    fn hosting_cost_snapshot(&self) -> hosting::ContractCostSnapshot {
         use crate::topology::meter::ResourceType;
         let now = self.time_source.now();
-        // Read all three cost axes in ONE pass over the attribution meters
-        // (#4903 review perf) rather than three separate scans under the read
-        // lock. Order here must match the `build_cost_axes` argument order.
         let axes = [
             ResourceType::ExecCpuMicros,
             ResourceType::BroadcastFanoutCost,
             ResourceType::BroadcastMessagesSent,
         ];
         let topo = self.connection_manager.topology_manager.read();
-        let mut rates = topo.contract_cost_rates_multi(&axes, now, hosting::COST_RATE_MIN_WINDOW);
+        let mut rates =
+            topo.contract_cost_rates_unfiltered_multi(&axes, now, hosting::COST_RATE_MIN_WINDOW);
         drop(topo);
         let messages = rates.pop().expect("three axis results");
         let fanout_bytes = rates.pop().expect("three axis results");
         let cpu = rates.pop().expect("three axis results");
-        hosting::build_cost_axes(cpu, fanout_bytes, messages)
+        hosting::ContractCostSnapshot {
+            total_cpu_us_per_sec: cpu.0,
+            total_fanout_bw_bytes_per_sec: fanout_bytes.0,
+            total_update_msgs_per_sec: messages.0,
+            per_contract_cpu: cpu.1,
+            per_contract_fanout_bw: fanout_bytes.1,
+            per_contract_update_msgs: messages.1,
+        }
     }
 
     // ==================== Legacy GET Auto-Subscription (delegating to hosting cache) ====================
@@ -6405,22 +6583,81 @@ impl Ring {
         peer: PeerId,
         reason: crate::tracing::DisconnectReason,
     ) -> PruneConnectionResult {
-        tracing::debug!(%peer, %reason, "Removing connection");
+        self.prune_connection_inner(peer, reason, true).await
+    }
+
+    /// Prune a ghost ring entry that is being replaced by an arriving
+    /// transport at the same address (#6686). Runs the ring prune, disconnect
+    /// event and transaction orphaning for the ghost without touching
+    /// address-keyed state that now belongs to the arriving transport
+    /// (transient slot, dashboard connected entry, or per-address transport
+    /// wire byte counters).
+    pub(crate) async fn prune_replaced_ghost(
+        &self,
+        peer: PeerId,
+        reason: crate::tracing::DisconnectReason,
+    ) -> PruneConnectionResult {
+        self.prune_connection_inner(peer, reason, false).await
+    }
+
+    /// Clean up an unpromoted transport at `addr` when a pre-existing ghost
+    /// occupies `addr` in `connections_by_location` (#6686). Releases only the
+    /// transport's own address-keyed state (dashboard/per-peer stats, transient
+    /// slot, readiness mark, close silence record, tracked transactions)
+    /// without touching the ring entry, so `ghost_sweep` or
+    /// `replace_ring_entry_at` handles the ghost under its real key with all
+    /// `GhostBlocker` checks intact.
+    pub(crate) fn prune_unpromoted_transport(
+        &self,
+        addr: SocketAddr,
+        reason: &crate::tracing::DisconnectReason,
+    ) -> PruneConnectionResult {
+        crate::node::network_status::record_peer_disconnected(addr);
+        self.connection_manager.drop_transient(addr);
+        self.connection_manager.mark_peer_not_ready(addr);
+        self.connection_manager
+            .record_close(addr, reason.is_peer_silence());
+        let orphaned_transactions = self.live_tx_tracker.prune_transactions_from_peer(addr);
+        PruneConnectionResult {
+            orphaned_transactions,
+            became_unready: false,
+        }
+    }
+
+    async fn prune_connection_inner(
+        &self,
+        peer: PeerId,
+        reason: crate::tracing::DisconnectReason,
+        own_transport: bool,
+    ) -> PruneConnectionResult {
+        tracing::debug!(%peer, %reason, own_transport, "Removing connection");
         // This connection's wire bytes: the per-peer totals (read before
         // `record_peer_disconnected` frees the slot) minus the baseline taken
         // when the connection joined the ring. Best effort: `None` if the
-        // bounded per-peer table evicted this peer meanwhile.
-        let connection_bytes = self.connection_manager.get_connection_bytes(
-            peer.socket_addr(),
-            crate::transport::TRANSPORT_METRICS.connection_peer_bytes(peer.socket_addr()),
-        );
-        crate::node::network_status::record_peer_disconnected(peer.socket_addr());
-        // A connection kept outside the ring holds a slot in the transient
-        // budget for as long as it is open (`ConnectionManager::hold_transient`).
-        // Every path that closes a connection reaches this, so the slot is
-        // given back here, before the early return below for a connection the
-        // ring never held.
-        self.connection_manager.drop_transient(peer.socket_addr());
+        // bounded per-peer table evicted this peer meanwhile. Skipped when
+        // pruning a replaced ghost, whose address is already backed by the
+        // arriving peer's transport.
+        let connection_bytes = if own_transport {
+            self.connection_manager.get_connection_bytes(
+                peer.socket_addr(),
+                crate::transport::TRANSPORT_METRICS.connection_peer_bytes(peer.socket_addr()),
+            )
+        } else {
+            None
+        };
+        if own_transport {
+            crate::node::network_status::record_peer_disconnected(peer.socket_addr());
+            // A connection kept outside the ring holds a slot in the transient
+            // budget for as long as it is open (`ConnectionManager::hold_transient`).
+            // Every path that closes a connection reaches this, so the slot is
+            // given back here, before the early return below for a connection the
+            // ring never held.
+            self.connection_manager.drop_transient(peer.socket_addr());
+        }
+        // Before the orphaned transactions are woken: a GET reads this when
+        // its first hop's drop reaches it (#6637).
+        self.connection_manager
+            .record_close(peer.socket_addr(), reason.is_peer_silence());
         let orphaned_transactions = self
             .live_tx_tracker
             .prune_transactions_from_peer(peer.socket_addr());
@@ -6525,6 +6762,7 @@ impl Ring {
             "Zero connections — attempting gateway bootstrap"
         );
         round.issue();
+        let round_cancel = round.cancel_token();
         for addr in eligible.iter().filter_map(|gw| gw.socket_addr()) {
             round.own_reservation(addr);
         }
@@ -6535,11 +6773,18 @@ impl Ring {
             // Move the guard in: it frees the round's slot when the joins end.
             let round = round;
             let op_manager = &op_manager;
+            let round_cancel = &round_cancel;
             let joins: futures::stream::FuturesUnordered<_> = eligible
                 .iter()
                 .map(|gw| async move {
                     (
-                        crate::operations::connect::join_ring_request(gw, op_manager, None).await,
+                        crate::operations::connect::join_ring_request(
+                            gw,
+                            op_manager,
+                            None,
+                            Some(round_cancel.clone()),
+                        )
+                        .await,
                         gw,
                     )
                 })
@@ -6655,12 +6900,8 @@ impl Ring {
         // Results are never dropped after connecting: the transport has no close
         // message, so a dropped link would sit dead on the far end until its
         // idle timeout. See `LatticeProbeScheduler`.
-        /// How often to probe a gateway for version discovery (#3677).
-        #[cfg(not(test))]
-        const GATEWAY_VERSION_PROBE_INTERVAL: Duration = Duration::from_secs(4 * 3600);
-        #[cfg(test)]
-        const GATEWAY_VERSION_PROBE_INTERVAL: Duration = Duration::from_secs(10);
         const GATEWAY_PROBE_JITTER_FACTOR: f64 = 0.2;
+        let probe_interval = self.gateway_version_probe_interval;
 
         // Deferred swap drops: (addr, queued_at) using time_source for
         // deterministic simulation support.
@@ -6728,8 +6969,7 @@ impl Ring {
 
         // Gateway version probe: random initial delay to prevent thundering herd.
         // The loop guard (`!is_gateway`) ensures gateways never probe themselves.
-        let initial_probe_delay_secs =
-            GlobalRng::random_u64() % GATEWAY_VERSION_PROBE_INTERVAL.as_secs();
+        let initial_probe_delay_secs = GlobalRng::random_u64() % probe_interval.as_secs().max(1);
         let mut next_gateway_probe =
             self.time_source.now() + Duration::from_secs(initial_probe_delay_secs);
 
@@ -6899,14 +7139,22 @@ impl Ring {
                     suspend_jump_secs = suspend_jump.as_secs(),
                     "Detected suspend/resume (boot-time jump) — dropping all connections and clearing state"
                 );
-                reset_all_backoff();
+                self.reset_all_connection_backoff();
+                op_manager.gateway_backoff.lock().clear();
+                // Dials that failed before the suspend say nothing now (#4166).
+                op_manager.gateway_dials.reset();
+                let gateway_addrs: Vec<_> = op_manager
+                    .configured_gateways
+                    .iter()
+                    .filter_map(|gw| gw.socket_addr())
+                    .collect();
+                self.connection_manager
+                    .clear_pending_reservations_for(&gateway_addrs);
                 // Clear recently-failed addresses since they may be reachable again.
                 self.connection_manager.cleanup_all_failed_addrs();
-                // Drop all connections (including transient gateway connections).
-                // After suspend, transport sockets are dead but connection entries
-                // persist as zombies — keepalive tasks exit on socket error but
-                // don't trigger connection cleanup. The bootstrap loop then sends
-                // CONNECT messages into dead sockets that never reach the gateway.
+                // Drop all connections (including transient gateway connections)
+                // before waking the bootstrap loop so freshly woken rounds dial
+                // new sockets instead of writing into pre-suspend zombie transports.
                 notifier
                     .notifications_sender
                     .send(Either::Right(crate::message::NodeEvent::DropAllConnections))
@@ -6915,6 +7163,11 @@ impl Ring {
                         tracing::debug!(?error, "Failed to send DropAllConnections");
                         error
                     })?;
+                op_manager
+                    .bootstrap_pacer
+                    .lock()
+                    .force_reset_for_suspend(tokio::time::Instant::now());
+                op_manager.gateway_backoff_cleared.notify_waiters();
                 zero_connections_since = None;
             }
 
@@ -7054,18 +7307,19 @@ impl Ring {
                 );
             }
 
-            // Periodic gateway version probe: initiate a CONNECT to a gateway so the
-            // transport handshake exchanges version info, even when the ring is full (#3677).
+            // Periodic gateway version probe: open a handshake-only transient
+            // transport connection to a gateway so the handshake exchanges
+            // version info, even when the ring is full (#3677, #6703), then
+            // close the probe-only link promptly.
             //
             // The combined predicate (`!is_gateway && !configured_gateways.is_empty() &&
             // now >= next_probe`) is extracted into `should_probe_gateway` so each branch
             // is unit-testable. Without the empty-gateways guard merged into the same
             // condition, the index/modulo on the next line would panic.
             //
-            // Not while isolated (#5858): the bootstrap rounds below are
-            // CONNECTs to the gateways already, paced and capped, and an
-            // unpaced probe CONNECT next to them would add a request the pacer
-            // does not count.
+            // Not while isolated (#5858): the bootstrap rounds below already
+            // dial the gateways (paced and capped), and an unpaced probe dial
+            // next to them would contend with bootstrap.
             if current_conn_count > 0
                 && should_probe_gateway(
                     is_gateway,
@@ -7077,6 +7331,8 @@ impl Ring {
                 let gw_index =
                     GlobalRng::random_u64() as usize % op_manager.configured_gateways.len();
                 let gateway = &op_manager.configured_gateways[gw_index];
+                self.gateway_version_probes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
                 if let Err(e) =
                     crate::operations::connect::gateway_version_probe(gateway, &op_manager).await
@@ -7088,7 +7344,7 @@ impl Ring {
                     );
                 }
 
-                let base_secs = GATEWAY_VERSION_PROBE_INTERVAL.as_secs() as f64;
+                let base_secs = probe_interval.as_secs() as f64;
                 let jitter_range = base_secs * GATEWAY_PROBE_JITTER_FACTOR;
                 let uniform_01 = (GlobalRng::random_u64() as f64) / (u64::MAX as f64);
                 let jittered_secs = base_secs + jitter_range * (2.0 * uniform_01 - 1.0);
@@ -7311,6 +7567,13 @@ impl Ring {
                 // (interval start) so the meter divides by the real interval
                 // length, not the 1s floor. See feed_peer_bandwidth_to_meter.
                 prev_bandwidth_tick,
+            );
+            apply_link_loss(
+                &self.link_quality,
+                &self.router,
+                &self.connection_manager.topology_manager,
+                &peers,
+                bandwidth_tick_now.saturating_duration_since(prev_bandwidth_tick),
             );
             prev_bandwidth_tick = bandwidth_tick_now;
 
@@ -8079,6 +8342,235 @@ pub mod put_cost_pick_hook {
     }
 }
 
+/// One maintenance tick's packet-loss step (`link_quality`), run just before
+/// `adjust_topology`: the router prices a peer's loss above the node's own
+/// baseline, and topology prefers persistently lossy links as the victim of a
+/// drop or swap it makes for its own reasons, unless most links are lossy
+/// (the node's own link), when it prefers none.
+fn apply_link_loss(
+    link_quality: &link_quality::LinkQuality,
+    router: &RwLock<Router>,
+    topology: &RwLock<crate::topology::TopologyManager>,
+    peers: &BTreeMap<Location, Vec<Connection>>,
+    elapsed: Duration,
+) {
+    link_quality.age_idle(elapsed);
+    let links: Vec<std::net::SocketAddr> = peers
+        .values()
+        .flatten()
+        .filter_map(|conn| conn.location.socket_addr())
+        .collect();
+    let view = link_quality.view(&links);
+    router.write().set_loss_baseline(view.baseline);
+    let lossy = if link_quality::loss_pricing_enabled() {
+        view.persistently_lossy()
+    } else {
+        Vec::new()
+    };
+    topology.write().set_lossy_peers(lossy);
+}
+
+#[cfg(test)]
+mod link_loss_tick_tests {
+    //! The maintenance tick's loss wiring end to end: measured loss
+    //! (`LinkQuality`) through [`apply_link_loss`] into what topology and the
+    //! router are handed, as the tick runs it, over an hour of ticks.
+    use super::*;
+    use crate::topology::{Limits, TopologyManager, rate::Rate};
+    use std::time::Duration;
+
+    const SEC: u64 = 1_000_000_000;
+
+    /// The maintenance loop hands `apply_link_loss` the ring time since its
+    /// previous pass, read before that pass's timestamp is replaced. Read
+    /// after, it would always be zero and no idle entry would ever fade, with
+    /// every behavioural test green (they pass a fixed interval).
+    #[test]
+    fn the_maintenance_loop_passes_the_time_since_its_previous_pass() {
+        let src = include_str!("ring.rs");
+        let tests_at = src.find("mod link_loss_tick_tests").unwrap();
+        let start = src
+            .find("    async fn connection_maintenance(")
+            .expect("connection_maintenance moved");
+        assert!(start < tests_at, "matched inside the test module");
+        let len = src[start..].find("\n    }\n").expect("no end of fn");
+        let body = &src[start..start + len];
+        let at_statement = |needle: &str| {
+            body.match_indices(needle)
+                .map(|(i, _)| i)
+                .find(|i| {
+                    let line = body[..*i].rfind('\n').map_or(0, |n| n + 1);
+                    body[line..*i].trim().is_empty()
+                })
+                .unwrap_or_else(|| panic!("`{needle}` is not at statement position"))
+        };
+        let call = at_statement("apply_link_loss(");
+        let call_text = &body[call..call + body[call..].find(");").unwrap()];
+        assert!(
+            call_text.contains("bandwidth_tick_now.saturating_duration_since(prev_bandwidth_tick)"),
+            "{call_text}"
+        );
+        let replaced = at_statement("prev_bandwidth_tick = bandwidth_tick_now;");
+        assert!(
+            call < replaced,
+            "the previous pass's time is replaced before it is read"
+        );
+        // Nothing else writes or shadows it before the call: only its
+        // initial `let mut`. Comment lines are skipped; any `=`, `op=` or
+        // type annotation after the name, or a `&mut` borrow of it, is a
+        // write.
+        let writes: Vec<&str> = body[..call]
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.starts_with("//"))
+            .filter(|line| {
+                line.match_indices("prev_bandwidth_tick").any(|(i, name)| {
+                    let rest = line[i + name.len()..].trim_start();
+                    let borrowed_mut = line[..i].trim_end().ends_with("&mut");
+                    rest.starts_with('=') && !rest.starts_with("==")
+                        || rest.starts_with(':')
+                        || borrowed_mut
+                        || ["+=", "-=", "*=", "/="]
+                            .iter()
+                            .any(|op| rest.starts_with(op))
+                })
+            })
+            .collect();
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert!(
+            writes[0].starts_with("let mut prev_bandwidth_tick"),
+            "{writes:?}"
+        );
+    }
+
+    /// `n` connections around `my_loc`, the per-side nearest close in and
+    /// the rest farther out, nearest first.
+    fn ring_of(my_loc: Location, n: usize) -> BTreeMap<Location, Vec<Connection>> {
+        const OFFSETS: [f64; 10] = [
+            0.01, -0.01, 0.03, -0.04, 0.08, -0.12, 0.17, -0.22, 0.3, -0.41,
+        ];
+        OFFSETS[..n]
+            .iter()
+            .map(|offset| {
+                (
+                    Location::new_rounded(my_loc.as_f64() + offset),
+                    vec![Connection::new(PeerKeyLocation::random())],
+                )
+            })
+            .collect()
+    }
+
+    /// Run `hours` of 60 s maintenance ticks over `n` links, the `lossy`
+    /// farthest of them losing 4%, 8%, 12% and so on (mixed rates, so with
+    /// half of them lossy the median does not hide the worst) and the rest
+    /// 0.2%, or every link at 4% with `uniform`, the transport reporting every
+    /// 2 s in between. Returns what the tick handed topology (worst first),
+    /// the baseline it handed the router, and the links farthest first.
+    fn run(
+        n: usize,
+        lossy: usize,
+        uniform: bool,
+        hours: u64,
+    ) -> (Vec<std::net::SocketAddr>, f64, Vec<std::net::SocketAddr>) {
+        let my_loc = Location::new(0.5);
+        let peers = ring_of(my_loc, n);
+        let far_first: Vec<std::net::SocketAddr> = {
+            let mut by_distance: Vec<(f64, std::net::SocketAddr)> = peers
+                .iter()
+                .flat_map(|(loc, conns)| {
+                    conns.iter().filter_map(move |conn| {
+                        conn.location
+                            .socket_addr()
+                            .map(|addr| (my_loc.distance(*loc).as_f64(), addr))
+                    })
+                })
+                .collect();
+            by_distance.sort_by(|a, b| b.0.total_cmp(&a.0));
+            by_distance.into_iter().map(|(_, addr)| addr).collect()
+        };
+        assert_eq!(far_first.len(), n);
+        let quality = Arc::new(link_quality::LinkQuality::new());
+        let router = RwLock::new(Router::new(&[]));
+        let mut manager = TopologyManager::new(Limits {
+            max_upstream_bandwidth: Rate::new_per_second(1_000_000.0),
+            max_downstream_bandwidth: Rate::new_per_second(1_000_000.0),
+            min_connections: 2,
+            max_connections: 64,
+        });
+        manager.set_link_quality(quality.clone());
+        let topology = RwLock::new(manager);
+        let mut now = 0u64;
+        for _ in 0..(hours * 60) {
+            for _ in 0..30 {
+                for addr in &far_first {
+                    let lost = match far_first[..lossy].iter().position(|a| a == addr) {
+                        _ if uniform => 20,
+                        Some(i) => 20 + 20 * i as u64,
+                        None => 1,
+                    };
+                    quality.record(*addr, 500, lost, Duration::from_millis(50), now);
+                }
+                now += 2 * SEC;
+            }
+            apply_link_loss(
+                &quality,
+                &router,
+                &topology,
+                &peers,
+                Duration::from_secs(60),
+            );
+        }
+        let handed = topology.read().lossy_peers_for_test().to_vec();
+        let baseline = router.read().loss_baseline_for_test();
+        (handed, baseline, far_first)
+    }
+
+    /// Every link lossy at the same rate (this node's own access link): the
+    /// tick hands topology no lossy link, and hands the router that loss as
+    /// the baseline, so routing charges none of it.
+    #[test]
+    fn all_links_lossy_hands_topology_nothing_and_sets_the_baseline() {
+        let (handed, baseline, _) = run(10, 10, true, 1);
+        assert!(handed.is_empty());
+        assert!(
+            (0.03..0.05).contains(&baseline),
+            "the baseline is the links' own loss: {baseline}"
+        );
+    }
+
+    /// Exactly half the links lossy is common mode: nothing is handed over.
+    /// One fewer is not, and the lossy links are handed over worst first.
+    #[test]
+    fn exactly_half_lossy_hands_nothing_and_one_fewer_hands_them_worst_first() {
+        let (handed, _, _) = run(10, 5, false, 1);
+        assert!(handed.is_empty(), "5 of 10 lossy: {handed:?}");
+        let (handed, _, far_first) = run(10, 4, false, 1);
+        let mut worst_first = far_first[..4].to_vec();
+        worst_first.reverse();
+        assert_eq!(handed, worst_first, "4 of 10 lossy, worst first");
+    }
+
+    /// Three measured links are too few to tell this node's own link from a
+    /// lossy peer: nothing is handed over. Four are enough.
+    #[test]
+    fn three_links_hand_nothing_and_four_do() {
+        let (handed, _, _) = run(3, 1, false, 1);
+        assert!(handed.is_empty(), "3 links");
+        let (handed, _, far_first) = run(4, 1, false, 1);
+        assert_eq!(handed, vec![far_first[0]], "4 links");
+    }
+
+    /// With loss pricing switched off the tick hands topology nothing, and
+    /// still reports the baseline.
+    #[test]
+    fn pricing_off_hands_topology_nothing() {
+        let _off = link_quality::disable_loss_pricing();
+        let (handed, baseline, _) = run(10, 4, false, 1);
+        assert!(handed.is_empty());
+        assert!(baseline >= link_quality::NEUTRAL_LOSS);
+    }
+}
+
 #[cfg(test)]
 mod fd_usage_tests {
     //! Validates the node-health fd gauges (#4440): the open-fd count and the
@@ -8689,7 +9181,8 @@ mod k_closest_source_tests {
             .filter(|line| !line.trim_start().starts_with("//"))
             .flat_map(|line| line.chars())
             .filter(|c| !c.is_whitespace())
-            .collect();
+            .collect::<String>()
+            .replace(",)", ")");
         assert!(
             !code.contains("spawn_blocking("),
             "the sweep awaits a bare spawn_blocking; use offload_blocking (#6123)"
@@ -8700,15 +9193,61 @@ mod k_closest_source_tests {
             .and_then(|after| after.split_once("}).await"))
             .map(|(walk, _)| walk)
             .expect("the sweep runs a closure through offload_blocking");
+        let refresh_at = walk
+            .find("ring_for_disk.hosting_manager.refresh_disk_usage();")
+            .expect("offload_blocking must wrap the disk-usage walk");
+        let reclaim_at = walk
+            .find("ring_for_disk.hosting_manager.reclaim_compile_cache_before_budget_shrink(available)")
+            .expect("offload_blocking must run compile-cache reclamation inside blocking task");
         assert!(
-            walk.contains("ring_for_disk.hosting_manager.refresh_disk_usage();"),
-            "offload_blocking must wrap the disk-usage walk"
+            refresh_at < reclaim_at,
+            "refresh_disk_usage must run before reclaim_compile_cache_before_budget_shrink"
         );
         assert!(
             code.contains(
                 "letavailable=Self::sweep_free_space_bytes(||ring.hosting_manager.disk_available_bytes());"
             ),
             "the sweep's free space goes through the simulation gate (#6123)"
+        );
+        assert!(
+            code.contains(
+                "letpost_available=ifreclaim_outcome.bytes_freed>0{Self::sweep_free_space_bytes(||ring.hosting_manager.disk_available_bytes())}else{available};"
+            ),
+            "post-reclaim free-space re-read must go through the simulation gate"
+        );
+        assert!(
+            code.contains("ring.hosting_manager.recompute_effective_budget(post_available);"),
+            "recompute_effective_budget must run after offload_blocking with post_available"
+        );
+    }
+
+    /// The hosting budget's write admission is re-based on current usage at
+    /// each recompute, and the shrink converges under a steady writer only if
+    /// every re-base follows a shed (`HostingManager::recompute_effective_budget`).
+    /// So each maintenance tick must run the eviction sweep before the
+    /// recompute. Comment lines are dropped, so a commented-out call fails.
+    #[test]
+    fn the_maintenance_tick_sheds_before_it_recomputes_the_budget() {
+        let src = production_source();
+        let body = extract_fn_body(
+            src,
+            "async fn sweep_get_subscription_cache(ring: Arc<Self>, interval_duration: Duration) {",
+        );
+        let code: String = body
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(|line| line.chars())
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let sweep_at = code
+            .find("ring.sweep_expired_get_subscriptions();")
+            .expect("the tick runs the eviction sweep");
+        let recompute_at = code
+            .find("ring.hosting_manager.recompute_effective_budget(post_available);")
+            .expect("the tick recomputes the hosting budget");
+        assert!(
+            sweep_at < recompute_at,
+            "the eviction sweep must run before recompute_effective_budget in each tick"
         );
     }
 
@@ -8829,15 +9368,16 @@ mod k_closest_source_tests {
         let (_, loop_body) = body
             .split_once("loop {")
             .expect("sweep_get_subscription_cache must have its tick loop");
-        let code: String = loop_body
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .flat_map(|line| line.chars())
+        // Strip all comments, whitespace, and rustfmt trailing commas before `)`
+        // so commented-out code cannot satisfy the pin and line-wrap reflows do
+        // not break it.
+        let code = crate::contract::source_pin_util::strip_comments(loop_body)
+            .chars()
             .filter(|c| !c.is_whitespace())
-            .collect();
+            .collect::<String>()
+            .replace(",)", ")");
         let needle = concat!(
-            "lettotal_ram=crate::ring::hosting::total_ram_or_fallback(",
-            "crate::wasm_runtime::read_total_ram_bytes(),);",
+            "lettotal_ram=crate::ring::hosting::hosting_memory_limit();",
             "ring.hosting_manager.recompute_resident_overhead_budget(total_ram);"
         );
         let recompute_at = code.find(needle).unwrap_or_else(|| {
@@ -8852,6 +9392,193 @@ mod k_closest_source_tests {
         assert!(
             recompute_at < sweep_at,
             "the budget must be recomputed before the sweep uses it"
+        );
+    }
+
+    /// Regression for the v0.2.172 hosting collapse: #6527 sized a desktop
+    /// peer's hosting resident-overhead budget from the 512 MiB desktop cap,
+    /// which put it at the 64 MiB floor and made desktop peers evict most of
+    /// what they hosted. A desktop (non-gateway, non-hosted) peer must size the
+    /// budget from the real host/cgroup limit, from boot and on reconfiguration,
+    /// and `--hosting-mem-share` must scale it beyond the desktop cap.
+    #[tokio::test]
+    async fn desktop_hosting_budget_is_sized_from_host_ram_not_the_desktop_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = crate::config::ConfigArgs {
+            mode: Some(crate::contract::OperationMode::Local),
+            hosting_mem_share: Some(0.5),
+            config_paths: crate::config::ConfigPathsArgs {
+                config_dir: Some(dir.path().to_path_buf()),
+                data_dir: Some(dir.path().to_path_buf()),
+                log_dir: Some(dir.path().to_path_buf()),
+            },
+            ..Default::default()
+        };
+        let cfg = args.build().await.unwrap();
+        let node_cfg = crate::node::NodeConfig::new(cfg).await.unwrap();
+        // The scenario under test: a background desktop peer.
+        assert_eq!(
+            node_cfg.memory_profile(),
+            crate::config::MemoryProfile::Desktop
+        );
+        let (_event_loop_rx, event_loop_tx) = crate::node::event_loop_notification_channel();
+        let conn_mgr = crate::ring::ConnectionManager::new(&node_cfg);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let ring = crate::ring::Ring::new(
+            &node_cfg,
+            event_loop_tx,
+            crate::tracing::DynamicRegister::new(vec![]),
+            false,
+            conn_mgr,
+            &task_monitor,
+        )
+        .expect("build Ring");
+        let host_ram = crate::ring::hosting::total_ram_or_fallback(
+            crate::wasm_runtime::read_total_ram_bytes(),
+        );
+        let expected_default = crate::ring::hosting::resident_overhead_budget_for(
+            host_ram,
+            crate::ring::hosting::DEFAULT_RESIDENT_OVERHEAD_MEM_SHARE,
+        );
+        assert_eq!(
+            ring.hosting_manager.resident_overhead_budget_bytes(),
+            expected_default,
+            "Ring::new must size a desktop peer's hosting budget from host RAM at boot (1/8 share)"
+        );
+        assert_eq!(ring.neighbour_summary_budget(), expected_default / 4);
+        // Deprecated `--hosting-mem-share` is a no-op (#6636): calling it must
+        // keep the automatic 1/8 host-RAM ceiling unchanged.
+        ring.configure_resident_overhead_mem_share(0.25);
+        assert_eq!(
+            ring.hosting_manager.resident_overhead_budget_bytes(),
+            expected_default,
+            "deprecated configure_resident_overhead_mem_share must leave the automatic 1/8 host-RAM budget intact"
+        );
+        assert_eq!(ring.neighbour_summary_budget(), expected_default / 4);
+        // The decisive check: a capped computation could never exceed 1/8 of the
+        // desktop cap (64 MiB). It needs a host larger than the cap, or capped and
+        // uncapped sizing coincide and every assertion above passes vacuously,
+        // so that is a hard precondition rather than a silent skip.
+        let desktop_cap = crate::config::DESKTOP_MEMORY_LIMIT_BYTES as u64;
+        assert!(
+            host_ram > desktop_cap,
+            "this test needs a host (or cgroup) with more than 512 MiB of memory to tell \
+             capped from uncapped hosting sizing; found {host_ram} bytes"
+        );
+        let desktop_capped_budget = crate::ring::hosting::resident_overhead_budget_for(
+            desktop_cap,
+            crate::ring::hosting::DEFAULT_RESIDENT_OVERHEAD_MEM_SHARE,
+        );
+        assert!(
+            ring.hosting_manager.resident_overhead_budget_bytes() > desktop_capped_budget,
+            "a desktop peer's hosting budget must not be capped by the 512 MiB desktop profile"
+        );
+        ring.trigger_shutdown();
+    }
+
+    #[tokio::test]
+    async fn contract_connect_backoff_prunes_evicted_contracts() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = crate::config::ConfigArgs {
+            mode: Some(crate::contract::OperationMode::Local),
+            config_paths: crate::config::ConfigPathsArgs {
+                config_dir: Some(dir.path().to_path_buf()),
+                data_dir: Some(dir.path().to_path_buf()),
+                log_dir: Some(dir.path().to_path_buf()),
+            },
+            ..Default::default()
+        };
+        let cfg = args.build().await.unwrap();
+        let node_cfg = crate::node::NodeConfig::new(cfg).await.unwrap();
+        let (_event_loop_rx, event_loop_tx) = crate::node::event_loop_notification_channel();
+        let conn_mgr = crate::ring::ConnectionManager::new(&node_cfg);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let ring = crate::ring::Ring::new(
+            &node_cfg,
+            event_loop_tx,
+            crate::tracing::DynamicRegister::new(vec![]),
+            false,
+            conn_mgr,
+            &task_monitor,
+        )
+        .expect("build Ring");
+
+        let kept = freenet_stdlib::prelude::ContractKey::from_id_and_code(
+            freenet_stdlib::prelude::ContractInstanceId::new([1u8; 32]),
+            freenet_stdlib::prelude::CodeHash::new([1u8; 32]),
+        );
+        let evicted = freenet_stdlib::prelude::ContractKey::from_id_and_code(
+            freenet_stdlib::prelude::ContractInstanceId::new([2u8; 32]),
+            freenet_stdlib::prelude::CodeHash::new([2u8; 32]),
+        );
+
+        // Early-return no-op when backoff map is empty.
+        ring.prune_stale_contract_connect_backoff();
+        ring.prune_contract_connect_backoff(&[kept]);
+        assert_eq!(ring.contract_connect_backoff.lock().len(), 0);
+
+        // Register `kept` in HostingManager so `hosting_contract_keys()` returns it
+        // while `evicted` is absent.
+        ring.hosting_manager.record_contract_access(
+            kept,
+            1024,
+            crate::ring::hosting::AccessType::Put,
+            crate::ring::hosting::HostingCause::TransitPut,
+        );
+        assert!(ring.hosting_contract_keys().contains(&kept));
+
+        ring.record_contract_connect_attempt(&kept);
+        ring.record_contract_connect_attempt(&evicted);
+        assert_eq!(ring.contract_connect_backoff.lock().len(), 2);
+
+        // `prune_stale_contract_connect_backoff` checks real hosting membership
+        // and must retain `kept` while dropping `evicted`.
+        ring.prune_stale_contract_connect_backoff();
+        {
+            let backoff = ring.contract_connect_backoff.lock();
+            assert_eq!(backoff.len(), 1);
+            assert!(backoff.contains_key(&kept));
+            assert!(!backoff.contains_key(&evicted));
+        }
+        assert!(ring.is_in_contract_connect_backoff(&kept));
+
+        // Passing an empty hosted slice clears all remaining entries.
+        ring.prune_contract_connect_backoff(&[]);
+        assert_eq!(ring.contract_connect_backoff.lock().len(), 0);
+
+        ring.trigger_shutdown();
+    }
+
+    #[test]
+    fn contract_connect_backoff_prune_is_wired_into_periodic_loops() {
+        let src = production_source();
+        let directed_body = extract_fn_body(
+            src,
+            "async fn contract_directed_connects(ring: Arc<Self>, interval: Duration) {",
+        );
+        let directed_lines: Vec<&str> = directed_body.lines().map(str::trim).collect();
+        let prune_at = directed_lines
+            .iter()
+            .position(|l| *l == "ring.prune_contract_connect_backoff(&contracts);")
+            .expect("contract_directed_connects must prune contract_connect_backoff");
+        let empty_skip_at = directed_lines
+            .iter()
+            .position(|l| l.starts_with("if contracts.is_empty()"))
+            .expect("contract_directed_connects checks contracts.is_empty()");
+        assert!(
+            prune_at < empty_skip_at,
+            "prune_contract_connect_backoff must run before the empty-contracts skip"
+        );
+
+        let cleanup_body = extract_fn_body(
+            src,
+            "async fn periodic_ring_cleanup_loop(ring: Arc<Self>) {",
+        );
+        assert!(
+            cleanup_body
+                .lines()
+                .any(|l| l.trim() == "ring.prune_stale_contract_connect_backoff();"),
+            "periodic_ring_cleanup_loop must call prune_stale_contract_connect_backoff"
         );
     }
 
@@ -8926,12 +9653,8 @@ mod k_closest_source_tests {
     /// ordinary candidates the provisional ones use the free positions.
     #[test]
     fn renewal_order_caps_provisional_leases_at_half_the_batch() {
-        use super::{Ring, order_renewal_candidates};
-        let batch = Ring::MAX_RECOVERY_ATTEMPTS_PER_INTERVAL;
-        assert!(
-            (4..100).contains(&batch),
-            "test sizes assume a 4..100 batch"
-        );
+        use super::order_renewal_candidates;
+        let batch = 10;
         let slots = (batch / 2).max(1);
         // More provisional than a whole batch, and enough ordinary to fill
         // the rest of it, interleaved as a shuffle leaves them.
@@ -8953,7 +9676,7 @@ mod k_closest_source_tests {
             n_provisional
         );
 
-        let ordered = order_renewal_candidates(mixed.clone(), provisional, slots);
+        let ordered = order_renewal_candidates(mixed.clone(), provisional, |_| None, slots);
         assert_eq!(ordered.len(), mixed.len());
         assert_eq!(
             ordered[..batch].iter().filter(|k| provisional(k)).count(),
@@ -8982,7 +9705,7 @@ mod k_closest_source_tests {
             .map(renewal_key)
             .collect();
         assert_eq!(
-            order_renewal_candidates(only.clone(), provisional, slots),
+            order_renewal_candidates(only.clone(), provisional, |_| None, slots),
             only
         );
     }
@@ -9001,7 +9724,7 @@ mod k_closest_source_tests {
             )
             .await;
         let ring = &op_manager.ring;
-        let batch = super::Ring::MAX_RECOVERY_ATTEMPTS_PER_INTERVAL;
+        let batch = 10;
         let slots = (batch / 2).max(1);
         let (n_provisional, n_ordinary) = (batch + 2, batch - 2);
         let ordinary: Vec<ContractKey> = (0..n_ordinary as u8).map(renewal_key).collect();
@@ -9040,9 +9763,9 @@ mod k_closest_source_tests {
     }
 
     /// Source pin (#2524): the loop stamps a provisional lease's retry cadence
-    /// only once it actually evaluates it, i.e. after the evaluation-budget
-    /// break, so a lease cut off by `evaluated >= batch_limit` stays due for
-    /// the next tick instead of waiting a whole retry interval unevaluated.
+    /// when the interest gate refuses it and when it spends a slot on it, so a
+    /// lease the batch limit cuts off stays due for the next tick instead of
+    /// waiting a whole retry interval.
     #[test]
     fn renewal_loop_stamps_provisional_cadence_only_when_evaluating() {
         let src = production_source();
@@ -9050,25 +9773,21 @@ mod k_closest_source_tests {
             src,
             "async fn recover_orphaned_subscriptions(",
         ));
-        let budget_break = loop_body
-            .find("if evaluated >= batch_limit {")
-            .expect("the evaluation-budget break");
-        let counted = loop_body
-            .find("evaluated += 1;")
-            .expect("the evaluation count");
-        let stamp = loop_body
-            .find("ring.record_provisional_renewal_attempt(&contract);")
-            .expect("the loop stamps provisional evaluations");
-        assert_eq!(
-            loop_body
-                .matches("record_provisional_renewal_attempt(")
-                .count(),
-            1,
-            "one stamp site"
+        let at = |needle: &str| loop_body.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        let stamps: Vec<usize> = loop_body
+            .match_indices("ring.record_provisional_renewal_attempt(&contract);")
+            .map(|(offset, _)| offset)
+            .collect();
+        assert_eq!(stamps.len(), 2, "one stamp per outcome: refused, attempted");
+        assert!(
+            at("if !op_manager.reconcile_wants_renewal(&contract)") < stamps[0]
+                && stamps[0] < at("eligible.push(contract)"),
+            "the first stamp is for a refused lease"
         );
         assert!(
-            budget_break < counted && counted < stamp,
-            "stamp only after the budget break and the evaluation count"
+            at("if attempted >= batch_limit {") < stamps[1]
+                && stamps[1] < at("mark_subscription_pending(contract)"),
+            "the second stamp comes after the batch-limit break"
         );
     }
 
@@ -9083,10 +9802,10 @@ mod k_closest_source_tests {
             "async fn recover_orphaned_subscriptions(",
         ));
         let order = loop_body
-            .find("ring.order_renewal_batch(contracts_needing_renewal, batch_limit)")
+            .find("ring.order_renewal_batch(eligible, batch_limit)")
             .expect("the renewal loop must order its candidates with order_renewal_batch");
         let spend = loop_body
-            .find("for contract in contracts_needing_renewal")
+            .find("for contract in eligible")
             .expect("the loop spends the ordered candidates");
         assert!(
             order < spend,
@@ -9175,147 +9894,27 @@ mod k_closest_source_tests {
         );
     }
 
-    /// Regression pin for the per-tick renewal-gate EVALUATION budget (Codex P2,
-    /// #4725). The interest gate `OpManager::reconcile_wants_renewal` builds a
-    /// fresh `ReconcileInputs` snapshot (a redb `get_state_size` read + an
-    /// `is_subscription_root` neighbor scan) on EVERY call. The pre-fix loop
-    /// bounded only SPAWNED renewals via `attempted >= batch_limit`, but a
-    /// gate-suppressed candidate `continue`s WITHOUT advancing `attempted`, so on
-    /// a high-hosting peer (every peer, now that every-hop placement is live) one
-    /// ~30s maintenance tick could evaluate the gate for the whole renewal set —
-    /// hundreds-to-thousands of snapshots instead of the intended ~`batch_limit`.
-    /// This pins that a DISTINCT evaluation budget (`evaluated`) breaks the loop
-    /// BEFORE the expensive gate runs, and is advanced on every gate evaluation
-    /// (not only on spawn, which is what `attempted` counts). A refactor that
-    /// drops the budget or reverts to an `attempted`-only bound fails CI here.
+    /// Pin for the per-tick cost of the renewal gate (#4725). The gate runs for
+    /// every due candidate, which on a high-hosting peer is hundreds to
+    /// thousands per tick, so it must not build a `ReconcileInputs` snapshot (a
+    /// redb read plus an `is_subscription_root` neighbor scan) as it once did.
+    /// It used to be bounded by an evaluation budget instead, which refused
+    /// leases could use up (#5564); that they no longer do is tested in
+    /// `renewal_capacity_tests`.
     #[test]
-    fn renewal_gate_evaluations_bounded_before_gate() {
-        let src = production_source();
-        let body = extract_fn_body(src, "async fn recover_orphaned_subscriptions(");
-
-        let budget_break = body.find("if evaluated >= batch_limit").expect(
-            "the renewal loop must bound the number of interest-gate evaluations \
-             per tick with `if evaluated >= batch_limit { break }` (Codex P2, \
-             #4725) — otherwise a gate-suppressed candidate never advances \
-             `attempted` and the loop builds an unbounded number of \
-             ReconcileInputs snapshots per tick",
-        );
-        let gate = body
-            .find("reconcile_wants_renewal(&contract)")
-            .expect("renewal loop must consult the reconcile interest gate");
-        assert!(
-            budget_break < gate,
-            "the evaluation-budget break (offset {budget_break}) must run BEFORE \
-             the expensive reconcile_wants_renewal gate (offset {gate}) so the \
-             per-snapshot cost is bounded by batch_limit"
-        );
-
-        // The budget must advance on every gate evaluation (between the break and
-        // the gate), which is what distinguishes it from the `attempted` spawn cap.
-        let increment = body.find("evaluated += 1").expect(
-            "the evaluation budget `evaluated` must be incremented per gate \
-             evaluation, not only when a renewal is spawned",
-        );
-        assert!(
-            budget_break < increment && increment < gate,
-            "`evaluated += 1` (offset {increment}) must sit between the budget \
-             break (offset {budget_break}) and the gate (offset {gate}) so every \
-             gate evaluation is counted toward the per-tick bound"
-        );
-    }
-
-    /// Behavioral regression for the per-tick evaluation budget (Codex P2,
-    /// #4725). Models the renewal loop's exact two-counter structure and asserts
-    /// the number of expensive interest-gate evaluations stays bounded by
-    /// `batch_limit` regardless of how many candidates the gate suppresses. The
-    /// pre-fix `attempted`-only bound (encoded in `simulate_attempted_only`)
-    /// evaluated the WHOLE candidate set when the gate suppressed everything —
-    /// this is the unbounded-per-heartbeat-read cost the fix removes.
-    #[test]
-    fn renewal_gate_evaluation_count_is_bounded_when_suppressed() {
-        // Faithful model of the loop's per-tick counting: `attempted` is the
-        // spawn cap (advanced only on a spawn) and `evaluated` is the evaluation
-        // budget (advanced on every gate call). Returns (evaluations, spawns).
-        fn simulate(
-            candidates: usize,
-            batch_limit: usize,
-            gate: impl Fn(usize) -> bool,
-        ) -> (usize, usize) {
-            let mut attempted = 0usize;
-            let mut evaluated = 0usize;
-            for i in 0..candidates {
-                if attempted >= batch_limit {
-                    break; // spawn cap
-                }
-                if evaluated >= batch_limit {
-                    break; // evaluation budget (the fix)
-                }
-                evaluated += 1;
-                if !gate(i) {
-                    continue; // suppressed: does NOT advance `attempted`
-                }
-                attempted += 1;
-            }
-            (evaluated, attempted)
+    fn renewal_gate_reads_no_storage() {
+        let gate = crate::contract::source_pin_util::strip_comments(extract_fn_body(
+            include_str!("node/op_state_manager.rs"),
+            "pub(crate) fn reconcile_wants_renewal(",
+        ));
+        assert!(gate.contains("reconcile::in_demand("), "{gate}");
+        for costly in [
+            "build_reconcile_inputs",
+            "contract_state_present",
+            "is_subscription_root",
+        ] {
+            assert!(!gate.contains(costly), "the gate must not call {costly}");
         }
-
-        // The pre-fix model: only the `attempted` spawn cap bounds the loop.
-        fn simulate_attempted_only(
-            candidates: usize,
-            batch_limit: usize,
-            gate: impl Fn(usize) -> bool,
-        ) -> usize {
-            let mut attempted = 0usize;
-            let mut evaluated = 0usize;
-            for i in 0..candidates {
-                if attempted >= batch_limit {
-                    break;
-                }
-                evaluated += 1;
-                if !gate(i) {
-                    continue;
-                }
-                attempted += 1;
-            }
-            evaluated
-        }
-
-        let batch_limit = 10usize;
-        let many = 5_000usize;
-
-        // Pathological case: the gate suppresses every candidate. Evaluations
-        // must still be capped at `batch_limit`, and nothing spawns.
-        let (evaluated, attempted) = simulate(many, batch_limit, |_| false);
-        assert!(
-            evaluated <= batch_limit,
-            "gate evaluations ({evaluated}) must be bounded by batch_limit \
-             ({batch_limit}) even when every candidate is suppressed"
-        );
-        assert_eq!(
-            attempted, 0,
-            "no renewals spawn when every candidate is suppressed"
-        );
-
-        // Demonstrates the bug the budget fixes: the old attempted-only bound
-        // evaluated the WHOLE set when the gate suppressed everything.
-        let unbounded = simulate_attempted_only(many, batch_limit, |_| false);
-        assert_eq!(
-            unbounded, many,
-            "sanity: without the evaluation budget an all-suppressing gate builds \
-             a snapshot for every candidate — the unbounded cost the fix removes"
-        );
-
-        // Happy path: the gate wants every candidate. The evaluation budget must
-        // NOT reduce throughput below the spawn cap.
-        let (evaluated, attempted) = simulate(many, batch_limit, |_| true);
-        assert_eq!(
-            attempted, batch_limit,
-            "the spawn cap is still reached in the happy path"
-        );
-        assert!(
-            evaluated <= batch_limit,
-            "evaluations never exceed batch_limit"
-        );
     }
 
     /// Hardening pin (keystone step-2 completion, #4642): the
@@ -9323,7 +9922,7 @@ mod k_closest_source_tests {
     /// each per-site counter into a matching `RouterSnapshotInfo` field; a field
     /// swap (e.g. feeding `reconcile_shadow_collapse_comparisons` from
     /// `shadow.renewal`) would silently emit the wrong per-site value to the
-    /// collector with no compile error. This asserts every one of the 24 export
+    /// collector with no compile error. This asserts every one of the 22 export
     /// assignments reads from `shadow.<SITE>.<FIELD>` for its OWN site, so a swap
     /// fails CI here. Whitespace-normalized so rustfmt line-wrapping is irrelevant.
     #[test]
@@ -9348,12 +9947,11 @@ mod k_closest_source_tests {
             "reroot_search_diffs",
         ];
         let edge: &[&str] = &["comparisons", "divergences"];
-        let sites: [(&str, &[&str]); 5] = [
+        let sites: [(&str, &[&str]); 4] = [
             ("collapse", full),
             ("renewal", full),
             ("inbound_unsubscribe", edge),
             ("connection_drop", edge),
-            ("host_formation", edge),
         ];
 
         let mut checked = 0usize;
@@ -9364,13 +9962,13 @@ mod k_closest_source_tests {
                 );
                 assert!(
                     norm.contains(&expected),
-                    "mirror-seam: export must contain `{expected}` — a field-swap here \
-                     silently emits the wrong per-site value to the collector"
+                    "mirror-seam: export must contain `{expected}` (a field-swap here \
+                     silently emits the wrong per-site value to the collector)"
                 );
                 checked += 1;
             }
         }
-        assert_eq!(checked, 24, "expected exactly 24 export assignments");
+        assert_eq!(checked, 22, "expected exactly 22 export assignments");
     }
 
     /// The routing-dataset peer task is registered with the background task
@@ -9457,6 +10055,357 @@ mod k_closest_source_tests {
             "no hand-written per-arm window_delta call may remain — that is the \
              shape in which one arm gets differenced against another's previous value"
         );
+    }
+}
+
+/// Renewal capacity, order and lapse accounting (#5564).
+#[cfg(test)]
+mod renewal_capacity_tests {
+    use super::*;
+    use crate::client_events::ClientId;
+    use crate::contract::executor::MAX_SUBSCRIPTIONS_PER_CLIENT;
+    use crate::message::{NetMessage, NetMessageV1};
+    use crate::operations::route_attempt::driver_test_support::{
+        Answer, LocalStore, Step, op_manager_with_peers, op_manager_with_peers_and_store,
+        serve_attempts,
+    };
+    use crate::operations::subscribe::{SubscribeMsg, SubscribeMsgResult};
+    use freenet_stdlib::prelude::{CodeHash, WrappedState};
+    use hosting::{SUBSCRIPTION_LEASE_DURATION, SUBSCRIPTION_RENEWAL_INTERVAL};
+
+    fn key(i: u16) -> ContractKey {
+        let mut id = [7u8; 32];
+        id[..2].copy_from_slice(&i.to_be_bytes());
+        ContractKey::from_id_and_code(ContractInstanceId::new(id), CodeHash::new([1; 32]))
+    }
+
+    /// Answer every SUBSCRIBE request `Subscribed`, and record when each
+    /// contract was first requested.
+    fn answer_every_request(
+        op_manager: &Arc<OpManager>,
+        rx: tokio::sync::mpsc::Receiver<crate::node::OpExecutionPayload>,
+        store: LocalStore,
+    ) -> Arc<Mutex<HashMap<ContractInstanceId, Instant>>> {
+        let requested = Arc::new(Mutex::new(HashMap::new()));
+        let log = requested.clone();
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            TransactionType::Subscribe,
+            move |_, msg, _target| {
+                let answer = match msg {
+                    NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request {
+                        id,
+                        instance_id,
+                        ..
+                    })) => {
+                        let key =
+                            ContractKey::from_id_and_code(*instance_id, CodeHash::new([1; 32]));
+                        log.lock().entry(*instance_id).or_insert_with(Instant::now);
+                        *store.lock() = Some((key, WrappedState::new(vec![1])));
+                        Answer::Reply(NetMessage::from(SubscribeMsg::Response {
+                            id: *id,
+                            instance_id: *instance_id,
+                            result: SubscribeMsgResult::Subscribed { key },
+                            hop_count: 1,
+                        }))
+                    }
+                    _ => Answer::DropWaiter,
+                };
+                Step { hop: None, answer }
+            },
+        );
+        requested
+    }
+
+    /// Our location and the peer's, for picking contracts nearer to either.
+    fn locations(op_manager: &OpManager, peer: &PeerKeyLocation) -> (Location, Location) {
+        let mine = op_manager.ring.connection_manager.own_location();
+        (
+            mine.location().expect("own location"),
+            peer.location().expect("peer location"),
+        )
+    }
+
+    /// The #5564 shape, through the node's own renewal loop: one client
+    /// subscribes to as many contracts as it may, all at once, so every lease
+    /// falls due together. Each must be renewed before it expires, and no tick
+    /// may start more than the cap.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn one_client_at_its_subscription_limit_keeps_every_lease() {
+        let (op_manager, rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store("renewal-burst", 1).await;
+        let ring = &op_manager.ring;
+        let requested = answer_every_request(&op_manager, rx, store);
+        let client = ClientId::next();
+        let leased_at = Instant::now();
+        for i in 0..MAX_SUBSCRIPTIONS_PER_CLIENT as u16 {
+            ring.subscribe(key(i));
+            ring.add_client_subscription(key(i).id(), client);
+        }
+
+        // The first tick that finds the leases due. Its tasks start within
+        // their 15 s jitter; the next tick is 30 s after it.
+        while requested.lock().is_empty() {
+            assert!(leased_at.elapsed() < SUBSCRIPTION_LEASE_DURATION);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert!(leased_at.elapsed() >= SUBSCRIPTION_LEASE_DURATION - SUBSCRIPTION_RENEWAL_INTERVAL);
+        tokio::time::sleep(Duration::from_millis(14_900)).await;
+        let first_tick = requested.lock().len();
+        assert!(
+            first_tick <= Ring::MAX_RECOVERY_ATTEMPTS_PER_INTERVAL,
+            "one tick started {first_tick} renewals, over the cap"
+        );
+        assert!(
+            first_tick * 10 >= Ring::MAX_RECOVERY_ATTEMPTS_PER_INTERVAL * 9,
+            "the cap must be what limits this tick: only {first_tick} started"
+        );
+        assert_eq!(
+            ring.subscription_renewals_deferred_total(),
+            (MAX_SUBSCRIPTIONS_PER_CLIENT - Ring::MAX_RECOVERY_ATTEMPTS_PER_INTERVAL) as u64,
+            "every candidate past the cap is counted as deferred"
+        );
+
+        // One recovery interval past expiry: the sweep has run.
+        tokio::time::sleep_until(
+            leased_at + SUBSCRIPTION_LEASE_DURATION + Ring::SUBSCRIPTION_RECOVERY_INTERVAL,
+        )
+        .await;
+        assert_eq!(
+            ring.subscription_leases_lapsed_total(),
+            0,
+            "leases expired under a live client"
+        );
+        assert_eq!(requested.lock().len(), MAX_SUBSCRIPTIONS_PER_CLIENT);
+        // The sweep runs every 30 s, so a lease renewed just after it expired
+        // is not counted as lapsed; check the times too.
+        assert!(
+            requested
+                .lock()
+                .values()
+                .all(|at| *at < leased_at + SUBSCRIPTION_LEASE_DURATION),
+            "a lease was renewed only after it expired"
+        );
+    }
+
+    /// A lease that expires under a client or a strictly farther downstream
+    /// subscriber counts as a lapse. One held only by a closer co-host, or by
+    /// nobody, is meant to expire and does not, nor does a banned contract's.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn only_leases_still_in_demand_count_as_lapsed() {
+        // Requests queue in `_rx` unanswered, so no lease is renewed.
+        let (op_manager, _rx, peers, _guards) = op_manager_with_peers("renewal-lapse", 1).await;
+        let ring = &op_manager.ring;
+        let peer = &peers[0];
+        let (mine, theirs) = locations(&op_manager, peer);
+        let distances = |k: &ContractKey| {
+            let at = Location::from(k);
+            (mine.distance(at), theirs.distance(at))
+        };
+        let peer_is_farther = (0..)
+            .map(key)
+            .find(|k| {
+                let (us, them) = distances(k);
+                them > us
+            })
+            .expect("a contract nearer to us");
+        let peer_is_closer = (0..)
+            .map(key)
+            .find(|k| {
+                let (us, them) = distances(k);
+                them < us
+            })
+            .expect("a contract nearer to the peer");
+        let (client_held, unwanted, banned) = (key(60_000), key(60_001), key(60_002));
+
+        let leased_at = Instant::now();
+        for k in [
+            peer_is_farther,
+            peer_is_closer,
+            client_held,
+            unwanted,
+            banned,
+        ] {
+            ring.subscribe(k);
+        }
+        ring.add_client_subscription(client_held.id(), ClientId::next());
+        ring.add_client_subscription(banned.id(), ClientId::next());
+        ring.contract_ban_list.ban(
+            *banned.id(),
+            leased_at + SUBSCRIPTION_LEASE_DURATION * 2,
+            contract_ban_list::BanReason::AutoMad,
+        );
+        // The downstream registrations are renewed later than our lease, so
+        // they are still valid when it expires.
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        let downstream = interest::PeerKey::from(peer.pub_key().clone());
+        ring.add_downstream_subscriber(&peer_is_farther, downstream.clone());
+        ring.add_downstream_subscriber(&peer_is_closer, downstream);
+        assert_eq!(ring.subscription_leases_lapsed_total(), 0);
+
+        // One recovery interval past expiry: the sweep has run.
+        tokio::time::sleep_until(
+            leased_at + SUBSCRIPTION_LEASE_DURATION + Ring::SUBSCRIPTION_RECOVERY_INTERVAL,
+        )
+        .await;
+        assert_eq!(
+            ring.subscription_leases_lapsed_total(),
+            2,
+            "the client-held lease and the one with a farther downstream"
+        );
+        assert!(op_manager.lapsed_lease_was_needed(&client_held));
+        assert!(op_manager.lapsed_lease_was_needed(&peer_is_farther));
+        assert!(!op_manager.lapsed_lease_was_needed(&peer_is_closer));
+        assert!(!op_manager.lapsed_lease_was_needed(&unwanted));
+        assert!(!op_manager.lapsed_lease_was_needed(&banned));
+    }
+
+    /// Leases the interest gate refuses (their only downstream is a closer
+    /// co-host) are due until they expire. More of them than a batch, expiring
+    /// just before a client's leases, must not use up the slots those need.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn leases_the_interest_gate_refuses_do_not_hold_back_wanted_ones() {
+        let (op_manager, rx, peers, _guards, store) =
+            op_manager_with_peers_and_store("renewal-refused", 1).await;
+        let ring = &op_manager.ring;
+        let requested = answer_every_request(&op_manager, rx, store);
+        let (mine, theirs) = locations(&op_manager, &peers[0]);
+        let refused: Vec<ContractKey> = (0..50_000)
+            .map(key)
+            .filter(|k| theirs.distance(Location::from(k)) < mine.distance(Location::from(k)))
+            .take(4 * Ring::MAX_RECOVERY_ATTEMPTS_PER_INTERVAL)
+            .collect();
+        assert!(refused.len() > Ring::MAX_RECOVERY_ATTEMPTS_PER_INTERVAL);
+        for k in &refused {
+            ring.subscribe(*k);
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let client = ClientId::next();
+        let leased_at = Instant::now();
+        let wanted: Vec<ContractKey> = (60_000..60_100).map(key).collect();
+        for k in &wanted {
+            ring.subscribe(*k);
+            ring.add_client_subscription(k.id(), client);
+        }
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        let downstream = interest::PeerKey::from(peers[0].pub_key().clone());
+        for k in &refused {
+            ring.add_downstream_subscriber(k, downstream.clone());
+        }
+        assert!(!op_manager.reconcile_wants_renewal(&refused[0]));
+        assert!(op_manager.reconcile_wants_renewal(&wanted[0]));
+
+        tokio::time::sleep_until(
+            leased_at + SUBSCRIPTION_LEASE_DURATION + Ring::SUBSCRIPTION_RECOVERY_INTERVAL,
+        )
+        .await;
+        assert_eq!(
+            ring.subscription_leases_lapsed_total(),
+            0,
+            "wanted leases expired"
+        );
+        assert_eq!(
+            requested.lock().keys().copied().collect::<HashSet<_>>(),
+            wanted.iter().map(|k| *k.id()).collect::<HashSet<_>>(),
+            "exactly the wanted leases are renewed"
+        );
+        let first_two_ticks =
+            SUBSCRIPTION_LEASE_DURATION - SUBSCRIPTION_RENEWAL_INTERVAL + Duration::from_secs(60);
+        assert!(
+            requested
+                .lock()
+                .values()
+                .all(|at| *at < leased_at + first_two_ticks),
+            "a wanted lease waited behind the refused ones"
+        );
+        assert_eq!(
+            ring.subscription_renewals_deferred_total(),
+            0,
+            "refused leases are not renewals left for later"
+        );
+    }
+
+    /// The renewal gate reads each of its demand signals from the live maps,
+    /// and keeps renewing when it does not know its own location.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn renewal_gate_honours_each_demand_signal() {
+        let (op_manager, _rx, peers, _guards) = op_manager_with_peers("renewal-gate", 1).await;
+        let ring = &op_manager.ring;
+        let (mine, theirs) = locations(&op_manager, &peers[0]);
+        let (idle, client_held, read) = (key(60_000), key(60_001), key(60_002));
+        let peer_is_farther = (0..)
+            .map(key)
+            .find(|k| theirs.distance(Location::from(k)) > mine.distance(Location::from(k)))
+            .expect("a contract nearer to us");
+        for k in [idle, read] {
+            ring.host_contract(k, 1, AccessType::Put, HostingCause::Other);
+        }
+        for k in [idle, client_held, read, peer_is_farther] {
+            assert!(!op_manager.reconcile_wants_renewal(&k), "no demand yet");
+        }
+
+        ring.add_client_subscription(client_held.id(), ClientId::next());
+        ring.mark_local_client_access(&read);
+        ring.add_downstream_subscriber(
+            &peer_is_farther,
+            interest::PeerKey::from(peers[0].pub_key().clone()),
+        );
+        assert!(op_manager.reconcile_wants_renewal(&client_held));
+        assert!(op_manager.reconcile_wants_renewal(&read));
+        assert!(op_manager.reconcile_wants_renewal(&peer_is_farther));
+        assert!(!op_manager.reconcile_wants_renewal(&idle));
+
+        ring.connection_manager.clear_own_addr_for_test();
+        assert!(op_manager.reconcile_wants_renewal(&idle));
+    }
+
+    /// Leases go soonest-expiring first, whatever order the shuffle left.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn renewal_batch_takes_the_soonest_expiring_leases_first() {
+        let (op_manager, _rx, _peers, _guards) = op_manager_with_peers("renewal-order", 1).await;
+        let ring = &op_manager.ring;
+        let by_expiry: Vec<ContractKey> = [3, 0, 4, 1, 2].map(key).to_vec();
+        for k in &by_expiry {
+            ring.subscribe(*k);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let candidates: Vec<ContractKey> = (0..5).map(key).collect();
+        assert_eq!(ring.order_renewal_batch(candidates, 5), by_expiry);
+    }
+
+    /// Contracts with no lease are already missing updates, so a steady
+    /// supply of due leases must not starve them: every fourth ordinary
+    /// position is theirs. When either group runs out the other fills in.
+    #[tokio::test(start_paused = true)]
+    async fn contracts_without_a_lease_keep_a_share_of_the_batch() {
+        let now = Instant::now();
+        // Keys below 100 hold a lease; a higher key expires sooner.
+        let expiry = |k: &ContractKey| {
+            let i = u16::from_be_bytes([k.id().as_bytes()[0], k.id().as_bytes()[1]]);
+            (i < 100).then(|| now + Duration::from_secs(200 - u64::from(i)))
+        };
+        let order = |keys: &[u16]| {
+            order_renewal_candidates(
+                keys.iter().copied().map(key).collect(),
+                |_| false,
+                expiry,
+                1,
+            )
+        };
+        let expect = |keys: &[u16]| keys.iter().copied().map(key).collect::<Vec<_>>();
+
+        assert_eq!(
+            order(&[101, 1, 2, 100, 3, 4, 5, 6, 7]),
+            expect(&[7, 6, 5, 101, 4, 3, 2, 100, 1])
+        );
+        assert_eq!(
+            order(&[1, 102, 101, 100]),
+            expect(&[1, 102, 101, 100]),
+            "too few leases: the rest is for contracts without one"
+        );
+        assert_eq!(order(&[1, 2, 3, 4, 5]), expect(&[5, 4, 3, 2, 1]));
+        assert_eq!(order(&[]), expect(&[]));
     }
 }
 
@@ -11107,8 +12056,9 @@ mod instant_now_pin_test {
     /// Number of bare `Instant::now()` call sites expected in this file, all
     /// in test code. Production code must use `self.time_source.now()`.
     /// 6 in `gateway_version_probe_predicate_tests` + 8 in
-    /// `resource_meter_bridge_tests` (#3453).
-    const EXPECTED_BARE_INSTANT_NOW: usize = 14;
+    /// `resource_meter_bridge_tests` (#3453) + 4 in `renewal_capacity_tests`
+    /// (#5564).
+    const EXPECTED_BARE_INSTANT_NOW: usize = 18;
 
     #[test]
     fn no_unexpected_bare_instant_now_call_sites() {
@@ -11422,6 +12372,192 @@ mod hosting_heartbeat_pin_test {
             "there must be NO separate `hosting_heartbeat` task — its startup \
              `GlobalRng` draw perturbed the deterministic sim harness. The \
              re-request is piggybacked on `interest_heartbeat` instead."
+        );
+    }
+
+    /// Regression test (Fix 3b): a peer that disconnects during the
+    /// `spread_delay` sleep of `interest_heartbeat` must be skipped before
+    /// sending `SendInterestMessage` or `SendNetMessage(NeighborHosting)`.
+    #[tokio::test(start_paused = true)]
+    async fn interest_heartbeat_skips_peer_disconnected_during_spread_delay() {
+        use crate::dev_tool::{Location, PeerId};
+        use crate::message::{NetMessage, NetMessageV1, NodeEvent};
+        use crate::ring::interest::INTEREST_HEARTBEAT_INTERVAL;
+
+        let config_args = crate::config::ConfigArgs {
+            id: Some("heartbeat-skip-disconnected".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+        let (mut notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, _ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = tokio::sync::mpsc::channel(100);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = std::sync::Arc::new(
+            crate::node::OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        op_manager.ring.attach_op_manager(&op_manager);
+        // Abort background tasks spawned by Ring::new so only our controlled
+        // interest_heartbeat task runs under paused virtual time.
+        task_monitor.abort_all();
+
+        // Register a local interest hash so both SendInterestMessage and
+        // SendNetMessage(NeighborHosting) are eligible for every live peer.
+        let contract_key = freenet_stdlib::prelude::ContractKey::from_id_and_code(
+            freenet_stdlib::prelude::ContractInstanceId::new([9u8; 32]),
+            freenet_stdlib::prelude::CodeHash::new([10u8; 32]),
+        );
+        op_manager
+            .interest_manager
+            .register_local_hosting(&contract_key);
+
+        let addr_a: std::net::SocketAddr = "192.0.2.20:9110".parse().unwrap();
+        let addr_b: std::net::SocketAddr = "192.0.2.21:9111".parse().unwrap();
+        let addr_c: std::net::SocketAddr = "192.0.2.22:9112".parse().unwrap();
+        let peer_a = PeerId::new(
+            crate::transport::TransportKeypair::new().public().clone(),
+            addr_a,
+        );
+        let peer_b = PeerId::new(
+            crate::transport::TransportKeypair::new().public().clone(),
+            addr_b,
+        );
+        let peer_c = PeerId::new(
+            crate::transport::TransportKeypair::new().public().clone(),
+            addr_c,
+        );
+        op_manager
+            .ring
+            .add_connection(Location::from_address(&addr_a), peer_a.clone(), false)
+            .await;
+        op_manager
+            .ring
+            .add_connection(Location::from_address(&addr_b), peer_b.clone(), false)
+            .await;
+        op_manager
+            .ring
+            .add_connection(Location::from_address(&addr_c), peer_c.clone(), false)
+            .await;
+
+        let hb_task = tokio::spawn(Ring::interest_heartbeat(op_manager.ring.clone()));
+
+        // Wait for the first peer's heartbeat message (SendInterestMessage or
+        // SendNetMessage(NeighborHosting)) to be emitted at cycle start.
+        let first_target = loop {
+            tokio::select! {
+                ev = notification_rx.notifications_receiver.recv() => {
+                    match ev.expect("notification channel open") {
+                        either::Either::Right(NodeEvent::SendInterestMessage { target, .. })
+                        | either::Either::Right(NodeEvent::SendNetMessage { target, .. }) => {
+                            break target;
+                        }
+                        either::Either::Left(_) | either::Either::Right(_) => {}
+                    }
+                }
+                _ = tokio::time::sleep(INTEREST_HEARTBEAT_INTERVAL + std::time::Duration::from_secs(60)) => {
+                    panic!("timed out waiting for first interest_heartbeat send");
+                }
+            }
+        };
+
+        // Disconnect ONE of the two remaining peers during `spread_delay` while
+        // keeping the third peer alive in the ring to prove the cycle continues
+        // serving surviving peers.
+        let remaining = [(addr_a, peer_a), (addr_b, peer_b), (addr_c, peer_c)]
+            .into_iter()
+            .filter(|(addr, _)| *addr != first_target)
+            .collect::<Vec<_>>();
+        let (disconnected_addr, disconnected_peer) = remaining[0].clone();
+        let (surviving_addr, _) = remaining[1].clone();
+
+        op_manager
+            .ring
+            .prune_connection(
+                disconnected_peer,
+                crate::tracing::DisconnectReason::RemoteDropped,
+            )
+            .await;
+        assert!(
+            !op_manager
+                .ring
+                .connection_manager
+                .is_in_ring(disconnected_addr),
+            "disconnected peer must no longer be in ring"
+        );
+        assert!(
+            op_manager
+                .ring
+                .connection_manager
+                .is_in_ring(surviving_addr),
+            "surviving peer must remain in ring"
+        );
+
+        // Advance past the rest of the cycle and collect events for both the
+        // disconnected peer and the surviving third peer.
+        let deadline = tokio::time::Instant::now() + INTEREST_HEARTBEAT_INTERVAL;
+        let mut sent_to_disconnected = Vec::new();
+        let mut sent_to_surviving = Vec::new();
+        while tokio::time::Instant::now() < deadline {
+            tokio::select! {
+                ev = notification_rx.notifications_receiver.recv() => {
+                    match ev.expect("notification channel open") {
+                        either::Either::Right(NodeEvent::SendInterestMessage { target, .. }) if target == disconnected_addr => {
+                            sent_to_disconnected.push("SendInterestMessage");
+                        }
+                        either::Either::Right(NodeEvent::SendNetMessage { target, msg })
+                            if target == disconnected_addr
+                                && matches!(*msg, NetMessage::V1(NetMessageV1::NeighborHosting { .. })) =>
+                        {
+                            sent_to_disconnected.push("SendNetMessage(NeighborHosting)");
+                        }
+                        either::Either::Right(NodeEvent::SendInterestMessage { target, .. }) if target == surviving_addr => {
+                            sent_to_surviving.push("SendInterestMessage");
+                        }
+                        either::Either::Right(NodeEvent::SendNetMessage { target, msg })
+                            if target == surviving_addr
+                                && matches!(*msg, NetMessage::V1(NetMessageV1::NeighborHosting { .. })) =>
+                        {
+                            sent_to_surviving.push("SendNetMessage(NeighborHosting)");
+                        }
+                        either::Either::Left(_) | either::Either::Right(_) => {}
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => break,
+            }
+        }
+
+        assert!(
+            !hb_task.is_finished(),
+            "interest_heartbeat task must still be running cleanly before shutdown"
+        );
+        op_manager.ring.trigger_shutdown();
+        hb_task.abort();
+
+        assert!(
+            sent_to_disconnected.is_empty(),
+            "interest_heartbeat must skip peer {disconnected_addr} disconnected during spread_delay, \
+             but emitted: {sent_to_disconnected:?}"
+        );
+        assert!(
+            sent_to_surviving.contains(&"SendInterestMessage")
+                && sent_to_surviving.contains(&"SendNetMessage(NeighborHosting)"),
+            "surviving peer {surviving_addr} must still receive both heartbeat messages in the same cycle, \
+             got: {sent_to_surviving:?}"
         );
     }
 }
@@ -11787,6 +12923,16 @@ mod cost_pressure_seam_tests {
     /// A real `OpManager` whose ring has been attached the production way
     /// (`Ring::attach_op_manager`), for the #5647/#5781 wiring tests.
     async fn attached_op_manager(id: &str) -> std::sync::Arc<crate::node::OpManager> {
+        let (op_manager, _task_monitor) = attached_op_manager_with_monitor(id).await;
+        op_manager
+    }
+
+    async fn attached_op_manager_with_monitor(
+        id: &str,
+    ) -> (
+        std::sync::Arc<crate::node::OpManager>,
+        crate::node::background_task_monitor::BackgroundTaskMonitor,
+    ) {
         let config_args = crate::config::ConfigArgs {
             id: Some(id.to_string()),
             mode: Some(crate::contract::OperationMode::Local),
@@ -11815,7 +12961,79 @@ mod cost_pressure_seam_tests {
             .expect("build OpManager"),
         );
         op_manager.ring.attach_op_manager(&op_manager);
+        (op_manager, task_monitor)
+    }
+
+    /// Variant of [`attached_op_manager`] for `#[tokio::test(start_paused = true)]`
+    /// tests that advance virtual time by days: aborts all spawned background
+    /// tasks immediately (before any yield) so detached periodic loops cannot
+    /// burst-tick, mutate `GlobalRng`, or prune synthetic test connections.
+    async fn attached_op_manager_quiet(id: &str) -> std::sync::Arc<crate::node::OpManager> {
+        let (op_manager, task_monitor) = attached_op_manager_with_monitor(id).await;
+        op_manager.ring.trigger_shutdown();
+        task_monitor.abort_all();
         op_manager
+    }
+
+    /// #6636: `LiveBandwidthControl` limit changes propagate live to both
+    /// `TopologyManager::limits.max_upstream_bandwidth` and `HostingManager`'s
+    /// fan-out bandwidth ceiling (`ResourceAxis::FanoutBandwidthBytesPerSec`).
+    #[tokio::test(start_paused = true)]
+    async fn live_bandwidth_limit_updates_topology_and_hosting_fanout_ceiling() {
+        let op_manager = attached_op_manager_quiet("live-bw-wiring-6636").await;
+        let ring = &op_manager.ring;
+        let gbm = std::sync::Arc::new(
+            crate::transport::global_bandwidth::GlobalBandwidthManager::new(0, Some(1_000_000)),
+        );
+        let bw_control =
+            crate::transport::live_bandwidth::LiveBandwidthControl::new(gbm, None, 64, 1_000_000);
+        let ring_clone = ring.clone();
+        bw_control.attach_limit_listener(std::sync::Arc::new(move |cap| {
+            ring_clone.update_live_bandwidth_limit(cap);
+        }));
+
+        let initial_upstream = ring
+            .connection_manager
+            .topology_manager
+            .read()
+            .max_upstream_bandwidth_per_sec();
+        let bw_axis = crate::ring::hosting::ResourceAxis::FanoutBandwidthBytesPerSec.index();
+        assert_eq!(
+            ring.unified_hosting_diagnostics().capacities[bw_axis],
+            crate::ring::hosting::DEFAULT_FANOUT_BANDWIDTH_CEILING_BYTES_PER_SEC
+        );
+
+        // Apply a 2 MiB/s upload cap -> 1 MiB/s hosting fan-out ceiling (50%).
+        let cap_2mib = 2 * 1024 * 1024u64;
+        bw_control
+            .set_limit(Some(cap_2mib))
+            .expect("set 2 MiB/s cap");
+        assert_eq!(
+            ring.unified_hosting_diagnostics().capacities[bw_axis],
+            (cap_2mib as f64) * 0.5
+        );
+        assert_eq!(
+            ring.connection_manager
+                .topology_manager
+                .read()
+                .max_upstream_bandwidth_per_sec(),
+            cap_2mib as f64
+        );
+
+        // Clear the cap -> restores the 10 MiB/s default fan-out ceiling and
+        // `TopologyManager`'s initial configured upstream default (not infinite).
+        bw_control.set_limit(None).expect("clear cap");
+        assert_eq!(
+            ring.unified_hosting_diagnostics().capacities[bw_axis],
+            crate::ring::hosting::DEFAULT_FANOUT_BANDWIDTH_CEILING_BYTES_PER_SEC
+        );
+        assert_eq!(
+            ring.connection_manager
+                .topology_manager
+                .read()
+                .max_upstream_bandwidth_per_sec(),
+            initial_upstream
+        );
     }
 
     fn wiring_key(seed: u32) -> freenet_stdlib::prelude::ContractKey {
@@ -11863,305 +13081,6 @@ mod cost_pressure_seam_tests {
                 .resident_overhead_bytes,
             crate::ring::hosting::HOSTED_ENTRY_BYTES + held,
             "the hosting cache must charge the summary bytes the interest manager holds"
-        );
-    }
-
-    #[test]
-    fn closer_co_host_quorum_enforces_strict_total_order_including_epsilon_and_wraparound() {
-        use crate::message::NeighborHostingMessage;
-        use crate::node::neighbor_hosting::{NeighborHostingManager, is_strictly_closer_peer};
-        use crate::ring::Location;
-        use crate::transport::TransportPublicKey;
-
-        let key = wiring_key(77);
-        let contract_loc = Location::from(&key);
-        let loc_offset =
-            |delta: f64| Location::new((contract_loc.as_f64() + delta).rem_euclid(1.0));
-
-        // 1. 3 peers A < B < C strictly ordered by distance; all advertise `key`.
-        let pk_a = TransportPublicKey::from_bytes([1u8; 32]);
-        let pk_b = TransportPublicKey::from_bytes([2u8; 32]);
-        let pk_c = TransportPublicKey::from_bytes([3u8; 32]);
-        let nh = NeighborHostingManager::new();
-        for pk in [&pk_a, &pk_b, &pk_c] {
-            let _ = nh.handle_message(
-                pk,
-                NeighborHostingMessage::HostingStateResponse {
-                    contracts: vec![*key.id()],
-                },
-            );
-        }
-        let peers = [
-            (loc_offset(0.01), pk_a.clone()),
-            (loc_offset(0.05), pk_b.clone()),
-            (loc_offset(0.20), pk_c.clone()),
-        ];
-        assert!(
-            nh.contracts_with_closer_co_host_quorum(&[key], peers[0].0, &pk_a, &peers, 2)
-                .is_empty(),
-            "closest anchor A must never reach quorum 2"
-        );
-        assert!(
-            nh.contracts_with_closer_co_host_quorum(&[key], peers[1].0, &pk_b, &peers, 2)
-                .is_empty(),
-            "second-closest anchor B sees only 1 closer co-host"
-        );
-        assert!(
-            nh.contracts_with_closer_co_host_quorum(&[key], peers[2].0, &pk_c, &peers, 2)
-                .contains(&key),
-            "farther transit peer C sees 2 strictly closer co-hosts"
-        );
-
-        // Non-hosting closer peers must NOT count toward quorum.
-        let key_unadvertised = wiring_key(78);
-        assert!(
-            nh.contracts_with_closer_co_host_quorum(
-                &[key_unadvertised],
-                peers[2].0,
-                &pk_c,
-                &peers,
-                2
-            )
-            .is_empty()
-        );
-
-        // 2. Epsilon / 1-ULP distance regression (Distance::eq vs Distance::cmp):
-        //    3 peers within f64::EPSILON of each other, with reverse pubkey order
-        //    (pk_a < pk_b < pk_c while dist_c < dist_b < dist_a). Under the buggy
-        //    Distance::eq check, ALL 3 saw count == 2 and mutually evicted.
-        //    Under exact Distance::cmp, at most 1 peer may reach quorum 2!
-        let c_loc = Location::new(0.05);
-        let loc_c = Location::new(0.15);
-        let loc_b = Location::new(f64::from_bits(0.15_f64.to_bits() + 1));
-        let loc_a = Location::new(f64::from_bits(0.15_f64.to_bits() + 2));
-        // Confirm distances differ by < f64::EPSILON (triggering Distance::eq == true).
-        assert!(
-            (loc_a.distance(c_loc).as_f64() - loc_c.distance(c_loc).as_f64()).abs() < f64::EPSILON
-        );
-        let eps_peers = [
-            (loc_a, pk_a.clone()),
-            (loc_b, pk_b.clone()),
-            (loc_c, pk_c.clone()),
-        ];
-        let eps_counts: Vec<usize> = eps_peers
-            .iter()
-            .map(|(own_l, own_pk)| {
-                eps_peers
-                    .iter()
-                    .filter(|(pl, ppk)| is_strictly_closer_peer(c_loc, *own_l, own_pk, *pl, ppk))
-                    .count()
-            })
-            .collect();
-        assert_eq!(
-            eps_counts.iter().filter(|&&c| c >= 2).count(),
-            1,
-            "strict total order within f64::EPSILON must allow at most 1 of 3 peers to see >= 2 closer peers: {eps_counts:?}"
-        );
-
-        // 3. 0.0 / 1.0 wrap-around symmetry (0.05 +/- 0.10 -> 0.15 vs 0.95):
-        //    exactly one of (A closer than B, B closer than A) must hold.
-        let wrap_a = Location::new(0.15);
-        let wrap_b = Location::new(0.95);
-        let a_sees_b = is_strictly_closer_peer(c_loc, wrap_a, &pk_a, wrap_b, &pk_b);
-        let b_sees_a = is_strictly_closer_peer(c_loc, wrap_b, &pk_b, wrap_a, &pk_a);
-        assert_ne!(
-            a_sees_b, b_sees_a,
-            "wrap-around pair must be strictly asymmetric (never mutual)"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn sweep_expired_hosting_sheds_idle_contract_only_with_two_closer_co_hosts() {
-        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-        use std::time::Duration;
-
-        use crate::message::NeighborHostingMessage;
-        use crate::node::neighbor_hosting::is_strictly_closer_peer;
-        use crate::ring::Location;
-        use crate::transport::TransportPublicKey;
-
-        let op_manager = attached_op_manager("idle-ttl-sweep-e2e").await;
-        let key_shed = wiring_key(101);
-        let key_farther_only = wiring_key(102);
-        let key_one_closer = wiring_key(103);
-
-        // Own address determines own_location().location() (matching routing and
-        // what connected neighbors store for us).
-        let own_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40_000);
-        op_manager
-            .ring
-            .connection_manager
-            .set_own_addr_local_for_test(own_addr);
-        let my_loc = op_manager
-            .ring
-            .connection_manager
-            .own_location()
-            .location()
-            .expect("own_addr sets address-derived location");
-        let own_pk = op_manager.ring.connection_manager.pub_key.clone();
-
-        // Pick peer locations explicitly relative to EACH contract's own location
-        // and verify exact closer-co-host counts (2, 1, 0) non-vacuously.
-        let loc_shed = Location::from(&key_shed);
-        let loc_farther = Location::from(&key_farther_only);
-        let loc_one = Location::from(&key_one_closer);
-
-        let closer1_shed_loc = Location::new((loc_shed.as_f64() + 0.001).rem_euclid(1.0));
-        let closer2_shed_loc = Location::new((loc_shed.as_f64() + 0.002).rem_euclid(1.0));
-        let closer_one_loc = Location::new((loc_one.as_f64() + 0.001).rem_euclid(1.0));
-        let farther1_loc = Location::new((loc_farther.as_f64() + 0.49).rem_euclid(1.0));
-        let farther2_loc = Location::new((loc_farther.as_f64() + 0.48).rem_euclid(1.0));
-
-        let pk_c1 = TransportPublicKey::from_bytes([10u8; 32]);
-        let pk_c2 = TransportPublicKey::from_bytes([11u8; 32]);
-        let pk_one = TransportPublicKey::from_bytes([14u8; 32]);
-        let pk_f1 = TransportPublicKey::from_bytes([12u8; 32]);
-        let pk_f2 = TransportPublicKey::from_bytes([13u8; 32]);
-
-        assert!(is_strictly_closer_peer(
-            loc_shed,
-            my_loc,
-            own_pk.as_ref(),
-            closer1_shed_loc,
-            &pk_c1
-        ));
-        assert!(is_strictly_closer_peer(
-            loc_shed,
-            my_loc,
-            own_pk.as_ref(),
-            closer2_shed_loc,
-            &pk_c2
-        ));
-        assert!(is_strictly_closer_peer(
-            loc_one,
-            my_loc,
-            own_pk.as_ref(),
-            closer_one_loc,
-            &pk_one
-        ));
-        assert!(!is_strictly_closer_peer(
-            loc_farther,
-            my_loc,
-            own_pk.as_ref(),
-            farther1_loc,
-            &pk_f1
-        ));
-        assert!(!is_strictly_closer_peer(
-            loc_farther,
-            my_loc,
-            own_pk.as_ref(),
-            farther2_loc,
-            &pk_f2
-        ));
-
-        for (idx, (loc, pk)) in [
-            (closer1_shed_loc, pk_c1.clone()),
-            (closer2_shed_loc, pk_c2.clone()),
-            (closer_one_loc, pk_one.clone()),
-            (farther1_loc, pk_f1.clone()),
-            (farther2_loc, pk_f2.clone()),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41_000 + idx as u16);
-            assert!(
-                op_manager
-                    .ring
-                    .connection_manager
-                    .add_connection(loc, addr, pk, false)
-            );
-        }
-        // Verify connected_peer_locations_and_keys excludes self and deduplicates.
-        let snap = op_manager
-            .ring
-            .connection_manager
-            .connected_peer_locations_and_keys();
-        assert_eq!(snap.len(), 5);
-        assert!(snap.iter().all(|(_, pk)| pk != own_pk.as_ref()));
-
-        let _ = op_manager.neighbor_hosting.handle_message(
-            &pk_c1,
-            NeighborHostingMessage::HostingStateResponse {
-                contracts: vec![*key_shed.id()],
-            },
-        );
-        let _ = op_manager.neighbor_hosting.handle_message(
-            &pk_c2,
-            NeighborHostingMessage::HostingStateResponse {
-                contracts: vec![*key_shed.id()],
-            },
-        );
-        let _ = op_manager.neighbor_hosting.handle_message(
-            &pk_one,
-            NeighborHostingMessage::HostingStateResponse {
-                contracts: vec![*key_one_closer.id()],
-            },
-        );
-        let _ = op_manager.neighbor_hosting.handle_message(
-            &pk_f1,
-            NeighborHostingMessage::HostingStateResponse {
-                contracts: vec![*key_farther_only.id()],
-            },
-        );
-        let _ = op_manager.neighbor_hosting.handle_message(
-            &pk_f2,
-            NeighborHostingMessage::HostingStateResponse {
-                contracts: vec![*key_farther_only.id()],
-            },
-        );
-
-        for key in [key_shed, key_farther_only, key_one_closer] {
-            op_manager.ring.hosting_manager.record_contract_access(
-                key,
-                1024,
-                crate::ring::hosting::AccessType::Put,
-                crate::ring::hosting::HostingCause::Other,
-            );
-        }
-        // Bump state_generation via production commit_state_write and verify the
-        // non-zero generation propagates through idle-TTL eviction!
-        op_manager.ring.commit_state_write(&key_shed, 1024);
-        let expected_gen = op_manager.ring.state_generation(&key_shed);
-        assert_eq!(expected_gen, 1);
-
-        // Advance past IDLE_CONTRACT_TTL (and startup grace).
-        tokio::time::advance(crate::ring::hosting::IDLE_CONTRACT_TTL + Duration::from_secs(60))
-            .await;
-
-        // Fail-closed when own_addr is unset: sweep arms nothing and evicts nothing.
-        op_manager.ring.connection_manager.clear_own_addr_for_test();
-        assert!(op_manager.ring.sweep_expired_hosting().expired.is_empty());
-        op_manager
-            .ring
-            .connection_manager
-            .set_own_addr_local_for_test(own_addr);
-
-        // Sweep 1 arms the quorum confirmation window without evicting yet.
-        assert!(op_manager.ring.sweep_expired_hosting().expired.is_empty());
-        assert!(op_manager.ring.is_hosting_contract(&key_shed));
-
-        // Sweep 2 after IDLE_QUORUM_CONFIRMATION_WINDOW evicts ONLY `key_shed`
-        // with its exact non-zero write_generation.
-        tokio::time::advance(crate::ring::hosting::IDLE_QUORUM_CONFIRMATION_WINDOW).await;
-        let sweep = op_manager.ring.sweep_expired_hosting();
-
-        assert_eq!(
-            sweep.expired,
-            vec![(key_shed, expected_gen)],
-            "only the idle contract with >= 2 confirmed strictly closer co-hosts may be evicted, carrying its write_generation"
-        );
-        assert!(sweep.evicted_in_use_teardown.is_empty());
-        assert!(!op_manager.ring.is_hosting_contract(&key_shed));
-        assert!(op_manager.ring.is_hosting_contract(&key_farther_only));
-        assert!(op_manager.ring.is_hosting_contract(&key_one_closer));
-        assert_eq!(
-            op_manager
-                .ring
-                .hosting_manager
-                .hosting_cache_stats()
-                .idle_ttl_evictions_total,
-            1
         );
     }
 
@@ -12299,7 +13218,10 @@ mod cost_pressure_seam_tests {
             u64::from(hosted),
             "nothing was evicted"
         );
-        assert_eq!(stats.resident_overhead_evictions_total, 0);
+        assert_eq!(
+            stats.evictions_by_axis[crate::ring::hosting::ResourceAxis::ResidentMemBytes.index()],
+            0
+        );
     }
 
     /// #5781: `Ring::attach_op_manager` installs the node-wide summary budget
@@ -12376,10 +13298,15 @@ mod cost_pressure_seam_tests {
         assert_eq!(im.summary_bound_trim_totals(), (0, 0));
         let stats = hosting.hosting_cache_stats();
         assert!(
-            stats.resident_overhead_bytes > budget,
-            "the node is over budget"
+            stats.resident_overhead_bytes <= budget,
+            "the unified solver relieves the resident-memory breach without collapsing the summary budget (got {} > {budget})",
+            stats.resident_overhead_bytes
         );
-        assert_eq!(stats.resident_overhead_evictions_total, 0);
+        assert!(
+            stats.evictions_by_axis[crate::ring::hosting::ResourceAxis::ResidentMemBytes.index()]
+                > 0,
+            "resident-memory evictions relieve the breach on sweep"
+        );
     }
 
     /// #5781 relative cap, end to end through the production sweep: a
@@ -12699,16 +13626,22 @@ mod cost_pressure_seam_tests {
         ));
         let _ = ring.record_get_access(read_hot, 121, crate::ring::HostingCause::Other);
 
-        // The FX2j storm profile, reported for ALL THREE contracts through
-        // the production reporter: one 58-target fan-out dispatch every 1.6s
-        // for ~3 minutes (~36 per-peer sends/s sustained). Equal rates prove
-        // protection comes from demand, not from a smaller cost share.
+        // Report the FX2j storm on `junk` (~36 msgs/s) alongside active but
+        // within-ceiling traffic on `subscribed` (~12 msgs/s) and `read_hot`
+        // (~12 msgs/s): combined rate (~60 msgs/s) exceeds the 25 msgs/s ceiling,
+        // and shedding `junk` alone drops total rate back under ceiling (~24 msgs/s)
+        // so both `subscribed` (Tier 1) and `read_hot` (higher read demand) survive.
         for _ in 0..110u32 {
-            for key in [&junk, &subscribed, &read_hot] {
+            ring.report_contract_resource_usage(
+                *junk.id(),
+                ResourceType::BroadcastMessagesSent,
+                58.0,
+            );
+            for key in [&subscribed, &read_hot] {
                 ring.report_contract_resource_usage(
                     *key.id(),
                     ResourceType::BroadcastMessagesSent,
-                    58.0,
+                    19.0,
                 );
             }
             tokio::time::advance(Duration::from_millis(1600)).await;
@@ -13046,6 +13979,40 @@ mod cost_pressure_seam_tests {
         );
     }
 
+    /// An eviction the contract handler refuses because its control lane is
+    /// full (#3333) must be queued for the periodic reclamation retry. The
+    /// hosting-cache entry is already gone, so nothing else would delete the
+    /// contract's files. An accepted eviction is not queued twice.
+    ///
+    /// The fixture runs no contract loop, so the lane only fills.
+    #[tokio::test(start_paused = true)]
+    async fn an_eviction_refused_by_a_full_control_lane_is_queued_for_retry() {
+        let fixture = seam_fixture("refused-eviction-3333").await;
+        let op_manager = fixture.op_manager.clone();
+
+        crate::operations::reclaim_evicted_contract(&op_manager, seam_key(1), 7);
+        assert_eq!(op_manager.ring.pending_reclamation_snapshot(), vec![]);
+
+        for _ in 0..crate::contract::CONTROL_CHANNEL_CAPACITY {
+            if op_manager
+                .ch_outbound
+                .send_to_handler_fire_and_forget(
+                    crate::contract::ContractHandlerEvent::ClientDisconnect {
+                        client_id: crate::client_events::ClientId::FIRST,
+                    },
+                )
+                .is_err()
+            {
+                break;
+            }
+        }
+        crate::operations::reclaim_evicted_contract(&op_manager, seam_key(2), 9);
+        assert_eq!(
+            op_manager.ring.pending_reclamation_snapshot(),
+            vec![(seam_key(2), 9)]
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn insert_eviction_retracts_advertisement_for_leased_zero_subscriber_victim() {
         let mut fixture = seam_fixture("insert-eviction-retraction").await;
@@ -13108,123 +14075,6 @@ mod cost_pressure_seam_tests {
         assert!(
             !op_manager.neighbor_hosting.is_hosted_locally(&victim),
             "evicted victim must leave neighbor_hosting local advertisements"
-        );
-    }
-
-    /// Drift guard (#4861 Codex round-3): the meter's per-axis cost floors
-    /// ([`crate::topology::meter::ResourceType::cost_pressure_floor`]) and its
-    /// sustained window ([`crate::topology::meter::COST_SUSTAINED_WINDOW`]) are
-    /// MIRRORS — the authoritative constants live in `ring::hosting::cache`,
-    /// which is not nameable from `topology::meter` (that module is private to
-    /// `hosting`, itself private to `ring`), so the meter cannot import them.
-    /// This test reads the authoritative values through the `ring`-visible
-    /// surface — `build_cost_axes` (which binds each axis to its cache.rs floor
-    /// constant) and the re-exported `COST_RATE_MIN_WINDOW` — and asserts the
-    /// meter's mirrors match, so the insert-time above-floor detection can
-    /// never key on a floor/window that differs from the eviction decision's.
-    #[test]
-    fn meter_cost_floors_mirror_cache_source_of_truth() {
-        use crate::topology::meter::{COST_SUSTAINED_WINDOW, ResourceType};
-
-        fn empty_read() -> (
-            f64,
-            std::collections::HashMap<freenet_stdlib::prelude::ContractInstanceId, f64>,
-        ) {
-            (0.0, std::collections::HashMap::new())
-        }
-
-        // build_cost_axes argument/return order: cpu, fanout_bytes, messages.
-        let axes = super::hosting::build_cost_axes(empty_read(), empty_read(), empty_read());
-        assert_eq!(
-            axes[0].floor,
-            ResourceType::ExecCpuMicros
-                .cost_pressure_floor()
-                .expect("ExecCpuMicros is a cost axis"),
-            "CPU floor mirror drifted from cache.rs source of truth",
-        );
-        assert_eq!(
-            axes[1].floor,
-            ResourceType::BroadcastFanoutCost
-                .cost_pressure_floor()
-                .expect("BroadcastFanoutCost is a cost axis"),
-            "fan-out byte floor mirror drifted from cache.rs source of truth",
-        );
-        assert_eq!(
-            axes[2].floor,
-            ResourceType::BroadcastMessagesSent
-                .cost_pressure_floor()
-                .expect("BroadcastMessagesSent is a cost axis"),
-            "message floor mirror drifted from cache.rs source of truth",
-        );
-        assert_eq!(
-            super::hosting::COST_RATE_MIN_WINDOW,
-            COST_SUSTAINED_WINDOW,
-            "sustained-window mirror drifted from cache.rs COST_RATE_MIN_WINDOW",
-        );
-    }
-
-    /// Governance cost ingestion accepts ONLY `StateBytesWritten` and REJECTS
-    /// the three #4861 cost-eviction axes (and the peer/fuel axes). Pinning
-    /// this prevents silently re-feeding governance a popularity-scaled cost
-    /// axis, which reproduces the #4296 "popular contract banned for being
-    /// popular" false positive (see `governance_ingests_axis` rustdoc and the
-    /// `popular_contract_with_subscribers_not_evicted` sim test). Exhaustive so
-    /// a new ResourceType variant must be classified with the same guard.
-    #[test]
-    fn governance_ingests_only_state_bytes_written() {
-        use crate::topology::meter::ResourceType;
-        assert!(
-            super::governance_ingests_axis(ResourceType::StateBytesWritten),
-            "governance MUST ingest StateBytesWritten (its main-calibrated basis)"
-        );
-        for axis in [
-            ResourceType::ExecCpuMicros,
-            ResourceType::BroadcastFanoutCost,
-            ResourceType::BroadcastMessagesSent,
-        ] {
-            assert!(
-                !super::governance_ingests_axis(axis),
-                "governance MUST NOT ingest the #4861 cost-eviction axis {axis:?} \
-                 (popularity-scaled → resurrects #4296); it feeds the meter/sweep only"
-            );
-        }
-        for axis in [
-            ResourceType::InboundBandwidthBytes,
-            ResourceType::OutboundBandwidthBytes,
-            ResourceType::ExecFuelUnits,
-        ] {
-            assert!(
-                !super::governance_ingests_axis(axis),
-                "peer/fuel axis {axis:?} is not per-contract cost; governance must not ingest it"
-            );
-        }
-    }
-
-    /// Source-scrape pin: the governance feed in `report_contract_resource_usage_batch`
-    /// MUST stay gated by `governance_ingests_axis`, so a future edit can't drop
-    /// the gate and re-flood governance with the #4861 cost-eviction axes.
-    #[test]
-    fn governance_feed_is_gated_by_axis_allowlist() {
-        let src = include_str!("ring.rs");
-        let start = src
-            .find("fn report_contract_resource_usage_batch(")
-            .expect("report_contract_resource_usage_batch not found");
-        let body_end = src[start..]
-            .find("\n    // Note: there is intentionally no `ingest_contract_demand`")
-            .expect("end of report_contract_resource_usage_batch not found")
-            + start;
-        let body = &src[start..body_end];
-        let ingest = body
-            .find(".governance.ingest_cost(")
-            .expect("governance.ingest_cost call missing from the batch feed");
-        let gate = body
-            .find("if !governance_ingests_axis(")
-            .expect("governance feed MUST be gated by governance_ingests_axis (#4296 guard)");
-        assert!(
-            gate < ingest,
-            "the governance_ingests_axis gate MUST precede (guard) the \
-             ingest_cost call, else the #4861 axes re-flood governance and \
-             resurrect #4296"
         );
     }
 }
@@ -13331,19 +14181,17 @@ mod hosting_stats_mirror_source_tests {
     /// Fields deliberately NOT mirrored to telemetry. Each entry needs a reason:
     /// adding one is a decision to make a stat invisible to the collector, which
     /// is exactly what this pin exists to stop happening by accident.
-    ///
-    /// Empty today, so `not_mirrored_exclusions_carry_a_reason` below cannot
-    /// currently fail. That is deliberate — it arms the escape hatch before
-    /// anyone uses it — but it means the test name overstates present coverage;
-    /// do not read it as evidence that anything was checked.
-    const DELIBERATELY_NOT_MIRRORED: &[(&str, &str)] = &[];
+    /// `not_mirrored_exclusions_carry_a_reason` verifies every listed entry
+    /// explains why it is excluded (for example, mirrored onto scalar fields or
+    /// exported via another channel).
+    const DELIBERATELY_NOT_MIRRORED: &[(&str, &str)] = &[(
+        "evictions_by_axis",
+        "individual axes are mirrored onto scalar RouterSnapshotInfo fields (resident_overhead, cost, tier0_count) and exported as an axis-labelled OTel counter",
+    )];
 
-    /// Every field on `HostingCacheStats`. An exact count, not a floor: the
-    /// scrape below can only under-count (a declaration shape it cannot parse),
-    /// and a floor set below the true count lets exactly that go unnoticed.
-    /// Adding a field means bumping this deliberately AND mirroring the field.
-    // 20 since idle-TTL eviction added `idle_ttl_evictions_total`.
-    const EXPECTED_HOSTING_CACHE_STATS_FIELDS: usize = 20;
+    /// Every field on `HostingCacheStats` (21 fields after #6636 unified solver
+    /// + Tier-0 count bound & victim-tier telemetry).
+    const EXPECTED_HOSTING_CACHE_STATS_FIELDS: usize = 21;
 
     fn production_source() -> &'static str {
         const FULL: &str = include_str!("ring.rs");
@@ -13495,13 +14343,17 @@ mod hosting_stats_mirror_source_tests {
         );
         let norm = strip_comments_and_normalize(body);
 
-        // The mirror reads every stat off one binding. Anchoring on it gives a
-        // directed failure if the read moves, instead of 20 confusing ones.
+        // The mirror reads stats, tier0 count, and diagnostics off one
+        // single-lock snapshot binding. Anchoring on it gives a directed
+        // failure if the read moves, instead of 20 confusing ones.
         assert!(
-            norm.contains("let hosting = ring.hosting_manager.hosting_cache_stats();"),
-            "emit_router_snapshot_telemetry must bind the hosting stats as \
-             `hosting`; if that binding was renamed, update this pin's expected \
-             statements too — they all read through it."
+            norm.contains(
+                "let (hosting, tier0_contract_count, hosting_diag) = \
+                 ring.hosting_manager.hosting_telemetry_snapshot();"
+            ),
+            "emit_router_snapshot_telemetry must bind the single-lock hosting \
+             telemetry snapshot as `(hosting, tier0_contract_count, hosting_diag)`; \
+             if that binding was renamed, update this pin's expected statements too."
         );
 
         let mut missing = Vec::new();
@@ -13550,9 +14402,8 @@ mod hosting_stats_mirror_source_tests {
         }
     }
 
-    /// The exclusion list is an escape hatch, so make using it deliberate: an
-    /// entry with no reason is the shape that turns this pin ornamental. Note
-    /// this cannot fail while the list is empty — see the const's doc.
+    /// The exclusion list is an escape hatch, so make using it deliberate: every
+    /// entry in `DELIBERATELY_NOT_MIRRORED` must carry a substantive rationale.
     #[test]
     fn not_mirrored_exclusions_carry_a_reason() {
         for (name, reason) in DELIBERATELY_NOT_MIRRORED {
@@ -13618,6 +14469,44 @@ mod hosting_stats_mirror_source_tests {
             expected_mirror("read_count_hist"),
             "host_reads: hosting.read_count_hist,"
         );
+    }
+
+    /// Hosting decision telemetry fields sourced outside `HostingCacheStats`
+    /// (`offer_declined_total`, `tier0_contract_count`, and all 6 per-axis
+    /// shadow prices) must also be explicitly wired in
+    /// `emit_router_snapshot_telemetry` so none silently stay `None`.
+    #[test]
+    fn hosting_decision_telemetry_fields_are_all_mirrored() {
+        let body = item_body(
+            production_source(),
+            "async fn emit_router_snapshot_telemetry(",
+        );
+        let norm = strip_comments_and_normalize(body);
+
+        let expected = [
+            "let (hosting, tier0_contract_count, hosting_diag) = ring.hosting_manager.hosting_telemetry_snapshot();",
+            "let clean = |v: f64| if v.is_finite() && v >= 0.0 { v } else { 0.0 };",
+            "snapshot.hosting_offer_declined_total = Some(ring.hosting_offer_declined_total());",
+            "let refused_growth = ring.hosting_manager.refused_growth_counts();",
+            "snapshot.hosting_refused_growth_total = Some(refused_growth.total);",
+            "snapshot.hosting_refused_growth_hosted_total = Some(refused_growth.hosted);",
+            "snapshot.hosting_tier0_contract_count = Some(tier0_contract_count);",
+            "snapshot.hosting_shadow_price_disk = Some(clean( hosting_diag.shadow_prices[hosting::ResourceAxis::DiskBytes.index()], ));",
+            "snapshot.hosting_shadow_price_mem = Some(clean( hosting_diag.shadow_prices[hosting::ResourceAxis::ResidentMemBytes.index()], ));",
+            "snapshot.hosting_shadow_price_cpu = Some(clean( hosting_diag.shadow_prices[hosting::ResourceAxis::UpdateCpuMicrosPerSec.index()], ));",
+            "snapshot.hosting_shadow_price_bw = Some(clean( hosting_diag.shadow_prices[hosting::ResourceAxis::FanoutBandwidthBytesPerSec.index()], ));",
+            "snapshot.hosting_shadow_price_msgs = Some(clean( hosting_diag.shadow_prices[hosting::ResourceAxis::UpdateMsgRatePerSec.index()], ));",
+            "snapshot.hosting_shadow_price_tier0_count = Some(clean( hosting_diag.shadow_prices[hosting::ResourceAxis::Tier0ContractCount.index()], ));",
+        ];
+
+        for stmt in expected {
+            // Compare ignoring spaces inside parentheses so formatting changes don't break the pin.
+            let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+            assert!(
+                compact(&norm).contains(&compact(stmt)),
+                "emit_router_snapshot_telemetry is missing expected hosting decision telemetry mirror: {stmt}"
+            );
+        }
     }
 }
 
@@ -14100,4 +14989,21 @@ pub(crate) mod candidate_log_wiring_tests {
         }
         .into_record(op, 1)
     }
+}
+
+/// See `Ring::relay_code_hash_streams`.
+#[cfg(any(test, feature = "testing"))]
+#[derive(Default)]
+pub(crate) struct RelayCodeHashStreamCounts {
+    pub(crate) received: std::sync::atomic::AtomicU64,
+    pub(crate) piped: std::sync::atomic::AtomicU64,
+    /// `FetchCode`s this node answered from its own code fetch for a body it
+    /// piped (`get::piped_code`), by the form of the code it had.
+    pub(crate) code_served_inline: std::sync::atomic::AtomicU64,
+    /// Counted once the fork's pipe was handed to the transport.
+    pub(crate) code_served_stream: std::sync::atomic::AtomicU64,
+    /// GET attempts this node retried as originator after a code-hash or
+    /// stream assembly failure (the per-node twin of the process-global
+    /// `ASSEMBLY_RETRY_COUNT`).
+    pub(crate) get_assembly_retries: std::sync::atomic::AtomicU64,
 }

@@ -64,11 +64,20 @@ Registered in `tracing/otel.rs::register_metrics`.
 | `freenet.contract.queue.depth.high_water` | gauge | — | `FairQueueStats` |
 | `freenet.contract.queue.rejected` | counter | `reason` | `FairQueueStats` |
 | `freenet.contract.queue.background_shed` | counter | — | `FairQueueStats` |
+| `freenet.contract.queue.idle_debts_dropped` | counter | — | `FairQueueStats` |
+| `freenet.contract.queue.vt_spread` | gauge (µs) | `queue` | `FairQueueStats` |
 | `freenet.bootstrap.churn` | counter | `event` | `NetworkStatus::bootstrap_churn_stats` (#4787) |
 | `freenet.bootstrap.time_to_min_connections_seconds` | gauge | — | `NetworkStatus::bootstrap_churn_stats` (#4787) |
 | `freenet.bootstrap.completed` | gauge | — | `NetworkStatus::bootstrap_churn_stats` (#4787) |
 | `freenet.bootstrap.startup_rounds` | counter | `outcome` | `NetworkStatus::bootstrap_churn_stats` (#4787) |
 | `freenet.get.outbound_budget_refusals` | counter | `reason` | `node::outbound_budget::refused_totals_process` |
+| `freenet.hosting.shadow_price` | gauge | `axis` | `node::network_status::otel_unified_hosting` (#6636, #6737) |
+| `freenet.hosting.evictions` | counter | `axis` | `node::network_status::otel_unified_hosting` (#6636, #6737) |
+| `freenet.hosting.evictions_by_tier` | counter | `tier` | `node::network_status::otel_unified_hosting` (#6737) |
+| `freenet.hosting.offer_declined` | counter | — | `node::network_status::otel_unified_hosting` (#6636) |
+| `freenet.hosting.refused_growth` | counter | `hosted` | `node::network_status::otel_unified_hosting` (#4868) |
+| `freenet.hosting.alt_retrievability.skill` | gauge | — | `node::network_status::otel_unified_hosting` (#6636) |
+| `freenet.hosting.alt_retrievability.samples` | gauge | — | `node::network_status::otel_unified_hosting` (#6636) |
 
 `freenet.bootstrap.startup_rounds`'s `outcome` label takes
 `connect_issued_gateway`, `connect_issued_routed`, `backoff_blocked` and
@@ -201,7 +210,7 @@ features. The two pipelines are not expected to share a backend. Concretely:
   field on it.
 - `otel::init` takes `&OtelConfig` only and must never read `TelemetryConfig`.
 - No endpoint fallback between them. `otel-endpoint` never defaults to
-  `DEFAULT_TELEMETRY_ENDPOINT` (nova).
+  `DEFAULT_TELEMETRY_ENDPOINT` (`https://telemetry.freenet.org`).
 - Enabling or disabling one has no effect on the other.
 - The only shared code is the test-harness detection helper, a free function.
 
@@ -220,10 +229,10 @@ Default is `false`: nothing is exported yet, so off is the no-behavior-change
 default. Operators opt in.
 
 `otel-telemetry-enabled` is `Option<bool>` in `OtelArgs` and has no clap
-`default_value`, unlike its `telemetry-*` siblings. With a default, "unset" and
+`default_value` (matching `telemetry-enabled`). With a default, "unset" and
 "explicitly false" are indistinguishable after parsing, so
 `--otel-telemetry-enabled=false` could not override a `config.toml` that says
-`true` — the off switch would not work.
+`true`: the off switch would not work.
 
 ### Collector authentication
 
@@ -408,7 +417,7 @@ registration — when any of these hold, mirroring `telemetry_suppression_reason
 1. `!cfg.enabled`
 2. `cfg.is_test_environment` (the `--id` flag)
 3. `cfg!(test)`
-4. `running_under_cargo_test()` (executable's parent dir is `deps/`)
+4. `running_under_cargo_test()` (executable runs from cargo's build dir: `deps/` in layout v1, `build/<pkg>/<hash>/out/` in layout v2)
 
 Same rationale as #4366: keyed only on signals a real release binary never trips,
 and deliberately not on `cfg!(feature = "testing")`, which leaks onto the shipped
@@ -488,7 +497,7 @@ that check before building anything — `init` is otherwise unreachable under
   function, no network.
 - Suppression: the pure decision function returns "export" only for a
   production-shaped input, and a reason for each of disabled / `--id` /
-  `cfg(test)` / cargo-`deps` harness. Both directions.
+  `cfg(test)` / cargo build-dir harness. Both directions.
 - Isolation: enforced structurally — the otel decision function takes
   `&OtelConfig` and cannot reach `TelemetryConfig` — plus a review check that
   the diff touches `telemetry.rs` in exactly one line (the `pub(crate)`

@@ -4,7 +4,7 @@
 //! own peer. Three cooperating HTTP surfaces, on the SAME binary (a node can be
 //! either side), plus a small confirmation page:
 //!
-//! 1. **Hosted MINT** — `POST /v{1,2}/hosted/migrate/mint` (on try.freenet.org).
+//! 1. **Hosted MINT** — `POST /v{1,2}/hosted/migrate/mint` (on web.freenet.org or try.freenet.org).
 //!    Gated exactly like the live EXPORT (hosted ON + loopback + `XFP:https` +
 //!    the durable `X-Freenet-User-Token`). Exports the user's secrets under a
 //!    FRESH EPHEMERAL key, stores the ephemeral-keyed bundle + key server-side
@@ -25,13 +25,16 @@
 //!    defeating drive-by / CSRF navigation to the link.
 //!
 //! 4. **Local PULL-IMPORT** — `POST /v{1,2}/hosted/pull-import` (on the user's
-//!    own peer). Gated by the SAME loopback + trusted-origin gate as the live
-//!    import (`hosted_import`), so only the node's own dashboard/confirmation
-//!    page can drive it. Fetches the bundle over HTTPS from an ALLOWLISTED
-//!    source (`try.freenet.org` only, https, default port) — a strict SSRF
-//!    guard — then imports it into `Local` with `overwrite=false`
+//!    own peer). Passes the live import's gate (`hosted_import`: loopback,
+//!    trusted origin, no per-contract token), then requires the node's own exact
+//!    origin and a JSON content type, as `bandwidth_limit` and `telemetry` do,
+//!    so in a browser only a page on the node's own origin can drive it.
+//!    Fetches the bundle over HTTPS from an ALLOWLISTED source
+//!    (`web.freenet.org` or `try.freenet.org`, https, default port) — a strict SSRF guard — then
+//!    imports it into `Local` with `overwrite=false`
 //!    (NON-DESTRUCTIVE: a secret already present locally is kept and reported
-//!    in `skipped`, never clobbered).
+//!    in `skipped`, never clobbered; a delegate's own list of what it holds is
+//!    combined with the bundle's instead, so the app can find the moved data).
 //!
 //! # Why the durable token never leaves the hosting node
 //!
@@ -82,6 +85,7 @@ use super::hosted_import::{
     BUNDLE_KEY_HEADER, BUNDLE_KEY_KIND_HEADER, MAX_IMPORT_BUNDLE_BYTES, import_gate_or_reject,
     run_import,
 };
+use super::permission_prompts::{is_json_content_type, origin_is_exactly_same_origin};
 use super::{ApiVersion, OriginContractMap};
 
 /// How long a minted migration pull token stays valid. A focused "do it now"
@@ -126,8 +130,18 @@ const MIGRATION_PULL_TIMEOUT_SECS: u64 = 30;
 /// The ONLY hosts a local peer will pull a migration bundle FROM. A strict SSRF
 /// allowlist: a caller-supplied `source` must be `https`, on the default port,
 /// with a host in this list. Kept a small constant list so it is trivial to
-/// extend, but shipped locked to the one production hosting origin.
-const ALLOWED_MIGRATION_HOSTS: &[&str] = &["try.freenet.org"];
+/// extend. It names the production hosting node's two hostnames: the hosted
+/// page sends its own origin as `source` (on a custom domain, the node's public
+/// origin, its first custom-domain target, instead), and the node is served as
+/// web.freenet.org and, under its older name, try.freenet.org. Another
+/// operator's hosted node is not on this list, so its users cannot migrate.
+/// Custom domains are never added: their DNS belongs to the domain owner.
+///
+/// Keep it in step with the hosting node's public hostnames. Every name here
+/// must resolve straight to the hosting node with TLS terminated there, never
+/// through a proxy such as a CDN: the pull response carries the bundle and its
+/// decryption key, so whoever terminates TLS for a listed name can read it.
+const ALLOWED_MIGRATION_HOSTS: &[&str] = &["web.freenet.org", "try.freenet.org"];
 
 // ---------------------------------------------------------------------------
 // Pull-token store
@@ -168,8 +182,14 @@ const PROD_STORE_LIMITS: StoreLimits = StoreLimits {
 /// injected as a router `Extension` in
 /// [`HttpClientApi::as_router_with_origin_contracts`](super::HttpClientApi).
 /// Each node owns its own store, so parallel in-process nodes never collide.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct MigratePullStore(Arc<DashMap<String, PullEntry>>);
+
+impl Default for MigratePullStore {
+    fn default() -> Self {
+        Self(Arc::new(crate::util::compact_dashmap()))
+    }
+}
 
 impl MigratePullStore {
     /// Store a freshly-minted ephemeral bundle under a new random single-use
@@ -573,9 +593,9 @@ struct PullImportRequest {
 }
 
 /// `POST /v{1,2}/hosted/pull-import` — the local peer fetches the bundle from
-/// the allowlisted hosting node and imports it (non-destructively). Gated by the
-/// SAME loopback + trusted-origin gate as the live import, so only the node's
-/// own confirmation page can drive it.
+/// the allowlisted hosting node and imports it (non-destructively). Requires the
+/// live import's gate, the node's own exact origin and a JSON content type, all
+/// before the body is read or anything is fetched.
 async fn pull_import_handler(req: axum::extract::Request) -> Response {
     // The pull-import writes the node-local scope, like the live import.
     if let Some(refused) = super::hosted_import::refuse_on_hosted_node(req.extensions()) {
@@ -590,15 +610,11 @@ async fn pull_import_handler(req: axum::extract::Request) -> Response {
         .map(|ci| ci.0.ip());
     let allowed_hosts = parts.extensions.get::<AllowedHosts>();
     let allowed_source_cidrs = parts.extensions.get::<AllowedSourceCidrs>();
-    let empty_origin_contracts: OriginContractMap = Arc::new(DashMap::new());
-    let origin_contracts = parts
-        .extensions
-        .get::<OriginContractMap>()
-        .unwrap_or(&empty_origin_contracts);
+    let origin_contracts = parts.extensions.get::<OriginContractMap>();
 
-    // Reuse the live-import gate verbatim: loopback + trusted first-party origin
-    // + no per-contract token. This is what makes the pull-import CSRF-safe (a
-    // sandboxed contract iframe presents Origin: null and is rejected).
+    // The live-import gate: loopback + trusted origin + no per-contract token (a
+    // sandboxed contract iframe presents Origin: null and is rejected). The two
+    // checks after it narrow this to the node's own origin.
     if let Err((status, reason)) = import_gate_or_reject(
         headers,
         source_ip,
@@ -609,6 +625,28 @@ async fn pull_import_handler(req: axum::extract::Request) -> Response {
     ) {
         tracing::warn!(source_ip = ?source_ip, reason, "Rejected migration pull-import");
         return (status, reason).into_response();
+    }
+
+    // The live import also needs a bundle key header; this endpoint does not, so
+    // it requires the exact origin and a JSON body, as `bandwidth_limit` and
+    // `telemetry` do.
+    if !origin_is_exactly_same_origin(headers) {
+        tracing::warn!(
+            source_ip = ?source_ip,
+            "Rejected migration pull-import: Origin is not the node's own"
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            "import must come from this node's own import page",
+        )
+            .into_response();
+    }
+    if !is_json_content_type(headers) {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type must be application/json",
+        )
+            .into_response();
     }
 
     let op_manager = parts
@@ -657,7 +695,8 @@ async fn pull_import_handler(req: axum::extract::Request) -> Response {
     };
 
     // Non-destructive: overwrite=false. A secret already present locally is kept
-    // and reported in `skipped`, never clobbered. (TODO(#4592): an optional
+    // and reported in `skipped`, never clobbered; only a delegate's own list
+    // of what it holds gains the moved items (see `secret_export::import_bundle`). (TODO(#4592): an optional
     // pre-import snapshot could add belt-and-suspenders, deferred for v1 since
     // import is already non-destructive.)
     match run_import(&op_manager, bundle, key, key_kind, false).await {
@@ -807,6 +846,160 @@ mod tests {
 
     fn user(tag: u8) -> UserId {
         UserId::new([tag; 32])
+    }
+
+    /// POST a well-formed pull-import body through the `version` router from a
+    /// loopback connection, returning the status and body text.
+    ///
+    /// No node is registered behind this router, so a request that passes every
+    /// check answers 503 from the readiness step. That step runs before the body
+    /// is read and before any fetch, so a 403 or 415 here was decided earlier
+    /// than both.
+    async fn post_pull_import(
+        version: ApiVersion,
+        host: &str,
+        origin: Option<&str>,
+        content_type: Option<&str>,
+    ) -> (StatusCode, String) {
+        let mut request = axum::http::Request::builder().header("host", host);
+        if let Some(origin) = origin {
+            request = request.header("origin", origin);
+        }
+        if let Some(content_type) = content_type {
+            request = request.header(CONTENT_TYPE, content_type);
+        }
+        send_pull_import(version, request).await
+    }
+
+    /// [`post_pull_import`] for a request whose headers are already set.
+    async fn send_pull_import(
+        version: ApiVersion,
+        request: axum::http::request::Builder,
+    ) -> (StatusCode, String) {
+        use tower::ServiceExt;
+
+        let request = request
+            .method("POST")
+            .uri(format!("/{}/hosted/pull-import", version.prefix()))
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
+            .body(axum::body::Body::from(
+                r#"{"source":"https://web.freenet.org","pt":"abc123"}"#,
+            ))
+            .unwrap();
+        let response = routes(version).oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// The `Origin` must be the node's own, port and host spelling included.
+    #[tokio::test]
+    async fn pull_import_refuses_an_origin_that_is_not_the_nodes_own() {
+        for version in [ApiVersion::V1, ApiVersion::V2] {
+            for (host, origin) in [
+                ("127.0.0.1:7509", None),
+                ("127.0.0.1:7509", Some("null")),
+                ("127.0.0.1:7509", Some("https://other.example")),
+                ("127.0.0.1:7509", Some("http://127.0.0.1:3000")),
+                ("127.0.0.1:7509", Some("http://127.0.0.1")),
+                ("127.0.0.1:7509", Some("http://localhost:7509")),
+                ("localhost:7509", Some("http://localhost:3000")),
+                ("localhost:7509", Some("http://127.0.0.1:7509")),
+                ("[::1]:7509", Some("http://[::1]:3000")),
+            ] {
+                let (status, body) =
+                    post_pull_import(version, host, origin, Some("application/json")).await;
+                assert_eq!(
+                    status,
+                    StatusCode::FORBIDDEN,
+                    "{version:?} host {host} origin {origin:?}: {body}"
+                );
+            }
+        }
+    }
+
+    /// Behind a TLS proxy that passes `Host` through, the page's own request is
+    /// accepted, and an origin with the wrong scheme or port is not.
+    #[tokio::test]
+    async fn pull_import_behind_a_proxy_requires_the_public_origin() {
+        for version in [ApiVersion::V1, ApiVersion::V2] {
+            for (origin, expected) in [
+                ("https://node.example.com", StatusCode::SERVICE_UNAVAILABLE),
+                ("http://node.example.com", StatusCode::FORBIDDEN),
+                ("https://node.example.com:8443", StatusCode::FORBIDDEN),
+                ("http://localhost:3000", StatusCode::FORBIDDEN),
+            ] {
+                let request = axum::http::Request::builder()
+                    .header("host", "node.example.com")
+                    .header("x-forwarded-proto", "https")
+                    .header("origin", origin)
+                    .header(CONTENT_TYPE, "application/json")
+                    .extension(AllowedHosts::from(std::collections::HashSet::from([
+                        "node.example.com".to_string(),
+                    ])));
+                let (status, body) = send_pull_import(version, request).await;
+                assert_eq!(status, expected, "{version:?} origin {origin}: {body}");
+            }
+        }
+    }
+
+    /// The body must be declared as JSON.
+    #[tokio::test]
+    async fn pull_import_refuses_a_content_type_that_is_not_json() {
+        for version in [ApiVersion::V1, ApiVersion::V2] {
+            for content_type in [
+                None,
+                Some(""),
+                Some("text/plain"),
+                Some("text/plain;charset=UTF-8"),
+                Some("text/plain; application/json"),
+                Some("application/x-www-form-urlencoded"),
+                Some("multipart/form-data; boundary=x"),
+                Some("application/jsonp"),
+            ] {
+                let (status, body) = post_pull_import(
+                    version,
+                    "127.0.0.1:7509",
+                    Some("http://127.0.0.1:7509"),
+                    content_type,
+                )
+                .await;
+                assert_eq!(
+                    status,
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "{version:?} content type {content_type:?}: {body}"
+                );
+            }
+        }
+    }
+
+    /// What the confirmation page sends passes every check, whichever loopback
+    /// name the user opened it under.
+    #[tokio::test]
+    async fn pull_import_accepts_json_from_the_nodes_own_origin() {
+        for version in [ApiVersion::V1, ApiVersion::V2] {
+            for host in ["127.0.0.1:7509", "localhost:7509", "[::1]:7509"] {
+                for content_type in ["application/json", "Application/JSON; charset=utf-8"] {
+                    let (status, body) = post_pull_import(
+                        version,
+                        host,
+                        Some(&format!("http://{host}")),
+                        Some(content_type),
+                    )
+                    .await;
+                    assert_eq!(
+                        (status, body.as_str()),
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "node is not ready to serve imports"
+                        ),
+                        "{version:?} host {host} content type {content_type}"
+                    );
+                }
+            }
+        }
     }
 
     /// A minted token round-trips exactly once: the first pull returns the
@@ -1076,6 +1269,30 @@ mod tests {
             allowed_migration_host("https://TRY.freenet.org"),
             Some("try.freenet.org")
         );
+    }
+
+    /// The hosted page sends its own origin as `source` (or, on a custom
+    /// domain, the node's public origin), so a user on the
+    /// node's current name, web.freenet.org, must be accepted too. Before this
+    /// the allowlist named only try.freenet.org and the local peer refused the
+    /// migration with "migration source is not an allowed origin".
+    #[test]
+    fn ssrf_allowlist_accepts_the_hosting_node_under_web_freenet_org() {
+        assert_eq!(
+            allowed_migration_host("https://web.freenet.org"),
+            Some("web.freenet.org")
+        );
+        assert_eq!(
+            allowed_migration_host("https://Web.Freenet.Org/"),
+            Some("web.freenet.org")
+        );
+        // The same strictness applies to the new name.
+        assert!(allowed_migration_host("http://web.freenet.org").is_none());
+        assert!(allowed_migration_host("https://web.freenet.org:8443").is_none());
+        assert!(allowed_migration_host("https://web.freenet.org.evil.com").is_none());
+        assert!(allowed_migration_host("https://web.freenet.org@evil.com").is_none());
+        // Custom domains served by the same node are not migration sources.
+        assert!(allowed_migration_host("https://river.freenet.org").is_none());
     }
 
     #[test]

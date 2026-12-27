@@ -46,8 +46,12 @@ mod process {
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
 
-    /// The node status flag is one process-wide value; tests that set it and
-    /// read it back take this lock so they do not see each other's writes.
+    /// The node status flags (degraded, refusing-for-memory) are process-wide
+    /// values; tests that set them and read them back take this lock so they
+    /// do not see each other's writes. So must every test that can SET either
+    /// flag without reading it: a test whose probe fails (degraded), and a
+    /// test that runs out of headroom (refusing-for-memory). One that did not
+    /// let a concurrent reader see the flag set.
     static STATUS_FLAG: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn engine_id() -> u64 {
@@ -379,9 +383,11 @@ mod process {
         let i = Isolation::build(
             &IsolationConfig {
                 mode,
+                explicit: true,
                 isolate_delegates: hosted,
                 accepted_dir: None,
                 consume_fuel: false,
+                keep_engine_ids: Vec::new(),
             },
             engine_id(),
             Some(launcher),
@@ -712,10 +718,121 @@ mod process {
         assert_eq!(m.snapshot().telemetry().compile_isolation_degraded, 0);
     }
 
+    /// A probe failure under the default mode is logged once, at warning level,
+    /// however many compiles then go unchecked; a mode the operator chose keeps
+    /// the error. The gauge and the node status are set either way.
+    #[test]
+    fn a_degraded_default_warns_once_and_a_chosen_mode_logs_an_error() {
+        let _status = STATUS_FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        let run = |explicit: bool| {
+            let metrics = Arc::new(CompileMetrics::default());
+            let i = Isolation::build(
+                &IsolationConfig {
+                    mode: CompileIsolationMode::Enforce,
+                    explicit,
+                    ..IsolationConfig::default()
+                },
+                engine_id(),
+                Some(Launcher::missing_for_tests()),
+                small_policy(),
+                limits(),
+                metrics.clone(),
+            );
+            let v = verdict_cache();
+            let code = valid();
+            let (logs, guard) = crate::util::test_log_capture::install();
+            i.probe();
+            for _ in 0..3 {
+                assert!(i.admit(&hash(&code), &code, CodeKind::Contract, &v).is_ok());
+            }
+            drop(guard);
+            assert!(i.is_degraded());
+            assert_eq!(metrics.snapshot().telemetry().compile_isolation_degraded, 1);
+            assert!(crate::node::network_status::compile_isolation_degraded());
+            assert_eq!(count(&metrics, Outcome::Degraded), 4);
+            let logs = logs.lock().unwrap().clone();
+            let at = |level: &str| {
+                logs.iter()
+                    .filter(|l| l.starts_with(level) && l.contains("compile isolation"))
+                    .count()
+            };
+            (at("WARN"), at("ERROR"), logs)
+        };
+        let (warn, error, logs) = run(false);
+        assert_eq!((warn, error), (1, 0), "default mode: {logs:?}");
+        let (warn, error, logs) = run(true);
+        assert_eq!((warn, error), (0, 1), "chosen mode: {logs:?}");
+    }
+
+    /// A binary that never registered the worker entry point (a program
+    /// embedding the library) cannot start a worker. The default mode then runs
+    /// as `off` without a probe; a chosen mode is degraded without starting
+    /// anything.
+    #[test]
+    fn without_the_worker_entry_point_the_default_runs_as_off() {
+        use super::super::isolation::{WithoutEntryPoint, without_entry_point};
+        use CompileIsolationMode::{DryRun, Enforce, Off};
+        for mode in [Off, DryRun, Enforce] {
+            for explicit in [false, true] {
+                assert_eq!(
+                    without_entry_point(mode, explicit, true),
+                    WithoutEntryPoint::Unchanged
+                );
+            }
+        }
+        assert_eq!(
+            without_entry_point(Off, true, false),
+            WithoutEntryPoint::Unchanged
+        );
+        for mode in [DryRun, Enforce] {
+            assert_eq!(
+                without_entry_point(mode, false, false),
+                WithoutEntryPoint::RunAsOff
+            );
+            assert_eq!(
+                without_entry_point(mode, true, false),
+                WithoutEntryPoint::Degraded
+            );
+        }
+
+        let _status = STATUS_FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        let node = |explicit: bool| {
+            let metrics = Arc::new(CompileMetrics::default());
+            let i = Isolation::for_node_with_entry(
+                None,
+                &IsolationConfig {
+                    mode: CompileIsolationMode::Enforce,
+                    explicit,
+                    ..IsolationConfig::default()
+                },
+                engine_id(),
+                metrics.clone(),
+                false,
+            );
+            (i, metrics)
+        };
+        let v = verdict_cache();
+        let code = valid();
+
+        let (i, metrics) = node(false);
+        assert!(!i.is_degraded());
+        assert_eq!(count(&metrics, Outcome::ProbeFailed), 0);
+        assert!(i.admit(&hash(&code), &code, CodeKind::Contract, &v).is_ok());
+        // Off: the compile is not counted at all, not even as unchecked.
+        assert_eq!(count(&metrics, Outcome::Degraded), 0);
+        assert_eq!(metrics.snapshot().telemetry().compile_isolation_degraded, 0);
+
+        let (i, metrics) = node(true);
+        assert!(i.is_degraded());
+        assert_eq!(count(&metrics, Outcome::ProbeFailed), 1);
+        assert_eq!(metrics.snapshot().telemetry().compile_isolation_degraded, 1);
+    }
+
     /// Less than the floor under the service limit means no worker can ever run:
     /// that is a probe failure, not a node that refuses every new contract.
     #[test]
     fn too_little_memory_at_the_probe_is_a_probe_failure() {
+        let _status = STATUS_FLAG.lock().unwrap_or_else(|e| e.into_inner());
         let (i, metrics) = iso_on(
             CompileIsolationMode::Enforce,
             false,
@@ -762,6 +879,42 @@ mod process {
         assert_eq!(at(4 * GIB), (false, 0));
     }
 
+    /// The startup probe enforces each thread-scaled floor against the node's
+    /// expected size (1.5 GiB): at 2600 MiB (`usable - 1536 = 804 MiB`), 1T
+    /// (624 MiB) and 2T (756 MiB) pass while 3T (888 MiB) and 4T (1020 MiB)
+    /// mark isolation degraded.
+    #[test]
+    fn the_probe_respects_thread_scaled_data_floor() {
+        let _status = STATUS_FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        struct ResetDegradedOnDrop;
+        impl Drop for ResetDegradedOnDrop {
+            fn drop(&mut self) {
+                crate::node::network_status::set_compile_isolation_degraded(false, false);
+            }
+        }
+        let _reset = ResetDegradedOnDrop;
+        let at_threads = |threads: usize| {
+            let (i, m) = iso_on(
+                CompileIsolationMode::Enforce,
+                false,
+                Launcher::for_tests(None),
+                Policy::for_threads(threads),
+                Arc::new(|| HostLimits {
+                    memory_limit: 2600 * MIB,
+                    node_rss: 300 * MIB,
+                    cores: None,
+                    limit_unreadable: false,
+                }),
+            );
+            i.probe();
+            (i.is_degraded(), count(&m, Outcome::ProbeFailed))
+        };
+        assert_eq!(at_threads(1), (false, 0));
+        assert_eq!(at_threads(2), (false, 0));
+        assert_eq!(at_threads(3), (true, 1));
+        assert_eq!(at_threads(4), (true, 1));
+    }
+
     /// Too little headroom at runtime is reported, not only counted: the gauge and
     /// banner go up, the refusal is transient and not remembered, and the next
     /// grant clears the report.
@@ -769,7 +922,7 @@ mod process {
     fn too_little_memory_under_the_service_limit_is_a_transient_refusal_and_is_reported() {
         let _status = STATUS_FLAG.lock().unwrap_or_else(|e| e.into_inner());
         // The startup-probe test leaves the process-wide fail-open flag set.
-        crate::node::network_status::set_compile_isolation_degraded(false);
+        crate::node::network_status::set_compile_isolation_degraded(false, false);
         crate::node::network_status::set_compile_isolation_refusing_for_memory(false);
         let rss = Arc::new(std::sync::atomic::AtomicU64::new(GIB * 8 / 5));
         let rss2 = rss.clone();
@@ -1080,6 +1233,7 @@ mod process {
             "not the module's fault"
         );
         // Such a worker also fails the startup probe: isolation is off, loudly.
+        let _status = STATUS_FLAG.lock().unwrap_or_else(|e| e.into_inner());
         i.probe();
         assert!(i.is_degraded());
     }
@@ -1196,6 +1350,7 @@ mod process {
     /// transient refusal and nothing is reserved, for a module of any size.
     #[test]
     fn insufficient_headroom_for_an_accepted_module_is_busy_and_reserves_nothing() {
+        let _status = STATUS_FLAG.lock().unwrap_or_else(|e| e.into_inner());
         let rss = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let rss2 = rss.clone();
         let (i, m) = iso_on(
@@ -1243,6 +1398,7 @@ mod process {
     /// compiled beside the node: a transient refusal, as for a worker.
     #[test]
     fn a_large_accepted_module_is_refused_transiently_when_memory_is_gone() {
+        let _status = STATUS_FLAG.lock().unwrap_or_else(|e| e.into_inner());
         let rss = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let rss2 = rss.clone();
         let (i, _) = iso_on(
@@ -1376,13 +1532,757 @@ mod process {
 
     /// The bundled River chat delegate under a data cap far below its need: the
     /// real compile runs out of memory and is classified as such, not as a crash.
+    ///
+    /// The worker runs one compile thread. The private memory the compile needs
+    /// grows with how many pool threads work at once, which the scheduler
+    /// decides (measured on a 16-core host with glibc: about 70 MiB when all
+    /// four run, 40 to 44 MiB with one, and a cap between the two was refused
+    /// on an idle host and accepted on a loaded one: 5 of 96 compiles at load
+    /// 41 under 64 MiB). With one thread the need is the one-thread figure on
+    /// every host.
+    ///
+    /// One thread also keeps the result independent of the test binary's
+    /// allocator (#6836). The test binary is the worker, and it runs on
+    /// jemalloc when a feature such as `jemalloc-prof` (in `--all-features`)
+    /// links `tikv-jemalloc-sys` into the lib, on glibc otherwise. Under
+    /// jemalloc, a pool thread starting after `RLIMIT_DATA` is installed sets
+    /// up its own allocator state, and when that `mmap` fails jemalloc
+    /// dereferences NULL: the worker dies with `SIGSEGV` and no stderr, so a
+    /// four-thread worker under a cap just above its startup footprint is
+    /// `Crashed` whatever the module (also with the node's `narenas:4`).
+    /// Measured on an 8-core host at 88075dc2d, 3 runs per cell: with four
+    /// threads, jemalloc crashed at 24, 28 and 32 MiB and glibc never did;
+    /// with one thread neither ever crashed, the small module was accepted
+    /// from 24 MiB (jemalloc) and 16 MiB (glibc), and the delegate was
+    /// `OverMemory` up to 48 MiB (jemalloc) and 36 MiB (glibc, accepted at 40;
+    /// 40 to 44 MiB on the 16-core host above). 32 MiB sits 8 MiB above the
+    /// jemalloc start and 4 to 8 MiB below the glibc need.
+    ///
+    /// What this gives up: a real compile running out of memory across
+    /// several pool threads (the #6757 glibc TLS-destructor abort) is no
+    /// longer exercised here. It was only ever reached when the scheduler ran
+    /// several threads at once, and its classification stays pinned by the
+    /// stderr table in `supervisor::tests` and by the four-thread `burst` fault.
+    ///
+    /// The production worker is the node binary, on jemalloc with its own
+    /// `malloc_conf`. Its pool also starts under the cap, but the cap is at
+    /// least 624 MiB, far above the cost of starting a thread, and
+    /// `tests/compile_worker_binary.rs` runs that binary on the delegate at
+    /// the production caps.
     #[test]
     fn the_bundled_chat_delegate_under_a_tight_data_cap_is_over_memory_not_a_crash() {
+        const CAP: u64 = 32 * MIB;
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/data/compile_worker/chat_delegate.wasm");
         let code = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let (r, v) = run(None, caps(60_000, 64 * MIB, 60_000), &code);
+        let run_one_thread = |code: &[u8]| {
+            let l = Launcher::for_tests(None).with_compile_threads(1);
+            let c = caps(60_000, CAP, 60_000);
+            let r = run_worker_once(&l, &identity(), &c, code).expect("the worker starts");
+            let v = classify(&r, &c);
+            (r, v)
+        };
+        // The worker itself starts and compiles a small module under the same
+        // cap, so the refusal below is the delegate's compile running out.
+        let (r, v) = run_one_thread(&valid());
+        assert!(matches!(v, Verdict::Accepted { .. }), "{v:?} {r:?}");
+        let (r, v) = run_one_thread(&code);
         assert_eq!(v, Verdict::Refused(CompileRefusal::OverMemory), "{r:?}");
         assert_parent_healthy();
+    }
+
+    /// The worker's compile pool never exceeds the thread count its data floor
+    /// was sized for, even when the host offers more CPUs than that.
+    #[test]
+    fn the_worker_caps_its_compile_threads_at_the_launchers_value() {
+        use crate::wasm_runtime::engine::wasmtime_engine::compile_threads;
+        let threads = |l: Launcher| -> String {
+            let c = caps(20_000, GIB, 60_000);
+            let r = run_worker_once(&l, &identity(), &c, &valid()).expect("the worker starts");
+            r.response.expect("replied").reason
+        };
+        // Uncapped: the worker sees what the host offers.
+        assert_eq!(
+            threads(Launcher::for_tests(Some("report-threads"))),
+            format!("threads={}", compile_threads())
+        );
+        // Capped at 1: one thread, however many CPUs the host has.
+        assert_eq!(
+            threads(Launcher::for_tests(Some("report-threads")).with_compile_threads(1)),
+            "threads=1"
+        );
+        // A cap above the host's CPUs does not raise the count.
+        assert_eq!(
+            threads(Launcher::for_tests(Some("report-threads")).with_compile_threads(64)),
+            format!("threads={}", compile_threads())
+        );
+    }
+
+    #[test]
+    fn production_launcher_sets_allocator_env_for_rlimit_and_harden() {
+        let launcher = Launcher::production_at(std::path::PathBuf::from("/bin/true"), 3);
+        let cmd = launcher.command();
+        let envs: Vec<_> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?)))
+            .collect();
+        #[cfg(target_env = "musl")]
+        assert_eq!(
+            envs,
+            vec![
+                ("FNCW_COMPILE_THREADS", "3"),
+                ("MIMALLOC_ARENA_EAGER_COMMIT", "0")
+            ],
+            "musl compile worker must disable mimalloc eager arena commit for RLIMIT_DATA"
+        );
+        #[cfg(target_env = "gnu")]
+        assert_eq!(
+            envs,
+            vec![
+                ("FNCW_COMPILE_THREADS", "3"),
+                ("MALLOC_CONF", "background_thread:false")
+            ],
+            "gnu compile worker must disable jemalloc background_thread before sys::harden"
+        );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn worker_accepts_delegate_large_reservation_flag_and_rejects_mismatched_identity() {
+        use super::super::protocol::{FLAG_CONSUME_FUEL, FLAG_LARGE_MEMORY_RESERVATION};
+        use crate::wasm_runtime::engine::wasmtime_engine::MemoryReservation;
+
+        let delegate_engine = WasmtimeEngine::create_worker_engine_with_reservation(
+            false,
+            MemoryReservation::GuardElided,
+        )
+        .expect("delegate worker engine");
+        let delegate_id = engine_compat_id(&delegate_engine);
+        assert_ne!(
+            delegate_id,
+            engine_id(),
+            "guard-elided delegate engine must have a distinct engine_compat_id"
+        );
+
+        let launcher = Launcher::for_tests(None);
+        let good_id = Identity {
+            engine_compat_id: delegate_id,
+            build_id: worker::build_id(),
+            flags: FLAG_LARGE_MEMORY_RESERVATION,
+        };
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data/compile_worker/chat_delegate.wasm");
+        let chat_delegate =
+            std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let report = run_worker_once(
+            &launcher,
+            &good_id,
+            &caps(30_000, GIB, 60_000),
+            &chat_delegate,
+        )
+        .expect("worker runs");
+        let verdict = classify(&report, &caps(30_000, GIB, 60_000));
+        assert!(
+            matches!(verdict, Verdict::Accepted { .. }),
+            "chat_delegate.wasm must be accepted under FLAG_LARGE_MEMORY_RESERVATION: {verdict:?} {report:?}"
+        );
+
+        // Combined flags: FLAG_CONSUME_FUEL | FLAG_LARGE_MEMORY_RESERVATION must
+        // match a fuel-metered GuardElided worker engine.
+        let metered_delegate_engine = WasmtimeEngine::create_worker_engine_with_reservation(
+            true,
+            MemoryReservation::GuardElided,
+        )
+        .expect("metered delegate worker engine");
+        let metered_delegate_id = engine_compat_id(&metered_delegate_engine);
+        assert_ne!(metered_delegate_id, delegate_id);
+        let combined_id = Identity {
+            engine_compat_id: metered_delegate_id,
+            build_id: worker::build_id(),
+            flags: FLAG_CONSUME_FUEL | FLAG_LARGE_MEMORY_RESERVATION,
+        };
+        let report = run_worker_once(
+            &launcher,
+            &combined_id,
+            &caps(20_000, GIB, 60_000),
+            &valid(),
+        )
+        .expect("worker runs");
+        assert!(
+            matches!(
+                classify(&report, &caps(20_000, GIB, 60_000)),
+                Verdict::Accepted { .. }
+            ),
+            "combined fuel + large-reservation flags must be accepted: {report:?}"
+        );
+
+        // Mismatch: delegate flag paired with contract engine_compat_id must be VersionMismatch.
+        let wrong_id = Identity {
+            engine_compat_id: engine_id(),
+            build_id: worker::build_id(),
+            flags: FLAG_LARGE_MEMORY_RESERVATION,
+        };
+        let report = run_worker_once(&launcher, &wrong_id, &caps(20_000, GIB, 60_000), &valid())
+            .expect("worker runs");
+        assert_eq!(
+            classify(&report, &caps(20_000, GIB, 60_000)),
+            Verdict::Busy(BusyReason::VersionMismatch),
+            "mismatched flag and engine_compat_id must fail handshake"
+        );
+
+        // Unknown flag bits must be rejected specifically by the unknown-flag check
+        // (not vacuously by engine_compat_id mismatch), for both contract and
+        // delegate compat IDs.
+        for (compat_id, flags) in [
+            (engine_id(), 0x80),
+            (delegate_id, FLAG_LARGE_MEMORY_RESERVATION | 0x80),
+        ] {
+            let unknown_flag = Identity {
+                engine_compat_id: compat_id,
+                build_id: worker::build_id(),
+                flags,
+            };
+            let report = run_worker_once(
+                &launcher,
+                &unknown_flag,
+                &caps(20_000, GIB, 60_000),
+                &valid(),
+            )
+            .expect("worker runs");
+            assert_eq!(
+                classify(&report, &caps(20_000, GIB, 60_000)),
+                Verdict::Busy(BusyReason::VersionMismatch),
+                "unknown identity flag bit {flags:#x} must fail handshake"
+            );
+            let reason = report
+                .response
+                .as_ref()
+                .map(|r| r.reason.as_str())
+                .unwrap_or("");
+            assert!(
+                reason.contains("unknown identity flags"),
+                "expected unknown identity flags reason for flags {flags:#x}, got: {reason:?}"
+            );
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn derived_delegate_isolation_shares_budget_and_keeps_both_accepted_files() {
+        use super::super::accepted::file_name;
+        use super::super::protocol::FLAG_LARGE_MEMORY_RESERVATION;
+        use crate::wasm_runtime::engine::wasmtime_engine::MemoryReservation;
+
+        let _lock = STATUS_FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        struct ResetDegradedOnDrop;
+        impl Drop for ResetDegradedOnDrop {
+            fn drop(&mut self) {
+                crate::node::network_status::set_compile_isolation_degraded(false, false);
+            }
+        }
+        let _reset_status = ResetDegradedOnDrop;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let accepted_dir = tmp.path().join("compile-accepted");
+        let contract_id = engine_id();
+        let delegate_id = engine_compat_id(
+            &WasmtimeEngine::create_worker_engine_with_reservation(
+                false,
+                MemoryReservation::GuardElided,
+            )
+            .expect("delegate engine"),
+        );
+
+        let metrics = Arc::new(CompileMetrics::default());
+        let contract_iso = Isolation::for_node(
+            Some((Launcher::for_tests(None), Policy::default())),
+            &IsolationConfig {
+                mode: CompileIsolationMode::Enforce,
+                explicit: true,
+                isolate_delegates: true,
+                accepted_dir: Some(accepted_dir.clone()),
+                consume_fuel: false,
+                keep_engine_ids: vec![delegate_id],
+            },
+            contract_id,
+            metrics.clone(),
+        );
+        let delegate_iso = contract_iso
+            .try_derive_for_engine(delegate_id, FLAG_LARGE_MEMORY_RESERVATION)
+            .expect("delegate isolation derived");
+
+        assert!(!contract_iso.is_degraded());
+        assert!(!delegate_iso.is_degraded());
+        assert_eq!(metrics.snapshot().accepted_set_size, 0);
+        assert!(
+            std::ptr::eq(contract_iso.budget(), delegate_iso.budget()),
+            "contract and delegate isolations must share one MemoryBudget"
+        );
+
+        let c_verdicts = CompileVerdictCache::new(
+            Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+            contract_id,
+        );
+        let d_verdicts = CompileVerdictCache::new(
+            Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+            delegate_id,
+        );
+        let c_bytes = valid_variant(1);
+        let d_bytes = valid_variant(2);
+        let c_hash = *blake3::hash(&c_bytes).as_bytes();
+        let d_hash = *blake3::hash(&d_bytes).as_bytes();
+
+        let t1 = contract_iso
+            .admit(&c_hash, &c_bytes, CodeKind::Contract, &c_verdicts)
+            .expect("contract admitted");
+        t1.finish(true);
+        assert_eq!(metrics.snapshot().accepted_set_size, 1);
+
+        let t2 = delegate_iso
+            .admit(&d_hash, &d_bytes, CodeKind::Delegate, &d_verdicts)
+            .expect("delegate admitted");
+        t2.finish(true);
+        assert_eq!(
+            metrics.snapshot().accepted_set_size,
+            2,
+            "accepted_set_size gauge must sum both contract and delegate engines"
+        );
+
+        assert_eq!(contract_iso.accepted_len(), 1);
+        assert_eq!(delegate_iso.accepted_len(), 1);
+        assert!(accepted_dir.join(file_name(contract_id)).exists());
+        assert!(accepted_dir.join(file_name(delegate_id)).exists());
+
+        // Simulated restart: contract isolation opens first and must not prune delegate file.
+        let metrics_2 = Arc::new(CompileMetrics::default());
+        let contract_iso_2 = Isolation::for_node(
+            Some((Launcher::for_tests(None), Policy::default())),
+            &IsolationConfig {
+                mode: CompileIsolationMode::Enforce,
+                explicit: true,
+                isolate_delegates: true,
+                accepted_dir: Some(accepted_dir.clone()),
+                consume_fuel: false,
+                keep_engine_ids: vec![delegate_id],
+            },
+            contract_id,
+            metrics_2.clone(),
+        );
+        let delegate_iso_2 = contract_iso_2
+            .try_derive_for_engine(delegate_id, FLAG_LARGE_MEMORY_RESERVATION)
+            .expect("delegate isolation 2 derived");
+        assert_eq!(contract_iso_2.accepted_len(), 1);
+        assert_eq!(delegate_iso_2.accepted_len(), 1);
+        assert_eq!(metrics_2.snapshot().accepted_set_size, 2);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn derived_delegate_isolation_skips_disk_and_probe_on_non_hosted_enforce() {
+        use super::super::accepted::file_name;
+        use crate::wasm_runtime::engine::wasmtime_engine::MemoryReservation;
+
+        let _lock = STATUS_FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        struct ResetDegradedOnDrop;
+        impl Drop for ResetDegradedOnDrop {
+            fn drop(&mut self) {
+                crate::node::network_status::set_compile_isolation_degraded(false, false);
+            }
+        }
+        let _reset_status = ResetDegradedOnDrop;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let accepted_dir = tmp.path().join("compile-accepted");
+        let contract_id = engine_id();
+        let delegate_id = engine_compat_id(
+            &WasmtimeEngine::create_worker_engine_with_reservation(
+                false,
+                MemoryReservation::GuardElided,
+            )
+            .expect("delegate engine"),
+        );
+
+        let metrics = Arc::new(CompileMetrics::default());
+        let contract_iso = Isolation::for_node(
+            Some((Launcher::for_tests(None), Policy::default())),
+            &IsolationConfig {
+                mode: CompileIsolationMode::Enforce,
+                explicit: false,
+                isolate_delegates: false,
+                accepted_dir: Some(accepted_dir.clone()),
+                consume_fuel: false,
+                keep_engine_ids: Vec::new(),
+            },
+            contract_id,
+            metrics.clone(),
+        );
+        assert!(!contract_iso.is_degraded());
+
+        // Pass an intentionally invalid flag (0x80): if try_derive_for_engine
+        // ran a probe on a non-hosted Enforce node, the worker would reject the
+        // handshake and return None.
+        let delegate_iso = contract_iso
+            .try_derive_for_engine(delegate_id, 0x80)
+            .expect("non-hosted Enforce must skip delegate startup probe");
+        assert!(!delegate_iso.is_degraded());
+        assert!(!contract_iso.is_degraded());
+        assert_eq!(
+            metrics.snapshot().outcome(Outcome::ProbeFailed),
+            0,
+            "non-hosted Enforce must not spawn a delegate startup probe"
+        );
+        assert!(
+            !accepted_dir.join(file_name(delegate_id)).exists(),
+            "non-hosted Enforce must not create an unused delegate accepted-modules file"
+        );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn derived_delegate_probe_failure_fails_closed_without_degrading_contract_and_skips_when_parent_degraded()
+     {
+        use super::super::accepted::file_name;
+        use super::super::protocol::FLAG_LARGE_MEMORY_RESERVATION;
+        use crate::wasm_runtime::engine::wasmtime_engine::MemoryReservation;
+
+        let _lock = STATUS_FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        struct ResetDegradedOnDrop;
+        impl Drop for ResetDegradedOnDrop {
+            fn drop(&mut self) {
+                crate::node::network_status::set_compile_isolation_degraded(false, false);
+            }
+        }
+        let _reset_status = ResetDegradedOnDrop;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let accepted_dir = tmp.path().join("compile-accepted");
+        let contract_id = engine_id();
+        let delegate_id = engine_compat_id(
+            &WasmtimeEngine::create_worker_engine_with_reservation(
+                false,
+                MemoryReservation::GuardElided,
+            )
+            .expect("delegate engine"),
+        );
+
+        // 1. A delegate-specific probe failure (simulated via an unknown flag
+        //    0x80) must return None so SharedBackend::for_delegates falls back
+        //    to the healthy Bounded engine instead of running delegates
+        //    unisolated, without poisoning contract isolation, metrics, or
+        //    creating an empty delegate accepted-modules file.
+        let metrics = Arc::new(CompileMetrics::default());
+        let contract_iso = Isolation::for_node(
+            Some((Launcher::for_tests(None), Policy::default())),
+            &IsolationConfig {
+                mode: CompileIsolationMode::Enforce,
+                explicit: true,
+                isolate_delegates: true,
+                accepted_dir: Some(accepted_dir.clone()),
+                consume_fuel: false,
+                keep_engine_ids: Vec::new(),
+            },
+            contract_id,
+            metrics.clone(),
+        );
+        assert!(!contract_iso.is_degraded());
+        assert!(
+            contract_iso
+                .try_derive_for_engine(delegate_id, 0x80)
+                .is_none(),
+            "failed derived delegate probe must return None for fail-closed Bounded fallback"
+        );
+        assert!(
+            !contract_iso.is_degraded(),
+            "delegate probe failure must not disable contract compile isolation"
+        );
+        assert_eq!(metrics.snapshot().outcome(Outcome::ProbeFailed), 0);
+        assert_eq!(metrics.snapshot().isolation_degraded, 0);
+        assert!(
+            !accepted_dir.join(file_name(delegate_id)).exists(),
+            "failed derived probe must not create a delegate accepted-modules file"
+        );
+        let c_verdicts = CompileVerdictCache::new(
+            Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+            contract_id,
+        );
+        let c_bytes = valid_variant(3);
+        let c_hash = *blake3::hash(&c_bytes).as_bytes();
+        let t = contract_iso
+            .admit(&c_hash, &c_bytes, CodeKind::Contract, &c_verdicts)
+            .expect("contract isolation must still admit via worker");
+        t.finish(true);
+        assert_eq!(contract_iso.accepted_len(), 1);
+
+        // 2. When the parent probe already failed, try_derive_for_engine must
+        //    inherit degraded state without running a duplicate probe.
+        let degraded_metrics = Arc::new(CompileMetrics::default());
+        let degraded_parent = Isolation::for_node(
+            Some((Launcher::for_tests(Some("abort")), Policy::default())),
+            &IsolationConfig {
+                mode: CompileIsolationMode::Enforce,
+                explicit: true,
+                isolate_delegates: true,
+                accepted_dir: None,
+                consume_fuel: false,
+                keep_engine_ids: Vec::new(),
+            },
+            contract_id,
+            degraded_metrics.clone(),
+        );
+        assert!(degraded_parent.is_degraded());
+        assert_eq!(degraded_metrics.snapshot().outcome(Outcome::ProbeFailed), 1);
+        let degraded_child = degraded_parent
+            .try_derive_for_engine(delegate_id, FLAG_LARGE_MEMORY_RESERVATION)
+            .expect("degraded parent must not re-probe or refuse derivation");
+        assert!(degraded_child.is_degraded());
+        assert_eq!(
+            degraded_metrics.snapshot().outcome(Outcome::ProbeFailed),
+            1,
+            "try_derive_for_engine must not run a duplicate probe when parent is already degraded"
+        );
+
+        // 3. End-to-end SharedBackend::for_delegates fail-closed fallback:
+        //    when the derived delegate probe fails while the contract backend
+        //    is healthy, it must return Ok with the exact Bounded contract
+        //    Engine, keep contract isolation non-degraded, and NOT leak the
+        //    discarded GuardElided Engine into epoch_engine_registry.
+        let cfg = crate::wasm_runtime::RuntimeConfig {
+            compile_isolation: CompileIsolationMode::Enforce,
+            compile_isolation_explicit: true,
+            compile_isolation_delegates: true,
+            compile_worker_test: Some((Launcher::for_tests(None), Policy::default())),
+            ..crate::wasm_runtime::RuntimeConfig::default()
+        };
+        let time: crate::util::time_source::DynTimeSource =
+            Arc::new(crate::util::time_source::InstantTimeSrc::new());
+        let reg_before_create =
+            crate::wasm_runtime::engine::wasmtime_engine::SharedBackend::epoch_register_calls_on_this_thread_for_tests();
+        let contract_backend =
+            WasmtimeEngine::create_backend_engine(&cfg, time.clone()).expect("contract backend");
+        assert!(!contract_backend.isolation_is_degraded_for_tests());
+        let reg_after_create =
+            crate::wasm_runtime::engine::wasmtime_engine::SharedBackend::epoch_register_calls_on_this_thread_for_tests();
+        assert_eq!(
+            reg_after_create,
+            reg_before_create + 1,
+            "positive control: create_backend_engine must register its Engine for epoch ticking"
+        );
+        let fallback_backend = contract_backend
+            .for_delegates_with_flags_for_tests(time, MemoryReservation::GuardElided, 0x80)
+            .expect("failed delegate probe must fall back cleanly instead of returning Err");
+        assert_eq!(
+            fallback_backend.memory_reservation_for_tests(),
+            MemoryReservation::Bounded
+        );
+        assert!(
+            fallback_backend.same_engine_for_tests(&contract_backend),
+            "failed delegate probe must reuse the exact healthy Bounded contract Engine"
+        );
+        assert!(!contract_backend.isolation_is_degraded_for_tests());
+        assert!(!fallback_backend.isolation_is_degraded_for_tests());
+        let reg_after_fallback =
+            crate::wasm_runtime::engine::wasmtime_engine::SharedBackend::epoch_register_calls_on_this_thread_for_tests();
+        assert_eq!(
+            reg_after_fallback, reg_after_create,
+            "discarded GuardElided Engine must not call register_engine_for_epoch"
+        );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn derived_delegate_isolation_works_in_dry_run_mode_and_updates_gauge() {
+        use super::super::accepted::file_name;
+        use super::super::protocol::FLAG_LARGE_MEMORY_RESERVATION;
+        use crate::wasm_runtime::engine::wasmtime_engine::MemoryReservation;
+
+        let _lock = STATUS_FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        struct ResetDegradedOnDrop;
+        impl Drop for ResetDegradedOnDrop {
+            fn drop(&mut self) {
+                crate::node::network_status::set_compile_isolation_degraded(false, false);
+            }
+        }
+        let _reset_status = ResetDegradedOnDrop;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let accepted_dir = tmp.path().join("compile-accepted");
+        let contract_id = engine_id();
+        let delegate_id = engine_compat_id(
+            &WasmtimeEngine::create_worker_engine_with_reservation(
+                false,
+                MemoryReservation::GuardElided,
+            )
+            .expect("delegate engine"),
+        );
+
+        let metrics = Arc::new(CompileMetrics::default());
+        let contract_iso = Isolation::for_node(
+            Some((Launcher::for_tests(None), Policy::default())),
+            &IsolationConfig {
+                mode: CompileIsolationMode::DryRun,
+                explicit: true,
+                isolate_delegates: false,
+                accepted_dir: Some(accepted_dir.clone()),
+                consume_fuel: false,
+                keep_engine_ids: vec![delegate_id],
+            },
+            contract_id,
+            metrics.clone(),
+        );
+        let delegate_iso = contract_iso
+            .try_derive_for_engine(delegate_id, FLAG_LARGE_MEMORY_RESERVATION)
+            .expect("dry-run must derive delegate isolation even when isolate_delegates is false");
+
+        let c_verdicts = CompileVerdictCache::new(
+            Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+            contract_id,
+        );
+        let d_verdicts = CompileVerdictCache::new(
+            Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+            delegate_id,
+        );
+        let c_bytes = valid_variant(20);
+        let d_bytes = valid_variant(21);
+        let c_hash = *blake3::hash(&c_bytes).as_bytes();
+        let d_hash = *blake3::hash(&d_bytes).as_bytes();
+
+        contract_iso
+            .admit(&c_hash, &c_bytes, CodeKind::Contract, &c_verdicts)
+            .unwrap()
+            .finish(true);
+        contract_iso.wait_for_dry_runs();
+        delegate_iso
+            .admit(&d_hash, &d_bytes, CodeKind::Delegate, &d_verdicts)
+            .unwrap()
+            .finish(true);
+        delegate_iso.wait_for_dry_runs();
+
+        assert_eq!(contract_iso.accepted_len(), 1);
+        assert_eq!(delegate_iso.accepted_len(), 1);
+        assert_eq!(metrics.snapshot().accepted_set_size, 2);
+        assert!(accepted_dir.join(file_name(contract_id)).exists());
+        assert!(accepted_dir.join(file_name(delegate_id)).exists());
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn end_to_end_backend_restart_preserves_delegate_accepted_file() {
+        use super::super::accepted::file_name;
+        use crate::wasm_runtime::RuntimeConfig;
+        use crate::wasm_runtime::engine::WasmEngine;
+        use crate::wasm_runtime::engine::wasmtime_engine::{
+            MIN_RLIMIT_AS_FOR_GUARD_ELIDED, MemoryReservation, delegate_memory_reservation,
+        };
+
+        // Only skip if the host's live RLIMIT_AS is genuinely below 64 GiB;
+        // if RLIMIT_AS is unlimited or >= 64 GiB, delegate_memory_reservation()
+        // must select GuardElided (fail loudly if it regresses to Bounded).
+        let mut rlim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `getrlimit` writes into `rlim` synchronously.
+        let rc = unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut rlim) };
+        if rc == 0
+            && rlim.rlim_cur != libc::RLIM_INFINITY
+            && rlim.rlim_cur < MIN_RLIMIT_AS_FOR_GUARD_ELIDED
+        {
+            return;
+        }
+        assert_eq!(
+            delegate_memory_reservation(),
+            MemoryReservation::GuardElided,
+            "unconstrained 64-bit Linux host must select GuardElided"
+        );
+
+        let _lock = STATUS_FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        struct ResetDegradedOnDrop;
+        impl Drop for ResetDegradedOnDrop {
+            fn drop(&mut self) {
+                crate::node::network_status::set_compile_isolation_degraded(false, false);
+            }
+        }
+        let _reset_status = ResetDegradedOnDrop;
+        let time: crate::util::time_source::DynTimeSource =
+            Arc::new(crate::util::time_source::InstantTimeSrc::new());
+
+        for (mode, isolate_delegates, enable_metering, variant_base) in [
+            (CompileIsolationMode::Enforce, true, false, 10u8),
+            (CompileIsolationMode::Enforce, true, true, 30u8),
+            (CompileIsolationMode::DryRun, false, false, 50u8),
+        ] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let cache_dir = tmp.path().join("wasmtime-cache");
+            let accepted_dir = tmp.path().join("compile-accepted");
+            let make_cfg = || RuntimeConfig {
+                wasmtime_cache_dir: Some(cache_dir.clone()),
+                enable_metering,
+                compile_isolation: mode,
+                compile_isolation_explicit: true,
+                compile_isolation_delegates: isolate_delegates,
+                compile_worker_test: Some((Launcher::for_tests(None), Policy::default())),
+                ..RuntimeConfig::default()
+            };
+            let cfg = make_cfg();
+            let contract_backend = WasmtimeEngine::create_backend_engine(&cfg, time.clone())
+                .expect("contract backend");
+            let delegate_backend = contract_backend
+                .for_delegates(time.clone())
+                .expect("delegate backend");
+            assert!(!contract_backend.isolation_is_degraded_for_tests());
+            assert!(!delegate_backend.isolation_is_degraded_for_tests());
+            let contract_id = contract_backend.engine_compat_id_for_tests();
+            let delegate_id = delegate_backend.engine_compat_id_for_tests();
+            assert_ne!(contract_id, delegate_id);
+
+            let c_backend_ref = contract_backend.clone();
+            let d_backend_ref = delegate_backend.clone();
+            let mut contract_eng =
+                WasmtimeEngine::new_with_shared_backend(&cfg, false, contract_backend).unwrap();
+            let mut delegate_eng =
+                WasmtimeEngine::new_with_shared_backend(&cfg, false, delegate_backend).unwrap();
+            let c_bytes = valid_variant(variant_base);
+            let d_bytes = valid_variant(variant_base + 1);
+            contract_eng.compile_contract(&c_bytes).unwrap();
+            if mode == CompileIsolationMode::DryRun {
+                // DRY_RUN_MAX_INFLIGHT == 1 is shared across both engines, so wait
+                // for the contract dry-run slot before starting the delegate one.
+                c_backend_ref.wait_for_dry_runs_for_tests();
+            }
+            delegate_eng.compile(&d_bytes).unwrap();
+            if mode == CompileIsolationMode::DryRun {
+                d_backend_ref.wait_for_dry_runs_for_tests();
+            }
+            assert!(accepted_dir.join(file_name(contract_id)).exists());
+            assert!(accepted_dir.join(file_name(delegate_id)).exists());
+            drop(contract_eng);
+            drop(delegate_eng);
+            drop(c_backend_ref);
+            drop(d_backend_ref);
+
+            // Simulated restart: creating the contract backend first must keep
+            // `<delegate_id>.bin` via create_isolation's keep_engine_ids (in
+            // both hosted Enforce and DryRun modes), and both backends must
+            // reload their persisted accepted record (not rewrite empty).
+            let cfg2 = make_cfg();
+            let contract_backend_2 = WasmtimeEngine::create_backend_engine(&cfg2, time.clone())
+                .expect("contract backend 2");
+            assert!(
+                accepted_dir.join(file_name(delegate_id)).exists(),
+                "create_isolation must preserve the delegate accepted-modules file across \
+                 restarts (mode={mode:?}, metering={enable_metering})"
+            );
+            let delegate_backend_2 = contract_backend_2
+                .for_delegates(time.clone())
+                .expect("delegate backend 2");
+            assert_eq!(
+                contract_backend_2.isolation_accepted_len_for_tests(),
+                1,
+                "contract accepted record must reload after restart \
+                 (mode={mode:?}, metering={enable_metering})"
+            );
+            assert_eq!(
+                delegate_backend_2.isolation_accepted_len_for_tests(),
+                1,
+                "delegate accepted record must reload after restart \
+                 (mode={mode:?}, metering={enable_metering})"
+            );
+        }
     }
 }

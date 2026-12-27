@@ -230,7 +230,7 @@ struct SlotGuard<'a> {
 impl<'a> SlotGuard<'a> {
     fn try_reserve(slots: &'a AtomicUsize, cap: usize) -> Option<Self> {
         slots
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 (cur < cap).then_some(cur + 1)
             })
             .ok()
@@ -605,12 +605,12 @@ impl UserOpRateLimiter {
             inner: Arc::new(Inner {
                 op_rate,
                 op_burst,
-                op_buckets: Default::default(),
+                op_buckets: crate::util::compact_decision_dashmap(),
                 op_slots: AtomicUsize::new(0),
                 op_sweep: Mutex::new(SweepState::default()),
                 overflow_op_bucket: OverflowTokenBucket::new(op_burst, op_rate),
                 export_min_interval_secs,
-                last_export: Default::default(),
+                last_export: crate::util::compact_decision_dashmap(),
                 export_slots: AtomicUsize::new(0),
                 export_sweep: Mutex::new(SweepState::default()),
                 overflow_last_export: Mutex::new(None),

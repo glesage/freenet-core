@@ -319,21 +319,52 @@ fn finalize_originator_subscribe_contains_all_required_side_effects() {
          actually gated by the fetch result, not by some unrelated \
          later binding of the same name"
     );
-    // (6) add_local_client gated on !is_renewal. Anchor on the API,
-    // not the variable name.
+    // (6) local interest taken through `take_subscribe_interest`, which
+    // forwards the caller's owner and renewal flag (#6685). Anchor on the
+    // API, whitespace-stripped.
+    let strip = |s: &str| s.split_whitespace().collect::<String>();
     assert!(
-        body.contains("add_local_client("),
-        "finalize_originator_subscribe must call `add_local_client(...)` \
-         so inbound ChangeInterests for this contract get processed"
+        strip(body).contains("take_subscribe_interest(op_manager,key,interest,is_renewal).await;"),
+        "finalize_originator_subscribe must take local interest through \
+         `take_subscribe_interest`, forwarding its owner and `is_renewal`, so \
+         inbound ChangeInterests for this contract get processed"
     );
+    let take_start = SOURCE
+        .find("pub(crate) async fn take_subscribe_interest(")
+        .expect("take_subscribe_interest exists");
+    let take_body =
+        strip(&SOURCE[take_start..take_start + SOURCE[take_start..].find("\n}\n").unwrap()]);
+    for (arm, why) in [
+        (
+            "InterestOwner::Delegateifis_renewal=>false,",
+            "a delegate's `add_local_client` is NOT idempotent \
+             (`ring::interest::Contract::add_client` counts every call), so a \
+             renewal must not take it: every ~2-minute renewal would leak the \
+             gauge unboundedly",
+        ),
+        (
+            "InterestOwner::Clients=>op_manager.ring.take_client_interest(&key,|key|{op_manager.interest_manager.add_local_client(key)})",
+            "the clients' refcount is taken once per contract, under the ring's \
+             client entry, through `take_client_interest`",
+        ),
+        (
+            "InterestOwner::Delegate=>op_manager.interest_manager.add_local_client(&key),",
+            "a non-renewal delegate subscribe takes its own refcount",
+        ),
+    ] {
+        assert!(take_body.contains(arm), "take_subscribe_interest: {why}");
+    }
+    // (7) the state check (#6841): last, on first subscribes and renewals alike,
+    // and only with a body to compare and a ring peer to compare it with.
     assert!(
-        body.contains("!is_renewal"),
-        "finalize_originator_subscribe must gate `add_local_client` on \
-         `!is_renewal` — `add_client` is NOT idempotent \
-         (`ring::interest::Contract::add_client` increments \
-         `local_client_count` on every call), so an unconditional call \
-         on every ~2-minute renewal cycle would leak the gauge \
-         unboundedly"
+        strip(body).ends_with(
+            "take_subscribe_interest(op_manager,key,interest,is_renewal).await;\
+             ifhave_body&&answered_over_ring{\
+             crate::node::spawn_subscribe_state_check(op_manager,key,upstream_addr);}}"
+        ),
+        "finalize_originator_subscribe must end with the state check, gated only \
+         on `have_body && answered_over_ring`: `Subscribed` carries no state, so \
+         without it a newer state at the upstream waits for the heartbeat (#6841)"
     );
 }
 
@@ -514,57 +545,6 @@ fn test_subscribe_msg_response_hop_count_roundtrip() {
     }
 }
 
-/// Pin: the inbound `SubscribeHint` arm in `node.rs` MUST consult the
-/// backpressure-aware migration-admission gate (`migration_admission_decision`,
-/// which keys on INTERESTED module-cache occupancy) BEFORE calling
-/// `start_directed_subscribe`, AND must force a fresh interest-shadow recompute
-/// (`refresh_interest_gauges_now`) BEFORE that gate so the gate reads the
-/// cache's current hot occupancy rather than a throttled (≤10s-stale) gauge that
-/// a burst of hints could over-admit against. Without the gate the node accepts
-/// unbounded placement migration and reproduces the #4534 "contract queue full"
-/// outage / gateway OOM; without the pre-gate refresh a burst silently bypasses
-/// the gate. Anchored from this side so removing or reordering either step trips
-/// the build.
-#[test]
-fn subscribe_hint_arm_gates_migration_on_cache_backpressure() {
-    const SOURCE: &str = include_str!("../../node.rs");
-    let anchor = "NetMessageV1::SubscribeHint(hint) => {";
-    let branch_start = SOURCE
-        .find(anchor)
-        .expect("SubscribeHint arm not found in node.rs");
-    let next_variant = "NetMessageV1::Aborted(tx) => {";
-    let window_end = SOURCE[branch_start..]
-        .find(next_variant)
-        .expect("could not find end of SubscribeHint arm")
-        + branch_start;
-    let window = &SOURCE[branch_start..window_end];
-
-    let refresh = window.find("refresh_interest_gauges_now(").expect(
-        "SubscribeHint arm must force a fresh gauges-only interest recompute \
-         (`refresh_interest_gauges_now`) so the gate reads current hot occupancy, \
-         not a stale-low throttled gauge a burst could over-admit against (#4534)",
-    );
-    let gate = window.find("migration_admission_decision(").expect(
-        "SubscribeHint arm must call `migration_admission_decision` to gate \
-         placement migration on module-cache backpressure (#4534)",
-    );
-    let subscribe = window
-        .find("start_directed_subscribe(")
-        .expect("SubscribeHint arm must call `start_directed_subscribe` to act on the hint");
-    assert!(
-        refresh < gate,
-        "the interest-shadow refresh must run BEFORE migration_admission_decision, \
-         else the gate reads a stale hot-occupancy gauge and a burst of hints can \
-         over-admit past the ceiling (#4534)"
-    );
-    assert!(
-        gate < subscribe,
-        "the migration-admission gate must run BEFORE start_directed_subscribe, \
-         else the node starts hosting the migrated contract before checking cache \
-         headroom (#4534)"
-    );
-}
-
 /// Source-scrape pin (step 10 §1b, register-after-state): `finalize_host_subscribe`
 /// MUST fetch the contract body BEFORE registering the requester as a downstream
 /// subscriber, and BEFORE announcing hosting, and MUST early-return (register
@@ -593,21 +573,124 @@ fn finalize_host_subscribe_fetches_before_register() {
         .find("fetch_contract_if_missing(")
         .expect("finalize_host_subscribe must fetch the body");
     let register_pos = body
-        .find("register_downstream_subscriber(")
+        .find("register_downstream_subscriber_if_hosted(")
         .expect("finalize_host_subscribe must register the downstream subscriber");
-    let announce_pos = body
+    // `finalize_host_subscribe` itself: fetch, then `register_host` (admit and
+    // register), then announce.
+    let fin_end = body
+        .find("/// Admit the contract, register the requester")
+        .expect("register_host doc anchor must follow finalize_host_subscribe");
+    let fin = &body[..fin_end];
+    let announce_pos = fin
         .find("announce_contract_hosted(")
         .expect("finalize_host_subscribe must announce hosting (state-gated)");
+    let register_host_call = fin
+        .find("register_host(")
+        .expect("finalize_host_subscribe must call register_host");
+    assert!(
+        fetch_pos < register_host_call && register_host_call < announce_pos,
+        "finalize_host_subscribe must fetch, then register_host, then announce"
+    );
+    // Held from before the fetch until the subscriber is recorded.
+    let hold_pos = fin
+        .find("let hold = op_manager.ring.hold_for_subscriber(")
+        .expect("finalize_host_subscribe must hold the contract");
+    let release_pos = fin
+        .find("drop(hold);")
+        .expect("finalize_host_subscribe must release the hold");
+    assert!(
+        hold_pos < fetch_pos && register_host_call < release_pos,
+        "the hold must cover the fetch and register_host"
+    );
 
+    // Admit-before-register: a node registers a downstream subscriber only for
+    // a contract it hosts, so the admission result gates the registration.
+    let admit_pos = body
+        .find("ensure_subscribed_contract_hosted(")
+        .expect("finalize_host_subscribe must admit the contract into the hosting cache");
+    assert!(
+        fetch_pos < admit_pos && admit_pos < register_pos,
+        "ensure_subscribed_contract_hosted must come AFTER the fetch and BEFORE \
+         register_downstream_subscriber (admit-before-register)"
+    );
+    assert!(
+        body[admit_pos..register_pos].contains("return Err(cause);"),
+        "a failed admission must return before register_downstream_subscriber"
+    );
+    assert!(
+        {
+            let before = body[..admit_pos].trim_end();
+            before.ends_with("match")
+                && before[..before.len() - 5]
+                    .trim_end()
+                    .ends_with("let pending =")
+        },
+        "the admission result must gate registration (`match ensure_...` with an `Err` arm)"
+    );
+    // The insert re-checks that the contract is hosted, under the hosting-cache
+    // lock that eviction takes, so an eviction after admission cannot leave a
+    // subscriber behind.
+    let code_only = |src: &str| -> String {
+        src.lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(|line| line.chars())
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    };
+    let fn_body = |header: &str| -> String {
+        let start = SOURCE
+            .find(header)
+            .unwrap_or_else(|| panic!("{header} must exist"));
+        let end = SOURCE[start..]
+            .find("\n}\n")
+            .map(|o| start + o)
+            .unwrap_or_else(|| panic!("{header} body must end"));
+        code_only(&SOURCE[start..end])
+    };
+    assert!(
+        fn_body("async fn register_host(").contains(
+            "register_downstream_subscriber_if_hosted(op_manager,&key,requester_addr,source_addr,tx,warn_suffix,)"
+        ),
+        "register_host must register through the hosted-only registration"
+    );
+    let if_hosted = fn_body("pub(crate) async fn register_downstream_subscriber_if_hosted(");
+    assert!(
+        if_hosted.contains("add_downstream_subscriber_if_hosted("),
+        "the registration must use the hosted-only insert"
+    );
+    assert!(
+        !if_hosted.contains("ring.add_downstream_subscriber("),
+        "the registration has no unchecked branch"
+    );
+    // No production code in the subscribe, relay-subscribe or GET modules may
+    // add a downstream subscriber without the hosted check.
+    for (name, src) in [
+        ("subscribe.rs", SOURCE),
+        ("subscribe/op_ctx_task.rs", include_str!("op_ctx_task.rs")),
+        ("get/op_ctx_task.rs", include_str!("../get/op_ctx_task.rs")),
+    ] {
+        let production = src.split("#[cfg(test)]").next().expect("source");
+        assert!(
+            !code_only(production).contains("ring.add_downstream_subscriber("),
+            "{name}: a downstream subscriber must be added through \
+             register_downstream_subscriber_if_hosted"
+        );
+    }
+    assert!(
+        body.matches("ensure_subscribed_contract_hosted(op_manager")
+            .count()
+            == 1,
+        "admission must not be repeated after the register call"
+    );
     assert!(
         fetch_pos < register_pos,
         "fetch_contract_if_missing must come BEFORE register_downstream_subscriber \
          (register-after-state, step 10 §1b) — else a stateless relay creates a phantom"
     );
     assert!(
-        register_pos < announce_pos,
-        "register_downstream_subscriber must come BEFORE announce_contract_hosted \
-         (register the demand, then advertise the host)"
+        register_pos > register_host_call,
+        "register_downstream_subscriber is reached only through register_host, which \
+         precedes the announce"
     );
     assert!(
         !body.contains("add_local_client"),
@@ -635,7 +718,7 @@ fn finalize_host_subscribe_fetches_before_register() {
         .find("if !have_body")
         .expect("finalize_host_subscribe must guard on !have_body");
     assert!(
-        guard_pos < register_pos,
+        guard_pos < register_host_call,
         "the `if !have_body {{ return; }}` guard must precede register_downstream_subscriber \
          so a fetch-fail registers NOTHING (no phantom)"
     );

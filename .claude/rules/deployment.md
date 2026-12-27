@@ -31,6 +31,18 @@ Example (systemd):
 
 WHY: systemd counts unknown exit codes as failures. After N rapid restarts
 (e.g., intentional "update needed" exit), systemd permanently stops the service.
+
+The other supervisors carry the same exit-code contract in shell and must be
+updated with the unit: the runit `finish` script
+(crates/core/src/bin/commands/service/runit.rs), the OpenRC supervisor script
+(service/openrc.rs), the macOS launchd wrapper (service/macos.rs), and
+nix/freenet-node.sh.
+
+One deliberate difference: on exit 47 the systemd unit and the other wrappers
+never run `freenet update`, but the runit `finish` script and the OpenRC
+supervisor script (at their give-up cap) and install.sh's hand-run loop (at once) run it once before giving up, with
+FREENET_POST_STOP_EXIT_CODE set but empty, because a release can cause a 47
+itself (#6842). See `auto_update::EXIT_CODE_PORT_IN_USE`.
 ```
 
 ### WHEN implementing auto-update
@@ -47,10 +59,34 @@ binary, destroying the development environment.
 
 The GIT_DIRTY gate only covers a DIRTY tree. A CLEAN build that is not an
 official release but intentionally runs AHEAD of the latest release (e.g. the
-try.freenet.org from-source node) has GIT_DIRTY empty, so it is NOT gated — it
+web.freenet.org from-source node, formerly try.freenet.org) has GIT_DIRTY empty, so it is NOT gated — it
 would detect the newer published release and exit 42 in a loop. For that case,
 pass `--disable-auto-update` on that deployment's `ExecStart` (default is off,
 so release nodes are unaffected). See #4690.
+
+The flag reaches only `freenet network`, so the `freenet update` that every
+supervisor runs after the node exits learns it from a record in the updater
+state directory (`auto_update::AUTO_UPDATE_OPT_OUT_FILE`, #6664). It lists the
+binaries whose node runs with auto-update disabled (the flag or a dirty build).
+A node writes its entry only once it holds its client API port, and any
+flagless node start (`network`, `local`, bare `freenet`) removes it before
+argument parsing. Two starts are not recognised that early, a macOS app launch
+and a flag value that spells a subcommand (`--id update network`); for those
+the running node reconciles the entry once it holds its port, like every node
+does. That ordering matters in both directions: a start that loses to a
+running node (exit 43) or another process holding the port (exit 47) must not write, and a start that clap rejects (exit 2)
+must still clear. Only a supervisor-run update without `--force`
+honours the record; an absent, unreadable or corrupt record means not opted
+out. To clear a stale one, delete the file.
+
+A sibling record, `running_node.json` (#6700), lets the post-stop run skip
+counting a crash of a process that an install replaced while it ran. It only
+protects upgrades FROM a version that writes it; a missing, unknown,
+overwritten or unconsumable record counts the crash as before; and it is a
+hint, never authoritative: never use it to add a count, roll back, or decide
+anything else. Unlike the opt-out record it IS written by a start that later
+loses with exit 43 or 47 (it is written first so an early crash still finds one); exit 47 is deliberately excluded from systemd `SuccessExitStatus` (so conflicts surface as non-success, bounded by `StartLimitBurst=5`/`StartLimitIntervalSec=120` over ~1-2 min) and skipped by `ExecStopPost` (so it never runs `freenet update` or triggers rollback);
+that only drops the protection for the running instance, which then counts.
 
 There are THREE ways the gate is controlled, not two. The third is BUILD-TIME
 and is the easiest to set by accident:
@@ -81,6 +117,11 @@ only on a check that actually runs: the startup check claims AFTER its jitter,
 and the Windows/macOS run wrapper's crash-loop update (`crash_update_due`, at 3,
 6, 12, 24 and 48 consecutive failures, at most 10 minutes each) claims right
 before it runs `freenet update`. `freenet update` itself never claims (#6152).
+During an `"already in use"` port-conflict loop (not exit 43 or 47), both the
+in-process wrapper and the macOS launchd wrapper check on that same 3, 6, 12,
+24, 48 schedule with `FREENET_POST_STOP_EXIT_CODE=""` (`PostStopEnv::SupervisedNoCrash`),
+preserving `--disable-auto-update` and the supervised download budget without
+charging crash-loop probation (#6877).
 ```
 
 ### WHEN tightening security (sandbox, CSP, CORS)

@@ -627,7 +627,7 @@ fn test_streaming_get_through_relay() {
     const BASE_EPOCH_MS: u64 = 1577836800000;
     const RANGE_MS: u64 = 5 * 365 * 24 * 60 * 60 * 1000;
     GlobalSimulationTime::set_time_ms(BASE_EPOCH_MS + (SEED % RANGE_MS));
-    let mut sim = rt.block_on(async {
+    let sim = rt.block_on(async {
         let mut sim = SimNetwork::new(
             NETWORK_NAME,
             1, // gateways
@@ -642,15 +642,6 @@ fn test_streaming_get_through_relay() {
         sim.with_streaming_threshold(THRESHOLD);
         sim
     });
-    // This test asserts a streaming relay-forward hop fires (node 5 must relay
-    // to reach the storer). Placement migration (#4404) spreads the contract
-    // toward the requester, so the relay hop never runs and the
-    // RELAY_GET_STREAMING_FORWARD_COUNT assertion fails. The test exercises the
-    // relay-streaming mechanic, not placement, so pin migration OFF — don't
-    // rely on build-version gating, which flips ON on the v0.2.73 release
-    // branch where #4404 ships active.
-    sim.disable_placement_migration();
-
     let contract = SimOperation::create_test_contract(0xAB);
     let large_state = SimOperation::create_large_state(LARGE_STATE_SIZE, 0xAB);
     let contract_key = contract.key();
@@ -1347,15 +1338,6 @@ async fn setup_assembly_retry_network(name: &str, seed: u64, threshold: usize) -
     )
     .await;
     sim.with_streaming_threshold(threshold);
-    // The #4345 assembly-retry test hand-builds a cold-node → holder routing
-    // scenario. Placement migration (#4404) moves the contract toward the
-    // requester, disrupting that scenario (the injected assembly failure no
-    // longer drives the retry path under test). This helper feeds both the
-    // phase-1 and phase-2 sims, so pin migration OFF here — the test exercises
-    // assembly-retry mechanics, not placement, and must not rely on
-    // build-version gating (which flips ON on the v0.2.73 release branch where
-    // #4404 ships active).
-    sim.disable_placement_migration();
     sim
 }
 
@@ -1619,7 +1601,17 @@ fn test_streaming_get_retries_after_assembly_failure() {
 /// crash is scheduled twice; the runner settles each special op for 3 s),
 /// which is longer than the relay's 5 s assembly inactivity window, so its
 /// `assemble()` times out, as in CI run 34422250768. The crash lands
-/// `CRASH_AFTER` (400 ms) after the PUT, while the 1 MB stream is in flight.
+/// `CRASH_AFTER` (1 ms) after the PUT, while the 1 MB stream is in flight.
+///
+/// The gateway's first hop is native (simulations mark gateways native), and
+/// a native link zstd-compresses a stream and carries it in milliseconds: a
+/// repeating-pattern 1 MB state went out as about 1.3 KB and the whole PUT
+/// finished long before a crash 400 ms later (#6492). So the state is
+/// incompressible bytes and the crash comes 1 ms after the PUT, inside the
+/// native transfer (measured: at 1 ms and 3 ms the crash lands mid-stream,
+/// the relay's assembly times out 5 s later and is reported). The stall a
+/// native relay must notice is the same 5 s consumer gap
+/// (`quic_fragment_gap`), so the assertions are unchanged.
 ///
 /// History: the test used a single 3 s outage, chosen by a sweep of the crash
 /// offset, and relied on the transport's per-packet RTO backoff to stretch the
@@ -1642,8 +1634,9 @@ fn test_streaming_put_relay_stream_failure_is_reported_upstream() {
     const NETWORK_NAME: &str = "streaming-put-relay-failure";
     const THRESHOLD: usize = 1024;
     const LARGE_STATE_SIZE: usize = 1024 * 1024; // 1 MB, a long stream
-    // Where in the stream the gateway goes silent: while the stream is in flight.
-    const CRASH_AFTER: Duration = Duration::from_millis(400);
+    // Where in the stream the gateway goes silent: while the stream is in
+    // flight, which on a native link is the first few milliseconds.
+    const CRASH_AFTER: Duration = Duration::from_millis(1);
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1656,7 +1649,13 @@ fn test_streaming_put_relay_stream_failure_is_reported_upstream() {
 
     let gateway = NodeLabel::gateway(NETWORK_NAME, 0);
     let contract = SimOperation::create_test_contract(0x56);
-    let large_state = SimOperation::create_large_state(LARGE_STATE_SIZE, 0x56);
+    // Incompressible, so the stream stays 1 MB on the wire (see the doc).
+    let large_state = {
+        use rand::{RngCore, SeedableRng};
+        let mut bytes = vec![0u8; LARGE_STATE_SIZE];
+        rand::rngs::StdRng::seed_from_u64(SEED).fill_bytes(&mut bytes);
+        bytes
+    };
     let contract_key = contract.key();
     let put = || {
         ScheduledOperation::new(

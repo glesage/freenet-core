@@ -54,15 +54,17 @@ WHEN accepting a new connection (should_accept):
      DEFAULT_MIN_CONNECTIONS). Two-tier routing needs enough long links left
      after the 2-slot base-lattice reserve; below the network's own
      minimum-degree target a node can't sustain the structure. The gate reads
-     the built max (NetworkApiConfig::connection_limit().max: 64 by default
+     the built max (Config::connection_limit().max: 64 by default
      for regular peers, 200 for gateways, lowered to the QUIC connection cap
-     while the node may carry QUIC data, but never below
+     while the node may carry QUIC data, where non-gateway/non-hosted desktop
+     peers cap effective QUIC memory at 2 GiB / 80 connections, but never below
      min-number-of-connections), NOT the live connection count. On defaults
      that is at least 25, so production peers are active. The exception: an
      operator who set min-number-of-connections below 25 on a host under about
-     530 MiB (QUIC cap 24) runs below the floor with data on, and the lattice
-     turns itself off there. Otherwise the floor's job is to keep the sparse
-     simulation suite (configs top out at max=16) at its pre-lattice baseline;
+     530 MiB (QUIC cap 24; Desktop never raises a smaller host limit) runs below
+     the floor with data on, and the lattice turns itself off there. Otherwise
+     the floor's job is to keep the sparse
+     simulation suite (configs stay below max=25) at its pre-lattice baseline;
      production-scale sim tests (max=64 or gateway max=200) exercise the
      lattice.
      The single activation gate is nn_lattice_active_for(max_connections) /
@@ -255,6 +257,8 @@ The ISOTONIC estimators (isotonic_estimator.rs) REMAIN, in four routing roles
     (has_sufficient_routing_events reads the failure estimator's window)
   - below the gate, the "prefer untried peers" order: a peer with an entry in
     the failure estimator's per-peer EWMA map sorts after one without
+    (within each group, by distance scaled by 1 + the peer's packet-loss
+    cost, below)
   - the fallback for a TIMING stage without a hierarchical curve yet (timing
     stages need 30 samples; the failure stage is warm long before the gate
     opens), with the transfer-speed floor below
@@ -265,6 +269,68 @@ The ISOTONIC estimators (isotonic_estimator.rs) REMAIN, in four routing roles
     the reliability tile and request tabs, which count the failure window);
     and ConnectForwardEstimator (CONNECT) is an IsotonicEstimator of its own
 Do not remove them without replacing every role.
+
+PACKET LOSS (ring/link_quality.rs, #6663) is priced into routing on top of
+the estimators. Each QUIC path's 2 s PathReport records its sent and lost
+packets and smoothed RTT per peer into the node's LinkQuality table (keyed by
+the peer's socket address, sized 16 entries per max_connections, at least
+256; a Beta posterior with a 500-packet prior at 0.2% and a 15 min
+half-life; a tick whose RTT is at least 1.5x the path's minimum plus 5 ms is
+left out whether or not it lost packets, but never more than half of the
+path's recent packets, so loss that always comes with a raised RTT (Wi-Fi,
+cellular) still shows; that minimum is never forgotten, as for the
+transport's loss gate; it cannot tell self-caused queue loss from loss
+that comes with a raised RTT for other reasons, so it hides such loss on a path less than half
+queued and counts part of a large transfer's own loss on a quiet path (see
+link_quality.rs module docs); after an excluded tick, the next counted
+tick's losses beyond its own sends are not counted; the maintenance tick
+decays every entry with no sample since its last pass
+(`LinkQuality::age_idle`, ring clock), so one whose path stopped reporting
+fades with the half-life, and evicts by that ring time; transport timestamps
+of different paths are never compared; a sample more than 10 s behind its own
+entry's last is a restarted path clock, which clears that entry's verdict and
+re-anchors it). Router::loss_cost adds, never excludes:
+  - charged only above 2x the node's baseline (the median loss over its
+    measured links, set by the maintenance tick via set_loss_baseline) and
+    only with >= 1000 packets of evidence (LinkQuality::priced), so a peer
+    measured clean costs exactly what an unmeasured one does
+  - size from the Cubic loss-limited throughput thr(p) (RFC 8312 average
+    window): with a learned speed v, S/min(v,thr(p)) - S/min(v,thr(p_ref))
+    seconds on the SAME mean size S the transfer term uses (so S/v plus the
+    charge never rises with v), uncapped; without one, the extra transfer
+    time over p_ref on max(S, 64 KiB) divided by the response time (or RTT),
+    capped at 1 (LOSS_COST_UNITLESS_CAP)
+  - so routing ranks by `t + transfer + 3*t*p + loss_cost` past the gate,
+    `3*p + loss_cost` without timing (loss weighs at most a third of a
+    certain failure), and by distance * (1 + loss_cost) below the gate (a
+    lossy peer goes behind clean peers at most 2x as far, never farther:
+    GET and SUBSCRIBE have no strictly-closer filter, so an uncapped charge
+    could route away from the contract's closest host). Past the gate no
+    cost term is bounded by distance: the cost has no distance term, so
+    loss, like response time and failure, can rank a farther peer first.
+    link_loss_changed_picks_total counts every pick the charge changed,
+    farther or not
+  - counted per recorded decision: link_loss_priced_decisions_total (some
+    candidate charged) and link_loss_changed_picks_total (the charge changed
+    the first pick); link_loss_below_bar_links counts links measured but not
+    yet at 1000 packets, so "no loss" can be told from "not enough evidence"
+  - FREENET_ROUTING_LOSS_PRICING=0 switches routing's and topology's use of
+    loss off (default on, fail-safe parse, WARN at startup when off or
+    unrecognised); the table is still filled and reported
+Topology reads the same table (LossView): links lossy for 10 min of observed
+time (gaps over 10 s not counted) with losses in >= 3 distinct 2-minute
+windows (a tick counts only from 100 packets sent and 3 lost; the windows
+are forgotten once the latest is 10 min old), over 1% (exit 0.6%) and
+over 2x the baseline, are preferred as the victim of a drop or swap topology
+makes for its own reasons (never a protected nearest-neighbour edge). Loss
+alone never starts a replacement: one aimed at the lossy peer's location
+would usually reconnect to that same peer. link_loss_victims_total counts
+only the choices the preference changed. With half or more of the measured
+links lossy, or fewer than 4 measured, the loss is taken as this node's own
+link and no link is preferred. A link with no sample for 10 min of ring
+time (plus up to one maintenance tick) has no verdict. Windows count only
+in order (a late sample stamped in an earlier window adds none). Eviction
+from the table is by ring time without a sample, then least evidence.
 
 WHEN touching the router:
   → router/golden_replay.rs pins routing decisions bit for bit to the last
@@ -285,8 +351,11 @@ WHEN touching the router:
         candidate: a floor relative to the curve at each candidate's own
         distance reordered peers across distances (the curve falls with
         distance, the additive per-peer adjustment does not), and one relative
-        to the curve's minimum tied real estimates because the curve
-        extrapolates toward zero. Pinned by
+        to the curve's minimum tied real estimates. Since #6643 the fit holds
+        its far edge instead of extrapolating to zero (transfer-speed
+        estimators only), so the floor no longer backstops the curve itself;
+        it stays for the per-peer adjustment path, where curve plus an
+        additive adjustment can still be non-positive. Pinned by
         a_degenerate_isotonic_transfer_speed_is_floored and the
         a_floored_transfer_speed_* ranking tests; golden_replay skips the
         decisions it changes (golden/degenerate.txt). A floored peer sorts
@@ -358,11 +427,14 @@ WHEN touching the router:
     keep in mind: an offline tool CANNOT reproduce the router's order among
     candidates that all clamp, because the unbounded value is recorded
     nowhere; and recomputing expected_total_time from the recorded
-    failure_probability reproduces it only to within the slope.
+    failure_probability reproduces it only to within the slope, and only for
+    a peer with no packet-loss charge (loss_cost is in expected_total_time
+    but is not in the recorded prediction, the dataset or telemetry).
   → Do NOT write that a contract-level change "cannot change which peer is
     picked". A quantity common to every candidate cannot reorder the
     candidates' failure PROBABILITIES, but routing ranks by
-    `t + transfer + 3*t*p`, so a common change of `d` moves candidate i's cost
+    `t + transfer + 3*t*p` (plus a per-peer `loss_cost`, which a contract
+    term does not touch), so a common change of `d` moves candidate i's cost
     by `3*t_i*d`, which differs across candidates whose response times differ.
     See hierarchical.rs, "Contract term", and
     a_shared_contract_effect_reweights_peers_that_differ_in_response_time.
@@ -529,6 +601,51 @@ shared handle_peer_interests_hashes helper):
     downstream map is still load-bearing for UPDATE forwarding through chain
     hops; the fix is fetch-then-register, not never-register and not
     repair-or-drop.
+  → admit-before-register: the downstream subscriber is registered only for a
+    contract that is in the hosting cache. finalize_host_subscribe fetches,
+    admits (ensure_subscribed_contract_hosted, which returns the pending
+    formation or an UnadmittedCause: lane overload, cannot host, evicted),
+    then registers; the registration itself re-checks hosting under the
+    hosting-cache lock that eviction takes (add_downstream_subscriber_if_hosted),
+    so a contract evicted since admission gains no subscriber. A refused
+    admission registers nothing. A requester not answered yet gets the
+    fetch-failure answer; one behind a forwarded SUBSCRIBE already has
+    Subscribed. Either way its next renewal retries. A local-hit SUBSCRIBE
+    requires state AND code (has_contract_for_relay treats state without code
+    as Missing and the request routes onward). The relay GET paths register a subscribe=true
+    requester through the same hosted-only call, after the hosting step; that
+    check is on hosting, not code. Never add a downstream subscriber through
+    ring.add_downstream_subscriber (test-only); pins in subscribe/tests.rs and
+    the GET and subscribe drivers forbid it.
+  → hold-until-registered: finalize_host_subscribe (the forwarded and recovery
+    SUBSCRIBE paths) takes ring.hold_for_subscriber before it fetches and drops
+    it once the registration has run. Until then eviction ranks the contract as
+    downstream-subscribed (eviction_tier in hosting/cache.rs), so a node at its
+    Tier-0 limit does not evict it in the gap, when the requester of a forwarded
+    SUBSCRIBE has already been told Subscribed. At most 512 contracts are
+    protected at once, each for at most 5 s from the first of the overlapping
+    SUBSCRIBEs for it (later ones do not extend it); past the cap there is no
+    hold and the contract can be evicted. A hold is not demand: it changes no
+    subscriber count and never makes a contract contract_in_use. Inside the
+    hosting cache, rank a contract with eviction_tier, never with
+    SubscriptionTier::from_counts, except to decide whether a victim had
+    subscriptions to tear down (evict_victims). Not covered: a local-hit
+    SUBSCRIBE, which registers before it replies and otherwise routes onward,
+    and a relayed GET with subscribe=true, which has the same gap (clients'
+    GETs no longer set the flag on the wire).
+  → in_use_unhosted_contracts (router snapshot and OTLP) gauges contracts with a
+    downstream subscriber that are not in the hosting cache, and
+    subscribe_unadmitted_{lane_overload,cannot_host,evicted}_total count
+    requests that ended unregistered. The gauge should read 0; a persistent
+    non-zero value means a registration path bypassed admission.
+  → subscription_leases_lapsed_total and subscription_renewals_deferred_total
+    (router snapshot and OTLP, #5564) count leases that expired while a client
+    or a strictly farther downstream still needed them, and eligible renewals a
+    tick left for the next one. Rising together, the batch is too small: either
+    the per-tick cap (Ring::MAX_RECOVERY_ATTEMPTS_PER_INTERVAL) is too low, or
+    the event loop is congested and cut it (WARN "Notification channel"), in
+    which case do NOT raise the cap. Lapses alone: renewals fail, find no other
+    host, or the node is disconnected.
 ```
 
 ### Cleanup Exemptions Must Be Bounded
@@ -543,9 +660,10 @@ Any condition that exempts an entry from garbage collection
      dropped task) triggers it.
 
 A condition the entry can renew for itself does not bound it.
-A connection held open indefinitely is not yet bounded (#5922); an
-entry bounded only by connection close inherits that gap, and should
-say so where it is defined.
+A peer connection held open indefinitely is not yet bounded (#5922
+bounded only unresponsive client WebSockets); an entry bounded only by
+connection close inherits that gap, and should say so where it is
+defined.
 
 Unbounded exemptions create permanent GC blind spots.
 
@@ -560,7 +678,8 @@ CORRECT:
 ```
 
 **Audit targets:**
-- All `prune_connection` / `drop_connection` call sites — verify all related maps are cleaned up
+- All `prune_connection` / `drop_connection` call sites — verify all related maps are cleaned up; live transport teardown routes through `prune_connection_for_teardown` (`connection_lifecycle.rs`), which delegates unpromoted transports (`!entry.promoted`) sitting over a pre-existing ghost to `Ring::prune_unpromoted_transport` so only the transport's own address-keyed state (dashboard, transient slot, readiness mark, silence record, tracked txs) is cleaned up while the ghost stays intact for `ghost_sweep` under its real key; lifecycle checks on an open transport must distinguish `is_in_ring_for_this_conn` (`entry.promoted && cm.is_in_ring`) from raw `cm.is_in_ring`
+- `remove_ghost`, `release_failed_dial` and `replace_ring_entry_at` (`p2p_protoc/ghost_sweep.rs`, #6666, #6686) — the paths that remove a ring entry with no transport (`replace_ring_entry_at`, called from `handle_successful_connection` and `promote_existing_connection`, calls `prune_ghost` directly and skips the `GhostBlocker` checks by design because the arriving connection owns the address): verify `remove_ghost` still goes through `Ring::prune_connection` plus inline orphaned-transaction wake, unready broadcast, and peer-state forget; verify `replace_ring_entry_at` goes through `Ring::prune_replaced_ghost` (preserving the arriving transport's transient slot, dashboard entry, and per-address wire byte totals), wakes orphaned transactions inline, defers `became_unready` across promotion (suppressing a net-zero flap and flushing via `flush_deferred_ready_state` on refusal), and keeps the old key's neighbour state only when bound to an open transport elsewhere (`KeyBound`); and verify every path acts on the exact address only and every `GhostBlocker` still ends on its own
 - All `retain()` / sweep loops: verify exemption conditions are bounded (TTL, absolute age, or a lifecycle event)
 - `ConnectionManager` fields — verify each map has a documented cleanup owner
 
@@ -605,6 +724,20 @@ Concrete cases in this crate:
   `cleanup_contract_if_no_interest` → `unindex_contract_hash` in the
   window between guard drop and indexing. See PR #4129 (introduced the
   race) and PR #4171 (restored the discipline).
+- `Ring::take_client_interest` calls `InterestManager::add_local_client`
+  while holding the ring's `client_subscriptions` entry guard, so the
+  WebSocket clients' single interest refcount is taken only while a client
+  is registered and cannot be handed back by the last client's removal
+  before it is taken (#6685). The order is `client_subscriptions`, then the
+  interest manager's maps; the interest manager never reaches back into the
+  ring, so keep it that way. Client interest is held once per contract,
+  never once per subscribe op: take it only through
+  `subscribe::take_subscribe_interest` and release only what the ring hands
+  back: `released_interests` (disconnect), `released_interest` (unsubscribe)
+  and `client_interest_count` (eviction teardown,
+  `teardown_evicted_in_use_contract`, which clears the hold with the clients).
+  The take records the hold even when `add_local_client` returns false (the
+  node was already interested): the refcount was still counted.
 
 Audit grep when adding a new method that touches multiple DashMaps:
 - Identify the primary map whose presence is the source of truth for
@@ -681,11 +814,70 @@ desired_location, so the joiner's targeting takes effect:
     peers precisely to force this)
   - a relay that has already forwarded MUST NOT also accept at terminus
     (the double-accept bug)
+  - address scope (#6378, ScopeFilter), at a relay with a PUBLIC own address
+    (is_non_global_observed_ip classifies): a public joiner is routed only
+    to neighbours seen on public addresses; a joiner seen on a private
+    address is NEVER forwarded (under hairpin NAT its address is the
+    router's, with a port only this relay's flow maps); a private joiner
+    address that an upstream seen on a PUBLIC address filled in is refused
+    before routing. A rejected PRIVATE joiner carries
+    RejectReason::JoinerOutOfScope; a public joiner keeps the topology reason.
+    Exception to "terminus near the target": a PRIVATE joiner makes THIS
+    relay its terminus (accept if should_accept allows, else reject with
+    JoinerOutOfScope); a PUBLIC joiner whose only closer neighbours are
+    private makes it the terminus too: accept if should_accept allows, else
+    route uphill over in-scope neighbours (topology reasons on reject).
+    A relay without a public own address (LAN, loopback, every simulation)
+    applies no scope rule.
 
 WRONG: gateway/early relays accepting regardless of distance to the target.
 WHY:   the connection lands wherever the request passed through, so the
        joiner's gap-targeted desired_location is ignored.
-See: RelayState::step in operations/connect.rs
+See: RelayState::handle_request in operations/connect.rs
+
+EXCEPTION (#6247, #6735): a joiner no acceptor can reach or whose downstream
+relays are all full. The FIRST hop (the joiner is its upstream and it holds a
+transport at the joiner's address) takes the joiner itself, away from the
+target, once the joiner has UNREACHABLE_JOINER_MIN_REPORTS (3) failure reports
+within 10 minutes, counted across the joiner's transactions:
+  - #6247 (`ConnectFailed`): only for ConnectFailed reports naming an acceptor
+    whose answer this relay passed upstream, one report per answer
+    (RelayedAcceptors, RelayState::accept_unreachable_joiner).
+  - #6735 (`Rejected`): at most one report per failed transaction (when all
+    retry hops and normal terminus acceptance are exhausted, right before
+    sending Rejected upstream), only when at least one real (non-synthetic)
+    downstream Rejected arrived, no Response was already relayed in that
+    transaction, the request arrived with non-degenerate routing budgets
+    (`ttl >= max_ttl.min(MIN_REJECTED_FALLBACK_TTL)` where
+    `MIN_REJECTED_FALLBACK_TTL = 5` and `ttl >= 2`, plus
+    `uphill_budget >= MIN_REJECTED_FALLBACK_UPHILL_BUDGET` = 4), and its
+    incoming `visited` bloom filter was sparse
+    (`<= MAX_REJECTED_FALLBACK_VISITED_BITS`, 40 bits: `own` + `gateway` + up
+    to ~8 failed dials; this excludes both crafted dense filters and
+    well-connected peers with `>= 10` connections in `initial_join_procedure`).
+    Note: peers with 1..8 connections still in `initial_join_procedure` below
+    `min_connections` can still reach an unconnected gateway with a sparse
+    filter and cannot be distinguished from 0-connection joiners without an
+    untrusted wire claim.
+Any node can be a first hop; on a gateway it is the common case. Not counted
+for a joiner that is already this node's ring peer (`location_for_peer` skips
+maintenance `acquire_new` / `LatticeProbe` CONNECTs). Both paths share one
+report table (1024 entries max, evicting the oldest entry of the largest
+non-loopback source first with deterministic oldest-timestamp tie-breaking so
+one port-cycling IP cannot evict honest reports) and one admission gate
+(`ConnectionManager::should_accept_first_hop_fallback`, with per-cause counters
+and logs): no topology filter, at most 3/4 of max_connections (open + pending),
+at most 2 per source (IPv4 address or IPv6 /48; loopback exempt) both
+live+pending AND admitted per 10-minute window (so one host cycling disconnects
+cannot exhaust the global rate cap, and a real non-loopback CGNAT burst admits
+at most 2 peers per IPv4 via this path), at most max_connections/10 total
+admissions per 10 minutes (with `RepeatedRejected` capped at `(rate_cap / 2).max(1)`
+so saturation traffic cannot starve `#6247` strict-NAT joiners), and operator
+blocklist. Do not raise the report threshold without evidence that stranded
+joiners produce more reports (the observed #6247 case produced about 5 before
+its gateway dropped it), and do not widen this to non-first hops: most joiners
+fail some punches or rejections and still connect elsewhere, which the rate
+and fill bounds absorb.
 ```
 
 ## Common Patterns

@@ -145,6 +145,7 @@
 pub(crate) mod bounded;
 pub(crate) mod inbound;
 pub(in crate::transport) mod pacer;
+pub(crate) mod transfer;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -185,6 +186,7 @@ pub(crate) use inbound::{InboundShort, InboundStreamArrival};
 #[cfg(test)]
 pub(crate) use route::STALLED_SENDS_LIMIT;
 pub(crate) use route::{NextStep, QuicSendEvent, QuicSendResult, SendKind};
+pub(crate) use transfer::PathFigures;
 
 /// Application error codes a receiver stops a stream with (STOP_SENDING),
 /// and the sender sees as [`QuicSendError::Stopped`]. Range `0x10..=0x1f`,
@@ -569,6 +571,17 @@ quic_outcomes! {
         /// (`budget::ConnMeter::throttled_since`); stopped
         /// (`stop_code::EVICTED`), and not counted as an idle or age eviction.
         ThrottledPastAge => "throttled_past_age",
+        /// A stream fell below its minimum progress rate
+        /// (`peer_connection::streaming::stream_below_floor`) after the
+        /// buffer budget throttled the connection during its life; stopped
+        /// (`stop_code::EVICTED`), and not counted as `EvictedBelowRate` nor
+        /// blamed on the peer.
+        ThrottledBelowRate => "throttled_below_rate",
+        /// A stream received no byte for `inbound::THROTTLED_IDLE_PERIODS`
+        /// idle periods while the buffer budget was throttling the
+        /// connection; stopped (`stop_code::EVICTED`). A throttle slows a
+        /// stream; it does not explain one that has stopped (#6607).
+        ThrottledIdle => "throttled_idle",
         /// The peer's stream limit doubled with load (`inbound::StreamLimit`).
         StreamLimitRaised => "stream_limit_raised",
     }
@@ -732,6 +745,18 @@ impl QuicPathStats {
     }
 }
 
+/// Shared handle through which a QUIC receive task notifies the node's
+/// `InboundStreamRegistry` when an inbound stream is refused or fails before
+/// registration. Populated when the owning connection attaches its registry.
+pub(in crate::transport) type SharedInboundStreamSink = Arc<
+    parking_lot::RwLock<
+        Option<(
+            std::net::SocketAddr,
+            Arc<dyn crate::transport::InboundStreamRegistry>,
+        )>,
+    >,
+>;
+
 /// Where the paths of one UDP session deliver data. The session holds these for
 /// its lifetime and each path it builds takes a clone, so a message that arrived
 /// before its path ended is still delivered. A reader still waiting for room
@@ -740,6 +765,7 @@ impl QuicPathStats {
 pub(in crate::transport) struct QuicDataSenders {
     shorts: mpsc::Sender<InboundShort>,
     streams: mpsc::Sender<InboundStreamArrival>,
+    refused_streams: SharedInboundStreamSink,
 }
 
 /// The receiving ends of [`QuicDataSenders`], held by the connection's `recv`.
@@ -748,6 +774,7 @@ pub(in crate::transport) struct QuicDataSenders {
 pub(in crate::transport) struct QuicDataInbox {
     pub(in crate::transport) shorts: mpsc::Receiver<InboundShort>,
     pub(in crate::transport) streams: mpsc::Receiver<InboundStreamArrival>,
+    pub(in crate::transport) refused_streams: SharedInboundStreamSink,
 }
 
 /// The data channels of one UDP session.
@@ -758,12 +785,18 @@ pub(in crate::transport) fn data_channels() -> (QuicDataSenders, QuicDataInbox) 
 fn channels_of(short_capacity: usize, stream_capacity: usize) -> (QuicDataSenders, QuicDataInbox) {
     let (shorts_tx, shorts) = mpsc::channel(short_capacity);
     let (streams_tx, streams) = mpsc::channel(stream_capacity);
+    let refused_streams: SharedInboundStreamSink = Arc::new(parking_lot::RwLock::new(None));
     (
         QuicDataSenders {
             shorts: shorts_tx,
             streams: streams_tx,
+            refused_streams: refused_streams.clone(),
         },
-        QuicDataInbox { shorts, streams },
+        QuicDataInbox {
+            shorts,
+            streams,
+            refused_streams,
+        },
     )
 }
 
@@ -818,6 +851,8 @@ impl From<quinn::WriteError> for QuicSendError {
 /// task; streams still being received are then cancelled.
 pub(crate) struct QuicPath {
     connection: QuicConnection,
+    /// Reads the connection's figures for transfer telemetry.
+    figures: transfer::FiguresSource,
     stats: Arc<QuicPathStats>,
     receive: tokio::task::JoinHandle<()>,
     /// Sends this side reset; closes the connection past the limit.
@@ -872,6 +907,10 @@ pub(crate) struct QuicPath {
     udp_fallback: bool,
     /// Send timeouts while nothing is acknowledged ([`route::StallCount`]).
     stall: parking_lot::Mutex<route::StallCount>,
+    /// When the path was built, on the path's clock: the stall close reports
+    /// the path's age, which tells a path that never worked from one that
+    /// stopped.
+    built_at: u64,
     /// Set while the acknowledgement watch sees a dark episode
     /// (`recycle::WatchShared::dark`), read by the stall close.
     dark: Arc<std::sync::atomic::AtomicBool>,
@@ -982,8 +1021,13 @@ impl QuicPath {
         windows: Option<&Arc<super::budget::QuicBudget>>,
     ) -> (Self, QuicInbound) {
         let (data, inbox) = channels_of(limits.short_capacity, limits.stream_capacity);
-        let (path, controls) = Self::with_budget(connection, time, limits, budget, data, windows);
-        let QuicDataInbox { shorts, streams } = inbox;
+        let (path, controls) =
+            Self::with_budget(connection, time, limits, budget, data, windows, None);
+        let QuicDataInbox {
+            shorts,
+            streams,
+            refused_streams: _,
+        } = inbox;
         (
             path,
             QuicInbound {
@@ -1037,6 +1081,7 @@ impl QuicPath {
         budget: SharedInboundBudget,
         data: QuicDataSenders,
         windows: Option<&Arc<super::budget::QuicBudget>>,
+        link_quality: Option<&Arc<crate::ring::link_quality::LinkQuality>>,
     ) -> (Self, mpsc::Receiver<Bytes>) {
         let sleeper: Sleeper = {
             let time = time.clone();
@@ -1079,6 +1124,10 @@ impl QuicPath {
         // connection at `config::INITIAL_UNI_STREAMS`), raised with load up
         // to `MAX_UNI_STREAMS`, less one per one-packet Short waiting for room
         // (`inbound::StreamLimit`).
+        // One figures source per connection, shared by the receiver and the
+        // sends, so both count the same live transfers (`concurrent_peak`).
+        let figures = transfer::FiguresSource::of(&connection);
+        receiver.set_figures(figures.clone());
         if limits.accept_data {
             receiver.set_stream_limit(
                 connection.inner().clone(),
@@ -1146,7 +1195,8 @@ impl QuicPath {
                 at_end: ended_as_data_path.clone(),
             },
         )
-        .with_read(read_ranges);
+        .with_read(read_ranges)
+        .with_link_quality(link_quality.cloned());
         #[cfg(test)]
         {
             report.panic_once_bucketed = limits.panic_in_watch;
@@ -1179,6 +1229,7 @@ impl QuicPath {
         ));
         (
             Self {
+                figures,
                 connection,
                 stats,
                 receive,
@@ -1201,6 +1252,7 @@ impl QuicPath {
                 ended_as_data_path,
                 udp_fallback: limits.effective_udp_fallback(),
                 stall: parking_lot::Mutex::new(stall),
+                built_at,
                 dark,
                 long_dark_at,
                 quiet: Arc::default(),
@@ -1346,6 +1398,21 @@ impl QuicPath {
         self.connection.peer_key()
     }
 
+    /// The path's congestion figures now, for a transfer's telemetry
+    /// (`peer_connection::quic_send`): quinn's smoothed and minimum RTT,
+    /// window, packet and frame counts, the cap's holds, and the
+    /// controller's acknowledgement counts and gate verdicts
+    /// ([`PathFigures`]). `None` once quinn may be poisoned (a panic in its
+    /// driver), when nothing more may call it.
+    pub(crate) fn figures(&self) -> Option<PathFigures> {
+        self.figures.figures()
+    }
+
+    /// What reads the path's figures, for a send's [`transfer::TransferWatch`].
+    pub(crate) fn figures_source(&self) -> &transfer::FiguresSource {
+        &self.figures
+    }
+
     /// The receive side's counters.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn stats(&self) -> &QuicPathStats {
@@ -1411,8 +1478,10 @@ impl QuicPath {
     /// An estimate, from below, of the gap the receiver of a stream sent on
     /// this path allows between two pieces before it gives up:
     /// [`quic_fragment_gap`] of the path's minimum round trip, under the idle
-    /// limit every reader uses. A pipe into this path waits on its source no
-    /// longer than this. The receiver times its gap from its own smoothed
+    /// limit every reader uses. Once opened, a pipe into this path waits on its
+    /// source between chunks no longer than this (before chunk #1 opens the
+    /// outbound stream, it waits up to the source's `fragment_gap_limit`). The
+    /// receiver times its gap from its own smoothed
     /// round trip; this end's smoothed round trip also carries its own
     /// queueing, so it can sit above the receiver's, and the minimum is used
     /// instead. That errs short, which costs at most a pipe dropped early
@@ -2003,7 +2072,8 @@ impl QuicPath {
     /// [`Self::send_stream_bounded`] does, and tells `observer` the same.
     ///
     /// Waits for the first chunk before anything else, for as long as
-    /// [`SendDeadlines::source_gap`] (or `gap`) and `total` allow, so a source that has nothing
+    /// [`SendDeadlines::first_chunk_gap`] (falling back to `source_gap` / `gap`)
+    /// and `total` allow, so a source that has nothing
     /// yet holds no permit and no stream. `open` runs from when it arrives;
     /// `total` counts the wait. A wait that runs out or a connection lost
     /// during it is [`SendFailure::NotOpened`]. A source that ends or fails
@@ -2032,7 +2102,7 @@ impl QuicPath {
         let started = time.now_nanos();
         let connection = self.connection.inner();
         let wait = deadlines
-            .gap_for(true)
+            .first_chunk_gap()
             .map_or(deadlines.total, |gap| gap.min(deadlines.total));
         // Biased: an unbiased select takes its first arm from tokio's runtime RNG, which a
         // simulation does not seed (see `every_quic_select_is_biased`). A single turn, so nothing
@@ -2107,6 +2177,18 @@ impl QuicPath {
                 None => {
                     source_wait.waiting_on_source(true);
                     let item = send.race(chunks.next()).await;
+                    // Refresh `last_step` before clearing `on_source` when a
+                    // non-empty chunk arrived from the source. Doing so before
+                    // `waiting_on_source(false)` ensures `bounded_send` never
+                    // wakes against a stale pre-wait timestamp when `source_gap`
+                    // exceeds `gap`, and gives `SendProgress::time_left` a fresh
+                    // gap for pacing the write (#5643). Empty chunks are
+                    // excluded so an adversarial source cannot reset inactivity.
+                    let got_non_empty_chunk =
+                        matches!(&item, Ok(Some(Ok(chunk))) if !chunk.is_empty());
+                    if got_non_empty_chunk {
+                        source_wait.step();
+                    }
                     source_wait.waiting_on_source(false);
                     item?
                 }
@@ -3664,7 +3746,7 @@ impl AckWaits {
         let limit = this.limit.load(Ordering::Relaxed);
         let entered = this
             .waiting
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |waiting| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |waiting| {
                 (waiting < limit).then_some(waiting + 1)
             })
             .is_ok();

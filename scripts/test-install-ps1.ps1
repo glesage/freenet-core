@@ -9,6 +9,8 @@
 #      legacy pre-0.2.131 with and without verified ed25519 manifest, HashMismatch, real cmdlet)
 #   5. Verify-ExtractedVersion and Invoke-NativeCommand (matching, benign stderr under Stop,
 #      mismatching/replayed version, non-zero exit, unparseable output)
+#   6. Resolve-VersionFromReleaseUrl and Get-LatestFreenetVersion (redirect-first, API fallback)
+#   7. Invoke-DownloadFile and $ProgressPreference scoping (PS 5.1 download speedup without caller leak)
 #
 # Usage:
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-install-ps1.ps1
@@ -459,6 +461,233 @@ try {
     Assert-ErrContains "version bind: unparseable --version output fails closed" "expected '0.2.170'" {
         Verify-ExtractedVersion -BinaryPath $cmdGarbage -ExpectedVersion "0.2.170"
     }
+
+    # -- 6. Resolve-VersionFromReleaseUrl & Get-LatestFreenetVersion ---
+
+    Assert-Eq "release redirect: parses standard tag with leading v" "0.2.174" (
+        Resolve-VersionFromReleaseUrl -Url "https://github.com/freenet/freenet-core/releases/tag/v0.2.174"
+    )
+    Assert-Eq "release redirect: parses prerelease with query/fragment/slash" "0.2.174-rc.1" (
+        Resolve-VersionFromReleaseUrl -Url "https://github.com/freenet/freenet-core/releases/tag/0.2.174-rc.1/?a=1#top"
+    )
+    Assert-Eq "release redirect: parses build metadata with surrounding whitespace" "0.2.174+build1" (
+        Resolve-VersionFromReleaseUrl -Url "  https://github.com/freenet/freenet-core/releases/tag/v0.2.174+build1`r`n"
+    )
+    Assert-Eq "release redirect: rejects /releases/latest" $null (
+        Resolve-VersionFromReleaseUrl -Url "https://github.com/freenet/freenet-core/releases/latest"
+    )
+    Assert-Eq "release redirect: rejects unrelated repo" $null (
+        Resolve-VersionFromReleaseUrl -Url "https://github.com/evil/freenet-core/releases/tag/v1.0.0"
+    )
+    Assert-Eq "release redirect: rejects non-HTTPS URL" $null (
+        Resolve-VersionFromReleaseUrl -Url "http://github.com/freenet/freenet-core/releases/tag/v0.2.174"
+    )
+    Assert-Eq "release redirect: rejects double-v prefix" $null (
+        Resolve-VersionFromReleaseUrl -Url "https://github.com/freenet/freenet-core/releases/tag/vv0.2.174"
+    )
+    Assert-Eq "release redirect: rejects non-semver tag" $null (
+        Resolve-VersionFromReleaseUrl -Url "https://github.com/freenet/freenet-core/releases/tag/not-a-version"
+    )
+    Assert-Eq "release redirect: rejects traversal/nested tag" $null (
+        Resolve-VersionFromReleaseUrl -Url "https://github.com/freenet/freenet-core/releases/tag/v0.2.174/extra"
+    )
+    Assert-Eq "release redirect: rejects empty string" $null (
+        Resolve-VersionFromReleaseUrl -Url ""
+    )
+    Assert-Eq "release redirect: rejects null" $null (
+        Resolve-VersionFromReleaseUrl -Url $null
+    )
+
+    # Loopback HTTP stub exercising Get-LatestFreenetVersion end-to-end on both
+    # Windows PowerShell 5.1 (.NET Framework) and PowerShell 7 (.NET Core).
+    function Invoke-OneShotHttpServer {
+        param([string]$RawResponse)
+        $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $listener.Start()
+        $port = $listener.LocalEndpoint.Port
+        $ps = [powershell]::Create()
+        $ps.AddScript({
+            param($L, $Resp)
+            try {
+                $client = $L.AcceptTcpClient()
+                try {
+                    $client.ReceiveTimeout = 2000
+                    $stream = $client.GetStream()
+                    $buf = New-Object byte[] 2048
+                    $reqText = ""
+                    while ($reqText -notmatch "`r`n`r`n") {
+                        $n = $stream.Read($buf, 0, $buf.Length)
+                        if ($n -le 0) { break }
+                        $reqText += [System.Text.Encoding]::ASCII.GetString($buf, 0, $n)
+                    }
+                    $bytes = [System.Text.Encoding]::ASCII.GetBytes($Resp)
+                    $stream.Write($bytes, 0, $bytes.Length)
+                    $stream.Flush()
+                } finally {
+                    $client.Close()
+                }
+            } catch [System.Net.Sockets.SocketException] {
+                # Expected if the test stops the listener before a client connects.
+            } catch [System.ObjectDisposedException] {
+                # Expected if the listener is disposed during teardown.
+            } finally {
+                $L.Stop()
+            }
+        }).AddArgument($listener).AddArgument($RawResponse) | Out-Null
+        $handle = $ps.BeginInvoke()
+        return @{ Port = $port; PS = $ps; Handle = $handle; Listener = $listener }
+    }
+
+    function Stop-OneShotHttpServer {
+        param($Srv)
+        try { $Srv.Listener.Stop() } catch {}
+        try { $Srv.PS.EndInvoke($Srv.Handle) | Out-Null } catch {}
+        $Srv.PS.Dispose()
+    }
+
+    $script:apiCalls = 0
+    $script:mockApiTag = "v0.2.173"
+    $script:mockApiThrow = $false
+    function Invoke-RestMethod {
+        param($Uri, $Headers)
+        $script:apiCalls++
+        if ($script:mockApiThrow) {
+            throw "HTTP 403 rate limit exceeded"
+        }
+        return [pscustomobject]@{ tag_name = $script:mockApiTag }
+    }
+
+    try {
+        # (a) Valid 302 redirect returns version directly without calling Invoke-RestMethod.
+        $srv = Invoke-OneShotHttpServer "HTTP/1.1 302 Found`r`nLocation: https://github.com/freenet/freenet-core/releases/tag/v0.2.174`r`nContent-Length: 0`r`nConnection: close`r`n`r`n"
+        try {
+            $script:apiCalls = 0
+            $got = Get-LatestFreenetVersion -LatestUrl "http://127.0.0.1:$($srv.Port)/releases/latest" -ApiUrl "http://127.0.0.1:1/unused"
+            Assert-Eq "Get-LatestFreenetVersion: 302 redirect resolves version" "0.2.174" $got
+            Assert-Eq "Get-LatestFreenetVersion: 302 redirect skips REST API" 0 $script:apiCalls
+        } finally {
+            Stop-OneShotHttpServer $srv
+        }
+
+        # (b) Redirect to unrelated/invalid URL falls back to REST API.
+        $srv = Invoke-OneShotHttpServer "HTTP/1.1 302 Found`r`nLocation: https://github.com/freenet/freenet-core/releases/latest`r`nContent-Length: 0`r`nConnection: close`r`n`r`n"
+        try {
+            $script:apiCalls = 0
+            $script:mockApiTag = "v0.2.173"
+            $script:mockApiThrow = $false
+            $got = Get-LatestFreenetVersion -LatestUrl "http://127.0.0.1:$($srv.Port)/releases/latest" -ApiUrl "http://127.0.0.1:1/api"
+            Assert-Eq "Get-LatestFreenetVersion: invalid redirect falls back to API" "0.2.173" $got
+            Assert-Eq "Get-LatestFreenetVersion: fallback invoked REST API once" 1 $script:apiCalls
+        } finally {
+            Stop-OneShotHttpServer $srv
+        }
+
+        # (c) HTTP 500 on redirect falls back to REST API.
+        $srv = Invoke-OneShotHttpServer "HTTP/1.1 500 Internal Server Error`r`nContent-Length: 0`r`nConnection: close`r`n`r`n"
+        try {
+            $script:apiCalls = 0
+            $script:mockApiTag = "0.2.172"
+            $got = Get-LatestFreenetVersion -LatestUrl "http://127.0.0.1:$($srv.Port)/releases/latest" -ApiUrl "http://127.0.0.1:1/api"
+            Assert-Eq "Get-LatestFreenetVersion: HTTP 500 falls back to API" "0.2.172" $got
+            Assert-Eq "Get-LatestFreenetVersion: HTTP 500 invoked REST API once" 1 $script:apiCalls
+        } finally {
+            Stop-OneShotHttpServer $srv
+        }
+
+        # (d) Both redirect and API failing throws the API error after falling back once.
+        $srv = Invoke-OneShotHttpServer "HTTP/1.1 500 Internal Server Error`r`nContent-Length: 0`r`nConnection: close`r`n`r`n"
+        try {
+            $script:apiCalls = 0
+            $script:mockApiThrow = $true
+            $errMsg = ""
+            try {
+                $null = Get-LatestFreenetVersion -LatestUrl "http://127.0.0.1:$($srv.Port)/releases/latest" -ApiUrl "http://127.0.0.1:1/api"
+            } catch {
+                $errMsg = $_.Exception.Message
+            }
+            Assert-Eq "Get-LatestFreenetVersion: both-fail attempted REST API once" 1 $script:apiCalls
+            Assert-Eq "Get-LatestFreenetVersion: throws API error when both fail" $true ($errMsg -like "*rate limit*")
+        } finally {
+            Stop-OneShotHttpServer $srv
+        }
+    } finally {
+        Remove-Item Function:\Invoke-RestMethod -ErrorAction SilentlyContinue
+    }
+
+    # -- 7. Invoke-DownloadFile and $ProgressPreference scoping -------
+
+    # (a) Dot-sourcing install.ps1 must NOT mutate caller's $ProgressPreference.
+    $prevLibEnv2 = $env:FREENET_INSTALL_PS1_LIB
+    try {
+        $env:FREENET_INSTALL_PS1_LIB = "1"
+        $prefOut = (& $psExe -NoProfile -ExecutionPolicy Bypass -Command "`$ProgressPreference = 'Continue'; . '$escapedInstallPs1'; Write-Output `$ProgressPreference") | Out-String
+        Assert-Eq "dot-sourcing install.ps1 preserves caller ProgressPreference" "Continue" $prefOut.Trim()
+    } finally {
+        $env:FREENET_INSTALL_PS1_LIB = $prevLibEnv2
+    }
+
+    # (b) Invoke-DownloadFile suppresses $ProgressPreference for Invoke-WebRequest
+    #     and does not leak SilentlyContinue back to the caller.
+    $script:iwrCalls = 0
+    $script:iwrObservedProgress = $null
+    $script:iwrObservedUri = $null
+    $script:iwrObservedOutFile = $null
+    $script:iwrObservedBasic = $false
+    function Invoke-WebRequest {
+        param(
+            [string]$Uri,
+            [string]$OutFile,
+            [switch]$UseBasicParsing
+        )
+        $script:iwrCalls++
+        $script:iwrObservedProgress = $ProgressPreference
+        $script:iwrObservedUri = $Uri
+        $script:iwrObservedOutFile = $OutFile
+        $script:iwrObservedBasic = [bool]$UseBasicParsing
+    }
+    $savedProgress = $ProgressPreference
+    try {
+        $ProgressPreference = "Continue"
+        $dlOut = Join-Path $tempRoot "dl-test.bin"
+        Invoke-DownloadFile -Uri "https://example.invalid/freenet.zip" -OutFile $dlOut
+        Assert-Eq "Invoke-DownloadFile invokes Invoke-WebRequest once" 1 $script:iwrCalls
+        Assert-Eq "Invoke-DownloadFile sets ProgressPreference=SilentlyContinue inside Invoke-WebRequest" "SilentlyContinue" ([string]$script:iwrObservedProgress)
+        Assert-Eq "Invoke-DownloadFile passes -UseBasicParsing" $true $script:iwrObservedBasic
+        Assert-Eq "Invoke-DownloadFile forwards Uri" "https://example.invalid/freenet.zip" $script:iwrObservedUri
+        Assert-Eq "Invoke-DownloadFile forwards OutFile" $dlOut $script:iwrObservedOutFile
+        Assert-Eq "Invoke-DownloadFile does not leak ProgressPreference to caller" "Continue" ([string]$ProgressPreference)
+    } finally {
+        $ProgressPreference = $savedProgress
+        Remove-Item Function:\Invoke-WebRequest -ErrorAction SilentlyContinue
+    }
+
+    # (c) Get-LatestFreenetVersion API fallback runs Invoke-RestMethod with
+    #     $ProgressPreference=SilentlyContinue without leaking to the caller.
+    $script:irmObservedProgress = $null
+    function Invoke-RestMethod {
+        param($Uri, $Headers)
+        $script:irmObservedProgress = $ProgressPreference
+        return [pscustomobject]@{ tag_name = "v0.2.178" }
+    }
+    $savedProgress2 = $ProgressPreference
+    $srv = Invoke-OneShotHttpServer "HTTP/1.1 500 Internal Server Error`r`nContent-Length: 0`r`nConnection: close`r`n`r`n"
+    try {
+        $ProgressPreference = "Continue"
+        $got = Get-LatestFreenetVersion -LatestUrl "http://127.0.0.1:$($srv.Port)/releases/latest" -ApiUrl "http://127.0.0.1:1/api"
+        Assert-Eq "Get-LatestFreenetVersion fallback returns version" "0.2.178" $got
+        Assert-Eq "Get-LatestFreenetVersion sets ProgressPreference=SilentlyContinue for Invoke-RestMethod" "SilentlyContinue" ([string]$script:irmObservedProgress)
+        Assert-Eq "Get-LatestFreenetVersion does not leak ProgressPreference to caller" "Continue" ([string]$ProgressPreference)
+    } finally {
+        $ProgressPreference = $savedProgress2
+        Stop-OneShotHttpServer $srv
+        Remove-Item Function:\Invoke-RestMethod -ErrorAction SilentlyContinue
+    }
+
+    # (d) Invoke-FreenetInstall body suppresses $ProgressPreference locally (covers Expand-Archive)
+    #     and delegates all downloads through Invoke-DownloadFile rather than raw Invoke-WebRequest.
+    $installFnDef = (Get-Command Invoke-FreenetInstall).Definition
+    Assert-Eq "Invoke-FreenetInstall sets local ProgressPreference=SilentlyContinue" $true ($installFnDef -match '\$ProgressPreference\s*=\s*["'']SilentlyContinue["'']')
+    Assert-Eq "Invoke-FreenetInstall does not call raw Invoke-WebRequest directly" $false ($installFnDef -match '\bInvoke-WebRequest\b')
 
 } finally {
     if (Test-Path $tempRoot) {

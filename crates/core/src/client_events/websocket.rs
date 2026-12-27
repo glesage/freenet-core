@@ -6,8 +6,6 @@ use std::{
     time::Duration,
 };
 
-use dashmap::DashMap;
-
 /// Tracks auth tokens that have already been warned about to avoid log spam.
 /// When a client repeatedly tries to use an invalid token (e.g., after node restart),
 /// we only want to log the warning once per token rather than flooding the logs.
@@ -33,6 +31,10 @@ pub const AUTH_TOKEN_INVALID_ERROR: &str = "AUTH_TOKEN_INVALID";
 /// code on a server-initiated close to trigger an autonomous recovery reload
 /// (see `shell_bridge.js`). 4401 is in the WebSocket private-use application
 /// range (4000-4999) and deliberately mirrors HTTP 401 Unauthorized.
+///
+/// A hosted node at its active-user cap also closes a refused connection with
+/// this code (#5773): the shell's reload then lands on the page gate, which
+/// shows the busy page. See `server::client_api::hosted_admission`.
 pub const AUTH_TOKEN_INVALID_CLOSE_CODE: u16 = 4401;
 
 /// Error prefix sent before a [`AUTH_TOKEN_UNAVAILABLE_CLOSE_CODE`] close.
@@ -156,6 +158,30 @@ fn grant_outcome(lookup: GrantLookup) -> Result<LiveGrant, TokenCheck> {
 /// overhead.
 const WEBSOCKET_PING_INTERVAL: Duration = Duration::from_secs(30);
 
+/// How long a client may leave a ping unanswered, sending nothing else either,
+/// before the node closes the connection (#5922).
+///
+/// Browsers and tungstenite clients answer pings by themselves while they are
+/// reading, so this only ends connections whose client is gone, hung or
+/// suspended. A client the OS suspended for longer reconnects when it resumes.
+/// The deadline is checked when a ping is due, so the close comes up to one
+/// [`WEBSOCKET_PING_INTERVAL`] later.
+///
+/// It is ten pings, not two or three, because of large uploads. Browsers send a
+/// WebSocket message as one frame, a pong cannot be sent in the middle of a
+/// frame, and the node sees nothing of a frame until all of it has arrived. A
+/// client uploading a big contract over a slow link therefore looks idle until
+/// it finishes. Five minutes, the same allowance [`WS_STREAM_TIMEOUT`] gives a
+/// large response, lets the largest message the node accepts
+/// ([`WEBSOCKET_MAX_MESSAGE_SIZE`]) through at about 3 Mbit/s.
+///
+/// A native client that is alive but stops taking responses for longer than the
+/// deadline is closed too: `freenet-stdlib`'s request handler waits on a
+/// response channel of capacity 1 and does not poll the socket meanwhile, so it
+/// answers no pings.
+const WEBSOCKET_CLIENT_IDLE_DEADLINE: Duration =
+    Duration::from_secs(10 * WEBSOCKET_PING_INTERVAL.as_secs());
+
 /// Most bytes one read syscall on a client WebSocket takes, and so the most
 /// tungstenite zero-fills before each read attempt (see `configure_upgrade`).
 /// 16 KiB holds any ordinary request in one read; larger frames just take more
@@ -178,27 +204,38 @@ use super::WEBSOCKET_MAX_MESSAGE_SIZE;
 /// Tracking approach:
 /// - On outgoing requests: checks for existing backoff and rejects immediately
 ///   if in backoff (returns the remaining duration so the caller can send an
-///   error response without forwarding to the node or blocking the event loop)
-/// - On incoming responses: extracts the delegate key directly from the error
-///   or success response to record backoff state (no correlation needed)
+///   error response without forwarding to the node or blocking the event loop),
+///   deduplicating the rejection WARN to once per active backoff window.
+/// - On incoming responses: extracts the delegate key from typed DelegateError
+///   variants or from the originating `delegate_origin` metadata carried on
+///   `HostCallbackResult::Result` for flattened errors, and records successes
+///   from both `listeners.next()` (`ApplicationMessages`) and
+///   `process_host_response`.
 ///
-/// Two lanes (#5727). Registration failures (`RegisterError`) back off
-/// registrations; every other delegate error backs off the other delegate
-/// operations. Since #5727 a network-mode node answers a request to an
-/// unregistered delegate with `DelegateError::Missing`, which arms the
-/// operations lane for that key. The registration that fixes it must not be
-/// refused by that, while a registration that itself keeps failing must still
-/// be throttled.
+/// Two lanes (#5727). Registration failures (`RegisterError` or any failure on
+/// a `RegisterDelegate` request) back off registrations; every other delegate
+/// error backs off the other delegate operations. Since #5727 a network-mode
+/// node answers a request to an unregistered delegate with
+/// `DelegateError::Missing`, which arms the operations lane for that key. The
+/// registration that fixes it must not be refused by that, while a registration
+/// that itself keeps failing must still be throttled.
 struct DelegateRateLimiter {
-    /// Operations lane: armed by `Missing`, `MissingSecret`, and so on.
+    /// Operations lane: armed by `Missing`, `MissingSecret`, and any
+    /// non-registration delegate failure.
     backoff: TrackedBackoff<[u8; 32]>,
-    /// Registration lane: armed only by `RegisterError`.
+    /// Registration lane: armed by `RegisterError` and any failed
+    /// `RegisterDelegate` request.
     register_backoff: TrackedBackoff<[u8; 32]>,
+    /// Tracks `(lane, key)` pairs that have already emitted a `WARN` log during
+    /// the current active backoff window so repeated in-window rejections log
+    /// at `DEBUG`. Cleared on each new failure window, on success, and on
+    /// expiry cleanup.
+    warned_in_window: std::collections::HashSet<(BackoffLane, [u8; 32])>,
 }
 
 /// Which [`DelegateRateLimiter`] lane a request is checked against, or an error
 /// is recorded into.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum BackoffLane {
     Registration,
     Operations,
@@ -231,12 +268,26 @@ impl DelegateRateLimiter {
     fn new() -> Self {
         let config = ExponentialBackoff::new(
             Duration::from_millis(100), // base: 100ms after first failure
-            Duration::from_secs(5),     // max: 5s cap
+            Duration::from_secs(30),    // max: 30s cap
         );
         Self {
             backoff: TrackedBackoff::new(config.clone(), 64),
             register_backoff: TrackedBackoff::new(config, 64),
+            warned_in_window: std::collections::HashSet::new(),
         }
+    }
+
+    /// Opportunistically evict idle entries whose backoff and grace period have
+    /// elapsed, and drop stale in-window warning markers.
+    fn cleanup_expired(&mut self) {
+        self.backoff.cleanup_after_retry_grace();
+        self.register_backoff.cleanup_after_retry_grace();
+        let backoff = &self.backoff;
+        let register_backoff = &self.register_backoff;
+        self.warned_in_window.retain(|(lane, key)| match lane {
+            BackoffLane::Operations => backoff.is_in_backoff(key),
+            BackoffLane::Registration => register_backoff.is_in_backoff(key),
+        });
     }
 
     /// Check if a delegate key is currently in backoff on `lane`.
@@ -249,13 +300,55 @@ impl DelegateRateLimiter {
         }
     }
 
+    /// Returns `true` on the first rejection in the current active backoff
+    /// window for `(delegate_key, lane)` so callers emit `WARN` once per
+    /// window and `DEBUG` on subsequent in-window rejections.
+    fn should_warn_backoff_rejection(&mut self, delegate_key: &[u8], lane: BackoffLane) -> bool {
+        let Some(key) = to_key_array(delegate_key) else {
+            return true;
+        };
+        if self.warned_in_window.len() >= 128 {
+            self.cleanup_expired();
+        }
+        self.warned_in_window.insert((lane, key))
+    }
+
+    /// Emit `WARN` on the first rejection in the current active backoff window
+    /// for `(delegate_key, lane)` and `DEBUG` on subsequent in-window
+    /// rejections.
+    fn log_backoff_rejection(
+        &mut self,
+        client_id: ClientId,
+        delegate_key: &DelegateKey,
+        lane: BackoffLane,
+        remaining: Duration,
+    ) {
+        if self.should_warn_backoff_rejection(delegate_key.bytes(), lane) {
+            tracing::warn!(
+                %client_id,
+                %delegate_key,
+                backoff_ms = remaining.as_millis(),
+                "Rejecting delegate request due to repeated failures (retry after backoff)"
+            );
+        } else {
+            tracing::debug!(
+                %client_id,
+                %delegate_key,
+                backoff_ms = remaining.as_millis(),
+                "Rejecting delegate request due to repeated failures (repeated in backoff window)"
+            );
+        }
+    }
+
     /// Record a delegate error for a specific key on `lane`.
     fn record_error_in(&mut self, delegate_key: &[u8], lane: BackoffLane) {
+        self.cleanup_expired();
         if let Some(key) = to_key_array(delegate_key) {
             match lane {
                 BackoffLane::Registration => self.register_backoff.record_failure(key),
                 BackoffLane::Operations => self.backoff.record_failure(key),
             }
+            self.warned_in_window.remove(&(lane, key));
         }
     }
 
@@ -271,12 +364,29 @@ impl DelegateRateLimiter {
         self.record_error_in(delegate_key, BackoffLane::Operations);
     }
 
-    /// Record a successful delegate response. Clears both lanes for the key:
-    /// a delegate that answered is registered and executable.
+    #[cfg(test)]
+    fn failure_count_in(&self, delegate_key: &[u8], lane: BackoffLane) -> u32 {
+        let Some(key) = to_key_array(delegate_key) else {
+            return 0;
+        };
+        match lane {
+            BackoffLane::Registration => self.register_backoff.failure_count(&key),
+            BackoffLane::Operations => self.backoff.failure_count(&key),
+        }
+    }
+
+    /// Record a successful delegate response. Immediately clears active retry
+    /// windows on both lanes while decaying the failure count by half so an
+    /// intermittent-success client does not reset straight back to the base delay.
     fn record_success(&mut self, delegate_key: &[u8]) {
+        self.cleanup_expired();
         if let Some(key) = to_key_array(delegate_key) {
-            self.backoff.record_success(&key);
-            self.register_backoff.record_success(&key);
+            self.backoff.record_success_with_decay(&key);
+            self.register_backoff.record_success_with_decay(&key);
+            self.warned_in_window
+                .remove(&(BackoffLane::Operations, key));
+            self.warned_in_window
+                .remove(&(BackoffLane::Registration, key));
         }
     }
 }
@@ -334,8 +444,12 @@ use crate::{
     },
 };
 
-use super::{ClientError, ClientEventsProxy, ClientId, ConnectionScope, HostResult, OpenRequest};
+use super::chunk_reassembly::{BoundedReassembly, ReassemblyBudget};
+use super::{
+    ClientError, ClientEventsProxy, ClientId, ConnectionScope, HostNotification, OpenRequest,
+};
 use crate::client_events::user_op_rate_limit::UserOpRateLimiter;
+use crate::contract::delegate_capabilities::is_extension_origin;
 use crate::server::client_api::OriginContractMap;
 use crate::server::client_api::app_grants::{
     AppGrantState, GrantLookup, LiveGrant, LiveGrantGuard, redact_uri_for_log,
@@ -381,9 +495,14 @@ pub(crate) fn is_localhost_origin(origin: &str) -> bool {
 ///
 /// Reused by the permission-prompt endpoints (see [`crate::server::client_api`])
 /// so HTTP and WS layers share the same Host allowlist check.
+///
+/// "Allowed" means the static allowlist, or a custom domain whose DNS mapping
+/// is verified and cached (see [`crate::server::AllowedHosts`] and
+/// `server::custom_domains`). This is the single chokepoint every Host-trust
+/// decision goes through.
 pub(crate) fn is_allowed_host(
     headers: &axum::http::HeaderMap,
-    allowed_hosts: &HashSet<String>,
+    allowed_hosts: &crate::server::AllowedHosts,
 ) -> bool {
     let Some(host_header) = headers
         .get(axum::http::header::HOST)
@@ -454,7 +573,7 @@ pub(crate) fn host_header_ip_in_cidrs(
 /// resolved.
 pub(crate) fn is_host_acceptable(
     headers: &axum::http::HeaderMap,
-    allowed_hosts: &HashSet<String>,
+    allowed_hosts: &crate::server::AllowedHosts,
     allowed_cidrs: &crate::server::AllowedSourceCidrs,
 ) -> bool {
     is_localhost_host(headers)
@@ -529,7 +648,7 @@ fn origin_is_same_ip_literal(origin_str: &str, host_ip: std::net::IpAddr) -> boo
 /// (CIDR membership for WS upgrades), so any ambiguous input must fail
 /// closed. RFC 7230 requires brackets for IPv6 in the Host header;
 /// anything else is either a bug or an attempt to confuse the parser.
-fn parse_host_header_ip(host_header: &str) -> Option<std::net::IpAddr> {
+pub(crate) fn parse_host_header_ip(host_header: &str) -> Option<std::net::IpAddr> {
     let host = host_header.trim();
     // Bracketed IPv6 form: `[...]` or `[...]:port`. The content inside the
     // brackets must parse as IPv6 (not IPv4 — RFC 3986 forbids bracketed
@@ -655,8 +774,10 @@ fn is_client_disconnect_error(error: &anyhow::Error) -> bool {
     false
 }
 
+/// What every client connection shares: the queue to the node, and the node's
+/// budget for unfinished chunked requests.
 #[derive(Clone)]
-struct WebSocketRequest(mpsc::Sender<ClientConnection>);
+struct WebSocketRequest(mpsc::Sender<ClientConnection>, ReassemblyBudget);
 
 impl std::ops::Deref for WebSocketRequest {
     type Target = mpsc::Sender<ClientConnection>;
@@ -715,7 +836,7 @@ const PARALLELISM: usize = 256;
 impl WebSocketProxy {
     pub fn create_router(server_routing: Router) -> (Self, Router) {
         // Create a default empty origin contracts map
-        let origin_contracts = Arc::new(DashMap::new());
+        let origin_contracts = Arc::new(crate::util::compact_dashmap());
         Self::create_router_with_origin_contracts(server_routing, origin_contracts)
     }
 
@@ -725,7 +846,7 @@ impl WebSocketProxy {
     ) -> (Self, Router) {
         let (proxy_request_sender, proxy_server_request) = mpsc::channel(PARALLELISM);
 
-        let ws_request = WebSocketRequest(proxy_request_sender);
+        let ws_request = WebSocketRequest(proxy_request_sender, ReassemblyBudget::for_host());
 
         // Each version route gets its own Extension<ApiVersion> via a nested router,
         // eliminating the need for per-version wrapper functions.
@@ -835,6 +956,7 @@ impl WebSocketProxy {
                     );
                     return Ok(None);
                 }
+                self.response_channels.retain(|_, ch| !ch.tx.is_closed());
                 self.response_channels
                     .insert(cli_id, ResponseChannel::new(callbacks, evict));
                 Ok(None)
@@ -1144,12 +1266,92 @@ pub(crate) fn decide_user_token(
     }
 }
 
-/// Whether the connection's auth token came from the `Authorization: Bearer`
-/// header (as opposed to the `authToken` query parameter). Set by
-/// [`connection_info`]; a native app grant (#5264) is honoured only from the
-/// header.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct AuthTokenFromHeader(pub(crate) bool);
+/// Where the connection's auth token came from. Set by [`connection_info`].
+#[derive(Clone, Debug)]
+pub(crate) struct UpgradeTokenSource {
+    /// The token came from the `Authorization: Bearer` header (as opposed to
+    /// the `authToken` query parameter). A native app grant (#5264) is
+    /// honoured only from the header.
+    pub(crate) from_header: bool,
+    /// The upgrade has a browser extension's `Origin` (#6861) and presented
+    /// its token as the grant subprotocol; such an upgrade is opened only for
+    /// a grant bound to that origin.
+    pub(crate) extension: Option<ExtensionUpgrade>,
+}
+
+/// Prefix of the WebSocket subprotocol that carries a browser extension's
+/// grant token (#6861): `freenet-grant.<token>`. A browser cannot set an
+/// `Authorization` header on a WebSocket, but it can name subprotocols, and
+/// the token (base58) is valid RFC 6455 subprotocol syntax.
+pub(crate) const GRANT_SUBPROTOCOL_PREFIX: &str = "freenet-grant.";
+
+/// Longest token accepted in the grant subprotocol. Issued tokens are 32
+/// bytes in base58 (at most 44 characters).
+const MAX_SUBPROTOCOL_TOKEN_LEN: usize = 128;
+
+/// A WebSocket upgrade whose `Origin` is a browser extension's (#6861). Set by
+/// [`connection_info`] only after it found exactly one well-formed grant
+/// subprotocol and no other token; [`websocket_commands`] then opens the
+/// connection only for a stored grant bound to exactly this origin.
+///
+/// `Debug` is redacted like [`AuthToken`]'s: the token is a credential.
+#[derive(Clone)]
+pub(crate) struct ExtensionUpgrade {
+    origin: String,
+    token: AuthToken,
+}
+
+impl ExtensionUpgrade {
+    /// The grant subprotocol, as the node echoes it on success.
+    fn protocol(&self) -> String {
+        format!("{GRANT_SUBPROTOCOL_PREFIX}{}", self.token.as_str())
+    }
+}
+
+impl std::fmt::Debug for ExtensionUpgrade {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtensionUpgrade")
+            .field("origin", &self.origin)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Read an extension upgrade's grant token from its subprotocols, or say why
+/// the upgrade is refused. The token must arrive ONLY as the grant
+/// subprotocol: a query-string token (where shell-page tokens travel) or an
+/// `Authorization` header on an extension upgrade is refused, so an extension
+/// can never present a shell-page token or a native client's grant.
+fn extension_upgrade_from(
+    headers: &axum::http::HeaderMap,
+    origin: &str,
+    query_token_present: bool,
+) -> Result<ExtensionUpgrade, &'static str> {
+    if query_token_present || headers.contains_key(axum::http::header::AUTHORIZATION) {
+        return Err("a browser extension presents its grant only as the freenet-grant subprotocol");
+    }
+    let mut grants = headers
+        .get_all(axum::http::header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .filter(|p| p.starts_with(GRANT_SUBPROTOCOL_PREFIX));
+    let (Some(protocol), None) = (grants.next(), grants.next()) else {
+        return Err("a browser extension needs exactly one freenet-grant subprotocol");
+    };
+    let token = &protocol[GRANT_SUBPROTOCOL_PREFIX.len()..];
+    if token.is_empty()
+        || token.len() > MAX_SUBPROTOCOL_TOKEN_LEN
+        || !token.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err("malformed freenet-grant subprotocol");
+    }
+    Ok(ExtensionUpgrade {
+        origin: origin.to_string(),
+        token: AuthToken::from(token.to_string()),
+    })
+}
 
 async fn connection_info(
     Query(ConnectionInfo {
@@ -1227,9 +1429,30 @@ async fn connection_info(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
 
+    let mut extension_upgrade: Option<ExtensionUpgrade> = None;
     if is_ws_upgrade {
         if let Some(origin) = req.headers().get(axum::http::header::ORIGIN) {
             if let Ok(origin_str) = origin.to_str() {
+                // A browser extension's origin (#6861) is never trusted by its
+                // scheme: it goes on only with a grant subprotocol, and
+                // `websocket_commands` opens it only for a stored grant bound
+                // to exactly this origin. Checked before `is_origin_trusted`,
+                // so no other policy (such as an allowed host) can admit an
+                // extension without a grant.
+                if is_extension_origin(origin_str) {
+                    match extension_upgrade_from(req.headers(), origin_str, auth_token_q.is_some())
+                    {
+                        Ok(upgrade) => extension_upgrade = Some(upgrade),
+                        Err(reason) => {
+                            tracing::info!(
+                                origin = origin_str,
+                                reason,
+                                "Rejected a browser extension WebSocket upgrade"
+                            );
+                            return (StatusCode::FORBIDDEN, reason).into_response();
+                        }
+                    }
+                } else
                 // A browser always sends `Origin` on a WebSocket handshake.
                 // Accept only when the ORIGIN is trusted: a loopback origin
                 // (any port; a local dev server is a local process that could
@@ -1406,10 +1629,31 @@ async fn connection_info(
     // Fail closed: a missing `ConnectInfo` yields `Remote`, so a connection we
     // cannot prove local never receives an attested application identity.
     let connection_scope = ConnectionScope::from_source_ip(source_ip);
+    // The client's address for the hosted admission's per-source limit (#5773),
+    // read only where a cap is installed, so a node without one never parses
+    // or warns about the header.
+    if req
+        .extensions()
+        .get::<crate::server::client_api::hosted_admission::HostedAdmission>()
+        .is_some()
+    {
+        let client_source =
+            crate::server::client_api::hosted_admission::client_source(source_ip, req.headers());
+        req.extensions_mut().insert(client_source);
+    }
     req.extensions_mut().insert(encoding_protoc);
+    // An extension upgrade carries its token only in `ExtensionUpgrade`
+    // (and `extension_upgrade_from` refused any other token).
+    let auth_token = if extension_upgrade.is_some() {
+        None
+    } else {
+        auth_token
+    };
     req.extensions_mut().insert(auth_token);
-    req.extensions_mut()
-        .insert(AuthTokenFromHeader(token_from_header));
+    req.extensions_mut().insert(UpgradeTokenSource {
+        from_header: token_from_header,
+        extension: extension_upgrade,
+    });
     req.extensions_mut().insert(user_context);
     req.extensions_mut().insert(connection_scope);
     // `streaming` query parameter is accepted but ignored — streaming is now
@@ -1452,9 +1696,79 @@ async fn websocket_commands(
     // token. OPTIONAL: only `serve_client_api_in_impl` installs it on the
     // WebSocket routes, so standalone test routers honour no grants.
     app_grants: Option<Extension<AppGrantState>>,
-    token_from_header: Option<Extension<AuthTokenFromHeader>>,
+    // Where the token came from, including a browser extension's grant
+    // subprotocol (#6861).
+    token_source: Option<Extension<UpgradeTokenSource>>,
+    // Hosted active-user cap (#5773). OPTIONAL: installed only on a hosted
+    // node with the cap on, so absence admits every connection.
+    hosted_admission: Option<
+        Extension<crate::server::client_api::hosted_admission::HostedAdmission>,
+    >,
+    // The client's address for the admission's per-source limit, resolved in
+    // `connection_info`. OPTIONAL like the admission itself.
+    client_source: Option<Extension<crate::server::client_api::hosted_admission::ClientSource>>,
     headers: axum::http::HeaderMap,
 ) -> Response {
+    let app_grants = app_grants.map(|Extension(g)| g);
+    // A browser extension's upgrade (#6861) is decided FIRST, before the
+    // hosted-node and admission checks and before the upgrade, so every
+    // refusal is a plain 403 the extension can see. The same gate as a
+    // native header token (`grant_gate_kind`: a non-hosted node that serves
+    // grants, a local connection, a loopback `Host`, no forwarding headers),
+    // and the grant must be bound to exactly this origin.
+    let mut ws = ws;
+    let mut extension_grant: Option<(AuthToken, LiveGrant)> = None;
+    let (token_from_header, extension_upgrade) = match token_source {
+        Some(Extension(source)) => (source.from_header, source.extension),
+        None => (false, None),
+    };
+    if let Some(upgrade) = extension_upgrade {
+        // `token_from_header: true`: the subprotocol is the extension's
+        // counterpart of the native client's header, and this keeps both
+        // kinds of grant on one tested decision.
+        let may_use_grant = grant_gate_kind(GrantGateInputs {
+            has_grant_state: app_grants.is_some(),
+            hosted: hosted_mode.0,
+            token_from_header: true,
+            headers_allow_grant: upgrade_may_use_grant(&headers),
+            connection_scope,
+        }) == GrantGateKind::Applies;
+        let Some(grants) = app_grants.as_ref().filter(|_| may_use_grant) else {
+            return (
+                StatusCode::FORBIDDEN,
+                "browser extensions can connect only directly over loopback to a node that serves app grants",
+            )
+                .into_response();
+        };
+        match grants
+            .resolve_extension_connection(&upgrade.token, &upgrade.origin)
+            .await
+        {
+            GrantLookup::Granted(grant) => {
+                tracing::debug!(contract_id = %grant.contract_id, "Browser extension connected with an app grant");
+                ws = ws.protocols([upgrade.protocol()]);
+                extension_grant = Some((upgrade.token, grant));
+            }
+            GrantLookup::NotFound => {
+                tracing::info!(
+                    origin = %upgrade.origin,
+                    "Rejected a browser extension WebSocket upgrade: no approved grant for this extension"
+                );
+                return (
+                    StatusCode::FORBIDDEN,
+                    "this browser extension has no approved grant on this node",
+                )
+                    .into_response();
+            }
+            GrantLookup::Unavailable => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "app grants cannot be checked right now; retry",
+                )
+                    .into_response();
+            }
+        }
+    }
     // A hosted node serves its client API only to a connection that presented
     // a user token: every request on it runs under that user's namespace, and
     // a connection without one would run under the node's own `Local` scope,
@@ -1474,6 +1788,23 @@ async fn websocket_commands(
         )
             .into_response();
     }
+    // Admission (#5773): held for the connection's life by the upgrade task
+    // below, so the user stops counting as active when their last connection
+    // ends. A refused connection is upgraded and closed at once with the
+    // shell's trusted recovery code: a browser cannot read the status of a
+    // refused upgrade, while the close makes the shell reload onto the page
+    // gate and its busy page. Nothing of the refused connection reaches the
+    // node.
+    let admission_guard = match (hosted_admission, user_context.as_ref()) {
+        (Some(Extension(admission)), Some(ctx)) if hosted_mode.0 => {
+            let source = client_source.and_then(|Extension(s)| s.0);
+            match admission.admit_connection(*ctx.user_id(), source) {
+                Some(guard) => Some(guard),
+                None => return ws.on_upgrade(close_refused_at_capacity),
+            }
+        }
+        _ => None,
+    };
     let op_rate_limiter = op_rate_limiter.map(|Extension(l)| l);
     let activity_secrets_dir = activity_secrets_dir.map(|Extension(d)| d);
     // A grant is consulted only where it could be honoured: not on a hosted
@@ -1483,12 +1814,11 @@ async fn websocket_commands(
     // connection classified as local, the only kind that can carry an attested
     // app identity. Anything else skips the lookup entirely: no store read, no
     // live registration.
-    let app_grants = app_grants.map(|Extension(g)| g);
     let grant_gate = match (
         grant_gate_kind(GrantGateInputs {
             has_grant_state: app_grants.is_some(),
             hosted: hosted_mode.0,
-            token_from_header: token_from_header.is_some_and(|Extension(h)| h.0),
+            token_from_header,
             headers_allow_grant: upgrade_may_use_grant(&headers),
             connection_scope,
         }),
@@ -1499,12 +1829,19 @@ async fn websocket_commands(
         (GrantGateKind::Applies | GrantGateKind::NotHere, _) => GrantGate::NotHere,
     };
     let on_upgrade = move |ws: WebSocket| async move {
+        // Releases this connection's admission slot when the connection ends.
+        let _admission_guard = admission_guard;
         // Held for the connection's life when it was opened with a native app
         // grant; revoking the grant cancels it and closes the connection.
         let mut live_grant: Option<LiveGrantGuard> = None;
         // Get the data we need from the DashMap
         // Track whether a token was provided but is invalid (stale/expired)
-        let (auth_and_instance, token_check) = if let Some(token) = auth_token.as_ref() {
+        let (auth_and_instance, token_check) = if let Some((token, grant)) = extension_grant {
+            // A browser extension's grant (#6861), resolved before the
+            // upgrade. From here on it is a native grant connection.
+            live_grant = Some(grant.guard);
+            (Some((token, grant.contract_id)), TokenCheck::Valid)
+        } else if let Some(token) = auth_token.as_ref() {
             // Tokens are credentials: never log them (`AuthToken`'s Debug is
             // redacted, and nothing here prints the raw value).
             let grant = if let Some(mut entry) = origin_contracts.get_mut(token) {
@@ -1586,9 +1923,17 @@ async fn websocket_commands(
 
         // Only evaluate auth_and_instance for trace when trace is enabled
         if tracing::enabled!(tracing::Level::TRACE) {
-            tracing::trace!(protoc = ?ws.protocol(), ?auth_and_instance, "websocket connection established");
+            // Not the subprotocol itself: an extension's carries its token.
+            tracing::trace!(
+                subprotocol = ws.protocol().is_some(),
+                ?auth_and_instance,
+                "websocket connection established"
+            );
         } else {
-            tracing::trace!(protoc = ?ws.protocol(), "websocket connection established");
+            tracing::trace!(
+                subprotocol = ws.protocol().is_some(),
+                "websocket connection established"
+            );
         }
         if let Err(error) = websocket_interface(
             rs.clone(),
@@ -1638,6 +1983,31 @@ fn configure_upgrade(ws: WebSocketUpgrade) -> WebSocketUpgrade {
     ws.max_message_size(WEBSOCKET_MAX_MESSAGE_SIZE)
         .max_frame_size(WEBSOCKET_MAX_MESSAGE_SIZE)
         .read_buffer_size(WEBSOCKET_READ_BUFFER_SIZE)
+}
+
+/// Whether the client has left a ping unanswered for
+/// [`WEBSOCKET_CLIENT_IDLE_DEADLINE`]. `unanswered_ping` is when the oldest ping
+/// with no frame from the client since was sent.
+///
+/// The connection loop reads nothing while it is busy with one request or
+/// response, which can take minutes. Two things keep that time from counting
+/// against a live client: the clock starts at a ping rather than at the
+/// client's last frame, so a client that was never asked is never late, and a
+/// frame that has arrived but was not read yet counts as an answer. The peek
+/// leaves that frame in place for the loop to read.
+fn client_ignored_pings<S>(
+    client_stream: &mut futures::stream::Peekable<S>,
+    unanswered_ping: Option<tokio::time::Instant>,
+) -> bool
+where
+    S: futures::Stream + Unpin,
+{
+    unanswered_ping.is_some_and(|sent| sent.elapsed() >= WEBSOCKET_CLIENT_IDLE_DEADLINE)
+        // `unconstrained`: a spent tokio coop budget would make a waiting frame
+        // look absent.
+        && tokio::task::unconstrained(std::pin::Pin::new(client_stream).peek())
+            .now_or_never()
+            .is_none()
 }
 
 /// Send a synthetic Disconnect to the node so subscription cleanup always runs.
@@ -1700,7 +2070,9 @@ async fn websocket_interface(
 ) -> anyhow::Result<()> {
     let (mut response_rx, client_id, evicted) =
         new_client_connection(&request_sender, auth_token.clone()).await?;
-    let (mut server_sink, mut client_stream) = ws.split();
+    let (mut server_sink, client_stream) = ws.split();
+    // Peekable for `client_ignored_pings`.
+    let mut client_stream = client_stream.peekable();
 
     // Stamp last-activity on CONNECT (#4561, inactive-user TTL): a fresh
     // connection from a hosted user is activity, so refresh their `.last_seen`
@@ -1715,13 +2087,16 @@ async fn websocket_interface(
     // task alone (no lock) and polled event-driven from the select! below.
     let mut listeners = SubscriptionListeners::default();
 
-    // ReassemblyBuffer evicts incomplete streams after STREAM_TTL (60s) via
-    // evict_stale(), called on every receive_chunk(). Concurrent streams are
-    // capped at MAX_CONCURRENT_STREAMS (8).
+    // Bounded in bytes and in time; the ping tick below expires what the client
+    // leaves unfinished.
     let mut conn_state = ConnectionState {
         encoding_protoc,
-        reassembly: freenet_stdlib::client_api::streaming::ReassemblyBuffer::new(),
+        reassembly: BoundedReassembly::new(
+            request_sender.1.clone(),
+            user_context.as_ref().map(|ctx| *ctx.user_id()),
+        ),
         next_stream_id: 0,
+        blocked_node_queries_logged: false,
     };
 
     // If a token was provided but is invalid (stale/expired), or could not be
@@ -1767,9 +2142,7 @@ async fn websocket_interface(
         // channel until exit, so the result is only propagated afterwards.
         let send_result: anyhow::Result<()> = async {
             let serialized_error = match encoding_protoc {
-                EncodingProtocol::Flatbuffers => error
-                    .into_fbs_bytes()
-                    .map_err(|e| anyhow::anyhow!("Failed to serialize error: {:?}", e))?,
+                EncodingProtocol::Flatbuffers => encode_client_error_fbs(&error),
                 EncodingProtocol::Native => {
                     bincode::serialize(&Err::<HostResponse, ClientError>(error))?
                 }
@@ -1834,8 +2207,14 @@ async fn websocket_interface(
 
     // Create ping interval to keep connection alive and prevent idle timeout
     let mut ping_interval = tokio::time::interval(WEBSOCKET_PING_INTERVAL);
+    // After the loop was busy for several intervals, send one ping, not one per
+    // interval missed.
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Don't send ping immediately on connection, wait for first interval
     ping_interval.tick().await;
+    // When the oldest ping the client has not reacted to was sent. Any frame
+    // from the client clears it, not only a pong.
+    let mut unanswered_ping: Option<tokio::time::Instant> = None;
 
     loop {
         // IMPORTANT: Only cancellation-safe futures (recv, next, tick) go inside the
@@ -1868,6 +2247,7 @@ async fn websocket_interface(
                     }
                     Ok(v) => v,
                 };
+                unanswered_ping = None;
                 // The select is unbiased, so a request already pipelined behind
                 // a revocation or slow-reader eviction can win the race. Never
                 // act on it.
@@ -1955,36 +2335,60 @@ async fn websocket_interface(
             // `None`, the pattern does not match, and select! just disables this
             // branch for the current pass: a closed listener never ends the
             // connection.
-            Some(response) = listeners.next(), if !listeners.is_empty() => {
-                match &response {
+            Some(notification) = listeners.next(), if !listeners.is_empty() => {
+                // `ApplicationMessages` successes arrive via the per-app
+                // notification listener rather than `process_host_response`.
+                // Decay any prior backoff streak on success so recovered
+                // delegates do not remain penalized on long-lived connections.
+                let response_ref = notification.as_result();
+                if let Ok(HostResponse::DelegateResponse { key, .. }) = response_ref {
+                    delegate_rate_limiter.record_success(key.bytes());
+                }
+                match response_ref {
                     Ok(res) => tracing::debug!(response = %res, cli_id = %client_id, "sending notification"),
                     Err(err) => tracing::debug!(response = %err, cli_id = %client_id, "sending notification error"),
                 }
-                let stream_content = extract_stream_content(&response);
-                let serialized_res = match conn_state.encoding_protoc {
-                    EncodingProtocol::Flatbuffers => match response {
-                        Ok(res) => match res.into_fbs_bytes() {
+                let stream_content = extract_stream_content(response_ref);
+                let serialized_res: bytes::Bytes = match (conn_state.encoding_protoc, notification) {
+                    (EncodingProtocol::Flatbuffers, HostNotification::Shared(shared)) => {
+                        match shared.fbs_bytes(encode_client_error_fbs) {
                             Ok(b) => b,
                             Err(err) => {
                                 notify_disconnect(&request_sender, client_id, &auth_token, connection_scope, api_version).await;
                                 return Err(err.into());
                             }
-                        },
-                        Err(err) => match err.into_fbs_bytes() {
-                            Ok(b) => b,
-                            Err(err) => {
-                                notify_disconnect(&request_sender, client_id, &auth_token, connection_scope, api_version).await;
-                                return Err(err.into());
-                            }
-                        },
-                    },
-                    EncodingProtocol::Native => match bincode::serialize(&response) {
-                        Ok(b) => b,
-                        Err(err) => {
-                            notify_disconnect(&request_sender, client_id, &auth_token, connection_scope, api_version).await;
-                            return Err(err.into());
                         }
-                    },
+                    }
+                    (EncodingProtocol::Native, HostNotification::Shared(shared)) => {
+                        match shared.native_bytes() {
+                            Ok(b) => b,
+                            Err(err) => {
+                                notify_disconnect(&request_sender, client_id, &auth_token, connection_scope, api_version).await;
+                                return Err(anyhow::anyhow!(err));
+                            }
+                        }
+                    }
+                    (EncodingProtocol::Flatbuffers, HostNotification::Unique(response)) => {
+                        match *response {
+                            Ok(res) => match res.into_fbs_bytes() {
+                                Ok(b) => bytes::Bytes::from(b),
+                                Err(err) => {
+                                    notify_disconnect(&request_sender, client_id, &auth_token, connection_scope, api_version).await;
+                                    return Err(err.into());
+                                }
+                            },
+                            Err(err) => bytes::Bytes::from(encode_client_error_fbs(&err)),
+                        }
+                    }
+                    (EncodingProtocol::Native, HostNotification::Unique(response)) => {
+                        match bincode::serialize(&*response) {
+                            Ok(b) => bytes::Bytes::from(b),
+                            Err(err) => {
+                                notify_disconnect(&request_sender, client_id, &auth_token, connection_scope, api_version).await;
+                                return Err(err.into());
+                            }
+                        }
+                    }
                 };
                 if let Err(err) = send_response_message(
                     &mut server_sink,
@@ -2023,8 +2427,28 @@ async fn websocket_interface(
                 close_revoked_grant(&mut server_sink).await;
                 return Ok(());
             }
-            // Send periodic pings to keep connection alive and prevent idle timeout
+            // Send periodic pings to keep connection alive and prevent idle
+            // timeout, and close the connection of a client that has stopped
+            // answering them (#5922). Checked here rather than in a timer
+            // branch of its own, which would add wake-ups (#5795).
             _ = ping_interval.tick() => {
+                // Here because an idle client sends no chunk that would do it.
+                conn_state.reassembly.expire();
+                if client_ignored_pings(&mut client_stream, unanswered_ping) {
+                    tracing::info!(
+                        %client_id,
+                        deadline_secs = WEBSOCKET_CLIENT_IDLE_DEADLINE.as_secs(),
+                        "Closing a WebSocket connection whose client stopped answering pings"
+                    );
+                    notify_disconnect(&request_sender, client_id, &auth_token, connection_scope, api_version).await;
+                    if grant_revoked.is_cancelled() {
+                        close_revoked_grant(&mut server_sink).await;
+                    } else if let Err(e) = send_ws_close(&mut server_sink, None).await {
+                        tracing::debug!(error = %e, "Failed to send WebSocket close frame to an unresponsive client");
+                    }
+                    return Ok(());
+                }
+                unanswered_ping.get_or_insert_with(tokio::time::Instant::now);
                 tracing::trace!(%client_id, "sending WebSocket ping to keep connection alive");
                 if let Err(err) = send_ws_frame(&mut server_sink, Message::Ping(vec![].into()), &evicted, &grant_revoked).await {
                     tracing::debug!(%client_id, %err, "ping failed, connection dead");
@@ -2033,6 +2457,22 @@ async fn websocket_interface(
                 }
             }
         }
+    }
+}
+
+/// Close a connection refused by the hosted active-user cap (#5773) with the
+/// shell's recovery code; see the admission block in [`websocket_commands`].
+async fn close_refused_at_capacity(mut ws: WebSocket) {
+    if let Err(e) = send_ws_close(
+        &mut ws,
+        Some(CloseFrame {
+            code: AUTH_TOKEN_INVALID_CLOSE_CODE,
+            reason: "hosted node at capacity".into(),
+        }),
+    )
+    .await
+    {
+        tracing::debug!(error = %e, "Failed to close a connection refused at capacity");
     }
 }
 
@@ -2224,7 +2664,7 @@ fn prepare_response_messages(
 
 async fn send_response_message<S, E>(
     tx: &mut S,
-    serialized: Vec<u8>,
+    serialized: impl Into<bytes::Bytes>,
     conn_state: &mut ConnectionState,
     stream_content: Option<freenet_stdlib::client_api::StreamContent>,
     evicted: &tokio_util::sync::CancellationToken,
@@ -2234,8 +2674,9 @@ where
     S: futures::Sink<Message, Error = E> + Unpin,
     E: Into<anyhow::Error>,
 {
-    use freenet_stdlib::client_api::streaming::{CHUNK_THRESHOLD, chunk_response};
+    use freenet_stdlib::client_api::streaming::{CHUNK_SIZE, CHUNK_THRESHOLD};
 
+    let serialized: bytes::Bytes = serialized.into();
     if serialized.len() > CHUNK_THRESHOLD {
         let stream_id = conn_state.next_stream_id;
         conn_state.next_stream_id = conn_state.next_stream_id.wrapping_add(1);
@@ -2263,11 +2704,20 @@ where
                 .await?;
             }
 
-            // Serialize and send each chunk individually to avoid materializing
-            // all chunks in memory at once (which would roughly double peak memory
-            // for large payloads).
-            let chunks = chunk_response(serialized, stream_id);
-            for (i, chunk) in chunks.into_iter().enumerate() {
+            // Slice chunk payloads zero-copy from `serialized: Bytes` and encode
+            // each `StreamChunk` envelope per connection (since `stream_id` is
+            // connection-local) without cloning the full inner buffer or
+            // materializing all encoded frames at once.
+            let total = serialized.len().div_ceil(CHUNK_SIZE).max(1) as u32;
+            for i in 0..total as usize {
+                let start = i * CHUNK_SIZE;
+                let end = (start + CHUNK_SIZE).min(serialized.len());
+                let chunk = HostResponse::StreamChunk {
+                    stream_id,
+                    index: i as u32,
+                    total,
+                    data: serialized.slice(start..end),
+                };
                 let b = match conn_state.encoding_protoc {
                     EncodingProtocol::Flatbuffers => chunk.into_fbs_bytes()?,
                     EncodingProtocol::Native => bincode::serialize(&Ok::<_, ClientError>(chunk))?,
@@ -2300,7 +2750,7 @@ where
     } else {
         send_ws_frame_cancellable(
             tx,
-            Message::Binary(serialized.into()),
+            Message::Binary(serialized),
             WS_SEND_TIMEOUT,
             evicted,
             grant_revoked,
@@ -2346,7 +2796,7 @@ struct NewSubscription {
     /// Display label for the notification source (contract instance id or, for
     /// delegate app-message routing #3275, a delegate key). Logging only.
     key: String,
-    callback: mpsc::Receiver<HostResult>,
+    callback: mpsc::Receiver<HostNotification>,
 }
 
 /// The subscription notification receivers of one WebSocket connection.
@@ -2365,7 +2815,7 @@ struct SubscriptionListeners {
 }
 
 impl SubscriptionListeners {
-    fn insert(&mut self, label: String, rx: mpsc::Receiver<HostResult>) {
+    fn insert(&mut self, label: String, rx: mpsc::Receiver<HostNotification>) {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
         let replaced = self.streams.insert(id, SubscriptionListener { label, rx });
@@ -2389,7 +2839,7 @@ impl SubscriptionListeners {
     ///
     /// Cancel-safe: it only polls `mpsc::Receiver::poll_recv`, so dropping the
     /// future before it completes loses no message.
-    async fn next(&mut self) -> Option<HostResult> {
+    async fn next(&mut self) -> Option<HostNotification> {
         self.streams
             .next()
             .await
@@ -2407,13 +2857,13 @@ impl SubscriptionListeners {
 /// waits for the next unrelated wake (up to the 30 s ping).
 struct SubscriptionListener {
     label: String,
-    rx: mpsc::Receiver<HostResult>,
+    rx: mpsc::Receiver<HostNotification>,
 }
 
 impl futures::Stream for SubscriptionListener {
-    type Item = HostResult;
+    type Item = HostNotification;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<HostResult>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<HostNotification>> {
         let this = self.get_mut();
         let polled = this.rx.poll_recv(cx);
         if let Poll::Ready(None) = polled {
@@ -2425,8 +2875,9 @@ impl futures::Stream for SubscriptionListener {
 
 struct ConnectionState {
     encoding_protoc: EncodingProtocol,
-    reassembly: freenet_stdlib::client_api::streaming::ReassemblyBuffer,
+    reassembly: BoundedReassembly,
     next_stream_id: u32,
+    blocked_node_queries_logged: bool,
 }
 
 /// Extract `StreamContent` metadata from a host response for `StreamHeader`.
@@ -2466,7 +2917,7 @@ fn extract_stream_content(
 ///   proxy allowlist (P4), not here.
 ///
 /// Everything else — `Authenticate`, `Disconnect`, `Close`, `StreamChunk`
-/// (control / reassembly, already bounded per-connection by the stdlib) — does
+/// (control / reassembly, bounded in bytes by `chunk_reassembly`) — does
 /// not count, so a client can always authenticate and disconnect even while
 /// throttled.
 /// Stamp a hosted user's durable last-activity marker (#4561, P5 of #4381,
@@ -2508,9 +2959,9 @@ fn rate_limited_target(req: &ClientRequest<'_>) -> Option<String> {
                 Some(format!("contract {}", contract.key().id()))
             }
             ContractRequest::Update { key, .. } => Some(format!("contract {}", key.id())),
-            ContractRequest::Get { key, .. } | ContractRequest::Subscribe { key, .. } => {
-                Some(format!("contract {key}"))
-            }
+            ContractRequest::Get { key, .. }
+            | ContractRequest::Subscribe { key, .. }
+            | ContractRequest::Unsubscribe { key } => Some(format!("contract {key}")),
             // `ContractRequest` is `#[non_exhaustive]`, so a variant added in
             // freenet-stdlib lands here and falls back to the unnamed message.
             _ => None,
@@ -2528,7 +2979,7 @@ fn rate_limited_target(req: &ClientRequest<'_>) -> Option<String> {
 /// Encode a [`ClientError`] as a Flatbuffers `HostResponse` tagged with
 /// `HostResponseType::Error` (discriminant `5`) and an `Error { msg }` table.
 ///
-/// `freenet-stdlib` 0.12.1's `ClientError::into_fbs_bytes()` tags the union
+/// `freenet-stdlib` 0.12.x's `ClientError::into_fbs_bytes()` tags the union
 /// with `HostResponseType::Ok` (`4`), causing Flatbuffers clients to ignore
 /// the frame instead of dispatching `onErr`.
 fn encode_client_error_fbs(error: &ClientError) -> Vec<u8> {
@@ -2613,13 +3064,9 @@ async fn process_client_request(
     // (>512 KiB), and the server always reassembles them. Both directions
     // (client→server and server→client) chunk transparently above the threshold.
     //
-    // TODO(#4561): StreamChunk reassembly runs BEFORE the per-user op rate limit
-    // below, and StreamChunk is intentionally NOT counted as an op (it's
-    // transport framing, not a request). Reassembly is bounded per connection by
-    // the stdlib (MAX_CONCURRENT_STREAMS = 8, STREAM_TTL eviction) but there is
-    // no per-chunk BYTE cap, so a hosted user could stream many large chunks to
-    // pressure memory without ever completing a rate-limited request. Bounding
-    // chunk bytes per user is follow-up hardening, tracked under #4561 P5.
+    // Chunks are transport framing, not operations, so they are not counted by
+    // the per-user op rate limit below. `chunk_reassembly` limits the bytes
+    // they may hold per connection, per hosted user and per node.
     let req = if let ClientRequest::StreamChunk {
         stream_id,
         index,
@@ -2677,15 +3124,9 @@ async fn process_client_request(
     // would stall pings, subscriptions, and other responses).
     if let ClientRequest::DelegateOp(ref delegate_req) = req {
         let key_bytes: &[u8] = delegate_req.key().bytes();
-        if let Some(remaining) =
-            rate_limiter.check_backoff_in(key_bytes, BackoffLane::for_request(delegate_req))
-        {
-            tracing::warn!(
-                %client_id,
-                delegate_key = %delegate_req.key(),
-                backoff_ms = remaining.as_millis(),
-                "Rejecting delegate request due to repeated failures (retry after backoff)"
-            );
+        let lane = BackoffLane::for_request(delegate_req);
+        if let Some(remaining) = rate_limiter.check_backoff_in(key_bytes, lane) {
+            rate_limiter.log_backoff_rejection(client_id, delegate_req.key(), lane, remaining);
             // NOT `DelegateError::Missing`, which this used to send.
             //
             // `Missing` is what the executor returns when a delegate genuinely
@@ -2720,9 +3161,7 @@ async fn process_client_request(
             ))
             .into();
             let serialized = match conn_state.encoding_protoc {
-                EncodingProtocol::Flatbuffers => error
-                    .into_fbs_bytes()
-                    .map_err(|e| Some(anyhow::anyhow!("serialize error: {:?}", e)))?,
+                EncodingProtocol::Flatbuffers => encode_client_error_fbs(&error),
                 EncodingProtocol::Native => {
                     bincode::serialize(&Err::<HostResponse, ClientError>(error))
                         .map_err(|e| Some(anyhow::anyhow!("serialize error: {:?}", e)))?
@@ -2787,9 +3226,7 @@ async fn process_client_request(
             }
             .into();
             let serialized = match conn_state.encoding_protoc {
-                EncodingProtocol::Flatbuffers => error
-                    .into_fbs_bytes()
-                    .map_err(|e| Some(anyhow::anyhow!("serialize error: {:?}", e)))?,
+                EncodingProtocol::Flatbuffers => encode_client_error_fbs(&error),
                 EncodingProtocol::Native => {
                     bincode::serialize(&Err::<HostResponse, ClientError>(error))
                         .map_err(|e| Some(anyhow::anyhow!("serialize error: {:?}", e)))?
@@ -2803,11 +3240,20 @@ async fn process_client_request(
     // This prevents malicious contracts from exfiltrating peer topology data.
     if origin_contract.is_some() {
         if let ClientRequest::NodeQueries(_) = &req {
-            tracing::warn!(
-                %client_id,
-                contract = ?origin_contract,
-                "Blocked NodeQueries from contract web app"
-            );
+            if !conn_state.blocked_node_queries_logged {
+                conn_state.blocked_node_queries_logged = true;
+                tracing::warn!(
+                    %client_id,
+                    contract = ?origin_contract,
+                    "Blocked NodeQueries from contract web app"
+                );
+            } else {
+                tracing::debug!(
+                    %client_id,
+                    contract = ?origin_contract,
+                    "Blocked NodeQueries from contract web app (repeated on connection)"
+                );
+            }
             let error: ClientError = ErrorKind::Unhandled {
                 cause: std::borrow::Cow::Borrowed(
                     "NodeQueries is not available to contract web applications",
@@ -2815,9 +3261,9 @@ async fn process_client_request(
             }
             .into();
             let serialized = match conn_state.encoding_protoc {
-                EncodingProtocol::Flatbuffers => error
-                    .into_fbs_bytes()
-                    .map_err(|e| Some(anyhow::anyhow!("serialize error: {:?}", e)))?,
+                // Defensive: `freenet-stdlib` 0.12.x does not decode Flatbuffers
+                // `NodeQueries` yet, so this keeps framing consistent once it does.
+                EncodingProtocol::Flatbuffers => encode_client_error_fbs(&error),
                 EncodingProtocol::Native => {
                     bincode::serialize(&Err::<HostResponse, ClientError>(error))
                         .map_err(|e| Some(anyhow::anyhow!("serialize error: {:?}", e)))?
@@ -2841,7 +3287,10 @@ async fn process_client_request(
     // The request is still forwarded so older stdlib clients receive no
     // unexpected error (client_events.rs treats Authenticate as a no-op).
 
-    tracing::debug!(req = %req, "received client request");
+    tracing::debug!(
+        req = %crate::util::bounded_debug::ClientRequestSummary(&req),
+        "received client request"
+    );
     request_sender
         .send(ClientConnection::Request {
             client_id,
@@ -2875,32 +3324,47 @@ where
 {
     let encoding_protoc = conn_state.encoding_protoc;
     match msg {
-        Some(HostCallbackResult::Result { id, result }) => {
+        Some(HostCallbackResult::Result {
+            id,
+            result,
+            delegate_origin,
+        }) => {
             debug_assert_eq!(id, client_id);
 
             // Update delegate rate limiter based on response (#3305).
-            // On success: clear backoff so the client can resume normal speed.
-            // On delegate error: extract the delegate key from the error and
-            // record the failure. We match only DelegateError (not ContractError,
-            // Disconnect, or Timeout) to avoid penalizing delegate keys for
-            // unrelated failures.
+            // On success: clear active backoff window and decay the failure streak.
+            // On error: extract the delegate key from typed DelegateError variants
+            // when available, and fall back to the request's originating
+            // `delegate_origin` so flattened OperationError / keyless
+            // ExecutionError failures also arm and escalate backoff.
             match &result {
                 Ok(HostResponse::DelegateResponse { key, .. }) => {
                     rate_limiter.record_success(key.bytes());
                 }
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        ErrorKind::RequestError(RequestError::DelegateError(_))
-                    ) =>
-                {
+                Err(err) if !matches!(err.kind(), ErrorKind::Disconnect) => {
                     if let ErrorKind::RequestError(RequestError::DelegateError(delegate_err)) =
                         err.kind()
                     {
                         if let Some(key_bytes) = delegate_error_key(delegate_err) {
                             rate_limiter
                                 .record_error_in(key_bytes, BackoffLane::for_error(delegate_err));
+                        } else if let Some(origin) = delegate_origin {
+                            let (key, is_register) = *origin;
+                            let lane = if is_register {
+                                BackoffLane::Registration
+                            } else {
+                                BackoffLane::Operations
+                            };
+                            rate_limiter.record_error_in(&key, lane);
                         }
+                    } else if let Some(origin) = delegate_origin {
+                        let (key, is_register) = *origin;
+                        let lane = if is_register {
+                            BackoffLane::Registration
+                        } else {
+                            BackoffLane::Operations
+                        };
+                        rate_limiter.record_error_in(&key, lane);
                     }
                 }
                 _ => {}
@@ -2986,7 +3450,7 @@ where
             let serialized_res = match encoding_protoc {
                 EncodingProtocol::Flatbuffers => match result {
                     Ok(res) => res.into_fbs_bytes()?,
-                    Err(err) => err.into_fbs_bytes()?,
+                    Err(err) => encode_client_error_fbs(&err),
                 },
                 EncodingProtocol::Native => bincode::serialize(&result)?,
             };
@@ -3049,7 +3513,7 @@ where
         None => {
             let error: ClientError = ErrorKind::NodeUnavailable.into();
             let result_error = match encoding_protoc {
-                EncodingProtocol::Flatbuffers => error.into_fbs_bytes()?,
+                EncodingProtocol::Flatbuffers => encode_client_error_fbs(&error),
                 EncodingProtocol::Native => {
                     bincode::serialize(&Err::<HostResponse, ClientError>(error))?
                 }
@@ -3110,6 +3574,15 @@ impl ClientEventsProxy for WebSocketProxy {
         id: ClientId,
         result: Result<HostResponse, ClientError>,
     ) -> BoxFuture<'_, Result<(), ClientError>> {
+        self.send_with_delegate_origin(id, result, None)
+    }
+
+    fn send_with_delegate_origin(
+        &mut self,
+        id: ClientId,
+        result: Result<HostResponse, ClientError>,
+        delegate_origin: Option<([u8; 32], bool)>,
+    ) -> BoxFuture<'_, Result<(), ClientError>> {
         async move {
             // Log UPDATE responses specifically
             match &result {
@@ -3126,14 +3599,14 @@ impl ClientEventsProxy for WebSocketProxy {
                 Ok(other_response) => {
                     tracing::debug!(
                         client_id = %id,
-                        response = ?other_response,
+                        response = %other_response,
                         "WebSocket send() called with response"
                     );
                 }
                 Err(error) => {
                     tracing::debug!(
                         client_id = %id,
-                        error = ?error,
+                        error = %crate::util::bounded_debug::DisplayPreview(error),
                         "WebSocket send() called with error"
                     );
                 }
@@ -3168,7 +3641,11 @@ impl ClientEventsProxy for WebSocketProxy {
                     .err()
                     .unwrap_or(false);
 
-                let send_result = ch.tx.try_send(HostCallbackResult::Result { id, result });
+                let send_result = ch.tx.try_send(HostCallbackResult::Result {
+                    id,
+                    result,
+                    delegate_origin: delegate_origin.map(Box::new),
+                });
 
                 // Log UPDATE response send result
                 if let Some(key) = update_key {
@@ -3587,6 +4064,231 @@ mod tests {
         assert_eq!(upgrade(local, "", false).await, Ok(101));
     }
 
+    /// The hosted active-user cap (#5773) at the WebSocket boundary, through
+    /// the client-API router: at the cap a NEW user's connection is upgraded
+    /// and closed with the shell's recovery code (so the shell reloads onto
+    /// the busy page), a user who is already active is still admitted, an open
+    /// connection holds its user's slot, closing it frees the slot, and one
+    /// client address cannot hold more than its share of users.
+    ///
+    /// FALSIFY: remove the admission block in `websocket_commands` (B is
+    /// admitted, no 4401); drop `_admission_guard` at the top of the upgrade
+    /// task (the count falls when A's direct guard goes); never drop it, e.g.
+    /// `std::mem::forget` (C's slot is never freed); pass `None` as the source
+    /// (the sixth user from one address is admitted).
+    #[tokio::test]
+    async fn a_hosted_node_at_capacity_refuses_new_users_and_admits_active_ones() {
+        use crate::server::client_api::hosted_admission::HostedAdmission;
+        use axum::{Extension, Router};
+        use std::time::Duration;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        type Upgraded = tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >;
+
+        /// Serve the client-API router with `admission` installed, as a hosted
+        /// node does. The proxy is driven like the node's client loop, so an
+        /// admitted connection reaches its main loop and notices a close.
+        async fn serve(admission: &HostedAdmission) -> std::net::SocketAddr {
+            let (mut proxy, router) = WebSocketProxy::create_router_with_origin_contracts(
+                Router::new(),
+                crate::server::client_api::OriginContractMap::default(),
+            );
+            tokio::spawn(async move { while proxy.recv().await.is_ok() {} });
+            let app = router
+                .layer(Extension(admission.clone()))
+                .layer(Extension(crate::server::HostedMode(true)))
+                .layer(Extension(crate::server::AllowedHosts::default()))
+                .layer(Extension(crate::server::AllowedSourceCidrs::default()));
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                // Serving ends when the test runtime shuts down.
+                drop(
+                    axum::serve(
+                        listener,
+                        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                    )
+                    .await,
+                );
+            });
+            addr
+        }
+        /// Upgrade as the reverse proxy would forward a browser from
+        /// `client_ip`. Every upgrade succeeds; a refusal is a close frame.
+        async fn upgrade(addr: std::net::SocketAddr, token: &str, client_ip: &str) -> Upgraded {
+            let mut request = format!("ws://{addr}/v1/contract/command?userToken={token}")
+                .into_client_request()
+                .unwrap();
+            request
+                .headers_mut()
+                .insert("x-forwarded-proto", "https".parse().unwrap());
+            request
+                .headers_mut()
+                .insert("x-freenet-client-ip", client_ip.parse().unwrap());
+            tokio_tungstenite::connect_async(request)
+                .await
+                .expect("upgraded")
+                .0
+        }
+        async fn refused(mut socket: Upgraded) {
+            let frame = tokio::time::timeout(Duration::from_secs(10), socket.next())
+                .await
+                .expect("a refused connection is closed at once");
+            match frame {
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Close(Some(cf)))) => {
+                    assert_eq!(u16::from(cf.code), AUTH_TOKEN_INVALID_CLOSE_CODE);
+                    assert_eq!(cf.reason.as_str(), "hosted node at capacity");
+                }
+                other => panic!("expected the recovery close, got {other:?}"),
+            }
+        }
+        async fn wait_for(admission: &HostedAdmission, active: usize) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while admission.active_users() != active {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "active users stayed {} instead of {active}",
+                    admission.active_users()
+                )
+            });
+        }
+        let user_of = |token: &str| {
+            *crate::wasm_runtime::UserSecretContext::from_token(token.as_bytes()).user_id()
+        };
+
+        // The cap.
+        let admission = HostedAdmission::new(1).expect("cap 1"); // connection cap 2
+        let addr = serve(&admission).await;
+        let a_direct = admission.admit_connection(user_of("user-a"), None).unwrap();
+        let mut c_socket = upgrade(addr, "user-c", "198.51.100.3").await;
+        // The slot is taken before the 101 is sent, so the count is exact here.
+        assert_eq!(admission.active_users(), 2);
+
+        refused(upgrade(addr, "user-b", "198.51.100.2").await).await;
+        assert_eq!(admission.active_users(), 2, "a refusal takes no slot");
+
+        let _a_socket = upgrade(addr, "user-a", "198.51.100.1").await;
+        assert_eq!(admission.active_users(), 2, "an active user is admitted");
+        // A's open connection keeps A active after the direct guard goes.
+        drop(a_direct);
+        assert_eq!(admission.active_users(), 2);
+        refused(upgrade(addr, "user-b", "198.51.100.2").await).await;
+
+        // Closing C's connection frees C's slot, and B gets in.
+        c_socket.close(None).await.unwrap();
+        wait_for(&admission, 1).await;
+        let b_socket = upgrade(addr, "user-b", "198.51.100.2").await;
+        assert_eq!(admission.active_users(), 2, "B was admitted");
+        // A connection dropped without a close frame (a killed tab, a lost
+        // network) frees its slot as well.
+        drop(b_socket);
+        wait_for(&admission, 1).await;
+
+        // The per-source share: cap 100 allows 5 users per address.
+        let admission = HostedAdmission::new(100).unwrap();
+        let addr = serve(&admission).await;
+        let mut held = Vec::new();
+        for n in 0..5 {
+            held.push(upgrade(addr, &format!("same-{n}"), "203.0.113.9").await);
+        }
+        assert_eq!(admission.active_users(), 5);
+        refused(upgrade(addr, "same-5", "203.0.113.9").await).await;
+        held.push(upgrade(addr, "other", "203.0.113.10").await);
+        assert_eq!(admission.active_users(), 6, "another address is unaffected");
+    }
+
+    /// The production serve path installs the cap from the operator's config
+    /// on a hosted node: with `hosted-max-active-users = 1` (connection cap 2)
+    /// the third distinct user is refused with the recovery close, and a new
+    /// visitor's shell load on either API version gets the busy page, so the
+    /// shell routes really hand the installed admission to the page gate.
+    ///
+    /// FALSIFY: delete the `.layer(Extension(admission))` in
+    /// `serve_client_api_in_impl`, or build the admission from a constant
+    /// instead of `config.hosted_max_active_users`: the third user is admitted
+    /// and the test times out waiting for the close. Pass `None` for the
+    /// admission in `web_home_v1` (or the v2 wrapper): that version's shell
+    /// load is not a 503.
+    #[tokio::test]
+    async fn the_served_hosted_node_applies_the_configured_cap() {
+        use std::time::Duration;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = crate::config::WebsocketApiConfig {
+            address: std::net::Ipv4Addr::LOCALHOST.into(),
+            port,
+            hosted_mode: true,
+            hosted_max_active_users: 1,
+            ..Default::default()
+        };
+        let (_gw, _proxy) =
+            crate::server::serve_client_api_with_listener_for_unit_test(config, listener)
+                .await
+                .unwrap();
+        let connect = |n: u8| async move {
+            let mut request =
+                format!("ws://127.0.0.1:{port}/v1/contract/command?userToken=served-{n}")
+                    .into_client_request()
+                    .unwrap();
+            request
+                .headers_mut()
+                .insert("x-forwarded-proto", "https".parse().unwrap());
+            request.headers_mut().insert(
+                "x-freenet-client-ip",
+                format!("192.0.2.{n}").parse().unwrap(),
+            );
+            tokio_tungstenite::connect_async(request)
+                .await
+                .expect("upgraded")
+                .0
+        };
+        let _first = connect(1).await;
+        let _second = connect(2).await;
+        let mut third = connect(3).await;
+        let frame = tokio::time::timeout(Duration::from_secs(10), third.next())
+            .await
+            .expect("the third user is closed at once");
+        match frame {
+            Some(Ok(tokio_tungstenite::tungstenite::Message::Close(Some(cf)))) => {
+                assert_eq!(u16::from(cf.code), AUTH_TOKEN_INVALID_CLOSE_CODE);
+            }
+            other => panic!("expected the recovery close, got {other:?}"),
+        }
+
+        let key = freenet_stdlib::prelude::ContractInstanceId::new([3u8; 32]).to_string();
+        let client = reqwest::Client::new();
+        for path in [
+            format!("/v1/contract/web/{key}/"),
+            format!("/v2/contract/web/{key}/"),
+            format!("/v1/contract/web/{key}/page"),
+            format!("/v2/contract/web/{key}/page"),
+        ] {
+            let response = client
+                .get(format!("http://127.0.0.1:{port}{path}"))
+                .header("sec-fetch-dest", "document")
+                .header("x-forwarded-proto", "https")
+                .header("x-freenet-client-ip", "192.0.2.9")
+                .send()
+                .await
+                .expect("the shell route answers");
+            assert_eq!(response.status().as_u16(), 503, "{path}");
+            assert!(
+                response.text().await.unwrap().contains("Get Freenet"),
+                "{path}: the busy page"
+            );
+        }
+    }
+
     /// Integration-level check that the `connection_info` middleware actually
     /// enforces the gate end-to-end (not just the pure helper): it reads the
     /// `ConnectInfo<SocketAddr>` source, the `X-Forwarded-Proto` header, and the
@@ -3748,7 +4450,7 @@ mod tests {
             "ok"
         }
         let allowed_hosts: crate::server::AllowedHosts =
-            std::sync::Arc::new(crate::server::build_allowed_hosts(
+            crate::server::AllowedHosts::from(crate::server::build_allowed_hosts(
                 std::net::Ipv4Addr::LOCALHOST.into(),
                 7509,
                 &["try.freenet.org".to_string()],
@@ -3838,10 +4540,10 @@ mod tests {
         use axum::{Extension, Router, body::Body, http::Request, http::StatusCode, routing::get};
         use tower::ServiceExt;
 
-        async fn handler(Extension(from_header): Extension<AuthTokenFromHeader>) -> String {
-            from_header.0.to_string()
+        async fn handler(Extension(source): Extension<UpgradeTokenSource>) -> String {
+            source.from_header.to_string()
         }
-        let allowed_hosts: crate::server::AllowedHosts = std::sync::Arc::new(
+        let allowed_hosts: crate::server::AllowedHosts = crate::server::AllowedHosts::from(
             crate::server::build_allowed_hosts(std::net::Ipv4Addr::LOCALHOST.into(), 7509, &[]),
         );
         let router = Router::new()
@@ -3931,8 +4633,9 @@ mod tests {
             "ok"
         }
         let extra: Vec<String> = extra_hosts.iter().map(|h| h.to_string()).collect();
-        let allowed_hosts: crate::server::AllowedHosts =
-            std::sync::Arc::new(crate::server::build_allowed_hosts(bind, 7509, &extra));
+        let allowed_hosts: crate::server::AllowedHosts = crate::server::AllowedHosts::from(
+            crate::server::build_allowed_hosts(bind, 7509, &extra),
+        );
         Router::new()
             .route("/v1/contract/command", get(handler))
             .layer(axum::middleware::from_fn(connection_info))
@@ -4090,7 +4793,10 @@ mod tests {
 
         let app = Router::new()
             .route("/ws", get(ws_handler))
-            .layer(Extension(WebSocketRequest(req_tx)));
+            .layer(Extension(WebSocketRequest(
+                req_tx,
+                ReassemblyBudget::for_host(),
+            )));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
@@ -4511,6 +5217,506 @@ mod tests {
         );
     }
 
+    const EXT_CHROME: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+    const EXT_FIREFOX: &str = "moz-extension://12345678-1234-4abc-8def-1234567890ab";
+
+    /// `connection_info` lets a browser extension's upgrade (#6861) on only
+    /// with exactly one well-formed grant subprotocol and no other token, and
+    /// never treats an extension origin as trusted by itself.
+    #[tokio::test]
+    async fn extension_upgrade_needs_exactly_one_grant_subprotocol() {
+        use axum::{Extension, Router, body::Body, http::Request, http::StatusCode, routing::get};
+        use tower::ServiceExt;
+
+        async fn handler(
+            Extension(source): Extension<UpgradeTokenSource>,
+            Extension(auth): Extension<Option<AuthToken>>,
+        ) -> String {
+            format!(
+                "{}|{}|{}",
+                source
+                    .extension
+                    .as_ref()
+                    .map_or("-".to_string(), |e| e.origin.clone()),
+                source
+                    .extension
+                    .as_ref()
+                    .map_or("-".to_string(), ExtensionUpgrade::protocol),
+                auth.is_some()
+            )
+        }
+        let allowed_hosts: crate::server::AllowedHosts = crate::server::AllowedHosts::from(
+            crate::server::build_allowed_hosts(std::net::Ipv4Addr::LOCALHOST.into(), 7509, &[]),
+        );
+        let router = Router::new()
+            .route("/v1/contract/command", get(handler))
+            .layer(axum::middleware::from_fn(connection_info))
+            .layer(Extension(crate::server::HostedMode(false)))
+            .layer(Extension(allowed_hosts))
+            .layer(Extension(crate::server::AllowedSourceCidrs::default()));
+
+        async fn call(
+            router: &Router,
+            origin: &str,
+            protocols: &[&str],
+            extra: &[(&str, &str)],
+            query: &str,
+        ) -> (StatusCode, String) {
+            let mut builder = Request::builder()
+                .uri(format!(
+                    "/v1/contract/command?encodingProtocol=native{query}"
+                ))
+                .header("host", "127.0.0.1:7509")
+                .header("upgrade", "websocket")
+                .header("connection", "Upgrade")
+                .header("origin", origin);
+            for p in protocols {
+                builder = builder.header("sec-websocket-protocol", *p);
+            }
+            for (k, v) in extra {
+                builder = builder.header(*k, *v);
+            }
+            let resp = router
+                .clone()
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+
+        let max_len_proto = format!(
+            "{GRANT_SUBPROTOCOL_PREFIX}{}",
+            "a".repeat(MAX_SUBPROTOCOL_TOKEN_LEN)
+        );
+        let over_max_len_proto = format!(
+            "{GRANT_SUBPROTOCOL_PREFIX}{}",
+            "a".repeat(MAX_SUBPROTOCOL_TOKEN_LEN + 1)
+        );
+        assert_eq!(
+            call(&router, EXT_CHROME, &["freenet-grant.Abc123"], &[], "").await,
+            (
+                StatusCode::OK,
+                format!("{EXT_CHROME}|freenet-grant.Abc123|false")
+            ),
+            "the token travels only in the extension upgrade, never as an auth token"
+        );
+        assert_eq!(
+            call(&router, EXT_CHROME, &["freenet-grant.a"], &[], "").await,
+            (
+                StatusCode::OK,
+                format!("{EXT_CHROME}|freenet-grant.a|false")
+            ),
+            "minimum 1-character grant token is accepted"
+        );
+        assert_eq!(
+            call(&router, EXT_CHROME, &[max_len_proto.as_str()], &[], "").await,
+            (
+                StatusCode::OK,
+                format!("{EXT_CHROME}|{max_len_proto}|false")
+            ),
+            "grant token of exactly MAX_SUBPROTOCOL_TOKEN_LEN (128) characters is accepted"
+        );
+        assert_eq!(
+            call(
+                &router,
+                EXT_FIREFOX,
+                &["other, freenet-grant.Abc123"],
+                &[],
+                ""
+            )
+            .await
+            .0,
+            StatusCode::OK,
+            "other subprotocols alongside are allowed"
+        );
+        for (why, protocols, extra, query) in [
+            ("no subprotocol", &[][..], &[][..], ""),
+            (
+                "two grants",
+                &["freenet-grant.a, freenet-grant.b"][..],
+                &[][..],
+                "",
+            ),
+            (
+                "two grant headers",
+                &["freenet-grant.a", "freenet-grant.b"][..],
+                &[][..],
+                "",
+            ),
+            ("empty token", &["freenet-grant."][..], &[][..], ""),
+            (
+                "token over MAX_SUBPROTOCOL_TOKEN_LEN (129)",
+                &[over_max_len_proto.as_str()][..],
+                &[][..],
+                "",
+            ),
+            ("not base58", &["freenet-grant.a_b"][..], &[][..], ""),
+            (
+                "query-string token",
+                &["freenet-grant.Abc123"][..],
+                &[][..],
+                "&authToken=shell-page-token",
+            ),
+            (
+                "authorization header",
+                &["freenet-grant.Abc123"][..],
+                &[("authorization", "Bearer Abc123")][..],
+                "",
+            ),
+        ] {
+            assert_eq!(
+                call(&router, EXT_CHROME, protocols, extra, query).await.0,
+                StatusCode::FORBIDDEN,
+                "{why}"
+            );
+        }
+        // Non-UTF-8 Sec-WebSocket-Protocol values are ignored (not parsed as
+        // a valid grant subprotocol) and rejected with 403.
+        let non_utf8_req = Request::builder()
+            .uri("/v1/contract/command?encodingProtocol=native")
+            .header("host", "127.0.0.1:7509")
+            .header("upgrade", "websocket")
+            .header("connection", "Upgrade")
+            .header("origin", EXT_CHROME)
+            .header(
+                axum::http::header::SEC_WEBSOCKET_PROTOCOL,
+                axum::http::HeaderValue::from_bytes(b"freenet-grant.\xff").unwrap(),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let non_utf8_resp = router.clone().oneshot(non_utf8_req).await.unwrap();
+        assert_eq!(
+            non_utf8_resp.status(),
+            StatusCode::FORBIDDEN,
+            "non-UTF-8 Sec-WebSocket-Protocol header must be refused"
+        );
+        // Not an extension origin: the ordinary origin policy refuses it.
+        assert_eq!(
+            call(
+                &router,
+                "chrome-extension://short",
+                &["freenet-grant.Abc123"],
+                &[],
+                ""
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        // A page origin's subprotocol is not an extension upgrade.
+        assert_eq!(
+            call(
+                &router,
+                "http://127.0.0.1:7509",
+                &["freenet-grant.Abc123"],
+                &[],
+                ""
+            )
+            .await,
+            (StatusCode::OK, "-|-|false".to_string())
+        );
+    }
+
+    #[test]
+    fn extension_upgrade_debug_does_not_print_the_token() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::SEC_WEBSOCKET_PROTOCOL,
+            "freenet-grant.SecretToken123".parse().unwrap(),
+        );
+        let upgrade = extension_upgrade_from(&headers, EXT_CHROME, false).unwrap();
+        assert_eq!(upgrade.protocol(), "freenet-grant.SecretToken123");
+        let source = UpgradeTokenSource {
+            from_header: false,
+            extension: Some(upgrade),
+        };
+        let dbg = format!("{source:?}");
+        assert!(!dbg.contains("SecretToken123"), "{dbg}");
+        assert!(dbg.contains(EXT_CHROME), "{dbg}");
+    }
+
+    /// A browser extension's upgrade (#6861) through the real client-API
+    /// composition: opened, with the subprotocol echoed and the granted app
+    /// attested, only for a grant bound to exactly its origin; refused with a
+    /// plain 403 (or 503) before the upgrade in every other case.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn extension_grant_upgrade_through_the_real_router() {
+        use crate::contract::delegate_capabilities::{
+            AppIdentity, DelegateCapabilities, GrantToken, MemoryCapabilityStorage,
+        };
+        use std::time::Duration;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = crate::config::WebsocketApiConfig {
+            address: std::net::Ipv4Addr::LOCALHOST.into(),
+            port,
+            ..Default::default()
+        };
+        let (gw, mut proxy) =
+            crate::server::serve_client_api_with_listener_for_unit_test(config, listener)
+                .await
+                .unwrap();
+        let (opened_tx, mut opened) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok(req) = proxy.recv().await {
+                if matches!(
+                    *req.request,
+                    ClientRequest::ContractOp(ContractRequest::Get { .. })
+                ) && opened_tx.send(req.origin_contract).is_err()
+                {
+                    continue;
+                }
+            }
+        });
+        let local = format!("127.0.0.1:{port}");
+
+        /// Try an extension upgrade. `Ok` with the echoed subprotocol and the
+        /// socket, or `Err` with the HTTP status of the refusal.
+        async fn upgrade(
+            port: u16,
+            host: &str,
+            origin: &str,
+            token: &str,
+            extra: &[(&str, &str)],
+            query: &str,
+        ) -> Result<
+            (
+                Option<String>,
+                tokio_tungstenite::WebSocketStream<
+                    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+                >,
+            ),
+            u16,
+        > {
+            let url =
+                format!("ws://127.0.0.1:{port}/v1/contract/command?encodingProtocol=native{query}");
+            let mut request = url.as_str().into_client_request().unwrap();
+            let h = request.headers_mut();
+            h.insert(axum::http::header::HOST, host.parse().unwrap());
+            h.insert(axum::http::header::ORIGIN, origin.parse().unwrap());
+            h.insert(
+                axum::http::header::SEC_WEBSOCKET_PROTOCOL,
+                format!("{GRANT_SUBPROTOCOL_PREFIX}{token}")
+                    .parse()
+                    .unwrap(),
+            );
+            for (k, v) in extra {
+                h.insert(
+                    axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    v.parse().unwrap(),
+                );
+            }
+            match tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio_tungstenite::connect_async(request),
+            )
+            .await
+            .expect("connect timed out")
+            {
+                Ok((socket, resp)) => Ok((
+                    resp.headers()
+                        .get(axum::http::header::SEC_WEBSOCKET_PROTOCOL)
+                        .map(|v| v.to_str().unwrap().to_string()),
+                    socket,
+                )),
+                Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                    Err(resp.status().as_u16())
+                }
+                Err(e) => panic!("unexpected upgrade error: {e}"),
+            }
+        }
+
+        let app = ContractInstanceId::new([4u8; 32]);
+        let token = GrantToken::generate();
+        // No node behind the router: the grant store is unavailable.
+        assert_eq!(
+            upgrade(port, &local, EXT_CHROME, token.expose(), &[], "")
+                .await
+                .err(),
+            Some(503),
+            "store unavailable: retry"
+        );
+        let state = gw.app_grants();
+        let caps = DelegateCapabilities::new(Arc::new(MemoryCapabilityStorage::default()));
+        state.set_local_capabilities(caps.clone());
+        assert_eq!(
+            upgrade(port, &local, EXT_CHROME, token.expose(), &[], "")
+                .await
+                .err(),
+            Some(403),
+            "an extension origin without a grant"
+        );
+        assert!(
+            caps.create_grant_bound_to(
+                token.hash(),
+                AppIdentity::WebApp(app),
+                "ext",
+                Some(EXT_CHROME)
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            upgrade(port, &local, EXT_FIREFOX, token.expose(), &[], "")
+                .await
+                .err(),
+            Some(403),
+            "a grant for origin A from origin B"
+        );
+        assert_eq!(
+            upgrade(
+                port,
+                &local,
+                EXT_CHROME,
+                token.expose(),
+                &[],
+                &format!("&authToken={}", token.expose())
+            )
+            .await
+            .err(),
+            Some(403),
+            "a query-string token"
+        );
+        assert_eq!(
+            upgrade(
+                port,
+                &local,
+                EXT_CHROME,
+                token.expose(),
+                &[("x-forwarded-for", "1.2.3.4")],
+                ""
+            )
+            .await
+            .err(),
+            Some(403),
+            "through a proxy"
+        );
+        assert_eq!(
+            upgrade(
+                port,
+                "localhost.evil.example:7509",
+                EXT_CHROME,
+                token.expose(),
+                &[],
+                ""
+            )
+            .await
+            .err(),
+            Some(403),
+            "a non-loopback Host"
+        );
+
+        assert_eq!(
+            upgrade(
+                port,
+                &local,
+                EXT_CHROME,
+                token.expose(),
+                &[("authorization", &format!("Bearer {}", token.expose()))],
+                ""
+            )
+            .await
+            .err(),
+            Some(403),
+            "an Authorization header on an extension upgrade"
+        );
+        // A native client's grant is not an extension's.
+        let native = GrantToken::generate();
+        assert!(
+            caps.create_grant_bound_to(native.hash(), AppIdentity::WebApp(app), "native", None)
+                .unwrap()
+        );
+        assert_eq!(
+            upgrade(port, &local, EXT_CHROME, native.expose(), &[], "")
+                .await
+                .err(),
+            Some(403),
+            "a native grant presented by an extension"
+        );
+        // And an extension's grant is not a native client's: presented in the
+        // Authorization header with no Origin, it names no grant (4401).
+        {
+            let url = format!("ws://127.0.0.1:{port}/v1/contract/command?encodingProtocol=native");
+            let mut request = url.as_str().into_client_request().unwrap();
+            request.headers_mut().insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {}", token.expose()).parse().unwrap(),
+            );
+            let (mut native_socket, _) = tokio_tungstenite::connect_async(request)
+                .await
+                .expect("a native upgrade is accepted, then closed");
+            let code = tokio::time::timeout(Duration::from_secs(10), async {
+                while let Some(frame) = native_socket.next().await {
+                    if let Ok(tokio_tungstenite::tungstenite::Message::Close(cf)) = frame {
+                        return cf.map(|cf| u16::from(cf.code));
+                    }
+                }
+                None
+            })
+            .await
+            .expect("timed out waiting for the close");
+            assert_eq!(code, Some(AUTH_TOKEN_INVALID_CLOSE_CODE));
+        }
+
+        let (protocol, mut socket) = upgrade(port, &local, EXT_CHROME, token.expose(), &[], "")
+            .await
+            .expect("the approved extension connects");
+        assert_eq!(
+            protocol,
+            Some(format!("{GRANT_SUBPROTOCOL_PREFIX}{}", token.expose())),
+            "the node echoes the grant subprotocol"
+        );
+        let probe = bincode::serialize(&ClientRequest::ContractOp(ContractRequest::Get {
+            key: ContractInstanceId::new([7u8; 32]),
+            return_contract_code: false,
+            subscribe: false,
+            blocking_subscribe: false,
+        }))
+        .unwrap();
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Binary(
+                probe.into(),
+            ))
+            .await
+            .expect("send on the extension connection");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(10), opened.recv())
+                .await
+                .expect("timed out waiting for the request to reach the node"),
+            Some(Some(app)),
+            "a request on the extension connection carries the granted app"
+        );
+        assert!(state.revoke(caps.clone(), token.hash()).await.unwrap());
+        let close = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(frame) = socket.next().await {
+                if let Ok(tokio_tungstenite::tungstenite::Message::Close(cf)) = frame {
+                    return cf.map(|cf| (u16::from(cf.code), cf.reason.to_string()));
+                }
+            }
+            None
+        })
+        .await
+        .expect("timed out waiting for the close");
+        assert_eq!(
+            close,
+            Some((
+                AUTH_TOKEN_INVALID_CLOSE_CODE,
+                "app grant revoked".to_string()
+            )),
+            "revocation closes it"
+        );
+        assert_eq!(
+            upgrade(port, &local, EXT_CHROME, token.expose(), &[], "")
+                .await
+                .err(),
+            Some(403),
+            "a revoked grant"
+        );
+    }
+
     /// A token the node could not check (native app grant store unavailable,
     /// #5264) closes with 4503 so a native client keeps its durable token and
     /// retries, instead of the 4401 that means the token is invalid.
@@ -4568,7 +5774,10 @@ mod tests {
 
         let app = Router::new()
             .route("/ws", get(ws_handler))
-            .layer(Extension(WebSocketRequest(req_tx)));
+            .layer(Extension(WebSocketRequest(
+                req_tx,
+                ReassemblyBudget::for_host(),
+            )));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
@@ -4614,8 +5823,9 @@ mod tests {
     fn test_conn_state(encoding: EncodingProtocol) -> ConnectionState {
         ConnectionState {
             encoding_protoc: encoding,
-            reassembly: ReassemblyBuffer::new(),
+            reassembly: BoundedReassembly::new(ReassemblyBudget::for_host(), None),
             next_stream_id: 0,
+            blocked_node_queries_logged: false,
         }
     }
 
@@ -4700,23 +5910,25 @@ mod tests {
 
     #[test]
     fn test_is_allowed_host() {
-        let allowed: HashSet<String> = [
-            "localhost",
-            "localhost:7509",
-            "127.0.0.1",
-            "127.0.0.1:7509",
-            "[::1]",
-            "[::1]:7509",
-            "myhost",
-            "myhost:7509",
-            "192.168.1.50",
-            "192.168.1.50:7509",
-            "mynode.example.com",
-            "mynode.example.com:7509",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+        let allowed: crate::server::AllowedHosts = HashSet::<String>::from_iter(
+            [
+                "localhost",
+                "localhost:7509",
+                "127.0.0.1",
+                "127.0.0.1:7509",
+                "[::1]",
+                "[::1]:7509",
+                "myhost",
+                "myhost:7509",
+                "192.168.1.50",
+                "192.168.1.50:7509",
+                "mynode.example.com",
+                "mynode.example.com:7509",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        )
+        .into();
 
         // Allowed: host with port
         assert!(is_allowed_host(
@@ -5416,29 +6628,170 @@ mod tests {
         assert_eq!(delegate_error_key(&err), Some(key.bytes()));
     }
 
-    #[test]
-    fn test_rate_limiter_escalating_backoff() {
+    #[tokio::test(start_paused = true)]
+    async fn test_rate_limiter_escalating_backoff() {
         let mut limiter = DelegateRateLimiter::new();
         let key = [1u8; 32];
 
-        // First failure
+        // First failure: failure_count = 1, base 100ms +/-20% -> [80ms, 120ms].
         limiter.record_error(&key);
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Operations), 1);
         let first_backoff = limiter.check_backoff(&key).unwrap();
+        assert!(
+            first_backoff >= Duration::from_millis(80)
+                && first_backoff <= Duration::from_millis(120),
+            "first backoff should be ~100ms (+/-20% jitter), got {first_backoff:?}"
+        );
 
-        // Record success then failure again to reset and measure independently
+        // Consecutive failures escalate monotonically across non-overlapping
+        // exponential rungs: failure 4 -> 800ms (+/-20% = [640ms, 960ms]).
+        limiter.record_error(&key);
+        limiter.record_error(&key);
+        limiter.record_error(&key);
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Operations), 4);
+        let fourth_backoff = limiter.check_backoff(&key).unwrap();
+        assert!(
+            fourth_backoff >= Duration::from_millis(640)
+                && fourth_backoff <= Duration::from_millis(960),
+            "fourth backoff should be ~800ms (+/-20% jitter), got {fourth_backoff:?}"
+        );
+        assert!(
+            fourth_backoff > first_backoff,
+            "backoff must strictly increase across failure rungs: {first_backoff:?} vs {fourth_backoff:?}"
+        );
+
+        // Further failures reach the 30s ceiling (strictly above the old 5s cap):
+        // failure 10 -> 100ms * 2^9 = 51.2s, capped at 30s (+/-20% = [24s, 36s]).
+        for _ in 0..6 {
+            limiter.record_error(&key);
+        }
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Operations), 10);
+        let capped_backoff = limiter.check_backoff(&key).unwrap();
+        assert!(
+            capped_backoff >= Duration::from_secs(24) && capped_backoff <= Duration::from_secs(36),
+            "10th failure should hit 30s ceiling (+/-20% jitter), got {capped_backoff:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_rate_limiter_success_decay_and_warn_dedup() {
+        let mut limiter = DelegateRateLimiter::new();
+        let key = [2u8; 32];
+
+        // Arm Operations backoff to failure_count = 6 and Registration to 4.
+        for _ in 0..6 {
+            limiter.record_error_in(&key, BackoffLane::Operations);
+        }
+        for _ in 0..4 {
+            limiter.record_error_in(&key, BackoffLane::Registration);
+        }
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Operations), 6);
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Registration), 4);
+
+        // In-window WARN dedup returns true once per active window, then false.
+        assert!(limiter.should_warn_backoff_rejection(&key, BackoffLane::Operations));
+        assert!(!limiter.should_warn_backoff_rejection(&key, BackoffLane::Operations));
+        assert!(limiter.should_warn_backoff_rejection(&key, BackoffLane::Registration));
+        assert!(!limiter.should_warn_backoff_rejection(&key, BackoffLane::Registration));
+
+        // A new failure window resets the WARN flag for that lane only.
+        limiter.record_error_in(&key, BackoffLane::Operations);
+        assert!(limiter.should_warn_backoff_rejection(&key, BackoffLane::Operations));
+        assert!(!limiter.should_warn_backoff_rejection(&key, BackoffLane::Registration));
+
+        // A single success immediately unblocks both lanes while halving
+        // consecutive_failures (7 -> 3 on Operations, 4 -> 2 on Registration).
         limiter.record_success(&key);
+        assert!(
+            limiter
+                .check_backoff_in(&key, BackoffLane::Operations)
+                .is_none(),
+            "record_success must immediately clear Operations retry window"
+        );
+        assert!(
+            limiter
+                .check_backoff_in(&key, BackoffLane::Registration)
+                .is_none(),
+            "record_success must immediately clear Registration retry window"
+        );
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Operations), 3);
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Registration), 2);
 
-        // Two consecutive failures should produce longer backoff
-        limiter.record_error(&key);
-        limiter.record_error(&key);
-        let second_backoff = limiter.check_backoff(&key).unwrap();
+        // An immediate follow-up failure advances from the decayed count (3 -> 4,
+        // ~800ms), NOT back to the 100ms base delay.
+        limiter.record_error_in(&key, BackoffLane::Operations);
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Operations), 4);
+        let post_decay = limiter
+            .check_backoff_in(&key, BackoffLane::Operations)
+            .expect("failure after single success must re-arm backoff");
+        assert!(
+            post_decay >= Duration::from_millis(640),
+            "failure after single success during a streak must not reset to 100ms, got {post_decay:?}"
+        );
 
-        // Second backoff should be longer (accounting for jitter)
-        // With base=100ms: 1 failure ≈ 100ms, 2 failures ≈ 200ms
-        // Even with ±20% jitter, 200ms*0.8 > 100ms*1.2 doesn't always hold,
-        // but the underlying failure count should increase
-        assert!(second_backoff > Duration::ZERO);
-        assert!(first_backoff > Duration::ZERO);
+        // Repeated consecutive successes decay both lanes all the way to 0.
+        limiter.record_success(&key); // Ops 4 -> 2, Reg 2 -> 1
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Operations), 2);
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Registration), 1);
+        limiter.record_success(&key); // Ops 2 -> 1, Reg 1 -> 0
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Operations), 1);
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Registration), 0);
+        limiter.record_success(&key); // Ops 1 -> 0
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Operations), 0);
+
+        // Idle failure streaks expire via opportunistic cleanup once past max_stale (30s).
+        limiter.record_error_in(&key, BackoffLane::Operations);
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Operations), 1);
+        tokio::time::advance(Duration::from_secs(35)).await;
+        limiter.cleanup_expired();
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Operations), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_rate_limiter_retains_ceiling_streak_across_retry_grace() {
+        let mut limiter = DelegateRateLimiter::new();
+        let key = [3u8; 32];
+
+        // Escalate Operations backoff all the way to the 30s ceiling (10 failures:
+        // 100ms * 2^9 = 51.2s clamped to 30s, +/-20% jitter -> [24s, 36s]).
+        for _ in 0..10 {
+            limiter.record_error_in(&key, BackoffLane::Operations);
+        }
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Operations), 10);
+
+        // Advance past the full maximum jittered ceiling window (36s) so a probe
+        // runs and fails. `cleanup_after_retry_grace` must retain the ceiling
+        // streak across the retry boundary instead of resetting to 1 (100ms).
+        tokio::time::advance(Duration::from_secs(37)).await;
+        assert!(
+            limiter
+                .check_backoff_in(&key, BackoffLane::Operations)
+                .is_none(),
+            "probe must be allowed once ceiling window has elapsed"
+        );
+        limiter.record_error_in(&key, BackoffLane::Operations);
+        assert_eq!(
+            limiter.failure_count_in(&key, BackoffLane::Operations),
+            11,
+            "failing probe right after a 30s ceiling window must keep escalating, not reset to 1"
+        );
+        let next_window = limiter
+            .check_backoff_in(&key, BackoffLane::Operations)
+            .expect("11th failure must arm backoff");
+        assert!(
+            next_window >= Duration::from_secs(24) && next_window <= Duration::from_secs(36),
+            "11th failure must stay at 30s (+/-20%) ceiling, got {next_window:?}"
+        );
+
+        // Advancing past retry_after + 30s grace (max 36s + 30s + 1s = 67s)
+        // still evicts idle entries cleanly.
+        tokio::time::advance(Duration::from_secs(67)).await;
+        limiter.cleanup_expired();
+        assert_eq!(
+            limiter.failure_count_in(&key, BackoffLane::Operations),
+            0,
+            "idle entry past retry_after + max grace must be evicted"
+        );
     }
 
     #[test]
@@ -5880,6 +7233,67 @@ mod tests {
         );
     }
 
+    // --- Bounds on chunked request memory ---
+
+    /// Send one chunk through `process_client_request` and return the text of
+    /// the error the client gets back, or `None` when the chunk was accepted.
+    async fn send_chunk(
+        conn: &mut ConnectionState,
+        stream_id: u32,
+        index: u32,
+        total: u32,
+        len: usize,
+    ) -> Option<String> {
+        let msg = encode_req(ClientRequest::StreamChunk {
+            stream_id,
+            index,
+            total,
+            data: vec![0u8; len].into(),
+        });
+        let (tx, _rx) = mpsc::channel::<ClientConnection>(4);
+        let reply = process_client_request(
+            ClientId::next(),
+            Ok(msg),
+            &tx,
+            None,
+            None,
+            ConnectionScope::Local,
+            None,
+            None,
+            None,
+            ApiVersion::V1,
+            &mut DelegateRateLimiter::new(),
+            conn,
+        )
+        .await
+        .expect("a chunk must never end the connection")?;
+        let Message::Binary(bytes) = reply else {
+            panic!("expected a binary error frame");
+        };
+        Some(
+            bincode::deserialize::<Result<HostResponse, ClientError>>(&bytes)
+                .expect("native error frame")
+                .expect_err("a reply to a chunk is an error")
+                .to_string(),
+        )
+    }
+
+    /// The limit applies to all of a connection's unfinished requests together.
+    #[tokio::test]
+    async fn unfinished_chunked_requests_on_one_connection_are_limited_by_bytes() {
+        let mut conn = test_conn_state(EncodingProtocol::Native);
+        let half = WEBSOCKET_MAX_MESSAGE_SIZE / 2;
+        assert_eq!(send_chunk(&mut conn, 1, 0, 4, half).await, None);
+        assert_eq!(send_chunk(&mut conn, 2, 0, 4, half).await, None);
+        let error = send_chunk(&mut conn, 2, 1, 4, 1)
+            .await
+            .expect("a byte over the connection limit must be refused");
+        assert!(
+            error.contains("stream reassembly error"),
+            "unexpected error: {error}"
+        );
+    }
+
     // --- FBS chunked serialization validation ---
 
     #[test]
@@ -6203,8 +7617,8 @@ mod tests {
     }
 
     /// The Flatbuffers path (the default encoding, used by browser clients)
-    /// serializes the error through `into_fbs_bytes`; the longer, owned message
-    /// must come through it intact.
+    /// serializes `ClientError` through `encode_client_error_fbs`; the longer,
+    /// owned message must come through intact with `HostResponseType::Error` (5).
     #[test]
     fn rate_limit_rejection_text_survives_flatbuffers_encoding() {
         let key = ContractInstanceId::new([7u8; 32]).to_string();
@@ -6214,10 +7628,12 @@ mod tests {
             )),
         }
         .into();
-        let bytes = error.into_fbs_bytes().expect("fbs encoding");
+        let bytes = encode_client_error_fbs(&error);
+        let (resp_type, msg) = decode_fbs_host_error(&bytes);
+        assert_eq!(resp_type, 5, "must use HostResponseType::Error (5)");
         assert!(
-            bytes.windows(key.len()).any(|w| w == key.as_bytes()),
-            "the key must appear in the Flatbuffers frame"
+            msg.contains(&key),
+            "the key must appear in the Flatbuffers error message: {msg}"
         );
     }
 
@@ -6465,6 +7881,73 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn new_connection_reaps_closed_websocket_response_channels() {
+        let (mut proxy, _router) = WebSocketProxy::create_router(axum::Router::new());
+
+        // Pre-existing live client L must remain registered across retain.
+        let (cb_tx_l, mut cb_rx_l) =
+            mpsc::channel::<HostCallbackResult>(crate::server::CLIENT_RESPONSE_CHANNEL_CAPACITY);
+        proxy
+            .internal_proxy_recv(ClientConnection::NewConnection {
+                callbacks: cb_tx_l,
+                assigned_token: None,
+                evict: None,
+            })
+            .await
+            .expect("NewConnection L must not error");
+        let Some(HostCallbackResult::NewId { id: id_l }) = cb_rx_l.recv().await else {
+            panic!("NewId must be delivered to client L");
+        };
+        assert!(proxy.response_channels.contains_key(&id_l));
+
+        let (cb_tx_a, mut cb_rx_a) =
+            mpsc::channel::<HostCallbackResult>(crate::server::CLIENT_RESPONSE_CHANNEL_CAPACITY);
+        proxy
+            .internal_proxy_recv(ClientConnection::NewConnection {
+                callbacks: cb_tx_a,
+                assigned_token: None,
+                evict: None,
+            })
+            .await
+            .expect("NewConnection A must not error");
+        let Some(HostCallbackResult::NewId { id: id_a }) = cb_rx_a.recv().await else {
+            panic!("NewId must be delivered to client A");
+        };
+        assert!(proxy.response_channels.contains_key(&id_a));
+        // Client A disconnects without ever sending ClientRequest::Disconnect.
+        drop(cb_rx_a);
+
+        let (cb_tx_b, mut cb_rx_b) =
+            mpsc::channel::<HostCallbackResult>(crate::server::CLIENT_RESPONSE_CHANNEL_CAPACITY);
+        proxy
+            .internal_proxy_recv(ClientConnection::NewConnection {
+                callbacks: cb_tx_b,
+                assigned_token: None,
+                evict: None,
+            })
+            .await
+            .expect("NewConnection B must not error");
+        let Some(HostCallbackResult::NewId { id: id_b }) = cb_rx_b.recv().await else {
+            panic!("NewId must be delivered to client B");
+        };
+
+        assert!(
+            proxy.response_channels.contains_key(&id_l),
+            "pre-existing live client L must survive retain on subsequent NewConnection"
+        );
+        assert!(
+            !proxy.response_channels.contains_key(&id_a),
+            "closed response channel for client A must be reaped on subsequent NewConnection"
+        );
+        assert!(
+            proxy.response_channels.contains_key(&id_b),
+            "live response channel for client B must remain registered"
+        );
+        drop(cb_rx_l);
+        drop(cb_rx_b);
+    }
+
     /// Regression for #3275 (production WS-proxy wiring).
     ///
     /// A delegate `ApplicationMessages` request from a real client MUST get a
@@ -6593,15 +8076,15 @@ mod tests {
     // ---- Event-driven subscription delivery (#5795) ------------------------
 
     /// A notification tagged so tests can tell deliveries apart.
-    fn tagged_notification(tag: &str) -> HostResult {
-        Err(ErrorKind::Unhandled {
+    fn tagged_notification(tag: &str) -> HostNotification {
+        HostNotification::unique(Err(ErrorKind::Unhandled {
             cause: tag.to_string().into(),
         }
-        .into())
+        .into()))
     }
 
-    fn notification_tag(notification: &HostResult) -> String {
-        match notification {
+    fn notification_tag(notification: &HostNotification) -> String {
+        match notification.as_result() {
             Err(err) => err.to_string(),
             Ok(resp) => panic!("expected a tagged notification, got Ok({resp})"),
         }
@@ -6734,19 +8217,134 @@ mod tests {
     /// A real axum WebSocket served with the shipped `configure_upgrade`, in
     /// front of a fake node that assigns an id, hands the connection's callback
     /// sender to the test, and forwards every client request to the test.
-    struct WsHarness {
-        client: TestWsClient,
+    ///
+    /// `S` is the client's transport: a loopback TCP socket, or with
+    /// [`start_in_memory_ws_harness`] a pipe inside this process.
+    struct WsHarness<S = tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+        client: tokio_tungstenite::WebSocketStream<S>,
         client_id: ClientId,
         callbacks: mpsc::Sender<HostCallbackResult>,
         forwarded: mpsc::UnboundedReceiver<ClientRequest<'static>>,
+        /// The connection's own queue to the fake node. Reserving all of it
+        /// blocks the connection task on its next message to the node.
+        requests: mpsc::Sender<ClientConnection>,
+        chunk_budget: ReassemblyBudget,
+    }
+
+    /// The server half of a [`WsHarness`], before a client connects.
+    struct WsHarnessServer {
+        app: Router,
+        opened: tokio::sync::oneshot::Receiver<(ClientId, mpsc::Sender<HostCallbackResult>)>,
+        forwarded: mpsc::UnboundedReceiver<ClientRequest<'static>>,
+        requests: mpsc::Sender<ClientConnection>,
+        chunk_budget: ReassemblyBudget,
+    }
+
+    impl WsHarnessServer {
+        /// The harness for `client`, once the fake node has seen it connect.
+        async fn connected<S>(self, client: tokio_tungstenite::WebSocketStream<S>) -> WsHarness<S> {
+            let (client_id, callbacks) = tokio::time::timeout(WS_STEP, self.opened)
+                .await
+                .expect("timed out waiting for the connection")
+                .expect("backend hands over the callbacks");
+            WsHarness {
+                client,
+                client_id,
+                callbacks,
+                forwarded: self.forwarded,
+                requests: self.requests,
+                chunk_budget: self.chunk_budget,
+            }
+        }
     }
 
     async fn start_ws_harness() -> WsHarness {
-        use axum::{Extension, Router, response::IntoResponse, routing::get};
+        start_ws_harness_with(EncodingProtocol::Native, TokenCheck::Valid).await
+    }
+
+    async fn start_ws_harness_with(
+        encoding: EncodingProtocol,
+        token_check: TokenCheck,
+    ) -> WsHarness {
+        let server = ws_harness_server(encoding, token_check, None, None);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = server.app.clone();
+        tokio::spawn(async move {
+            // Serving ends with the test; its result is teardown noise.
+            drop(axum::serve(listener, app).await);
+        });
+        let (client, _resp) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .expect("ws connect");
+        server.connected(client).await
+    }
+
+    /// Accepts the one connection it holds and never another.
+    struct OneConnection(Option<tokio::io::DuplexStream>);
+
+    impl axum::serve::Listener for OneConnection {
+        type Io = tokio::io::DuplexStream;
+        type Addr = ();
+
+        async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+            match self.0.take() {
+                Some(io) => (io, ()),
+                None => std::future::pending().await,
+            }
+        }
+
+        fn local_addr(&self) -> std::io::Result<Self::Addr> {
+            Ok(())
+        }
+    }
+
+    /// [`start_ws_harness`] with client and server joined by an in-memory pipe
+    /// rather than a socket, for tests on tokio's paused clock. That clock jumps
+    /// ahead whenever every task is idle, and a frame crossing a socket leaves
+    /// every task idle, so timers could fire while an answer is on its way. A
+    /// frame in the pipe has already woken its reader, so the clock waits.
+    async fn start_in_memory_ws_harness(
+        live_grant: Option<LiveGrantGuard>,
+    ) -> WsHarness<tokio::io::DuplexStream> {
+        start_in_memory_ws_harness_for(live_grant, None).await
+    }
+
+    async fn start_in_memory_ws_harness_for(
+        live_grant: Option<LiveGrantGuard>,
+        user_context: Option<UserSecretContext>,
+    ) -> WsHarness<tokio::io::DuplexStream> {
+        let server = ws_harness_server(
+            EncodingProtocol::Native,
+            TokenCheck::Valid,
+            live_grant,
+            user_context,
+        );
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let app = server.app.clone();
+        tokio::spawn(async move {
+            // Serving ends with the test; its result is teardown noise.
+            drop(axum::serve(OneConnection(Some(server_io)), app).await);
+        });
+        let (client, _resp) = tokio_tungstenite::client_async("ws://localhost/ws", client_io)
+            .await
+            .expect("ws connect");
+        server.connected(client).await
+    }
+
+    /// `live_grant` goes to the first connection.
+    fn ws_harness_server(
+        encoding: EncodingProtocol,
+        token_check: TokenCheck,
+        live_grant: Option<LiveGrantGuard>,
+        user_context: Option<UserSecretContext>,
+    ) -> WsHarnessServer {
         use tokio::sync::oneshot;
 
         let (req_tx, mut req_rx) = mpsc::channel::<ClientConnection>(4);
-        let (callbacks_tx, callbacks_rx) =
+        let (callbacks_tx, opened) =
             oneshot::channel::<(ClientId, mpsc::Sender<HostCallbackResult>)>();
         let (forwarded_tx, forwarded) = mpsc::unbounded_channel::<ClientRequest<'static>>();
         tokio::spawn(async move {
@@ -6771,61 +8369,49 @@ mod tests {
             }
         });
 
-        async fn ws_handler(
-            ws: WebSocketUpgrade,
-            Extension(rs): Extension<WebSocketRequest>,
-        ) -> impl IntoResponse {
-            configure_upgrade(ws).on_upgrade(move |socket| async move {
-                // The interface's own return value is not under test.
-                drop(
-                    websocket_interface(
-                        rs,
-                        None,
-                        None,
-                        ConnectionScope::Local,
-                        None,
-                        None,
-                        TokenCheck::Valid,
-                        None,
-                        EncodingProtocol::Native,
-                        ApiVersion::V1,
-                        socket,
-                    )
-                    .await,
-                );
-            })
-        }
-
+        let live_grant = Arc::new(std::sync::Mutex::new(live_grant));
+        let requests = req_tx.clone();
+        let chunk_budget = ReassemblyBudget::for_host();
         let app = Router::new()
-            .route("/ws", get(ws_handler))
-            .layer(Extension(WebSocketRequest(req_tx)));
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            // Serving ends with the test; its result is teardown noise.
-            drop(axum::serve(listener, app).await);
-        });
-
-        let (client, _resp) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .expect("ws connect");
-        let (client_id, callbacks) = tokio::time::timeout(WS_STEP, callbacks_rx)
-            .await
-            .expect("timed out waiting for the connection")
-            .expect("backend hands over the callbacks");
-        WsHarness {
-            client,
-            client_id,
-            callbacks,
+            .route(
+                "/ws",
+                get(
+                    move |ws: WebSocketUpgrade, Extension(rs): Extension<WebSocketRequest>| async move {
+                        configure_upgrade(ws).on_upgrade(move |socket| async move {
+                            let live_grant = live_grant.lock().unwrap().take();
+                            drop(
+                                websocket_interface(
+                                    rs,
+                                    None,
+                                    user_context,
+                                    ConnectionScope::Local,
+                                    None,
+                                    None,
+                                    token_check,
+                                    live_grant,
+                                    encoding,
+                                    ApiVersion::V1,
+                                    socket,
+                                )
+                                .await,
+                            );
+                        })
+                    },
+                ),
+            )
+            .layer(Extension(WebSocketRequest(req_tx, chunk_budget.clone())));
+        WsHarnessServer {
+            app,
+            opened,
             forwarded,
+            requests,
+            chunk_budget,
         }
     }
 
-    impl WsHarness {
+    impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> WsHarness<S> {
         /// Hand the connection a new subscription receiver, as the node does.
-        fn subscribe(&self, label: &str) -> mpsc::Sender<HostResult> {
+        fn subscribe(&self, label: &str) -> mpsc::Sender<HostNotification> {
             let (tx, rx) = mpsc::channel(4);
             self.callbacks
                 .try_send(HostCallbackResult::SubscriptionChannel {
@@ -6853,9 +8439,9 @@ mod tests {
                         .expect("ws frame")
                     {
                         tokio_tungstenite::tungstenite::Message::Binary(bytes) => {
-                            let decoded: HostResult =
+                            let decoded: crate::client_events::HostResult =
                                 bincode::deserialize(&bytes).expect("native notification frame");
-                            return notification_tag(&decoded);
+                            return notification_tag(&HostNotification::unique(decoded));
                         }
                         tokio_tungstenite::tungstenite::Message::Close(frame) => {
                             panic!("connection closed unexpectedly: {frame:?}")
@@ -6866,6 +8452,24 @@ mod tests {
             })
             .await
             .expect("timed out waiting for a notification")
+        }
+
+        /// Read, and so answer, the pings that arrive within `window`, and
+        /// return how many there were. Any other frame is a failure.
+        async fn pings_within(&mut self, window: Duration) -> usize {
+            let window = tokio::time::sleep(window);
+            tokio::pin!(window);
+            let mut pings = 0;
+            loop {
+                tokio::select! {
+                    () = &mut window => return pings,
+                    frame = self.client.next() => {
+                        let frame = frame.expect("connection open").expect("ws frame");
+                        assert!(frame.is_ping(), "unexpected frame: {frame:?}");
+                        pings += 1;
+                    }
+                }
+            }
         }
 
         /// Send an `Authenticate` carrying `token_len` bytes as ONE frame and
@@ -6966,6 +8570,50 @@ mod tests {
         h.assert_large_frame_arrives(size).await;
     }
 
+    /// A chunk whose request is never finished is charged to the connection's
+    /// user, and is dropped although the client, which keeps answering pings,
+    /// sends nothing more. A later one is dropped when the client leaves.
+    ///
+    /// FALSIFY by removing the `expire` call on the ping tick.
+    #[tokio::test(start_paused = true)]
+    async fn unfinished_chunked_requests_are_dropped_on_expiry_and_on_close() {
+        const LEN: usize = 1000;
+        let user = test_user_context(b"chunk-user");
+        let mut h = start_in_memory_ws_harness_for(None, Some(user.clone())).await;
+        let budget = h.chunk_budget.clone();
+        let held_reaches = async |bytes: usize| {
+            tokio::time::timeout(WS_STEP, async {
+                while budget.held_by(user.user_id()) != bytes {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the user's held bytes never became {bytes}"));
+        };
+        let unfinished = |stream_id| {
+            let request = ClientRequest::StreamChunk {
+                stream_id,
+                index: 0,
+                total: 2,
+                data: vec![0u8; LEN].into(),
+            };
+            tokio_tungstenite::tungstenite::Message::Binary(
+                bincode::serialize(&request).unwrap().into(),
+            )
+        };
+
+        h.client.send(unfinished(1)).await.unwrap();
+        held_reaches(LEN).await;
+        h.pings_within(super::super::chunk_reassembly::STREAM_TTL + WEBSOCKET_PING_INTERVAL)
+            .await;
+        assert_eq!(budget.held_bytes(), 0);
+
+        h.client.send(unfinished(2)).await.unwrap();
+        held_reaches(LEN).await;
+        h.client.close(None).await.unwrap();
+        held_reaches(0).await;
+    }
+
     /// A client that goes away while it holds a subscription: the connection
     /// task tells the node (synthetic `Disconnect`, which is what runs the
     /// node-side subscription cleanup) and drops its listener receivers, so the
@@ -6998,6 +8646,181 @@ mod tests {
         assert!(
             disconnect_seen,
             "the node must be told the client disconnected"
+        );
+    }
+
+    /// Regression for #5922: a client whose TCP connection stays up but which
+    /// stops reading, and so never answers a ping, is disconnected once
+    /// `WEBSOCKET_CLIENT_IDLE_DEADLINE` has passed: its listeners are dropped,
+    /// the node is told, and the socket is closed.
+    #[tokio::test]
+    async fn client_that_never_answers_pings_is_disconnected() {
+        let mut h = start_ws_harness().await;
+        let sub = h.subscribe("contract-unresponsive");
+        // Prove the listener is live in the connection's map first.
+        sub.send(tagged_notification("before-silence"))
+            .await
+            .unwrap();
+        assert!(h.next_notification().await.contains("before-silence"));
+
+        // From here on nobody polls `h.client`, so it reads nothing and answers
+        // no ping. Paused only now, because auto-advance could otherwise fire
+        // the setup's timeouts while its loopback IO is in flight.
+        tokio::time::pause();
+        let silent_since = tokio::time::Instant::now();
+        tokio::time::timeout(
+            WEBSOCKET_CLIENT_IDLE_DEADLINE + 3 * WEBSOCKET_PING_INTERVAL,
+            sub.closed(),
+        )
+        .await
+        .expect("a client that answers no pings must be disconnected");
+        assert!(
+            silent_since.elapsed() >= WEBSOCKET_CLIENT_IDLE_DEADLINE,
+            "disconnected too early, after {:?}",
+            silent_since.elapsed()
+        );
+        tokio::time::resume();
+
+        let request = tokio::time::timeout(WS_STEP, h.forwarded.recv())
+            .await
+            .expect("timed out waiting for the Disconnect");
+        assert!(
+            matches!(request, Some(ClientRequest::Disconnect { .. })),
+            "the node must be told the client is gone, got {request:?}"
+        );
+        // The client finds the pings it ignored, then the end of the
+        // connection. Answering one of those pings can turn that end into a
+        // reset, so any kind of end will do.
+        tokio::time::timeout(WS_STEP, async {
+            while let Some(Ok(frame)) = h.client.next().await {
+                if frame.is_close() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the socket must be closed");
+    }
+
+    /// Time the connection loop spends busy, reading nothing, does not count
+    /// against the client: one that answered while the loop was busy, or that
+    /// was never pinged, is not taken for a dead one.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_connection_loop_does_not_make_a_live_client_look_idle() {
+        let (tx, rx) = mpsc::channel::<&str>(1);
+        let mut stream = tokio_stream::wrappers::ReceiverStream::new(rx).peekable();
+        let pinged = Some(tokio::time::Instant::now());
+
+        tokio::time::advance(WEBSOCKET_CLIENT_IDLE_DEADLINE - Duration::from_secs(1)).await;
+        assert!(!client_ignored_pings(&mut stream, pinged), "too early");
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(client_ignored_pings(&mut stream, pinged));
+        assert!(!client_ignored_pings(&mut stream, None), "never pinged");
+
+        tx.try_send("pong").unwrap();
+        assert!(!client_ignored_pings(&mut stream, pinged), "pong unread");
+        assert_eq!(stream.next().await, Some("pong"), "the peek ate a frame");
+    }
+
+    /// The control for `client_that_never_answers_pings_is_disconnected`: a
+    /// client that sends no requests but keeps reading, so its pings are
+    /// answered, stays connected well past the deadline.
+    ///
+    /// FALSIFY by no longer clearing `unanswered_ping` when a frame arrives:
+    /// the client is disconnected at the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn quiet_client_that_answers_pings_stays_connected() {
+        let mut h = start_in_memory_ws_harness(None).await;
+        let sub = h.subscribe("contract-quiet");
+        sub.send(tagged_notification("before-quiet")).await.unwrap();
+        assert!(h.next_notification().await.contains("before-quiet"));
+
+        let pings = h.pings_within(3 * WEBSOCKET_CLIENT_IDLE_DEADLINE).await;
+
+        assert!(pings > 20, "the client must have been pinged, got {pings}");
+        assert!(
+            h.forwarded.try_recv().is_err(),
+            "a client that answers pings must not be disconnected"
+        );
+        sub.send(tagged_notification("after-quiet")).await.unwrap();
+        assert!(h.next_notification().await.contains("after-quiet"));
+    }
+
+    /// Pings that came due while the connection loop was busy are not made up
+    /// for in a burst: the client gets one, and the next an interval later.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_connection_loop_sends_no_burst_of_late_pings() {
+        let mut h = start_in_memory_ws_harness(None).await;
+        // The node takes no more requests, so forwarding one holds the loop up.
+        let requests = h.requests.clone();
+        let node_busy = requests.reserve_many(requests.max_capacity()).await;
+        let request = bincode::serialize(&ClientRequest::Authenticate {
+            token: "any".to_string(),
+        })
+        .unwrap();
+        h.client
+            .send(tokio_tungstenite::tungstenite::Message::Binary(
+                request.into(),
+            ))
+            .await
+            .expect("send a request");
+        tokio::time::sleep(5 * WEBSOCKET_PING_INTERVAL + Duration::from_secs(1)).await;
+        drop(node_busy);
+
+        assert_eq!(
+            h.pings_within(WEBSOCKET_PING_INTERVAL / 2).await,
+            1,
+            "the pings missed while busy must collapse into one"
+        );
+        assert!(
+            matches!(
+                h.forwarded.try_recv(),
+                Ok(ClientRequest::Authenticate { .. })
+            ),
+            "the loop must have been held up by the request"
+        );
+        assert_eq!(h.pings_within(WEBSOCKET_PING_INTERVAL).await, 1);
+    }
+
+    /// A grant revoked while an idle connection is being closed is still given
+    /// as the reason, so the client discards the token instead of reconnecting
+    /// with it.
+    #[tokio::test(start_paused = true)]
+    async fn idle_close_reports_a_grant_revoked_meanwhile() {
+        use crate::contract::delegate_capabilities::GrantTokenHash;
+
+        let grant = AppGrantState::new(Default::default())
+            .register_live(GrantTokenHash::of("revoked-while-idle"));
+        let revoked = grant.revoked();
+        let mut h = start_in_memory_ws_harness(Some(grant)).await;
+        // The node takes no more messages, so once the deadline passes the
+        // connection task waits to report the Disconnect. Nobody polls
+        // `h.client`, so it answers no ping.
+        let requests = h.requests.clone();
+        let node_busy = requests.reserve_many(requests.max_capacity()).await;
+        tokio::time::sleep(WEBSOCKET_CLIENT_IDLE_DEADLINE + 2 * WEBSOCKET_PING_INTERVAL).await;
+        revoked.cancel();
+        drop(node_busy);
+
+        let close = tokio::time::timeout(WS_STEP, async {
+            loop {
+                let frame = h.client.next().await.expect("a close frame");
+                if let tokio_tungstenite::tungstenite::Message::Close(close) =
+                    frame.expect("ws frame")
+                {
+                    return close.map(|c| (u16::from(c.code), c.reason.to_string()));
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for the close frame");
+        assert_eq!(
+            close,
+            Some((
+                AUTH_TOKEN_INVALID_CLOSE_CODE,
+                "app grant revoked".to_string()
+            ))
         );
     }
 
@@ -8067,7 +9890,10 @@ mod tests {
 
             let app = Router::new()
                 .route("/ws", get(ws_handler))
-                .layer(Extension(WebSocketRequest(req_tx)))
+                .layer(Extension(WebSocketRequest(
+                    req_tx,
+                    ReassemblyBudget::for_host(),
+                )))
                 .layer(Extension(upgrade_auth));
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
                 .await
@@ -8152,6 +9978,7 @@ mod tests {
                 .try_send(HostCallbackResult::Result {
                     id,
                     result: Ok(HostResponse::Ok),
+                    delegate_origin: None,
                 })
                 .expect("buffer responses");
         }
@@ -8198,5 +10025,1008 @@ mod tests {
         );
         evict2.cancel();
         drop(client2);
+    }
+
+    fn build_fbs_delegate_app_msg(key_bytes: [u8; 32]) -> Vec<u8> {
+        let mut fbb = flatbuffers::FlatBufferBuilder::new();
+        let key_vec = fbb.create_vector(&key_bytes);
+        let code_hash_vec = fbb.create_vector(&[0xABu8; 32]);
+        let dk_start = fbb.start_table();
+        fbb.push_slot_always::<flatbuffers::WIPOffset<_>>(4, key_vec); // DelegateKey::VT_KEY
+        fbb.push_slot_always::<flatbuffers::WIPOffset<_>>(6, code_hash_vec); // DelegateKey::VT_CODE_HASH
+        let dk = fbb.end_table(dk_start);
+
+        let params_vec = fbb.create_vector::<u8>(&[]);
+        let inbound_vec =
+            fbb.create_vector::<flatbuffers::WIPOffset<flatbuffers::UnionWIPOffset>>(&[]);
+        let app_start = fbb.start_table();
+        fbb.push_slot_always::<flatbuffers::WIPOffset<_>>(4, dk); // ApplicationMessages::VT_KEY
+        fbb.push_slot_always::<flatbuffers::WIPOffset<_>>(6, params_vec); // ApplicationMessages::VT_PARAMS
+        fbb.push_slot_always::<flatbuffers::WIPOffset<_>>(8, inbound_vec); // ApplicationMessages::VT_INBOUND
+        let app = fbb.end_table(app_start);
+
+        let dreq_start = fbb.start_table();
+        fbb.push_slot::<u8>(4, 1, 0); // DelegateRequestType::ApplicationMessages = 1
+        fbb.push_slot_always::<flatbuffers::WIPOffset<_>>(6, app); // DelegateRequest::VT_DELEGATE_REQUEST
+        let dreq = fbb.end_table(dreq_start);
+
+        let req_start = fbb.start_table();
+        fbb.push_slot::<u8>(4, 2, 0); // ClientRequestType::DelegateRequest = 2
+        fbb.push_slot_always::<flatbuffers::WIPOffset<_>>(6, dreq); // ClientRequest::VT_CLIENT_REQUEST
+        let req = fbb.end_table(req_start);
+        fbb.finish(req, None);
+        fbb.finished_data().to_vec()
+    }
+
+    #[cfg(feature = "trace")]
+    #[tokio::test(start_paused = true)]
+    async fn flatbuffers_client_errors_use_error_union_tag_and_dedup_blocked_node_queries() {
+        let key_bytes = [0x42u8; 32];
+        let fbs_delegate_raw = build_fbs_delegate_app_msg(key_bytes);
+        assert!(
+            matches!(
+                ClientRequest::try_decode_fbs(&fbs_delegate_raw),
+                Ok(ClientRequest::DelegateOp(
+                    freenet_stdlib::client_api::DelegateRequest::ApplicationMessages { .. }
+                ))
+            ),
+            "test fixture must decode as a Flatbuffers DelegateOp"
+        );
+
+        let (tx, mut rx) = mpsc::channel::<ClientConnection>(8);
+        let mut delegate_rl = DelegateRateLimiter::new();
+        let mut fbs_state = test_conn_state(EncodingProtocol::Flatbuffers);
+
+        // 1. Flatbuffers delegate backoff rejection must emit HostResponseType::Error (5),
+        // NOT slide failure_count during the active window, and WARN once per window.
+        let (backoff_logs, backoff_log_guard) = crate::util::test_log_capture::install();
+        delegate_rl.record_error_in(&key_bytes, BackoffLane::Operations);
+        assert_eq!(
+            delegate_rl.failure_count_in(&key_bytes, BackoffLane::Operations),
+            1
+        );
+        for _ in 0..3 {
+            let backoff_resp = process_client_request(
+                ClientId::next(),
+                Ok(Message::Binary(fbs_delegate_raw.clone().into())),
+                &tx,
+                None,
+                None,
+                ConnectionScope::Local,
+                None,
+                None,
+                None,
+                ApiVersion::V1,
+                &mut delegate_rl,
+                &mut fbs_state,
+            )
+            .await
+            .expect("backed-off request returns error frame")
+            .expect("backed-off request yields binary error frame");
+            let Message::Binary(backoff_bytes) = backoff_resp else {
+                panic!("expected binary frame for Flatbuffers backoff rejection");
+            };
+            let (resp_type, msg) = decode_fbs_host_error(&backoff_bytes);
+            assert_eq!(
+                resp_type, 5,
+                "Flatbuffers backoff rejection must use HostResponseType::Error (5), not Ok (4)"
+            );
+            assert!(
+                msg.contains("rate limited"),
+                "unexpected backoff error msg: {msg}"
+            );
+        }
+        drop(backoff_log_guard);
+        assert_eq!(
+            delegate_rl.failure_count_in(&key_bytes, BackoffLane::Operations),
+            1,
+            "in-window rejections must not slide/escalate failure_count before a probe runs"
+        );
+        {
+            let captured_backoff = backoff_logs.lock().unwrap();
+            let backoff_warns = captured_backoff
+                .iter()
+                .filter(|l| {
+                    l.starts_with("WARN ")
+                        && l.contains("Rejecting delegate request due to repeated failures")
+                })
+                .count();
+            let backoff_debugs = captured_backoff
+                .iter()
+                .filter(|l| {
+                    l.starts_with("DEBUG ")
+                        && l.contains("Rejecting delegate request due to repeated failures")
+                })
+                .count();
+            assert_eq!(backoff_warns, 1, "expected 1 WARN per backoff window");
+            assert_eq!(backoff_debugs, 2, "expected 2 DEBUG logs for repeats");
+        }
+        assert!(rx.try_recv().is_err());
+
+        // 2. Flatbuffers per-user op rate-limit rejection must emit HostResponseType::Error (5).
+        let user_ctx = test_user_context(b"fbs-rate-limit-user");
+        let op_limiter = UserOpRateLimiter::new(1, 1, 0);
+        assert!(op_limiter.try_acquire_op(user_ctx.user_id())); // exhaust burst
+        let mut fresh_rl = DelegateRateLimiter::new();
+        let rl_resp = process_client_request(
+            ClientId::next(),
+            Ok(Message::Binary(fbs_delegate_raw.into())),
+            &tx,
+            None,
+            None,
+            ConnectionScope::Local,
+            Some(&user_ctx),
+            Some(&op_limiter),
+            None,
+            ApiVersion::V1,
+            &mut fresh_rl,
+            &mut fbs_state,
+        )
+        .await
+        .expect("rate-limited request returns error frame")
+        .expect("rate-limited request yields binary error frame");
+        let Message::Binary(rl_bytes) = rl_resp else {
+            panic!("expected binary frame for Flatbuffers op rate-limit rejection");
+        };
+        let (rl_type, rl_msg) = decode_fbs_host_error(&rl_bytes);
+        assert_eq!(
+            rl_type, 5,
+            "Flatbuffers op rate-limit rejection must use HostResponseType::Error (5)"
+        );
+        assert!(
+            rl_msg.contains("operation rate limit exceeded"),
+            "unexpected rate-limit msg: {rl_msg}"
+        );
+
+        // 3. Flatbuffers process_host_response Err and channel-closed (None) both emit tag 5.
+        let mut sink = ReadySink { sent: Vec::new() };
+        let evicted = tokio_util::sync::CancellationToken::new();
+        let grant_revoked = tokio_util::sync::CancellationToken::new();
+        let cid = ClientId::next();
+        process_host_response(
+            Some(HostCallbackResult::Result {
+                id: cid,
+                result: Err(ErrorKind::OperationError {
+                    cause: "deser_failed".into(),
+                }
+                .into()),
+                delegate_origin: None,
+            }),
+            cid,
+            &mut sink,
+            &mut fresh_rl,
+            &mut fbs_state,
+            &evicted,
+            &grant_revoked,
+        )
+        .await
+        .expect("process_host_response Err must send frame");
+        let Message::Binary(err_frame) = sink.sent.pop().expect("error frame sent") else {
+            panic!("expected binary error frame");
+        };
+        let (err_type, err_msg) = decode_fbs_host_error(&err_frame);
+        assert_eq!(
+            err_type, 5,
+            "Flatbuffers host response Err must use HostResponseType::Error (5)"
+        );
+        assert!(
+            err_msg.contains("deser_failed"),
+            "unexpected msg: {err_msg}"
+        );
+
+        let closed_res = process_host_response(
+            None,
+            cid,
+            &mut sink,
+            &mut fresh_rl,
+            &mut fbs_state,
+            &evicted,
+            &grant_revoked,
+        )
+        .await;
+        assert!(closed_res.is_err(), "channel closure must return Err");
+        // First frame written by the None arm is the binary NodeUnavailable error frame
+        // (followed by a Close frame).
+        let Message::Binary(unavail_frame) = sink
+            .sent
+            .iter()
+            .find(|m| matches!(m, Message::Binary(_)))
+            .expect("NodeUnavailable binary frame sent")
+        else {
+            unreachable!();
+        };
+        let (unavail_type, _) = decode_fbs_host_error(unavail_frame);
+        assert_eq!(
+            unavail_type, 5,
+            "Flatbuffers NodeUnavailable frame must use HostResponseType::Error (5)"
+        );
+
+        // 4. encode_client_error_fbs produces HostResponseType::Error (5) for Blocked NodeQueries.
+        let blocked_err: ClientError = ErrorKind::Unhandled {
+            cause: std::borrow::Cow::Borrowed(
+                "NodeQueries is not available to contract web applications",
+            ),
+        }
+        .into();
+        let blocked_fbs = encode_client_error_fbs(&blocked_err);
+        let (blocked_type, blocked_msg) = decode_fbs_host_error(&blocked_fbs);
+        assert_eq!(blocked_type, 5);
+        assert!(blocked_msg.contains("NodeQueries is not available to contract web applications"));
+
+        // 5. Repeated blocked NodeQueries on one ConnectionState emit WARN once and DEBUG
+        // thereafter, while a second ConnectionState emits its own fresh WARN.
+        let (logs, log_guard) = crate::util::test_log_capture::install();
+        let mut native_state = test_conn_state(EncodingProtocol::Native);
+        let origin = Some(ContractInstanceId::new([9u8; 32]));
+        for _ in 0..3 {
+            let resp = process_client_request(
+                cid,
+                Ok(encoded_node_query()),
+                &tx,
+                None,
+                origin,
+                ConnectionScope::Local,
+                None,
+                None,
+                None,
+                ApiVersion::V1,
+                &mut fresh_rl,
+                &mut native_state,
+            )
+            .await
+            .expect("blocked NodeQueries returns error frame")
+            .expect("blocked NodeQueries yields binary error frame");
+            let Message::Binary(raw) = resp else {
+                panic!("expected binary error frame for blocked NodeQueries");
+            };
+            let err = bincode::deserialize::<Result<HostResponse, ClientError>>(&raw)
+                .expect("native error frame decodes")
+                .expect_err("blocked NodeQueries must be Err");
+            assert!(
+                err.to_string()
+                    .contains("NodeQueries is not available to contract web applications")
+            );
+        }
+        let mut second_conn_state = test_conn_state(EncodingProtocol::Native);
+        let _ = process_client_request(
+            ClientId::next(),
+            Ok(encoded_node_query()),
+            &tx,
+            None,
+            origin,
+            ConnectionScope::Local,
+            None,
+            None,
+            None,
+            ApiVersion::V1,
+            &mut fresh_rl,
+            &mut second_conn_state,
+        )
+        .await
+        .expect("blocked NodeQueries on 2nd connection returns error frame")
+        .expect("blocked NodeQueries on 2nd connection yields binary frame");
+        drop(log_guard);
+        let captured = logs.lock().unwrap();
+        let warn_count = captured
+            .iter()
+            .filter(|line| {
+                line.starts_with("WARN ")
+                    && line.contains("Blocked NodeQueries from contract web app")
+            })
+            .count();
+        let debug_count = captured
+            .iter()
+            .filter(|line| {
+                line.starts_with("DEBUG ")
+                    && line.contains("Blocked NodeQueries from contract web app")
+            })
+            .count();
+        assert_eq!(
+            warn_count, 2,
+            "expected 1 WARN per ConnectionState (2 total across 2 connections): {captured:?}"
+        );
+        assert_eq!(
+            debug_count, 2,
+            "subsequent blocked NodeQueries on the same connection must log at DEBUG: {captured:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn process_host_response_records_delegate_backoff_for_flattened_errors() {
+        let key_bytes = [0x77u8; 32];
+        let cid = ClientId::next();
+        let mut rl = DelegateRateLimiter::new();
+        let mut state = test_conn_state(EncodingProtocol::Flatbuffers);
+        let mut sink = ReadySink { sent: Vec::new() };
+        let evicted = tokio_util::sync::CancellationToken::new();
+        let grant_revoked = tokio_util::sync::CancellationToken::new();
+
+        // 1. Flattened OperationError (e.g. deser_failed / MissingSecret / queue-full)
+        // on a DelegateOp arms Operations backoff via delegate_origin.
+        process_host_response(
+            Some(HostCallbackResult::Result {
+                id: cid,
+                result: Err(ErrorKind::OperationError {
+                    cause: "deser_failed: invalid message".into(),
+                }
+                .into()),
+                delegate_origin: Some(Box::new((key_bytes, false))),
+            }),
+            cid,
+            &mut sink,
+            &mut rl,
+            &mut state,
+            &evicted,
+            &grant_revoked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rl.failure_count_in(&key_bytes, BackoffLane::Operations), 1);
+        assert!(
+            rl.check_backoff_in(&key_bytes, BackoffLane::Operations)
+                .is_some()
+        );
+        assert!(
+            rl.check_backoff_in(&key_bytes, BackoffLane::Registration)
+                .is_none(),
+            "Operations failure must not arm Registration lane"
+        );
+
+        // 2. Keyless DelegateError::ExecutionError also escalates Operations backoff.
+        process_host_response(
+            Some(HostCallbackResult::Result {
+                id: cid,
+                result: Err(ErrorKind::RequestError(RequestError::DelegateError(
+                    DelegateError::ExecutionError("delegate wasm trap".into()),
+                ))
+                .into()),
+                delegate_origin: Some(Box::new((key_bytes, false))),
+            }),
+            cid,
+            &mut sink,
+            &mut rl,
+            &mut state,
+            &evicted,
+            &grant_revoked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rl.failure_count_in(&key_bytes, BackoffLane::Operations), 2);
+
+        // 3. Flattened OperationError on RegisterDelegate arms Registration lane only.
+        process_host_response(
+            Some(HostCallbackResult::Result {
+                id: cid,
+                result: Err(ErrorKind::OperationError {
+                    cause: "delegate registration failed".into(),
+                }
+                .into()),
+                delegate_origin: Some(Box::new((key_bytes, true))),
+            }),
+            cid,
+            &mut sink,
+            &mut rl,
+            &mut state,
+            &evicted,
+            &grant_revoked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rl.failure_count_in(&key_bytes, BackoffLane::Registration),
+            1
+        );
+        assert_eq!(rl.failure_count_in(&key_bytes, BackoffLane::Operations), 2);
+
+        // 4. Non-delegate OperationError (delegate_origin == None) must NOT affect backoff.
+        process_host_response(
+            Some(HostCallbackResult::Result {
+                id: cid,
+                result: Err(ErrorKind::OperationError {
+                    cause: "contract get failed".into(),
+                }
+                .into()),
+                delegate_origin: None,
+            }),
+            cid,
+            &mut sink,
+            &mut rl,
+            &mut state,
+            &evicted,
+            &grant_revoked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rl.failure_count_in(&key_bytes, BackoffLane::Operations), 2);
+        assert_eq!(
+            rl.failure_count_in(&key_bytes, BackoffLane::Registration),
+            1
+        );
+
+        // 5. Keyless DelegateError::ExecutionError on a RegisterDelegate arms Registration lane.
+        process_host_response(
+            Some(HostCallbackResult::Result {
+                id: cid,
+                result: Err(ErrorKind::RequestError(RequestError::DelegateError(
+                    DelegateError::ExecutionError("register wasm trap".into()),
+                ))
+                .into()),
+                delegate_origin: Some(Box::new((key_bytes, true))),
+            }),
+            cid,
+            &mut sink,
+            &mut rl,
+            &mut state,
+            &evicted,
+            &grant_revoked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rl.failure_count_in(&key_bytes, BackoffLane::Registration),
+            2
+        );
+        assert_eq!(rl.failure_count_in(&key_bytes, BackoffLane::Operations), 2);
+
+        // 6. ErrorKind::Disconnect with delegate_origin must NOT arm backoff.
+        let other_key = [0x88u8; 32];
+        process_host_response(
+            Some(HostCallbackResult::Result {
+                id: cid,
+                result: Err(ErrorKind::Disconnect.into()),
+                delegate_origin: Some(Box::new((other_key, false))),
+            }),
+            cid,
+            &mut sink,
+            &mut rl,
+            &mut state,
+            &evicted,
+            &grant_revoked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rl.failure_count_in(&other_key, BackoffLane::Operations), 0);
+    }
+
+    #[tokio::test]
+    async fn flatbuffers_auth_token_rejection_and_subscription_error_use_error_tag() {
+        // 1. Auth token rejection in Flatbuffers mode emits HostResponseType::Error (5).
+        let mut bad_auth =
+            start_ws_harness_with(EncodingProtocol::Flatbuffers, TokenCheck::Invalid).await;
+        let auth_bytes = tokio::time::timeout(WS_STEP, async {
+            loop {
+                #[allow(clippy::wildcard_enum_match_arm)]
+                match bad_auth.client.next().await.expect("open").expect("frame") {
+                    tokio_tungstenite::tungstenite::Message::Binary(b) => return b,
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for auth error frame");
+        let (auth_type, auth_msg) = decode_fbs_host_error(&auth_bytes);
+        assert_eq!(
+            auth_type, 5,
+            "Flatbuffers auth rejection must use HostResponseType::Error (5)"
+        );
+        assert!(
+            auth_msg.contains(AUTH_TOKEN_INVALID_ERROR),
+            "unexpected auth rejection message: {auth_msg}"
+        );
+
+        // 2. Subscription notification Err in Flatbuffers mode emits HostResponseType::Error (5).
+        let mut h = start_ws_harness_with(EncodingProtocol::Flatbuffers, TokenCheck::Valid).await;
+        let sub = h.subscribe("fbs-err-sub");
+        sub.send(HostNotification::unique(Err(ErrorKind::OperationError {
+            cause: "notification failed".into(),
+        }
+        .into())))
+            .await
+            .unwrap();
+        let sub_bytes = tokio::time::timeout(WS_STEP, async {
+            loop {
+                #[allow(clippy::wildcard_enum_match_arm)]
+                match h.client.next().await.expect("open").expect("frame") {
+                    tokio_tungstenite::tungstenite::Message::Binary(b) => return b,
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for subscription error frame");
+        let (sub_type, sub_msg) = decode_fbs_host_error(&sub_bytes);
+        assert_eq!(
+            sub_type, 5,
+            "Flatbuffers notification error must use HostResponseType::Error (5)"
+        );
+        assert!(
+            sub_msg.contains("notification failed"),
+            "unexpected notification error message: {sub_msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn listeners_delegate_response_success_clears_and_decays_backoff() {
+        let mut h = start_ws_harness().await;
+        let sub = h.subscribe("delegate-listener");
+        let key_bytes = [0x55u8; 32];
+        let key = DelegateKey::new(key_bytes, CodeHash::new([0x66u8; 32]));
+
+        // Arm Operations backoff to 8 failures (100ms * 2^7 = 12.8s, +/-20% ->
+        // 10.24s..15.36s window) so the window cannot expire naturally under CI load.
+        for _ in 0..8 {
+            h.callbacks
+                .try_send(HostCallbackResult::Result {
+                    id: h.client_id,
+                    result: Err(ErrorKind::OperationError {
+                        cause: "delegate error".into(),
+                    }
+                    .into()),
+                    delegate_origin: Some(Box::new((key_bytes, false))),
+                })
+                .expect("send delegate error");
+            // Drain the error frame on the client side so the WS task has processed it.
+            let _ = tokio::time::timeout(WS_STEP, h.client.next())
+                .await
+                .expect("receive error frame")
+                .expect("open")
+                .expect("frame");
+        }
+
+        // While backed off, a DelegateOp is rejected locally (not forwarded to node).
+        let delegate_req = ClientRequest::DelegateOp(
+            freenet_stdlib::client_api::DelegateRequest::ApplicationMessages {
+                key: key.clone(),
+                params: Parameters::from(vec![]),
+                inbound: vec![],
+            },
+        );
+        let raw_req = bincode::serialize(&delegate_req).unwrap();
+        h.client
+            .send(tokio_tungstenite::tungstenite::Message::Binary(
+                raw_req.clone().into(),
+            ))
+            .await
+            .unwrap();
+        let rejected = tokio::time::timeout(WS_STEP, h.client.next())
+            .await
+            .expect("receive backoff rejection")
+            .expect("open")
+            .expect("frame");
+        let tokio_tungstenite::tungstenite::Message::Binary(rej_bytes) = rejected else {
+            panic!("expected binary rejection frame");
+        };
+        let rej_err = bincode::deserialize::<crate::client_events::HostResult>(&rej_bytes)
+            .unwrap()
+            .expect_err("backed-off request must be rejected");
+        assert!(rej_err.to_string().contains("rate limited"));
+        assert!(h.forwarded.try_recv().is_err());
+
+        // Deliver a successful DelegateResponse via the subscription listener
+        // (the exact path ApplicationMessages successes take in production).
+        sub.send(HostNotification::unique(Ok(
+            HostResponse::DelegateResponse {
+                key: key.clone(),
+                values: vec![],
+            },
+        )))
+        .await
+        .unwrap();
+        let ok_frame = tokio::time::timeout(WS_STEP, h.client.next())
+            .await
+            .expect("receive listener DelegateResponse")
+            .expect("open")
+            .expect("frame");
+        let tokio_tungstenite::tungstenite::Message::Binary(ok_bytes) = ok_frame else {
+            panic!("expected binary DelegateResponse frame");
+        };
+        assert!(matches!(
+            bincode::deserialize::<crate::client_events::HostResult>(&ok_bytes).unwrap(),
+            Ok(HostResponse::DelegateResponse { .. })
+        ));
+
+        // Immediately send the same DelegateOp again: the listener success must
+        // have cleared the active backoff window so it forwards to the node.
+        h.client
+            .send(tokio_tungstenite::tungstenite::Message::Binary(
+                raw_req.into(),
+            ))
+            .await
+            .unwrap();
+        let forwarded = tokio::time::timeout(WS_STEP, h.forwarded.recv())
+            .await
+            .expect("post-success delegate op must forward immediately")
+            .expect("forwarded request");
+        assert!(matches!(forwarded, ClientRequest::DelegateOp(_)));
+    }
+
+    #[tokio::test]
+    async fn websocket_proxy_send_with_delegate_origin_forwards_metadata() {
+        let (_req_tx, req_rx) = mpsc::channel(4);
+        let mut proxy = WebSocketProxy {
+            proxy_server_request: req_rx,
+            response_channels: HashMap::new(),
+            server_aborts: None,
+        };
+        let client_id = ClientId::next();
+        let (tx, mut rx) = mpsc::channel(4);
+        proxy
+            .response_channels
+            .insert(client_id, ResponseChannel::new(tx, None));
+
+        let origin = ([0xCCu8; 32], true);
+        proxy
+            .send_with_delegate_origin(
+                client_id,
+                Err(ErrorKind::OperationError {
+                    cause: "register err".into(),
+                }
+                .into()),
+                Some(origin),
+            )
+            .await
+            .unwrap();
+
+        let delivered = rx.recv().await.expect("callback delivered");
+        match delivered {
+            HostCallbackResult::Result {
+                id,
+                result,
+                delegate_origin,
+            } => {
+                assert_eq!(id, client_id);
+                assert!(result.is_err());
+                assert_eq!(delegate_origin, Some(Box::new(origin)));
+            }
+            other @ (HostCallbackResult::NewId { .. }
+            | HostCallbackResult::SubscriptionChannel { .. }) => {
+                panic!("expected HostCallbackResult::Result, got {other:?}")
+            }
+        }
+    }
+
+    /// Production `send_response_message` chunk framing must produce the exact
+    /// same wire frames as stdlib's `chunk_response` (via `prepare_response_messages`)
+    /// at all boundary sizes, for both Native and Flatbuffers encodings, with and
+    /// without a `StreamHeader`, and for chunked Native payloads above
+    /// `CHUNK_THRESHOLD` reassemble byte-for-byte via `ReassemblyBuffer`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn send_response_message_chunked_frames_match_stdlib_chunk_response() {
+        use freenet_stdlib::client_api::StreamContent;
+        use freenet_stdlib::client_api::streaming::{
+            CHUNK_SIZE, CHUNK_THRESHOLD, ReassemblyBuffer,
+        };
+
+        let evicted = tokio_util::sync::CancellationToken::new();
+        let grant_revoked = tokio_util::sync::CancellationToken::new();
+
+        let make_payload = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|i| ((i as u8) ^ ((i >> 8) as u8) ^ ((i >> 16) as u8)).wrapping_add(0x3D))
+                .collect()
+        };
+
+        let sizes = [
+            CHUNK_THRESHOLD,
+            CHUNK_THRESHOLD + 1,
+            3 * CHUNK_SIZE,
+            3 * CHUNK_SIZE + 1,
+        ];
+
+        for encoding in [EncodingProtocol::Native, EncodingProtocol::Flatbuffers] {
+            for &size in &sizes {
+                let payload = make_payload(size);
+                for with_header in [false, true] {
+                    let stream_content = with_header.then(|| StreamContent::GetResponse {
+                        key: ContractKey::from_id_and_code(
+                            ContractInstanceId::new([0x11; 32]),
+                            CodeHash::new([0x22; 32]),
+                        ),
+                        includes_contract: false,
+                    });
+
+                    let mut prod_conn = test_conn_state(encoding);
+                    let mut ref_conn = test_conn_state(encoding);
+                    let mut sink = StallAfterSink {
+                        accept_limit: usize::MAX,
+                        sent: Vec::new(),
+                    };
+
+                    send_response_message(
+                        &mut sink,
+                        bytes::Bytes::from(payload.clone()),
+                        &mut prod_conn,
+                        stream_content.clone(),
+                        &evicted,
+                        &grant_revoked,
+                    )
+                    .await
+                    .expect("send_response_message must succeed");
+
+                    let expected =
+                        prepare_response_messages(payload.clone(), &mut ref_conn, stream_content)
+                            .expect("prepare_response_messages must succeed");
+
+                    let actual: Vec<Vec<u8>> = sink
+                        .sent
+                        .into_iter()
+                        .map(|m| match m {
+                            Message::Binary(b) => b.to_vec(),
+                            other @ (Message::Text(_)
+                            | Message::Ping(_)
+                            | Message::Pong(_)
+                            | Message::Close(_)) => {
+                                panic!("expected Binary frame, got {other:?}")
+                            }
+                        })
+                        .collect();
+
+                    assert_eq!(
+                        prod_conn.next_stream_id, ref_conn.next_stream_id,
+                        "stream_id mismatch for {encoding:?}, size={size}, header={with_header}"
+                    );
+                    assert_eq!(
+                        actual.len(),
+                        expected.len(),
+                        "frame count mismatch for {encoding:?}, size={size}, header={with_header}"
+                    );
+                    for (idx, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+                        assert_eq!(
+                            a, e,
+                            "wire frame {idx} mismatch vs chunk_response for {encoding:?}, size={size}, header={with_header}"
+                        );
+                    }
+
+                    // For Native chunked responses, also verify full ReassemblyBuffer round-trip.
+                    if encoding == EncodingProtocol::Native && size > CHUNK_THRESHOLD {
+                        let expected_chunks = size.div_ceil(CHUNK_SIZE);
+                        let chunk_frames = if with_header {
+                            let hdr: crate::client_events::HostResult =
+                                bincode::deserialize(&actual[0]).expect("decode StreamHeader");
+                            assert!(matches!(
+                                hdr,
+                                Ok(HostResponse::StreamHeader {
+                                    stream_id: 0,
+                                    total_bytes,
+                                    ..
+                                }) if total_bytes == size as u64
+                            ));
+                            &actual[1..]
+                        } else {
+                            &actual[..]
+                        };
+                        assert_eq!(chunk_frames.len(), expected_chunks);
+
+                        let mut buf = ReassemblyBuffer::new();
+                        let mut complete = None;
+                        for (i, frame) in chunk_frames.iter().enumerate() {
+                            let resp: crate::client_events::HostResult =
+                                bincode::deserialize(frame).expect("decode StreamChunk");
+                            match resp {
+                                Ok(HostResponse::StreamChunk {
+                                    stream_id,
+                                    index,
+                                    total,
+                                    data,
+                                }) => {
+                                    assert_eq!(stream_id, 0);
+                                    assert_eq!(index, i as u32);
+                                    assert_eq!(total, expected_chunks as u32);
+                                    if let Some(full) = buf
+                                        .receive_chunk(stream_id, index, total, data)
+                                        .expect("reassemble chunk")
+                                    {
+                                        complete = Some(full);
+                                    }
+                                }
+                                other => panic!("expected StreamChunk, got {other:?}"),
+                            }
+                        }
+                        assert_eq!(
+                            complete.expect("all chunks must reassemble"),
+                            payload,
+                            "reassembled payload mismatch for size={size}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Delivering one `Arc<SharedNotification>` (both `Ok(UpdateNotification)` and
+    /// `Err(ClientError)`) across multiple live WebSocket connections in both
+    /// `EncodingProtocol::Flatbuffers` and `EncodingProtocol::Native` must emit
+    /// wire frames byte-for-byte identical across connections and identical to
+    /// `HostNotification::unique`.
+    #[tokio::test]
+    async fn shared_notification_delivers_identical_wire_frames_across_connections_fbs_and_native()
+    {
+        use crate::client_events::SharedNotification;
+        use freenet_stdlib::client_api::ContractResponse;
+        use freenet_stdlib::prelude::{UpdateData, WrappedState};
+
+        async fn recv_binary_frame(h: &mut WsHarness) -> Vec<u8> {
+            tokio::time::timeout(WS_STEP, async {
+                loop {
+                    #[allow(clippy::wildcard_enum_match_arm)]
+                    match h.client.next().await.expect("open").expect("frame") {
+                        tokio_tungstenite::tungstenite::Message::Binary(b) => return b.to_vec(),
+                        _ => continue,
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for binary frame")
+        }
+
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0x33; 32]),
+            CodeHash::new([0x44; 32]),
+        );
+        let state_bytes = vec![0x5Au8; 128];
+        let ok_result: crate::client_events::HostResult = Ok(HostResponse::ContractResponse(
+            ContractResponse::UpdateNotification {
+                key,
+                update: UpdateData::State(WrappedState::new(state_bytes.clone()).into()),
+            },
+        ));
+        let err_result: crate::client_events::HostResult = Err(ErrorKind::OperationError {
+            cause: "shared notification error".into(),
+        }
+        .into());
+
+        for encoding in [EncodingProtocol::Flatbuffers, EncodingProtocol::Native] {
+            let mut h1 = start_ws_harness_with(encoding, TokenCheck::Valid).await;
+            let mut h2 = start_ws_harness_with(encoding, TokenCheck::Valid).await;
+            let sub1 = h1.subscribe("shared-ok-err");
+            let sub2 = h2.subscribe("shared-ok-err");
+
+            // 1. Shared Ok delivered to both connections + Unique baseline on h1.
+            let shared_ok = SharedNotification::new(ok_result.clone());
+            sub1.send(HostNotification::Shared(Arc::clone(&shared_ok)))
+                .await
+                .unwrap();
+            sub2.send(HostNotification::Shared(Arc::clone(&shared_ok)))
+                .await
+                .unwrap();
+
+            let f1 = recv_binary_frame(&mut h1).await;
+            let f2 = recv_binary_frame(&mut h2).await;
+            assert_eq!(
+                f1, f2,
+                "{encoding:?}: both connections must receive identical Shared Ok wire frames"
+            );
+
+            sub1.send(HostNotification::unique(ok_result.clone()))
+                .await
+                .unwrap();
+            let unique_ok_frame = recv_binary_frame(&mut h1).await;
+            assert_eq!(
+                f1, unique_ok_frame,
+                "{encoding:?}: Shared Ok wire frame must match Unique Ok byte-for-byte"
+            );
+
+            match encoding {
+                EncodingProtocol::Flatbuffers => {
+                    let expected_fbs = ok_result.clone().unwrap().into_fbs_bytes().unwrap();
+                    assert_eq!(
+                        f1, expected_fbs,
+                        "Flatbuffers Shared Ok frame must match HostResponse::into_fbs_bytes"
+                    );
+                }
+                EncodingProtocol::Native => {
+                    let decoded: crate::client_events::HostResult =
+                        bincode::deserialize(&f1).expect("decode Native Shared Ok");
+                    match decoded {
+                        Ok(HostResponse::ContractResponse(
+                            ContractResponse::UpdateNotification {
+                                key: got_key,
+                                update: UpdateData::State(got_state),
+                            },
+                        )) => {
+                            assert_eq!(got_key, key);
+                            assert_eq!(got_state.as_ref(), state_bytes.as_slice());
+                        }
+                        other => panic!("unexpected decoded Native Shared Ok: {other:?}"),
+                    }
+                }
+            }
+
+            // 2. Shared Err delivered to both connections + Unique Err baseline on h1.
+            let shared_err = SharedNotification::new(err_result.clone());
+            sub1.send(HostNotification::Shared(Arc::clone(&shared_err)))
+                .await
+                .unwrap();
+            sub2.send(HostNotification::Shared(Arc::clone(&shared_err)))
+                .await
+                .unwrap();
+
+            let e1 = recv_binary_frame(&mut h1).await;
+            let e2 = recv_binary_frame(&mut h2).await;
+            assert_eq!(
+                e1, e2,
+                "{encoding:?}: both connections must receive identical Shared Err wire frames"
+            );
+
+            sub1.send(HostNotification::unique(err_result.clone()))
+                .await
+                .unwrap();
+            let unique_err_frame = recv_binary_frame(&mut h1).await;
+            assert_eq!(
+                e1, unique_err_frame,
+                "{encoding:?}: Shared Err wire frame must match Unique Err byte-for-byte"
+            );
+
+            match encoding {
+                EncodingProtocol::Flatbuffers => {
+                    let (resp_type, msg) = decode_fbs_host_error(&e1);
+                    assert_eq!(
+                        resp_type, 5,
+                        "Flatbuffers Shared Err must carry HostResponseType::Error (5)"
+                    );
+                    assert!(
+                        msg.contains("shared notification error"),
+                        "unexpected Flatbuffers Shared Err message: {msg}"
+                    );
+                }
+                EncodingProtocol::Native => {
+                    let decoded: crate::client_events::HostResult =
+                        bincode::deserialize(&e1).expect("decode Native Shared Err");
+                    let err = decoded.expect_err("Native Shared Err must decode as Err");
+                    assert!(
+                        err.to_string().contains("shared notification error"),
+                        "unexpected Native Shared Err message: {err}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Source pin: no production `ClientError` send path in `websocket.rs` may
+    /// call `.into_fbs_bytes()` directly (stdlib 0.12.x tags `ClientError` with
+    /// `HostResponseType::Ok` instead of `Error`); every `ClientError` must go
+    /// through `encode_client_error_fbs`.
+    #[test]
+    fn no_production_client_error_uses_into_fbs_bytes_in_websocket() {
+        const SRC: &str = include_str!("websocket.rs");
+        let (prod, _) = SRC
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .or_else(|| SRC.split_once("\nmod tests {"))
+            .expect("websocket.rs must have a tests module");
+
+        // Strip `//` line comments so prose mentions do not trigger.
+        let code: Vec<&str> = prod
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect();
+
+        // Allowed production `.into_fbs_bytes()` sites in websocket.rs:
+        // - `HostResponse` (`res.into_fbs_bytes()`, `chunk.into_fbs_bytes()`)
+        // - `WsApiError` in `decode_client_request` (`err.into_fbs_bytes()`),
+        //   which stdlib already tags with `HostResponseType::Error` (5).
+        let mut into_fbs_hits = Vec::new();
+        for (idx, line) in code.iter().enumerate() {
+            if line.contains(".into_fbs_bytes()") {
+                let window_start = idx.saturating_sub(2);
+                let context = code[window_start..idx]
+                    .iter()
+                    .map(|l| l.trim())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let cur = line.trim();
+                let is_allowed = cur.contains("res.into_fbs_bytes()")
+                    || cur.contains("chunk.into_fbs_bytes()")
+                    || (cur.contains("err.into_fbs_bytes()")
+                        && context.contains("ClientRequest::try_decode_fbs"));
+                if !is_allowed {
+                    into_fbs_hits.push(format!("{context} | {cur}"));
+                }
+            }
+        }
+        assert!(
+            into_fbs_hits.is_empty(),
+            "unexpected production `.into_fbs_bytes()` call(s) in websocket.rs \
+             (use `encode_client_error_fbs` for ClientError): {into_fbs_hits:?}"
+        );
     }
 }

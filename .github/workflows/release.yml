@@ -175,6 +175,23 @@ jobs:
           fi
           echo "✅ FREENET_RELEASE_SIGNING_KEY is present."
 
+      # #6564. The hybrid signature set needs the post-quantum seed, and the
+      # binaries must not trust the PUBLIC placeholder key sets. Both are
+      # checked again in cross-compile.yml; here they cost nothing.
+      - name: Verify the post-quantum signing seed and the baked-in key sets
+        if: steps.mode.outputs.live == 'true'
+        env:
+          FREENET_RELEASE_PQ_SIGNING_SEED_PRESENT: ${{ secrets.FREENET_RELEASE_PQ_SIGNING_SEED != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$FREENET_RELEASE_PQ_SIGNING_SEED_PRESENT" != "true" ]; then
+            echo "::error title=FREENET_RELEASE_PQ_SIGNING_SEED not set::cross-compile.yml refuses to publish a release without the hybrid signature set (SHA256SUMS.txt.sigset). Set the secret and re-run. See docs/RELEASING.md."
+            exit 1
+          else
+            echo "✅ FREENET_RELEASE_PQ_SIGNING_SEED is present."
+          fi
+          bash scripts/check-release-keys.sh
+
       - name: Resolve + validate version
         id: validate
         env:
@@ -346,7 +363,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.1
 
       - name: Update Cargo.lock
         # apps/freenet-ping is a separate nested workspace with its own
@@ -490,6 +507,7 @@ jobs:
           # commit's tree, which is the possibly older ship commit.
           mkdir -p "$RUNNER_TEMP/release-tools"
           cp scripts/verify_release_checkout.sh "$RUNNER_TEMP/release-tools/"
+          cp scripts/check_crate_size.sh "$RUNNER_TEMP/release-tools/"
           git fetch --no-tags --depth=1 origin "$SHIP_SHA"
           git fetch --no-tags "$RUNNER_TEMP/bump/release-bump.bundle" "refs/heads/release/v$EXPECTED_VERSION"
           git checkout --detach "$RELEASE_SHA"
@@ -500,13 +518,17 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.1
 
       - name: Verify freenet packages cleanly (dry run)
         run: |
           echo "📦 [DRY RUN] Verifying freenet $EXPECTED_VERSION can be published to crates.io..."
           cargo publish -p freenet --dry-run
           echo "✅ freenet dry-run successful"
+
+      # The dry run does not check the registry's 10 MiB upload limit.
+      - name: Check the packaged crate is under the crates.io size limit
+        run: bash "$RUNNER_TEMP/release-tools/check_crate_size.sh"
 
       # Read-only. GitHub's generate-notes endpoint needs write access, so the
       # preview lists the commits it would summarise instead. It is an
@@ -644,6 +666,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/release-tools"
           cp scripts/verify_release_checkout.sh "$RUNNER_TEMP/release-tools/"
+          cp scripts/check_crate_size.sh "$RUNNER_TEMP/release-tools/"
 
       - name: Checkout the validated release commit
         uses: actions/checkout@v7
@@ -656,7 +679,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.1
 
       # No CARGO_REGISTRY_TOKEN here on purpose: a dry run does not upload, and
       # this job must not be able to publish even by accident. The real publish
@@ -667,6 +690,11 @@ jobs:
           echo "📦 [DRY RUN] Verifying freenet ${{ needs.validate.outputs.version }} can be published to crates.io..."
           cargo publish -p freenet --dry-run
           echo "✅ freenet dry-run successful (the real publish runs after Gate A, in cross-compile.yml)"
+
+      # The dry run does not check the registry's 10 MiB upload limit
+      # (freenet 0.2.172 passed it and was then refused with a 413).
+      - name: Check the packaged crate is under the crates.io size limit
+        run: bash "$RUNNER_TEMP/release-tools/check_crate_size.sh"
 
   create_release:
     name: Create GitHub release

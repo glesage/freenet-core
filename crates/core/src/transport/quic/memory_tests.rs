@@ -50,7 +50,8 @@ const SETTLE: Duration = Duration::from_secs(30);
 /// still running, and the baseline would not be one.
 const SETTLE_DRIFT_BYTES: isize = 1024;
 
-/// The settings of a node with 2 GiB of memory (the shipped `MemoryMax`), at
+/// The settings of a node with 2 GiB of memory (the `MemoryMax` of older
+/// service units, and of small hosts), at
 /// a window of 268,435 bytes: the window such a node had at 200 connections
 /// before windows were set per path from the buffer budget, which the
 /// measurements' figures were taken at. A data path's window now moves from
@@ -62,6 +63,9 @@ fn settings() -> QuicSettings {
         idle_timeout: None,
         initial_window: Some(268_435),
         rate_limit: Default::default(),
+        hello_version: None,
+        link_quality: None,
+        floor_gate_percent: 0,
     }
 }
 
@@ -1044,6 +1048,36 @@ fn the_fixed_charge_and_the_buffer_budget_match_the_design() {
     assert_eq!(quic_buffer_budget_for(7600 * MIB), 475 * MIB);
 }
 
+/// The FloorGate pool is paid for out of the buffer budget: nothing at
+/// percent 0, at most a quarter of the budget even at 100, so the windows
+/// keep most of it, and the node's QUIC memory bound does not move.
+#[test]
+fn the_floor_gate_pool_comes_out_of_the_buffer_budget() {
+    use super::config::{
+        quic_buffer_budget_for, quic_connection_cap, quic_floor_pool_bytes, quic_floor_slots,
+        quic_window_budget_for,
+    };
+    const MIB: usize = 1024 * 1024;
+    const GIB: usize = 1024 * MIB;
+    for memory in [GIB / 2, GIB, 2 * GIB, 4 * GIB, 8 * GIB, 7_600 * MIB] {
+        let budget = quic_buffer_budget_for(memory);
+        assert_eq!(quic_window_budget_for(memory, 0), budget, "{memory}");
+        assert_eq!(quic_floor_pool_bytes(memory, 0), 0);
+        for percent in [10u8, 50, 100] {
+            let pool = quic_floor_pool_bytes(memory, percent);
+            assert!(pool > 0);
+            assert!(
+                pool <= budget / 4,
+                "{memory} at {percent}%: {pool} of {budget}"
+            );
+            assert_eq!(quic_window_budget_for(memory, percent), budget - pool);
+            assert!(quic_floor_slots(memory, percent) <= quic_connection_cap(memory));
+        }
+    }
+    // The default 10% at 1 GiB: 10 slots of the 48-connection cap.
+    assert_eq!(quic_floor_slots(GIB, 10), 10);
+}
+
 /// The QUIC connection cap and the memory it bounds (#5940 buffer budget):
 /// the floor grants these were derived with, the cap at each host size, the
 /// three labelled terms of the ceiling (each present and non-zero), and the
@@ -1157,6 +1191,9 @@ fn an_unordered_reader_leaves_quinn_within_the_window_charge() {
             idle_timeout: None,
             initial_window: Some(window),
             rate_limit: Default::default(),
+            hello_version: None,
+            link_quality: None,
+            floor_gate_percent: 0,
         };
         let w = window as usize;
         for len in [444, 470] {

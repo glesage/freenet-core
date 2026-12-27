@@ -174,7 +174,7 @@ impl AppliedPayloads {
         time_source: DynTimeSource,
     ) -> Self {
         Self {
-            entries: DashMap::new(),
+            entries: crate::util::compact_dashmap(),
             hasher: ahash::RandomState::new(),
             cap_per_contract: cap_per_contract.max(1),
             max_age,
@@ -573,8 +573,8 @@ mod tests {
     fn the_reaper_loop_calls_reap_applied_payloads() {
         let src = include_str!("../ring.rs");
         let start = src
-            .find("async fn governance_reaper_loop(")
-            .expect("reaper loop exists");
+            .find("async fn periodic_ring_cleanup_loop(")
+            .expect("periodic cleanup loop exists");
         let body = &src[start..];
         let body = &body[..body.find("\n    }\n").expect("reaper loop end")];
         assert!(

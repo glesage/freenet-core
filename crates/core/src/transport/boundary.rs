@@ -12,17 +12,13 @@
 //!   transport can be opened (`open_udp_transport`), and its tuning
 //!   (`UdpTransportConfig`: bandwidth limits, LEDBAT slow-start threshold,
 //!   congestion control) is UDP-specific.
-//! - [`InboundExpectations::expect_incoming`] takes a `SocketAddr` but keeps
-//!   only its IP, not a peer identity, and shares its set with outbound
-//!   connect.
 //! - The node matches an accepted connection to its pending expectations by
 //!   `SocketAddr` (`InboundMatcher` in `handshake.rs`).
 //! - [`ListenerExit::Error`] carries a UDP-shaped [`TransportError`], and the
 //!   event loop's log lines for a stopped listener still say "UDP listen
 //!   task".
-//! - [`OutboundConnector::connect`] carries UDP shape: it registers the
-//!   remote IP as an expected handshake source (overlapping the inbound
-//!   `expect_incoming`), it is split into enqueue and handshake stages
+//! - [`OutboundConnector::connect`] carries UDP shape: it is split into
+//!   enqueue and handshake stages
 //!   because the UDP listener takes requests through a bounded queue (a
 //!   QUIC transport would be a single `connect().await`), and it dials by
 //!   the X25519 [`TransportPublicKey`] where QUIC identifies a peer by its
@@ -310,8 +306,6 @@ pub(crate) struct TransportHandle {
     pub(crate) connector: Arc<dyn OutboundConnector>,
     /// Yields inbound connections.
     pub(crate) acceptor: Box<dyn InboundAcceptor>,
-    /// Registers peers expected to connect in.
-    pub(crate) expected_inbound: Arc<dyn InboundExpectations>,
     /// Resolves when the transport's listener stops. The node treats that as
     /// fatal.
     pub(crate) listener: ListenerLiveness,
@@ -325,15 +319,6 @@ pub(crate) struct TransportHandle {
     /// Shared live-reconfigurable egress cap attached to this transport's
     /// socket, if any.
     pub(crate) egress_cap: Option<Arc<super::EgressCap>>,
-}
-
-/// Registers peers the node expects to connect in, so the transport accepts
-/// their handshake. It shares its state with [`OutboundConnector::connect`],
-/// which registers the remote the same way when the node dials out.
-pub(crate) trait InboundExpectations: Send + Sync {
-    /// Expect a connection from `remote_addr`. The UDP transport keeps only
-    /// the IP: the port is discarded, so any port on that IP is expected.
-    fn expect_incoming(&self, remote_addr: SocketAddr);
 }
 
 /// Resolves, once, when the transport's listener stops.
@@ -412,18 +397,11 @@ pub(crate) trait OutboundConnector: Send + Sync {
     /// Ask the transport to connect to `remote_addr`, whose transport key is
     /// `remote_public_key`. `origin` says why, for telemetry only.
     ///
-    /// Contract: the first stage registers `remote_addr`'s IP as an expected
-    /// handshake source, so the transport accepts the peer's reply; this
-    /// overlaps with registering an expected inbound connection.
-    ///
     /// There are two stages. The returned future hands the attempt to the
-    /// transport, which may mean waiting for room in the UDP listener's
-    /// bounded queue. The [`PendingConnection`] it yields resolves when the
-    /// handshake completes or fails. The node's connect timeout covers only
-    /// the second stage; the enqueue stage is deliberately left unbounded to
-    /// match the behaviour before this trait existed. That is a known gap: a
-    /// stalled listener with a full queue makes the connect wait forever
-    /// (#5947).
+    /// transport, waiting up to the transport's bounded enqueue timeout for
+    /// room in the UDP listener's queue. The [`PendingConnection`] it yields
+    /// resolves when the handshake completes or fails. Both stages are covered
+    /// by the node's outbound connect timeout (#5947).
     fn connect(
         &self,
         remote_public_key: TransportPublicKey,
@@ -497,6 +475,39 @@ pub(crate) enum QuicPathEnd {
 }
 
 impl QuicPathEnd {
+    /// Every variant, so a disconnect label can be read back
+    /// (`DisconnectReason::is_peer_silence`). A variant missing here reads
+    /// as not silence: a GET then ends as it did before #6637.
+    pub(crate) const ALL: [Self; 10] = [
+        Self::Stalled,
+        Self::NotAcknowledging,
+        Self::SendAborts,
+        Self::PeerOverBudget,
+        Self::RefusedData,
+        Self::PeerRefusedData,
+        Self::ReceiveTaskPanicked,
+        Self::ClosedByPeer,
+        Self::ClosedLocally,
+        Self::Lost,
+    ];
+
+    /// Whether the path ended because the peer went silent, so the peer may
+    /// be back once it is reachable again (#6637): not a close the peer
+    /// chose, a reset, or one this node decided on.
+    pub(crate) fn is_peer_silence(self) -> bool {
+        match self {
+            Self::Stalled | Self::NotAcknowledging => true,
+            Self::SendAborts
+            | Self::PeerOverBudget
+            | Self::RefusedData
+            | Self::PeerRefusedData
+            | Self::ReceiveTaskPanicked
+            | Self::ClosedByPeer
+            | Self::ClosedLocally
+            | Self::Lost => false,
+        }
+    }
+
     /// The disconnect label. None contains "timeout", "limit", "pruned" or
     /// "unresponsive", which `DisconnectReason` parses as other reasons.
     pub(crate) fn label(self) -> &'static str {
@@ -535,6 +546,13 @@ impl IncomingStream {
     /// Wait for the whole stream and return its bytes.
     pub async fn assemble(&self) -> Result<Vec<u8>, super::StreamError> {
         self.0.assemble().await
+    }
+
+    /// How long the stream took to arrive, first piece to last, once it has
+    /// fully arrived; `None` before that. Measured by the transport as the
+    /// pieces land, so it does not depend on when a consumer attached.
+    pub fn arrival_span(&self) -> Option<std::time::Duration> {
+        self.0.arrival_span()
     }
 
     /// An independent reader of the same stream, e.g. to pipe it onward while
@@ -612,10 +630,11 @@ impl IncomingStream {
 /// - It has **no inactivity timer**: if the sender stalls, it waits forever.
 ///   A consumer must bring its own timeout. One that forwards to a QUIC path
 ///   uses [`IncomingStream::fragment_gap_limit`] (the source path's gap for a
-///   stream a QUIC path fills, taken when the pipe starts), but no longer than
-///   an estimate of the gap that path's receiver allows (`QuicPath::receiver_gap`); one that
-///   forwards over UDP (the UDP pipe) keeps 5 s, the gap its UDP receiver
-///   allows.
+///   stream a QUIC path fills, taken when the pipe starts) for the first chunk
+///   before opening the outbound stream, and clamps subsequent inter-chunk waits
+///   to an estimate of the gap that path's receiver allows
+///   (`QuicPath::receiver_gap`); one that forwards over UDP (the UDP pipe) keeps
+///   5 s, the gap its UDP receiver allows.
 /// - Under UDP it ends cleanly only once every declared byte was yielded: a
 ///   sender that filled every fragment slot short gets an `Err` instead
 ///   (#5445). A consumer should still count bytes against
@@ -710,6 +729,17 @@ pub(crate) trait InboundStreamRegistry: Send + Sync {
         stream: IncomingStream,
     );
 
+    /// An inbound operations stream `stream_id` from `peer_addr` was refused or
+    /// failed before registration; fail any parked or late waiter immediately
+    /// instead of waiting out the claim timeout.
+    fn fail_inbound_stream(&self, peer_addr: SocketAddr, stream_id: StreamId);
+
+    /// Record a live connection attached to this registry for `peer_addr` and
+    /// return its monotonic generation token. Pass that token to
+    /// [`Self::cancel_peer_waiters`] when the connection drops so a dropped
+    /// connection never cancels waiters registered after a fast reconnect.
+    fn register_connection(&self, peer_addr: SocketAddr) -> u64;
+
     /// The connection from `peer_addr` is gone: cancel the streams among
     /// `streams` that nobody has claimed. Each stream is matched by its
     /// [`StreamIdentity`], so a stream with the same id from another
@@ -719,6 +749,12 @@ pub(crate) trait InboundStreamRegistry: Send + Sync {
         peer_addr: SocketAddr,
         streams: &mut dyn Iterator<Item = (StreamId, StreamIdentity)>,
     );
+
+    /// The connection identified by `conn_gen` from `peer_addr` has dropped:
+    /// wake parked waiters belonging to that connection with `Disconnected`
+    /// while sparing waiters registered for any newer connection on the same
+    /// address.
+    fn cancel_peer_waiters(&self, peer_addr: SocketAddr, conn_gen: u64);
 }
 
 /// When a connection last received an authenticated packet, on its UDP session

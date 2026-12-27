@@ -32,12 +32,21 @@ impl Executor<Runtime> {
             // through `state_store.update`, which writes state only, so without this
             // a re-PUT could not repair a params row that `verified_stored_params`
             // refuses.
-            if let Err(e) = self.state_store.ensure_params(key, params.clone()).await {
-                tracing::warn!(
-                    contract = %key,
-                    error = %e,
-                    "Failed to persist contract parameters to state_store"
-                );
+            match self.state_store.ensure_params(key, params.clone()).await {
+                // Charge the parameters just written (a held contract with a
+                // missing params row) to the disk accounting. Idempotent.
+                Ok(()) => {
+                    if let Some(op_manager) = &self.op_manager {
+                        op_manager.ring.record_params_write(&key, params.size());
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        contract = %key,
+                        error = %e,
+                        "Failed to persist contract parameters to state_store"
+                    );
+                }
             }
 
             // Contract already exists — merge states locally and broadcast async.
@@ -147,7 +156,8 @@ impl Executor<Runtime> {
             // delegates + network). Before #5481 this site hand-inlined two of
             // the four legs and silently dropped the other two; see
             // `Executor::finalize_state_commit`.
-            self.finalize_state_commit(&key, &params, &new_state).await;
+            self.finalize_state_commit(&key, &params, &new_state, true)
+                .await;
 
             // Uncached WASM `summarize_state` (PUT response summary).
             if let Some(m) = self.contract_exec_metrics() {
@@ -167,7 +177,8 @@ impl Executor<Runtime> {
         // `Executor::finalize_state_commit`. This branch is a FRESH contract
         // install, so before #5481 it dropped the delegate leg in exactly the
         // shape the issue describes, one file over from where it was fixed.
-        self.finalize_state_commit(&key, &params, &state).await;
+        self.finalize_state_commit(&key, &params, &state, true)
+            .await;
 
         Ok(ContractResponse::PutResponse { key }.into())
     }
@@ -186,8 +197,9 @@ impl Executor<Runtime> {
         // persist `key.code_hash()` into the hosting-metadata row used to
         // reconstruct the `ContractKey` on restart (`storages/redb.rs`,
         // `storages/sqlite.rs`). A placeholder hash there yields a hosting-cache
-        // key whose code half is zeros, so a later `remove_contract` computes
-        // the blob path from zeros and never reclaims the real `.wasm`.
+        // key whose code half is zeros. (`remove_contract` resolves the code
+        // hash from the contract index, so eviction still reclaims the real
+        // `.wasm`; the wrong hash in the durable row is what this prevents.)
         //
         // `unwrap_or` keeps the caller's key when nothing resolves, which does
         // NOT fully close that hole: local mode has no `code_blob_stored` gate
@@ -449,10 +461,31 @@ impl Executor<Runtime> {
         let is_new_contract = match self.state_store.get(&key).await {
             Ok(_) => false,
             Err(StateStoreError::MissingContract(_)) => true,
-            Err(err @ (StateStoreError::Any(_) | StateStoreError::StateTooLarge { .. })) => {
+            Err(
+                err @ (StateStoreError::Any(_)
+                | StateStoreError::StateTooLarge { .. }
+                | StateStoreError::ParametersTooLarge { .. }),
+            ) => {
                 return Err(ExecutorError::other(err));
             }
         };
+        // Parameter size bound for a contract new to this node (see
+        // `bridged_upsert_contract_state_inner`). Rejected before any code,
+        // state or parameters are stored.
+        if is_new_contract {
+            if let Err(too_large) = crate::wasm_runtime::check_new_contract_parameters(&params) {
+                tracing::warn!(
+                    contract = %key,
+                    size_bytes = too_large.size,
+                    limit_bytes = too_large.limit,
+                    "Rejecting new contract: parameters too large"
+                );
+                return Err(ExecutorError::request(StdContractError::Put {
+                    key,
+                    cause: too_large.to_string().into(),
+                }));
+            }
+        }
         let instance_already_indexed = self
             .runtime
             .contract_store
@@ -531,6 +564,7 @@ impl Executor<Runtime> {
         };
 
         let written_bytes = state.as_ref().len();
+        let params_size = params.size();
         let store_result: Result<(), ExecutorError> = async {
             // Validate with depth=1 related contract resolution.
             //
@@ -576,7 +610,11 @@ impl Executor<Runtime> {
             // wasm charge below for new contracts so a rejected PUT leaves no
             // partial state on disk.
             if let Some(op_manager) = &self.op_manager {
-                if let Err(over) = op_manager.ring.admit_state_write(&key, written_bytes) {
+                if let Err(over) =
+                    op_manager
+                        .ring
+                        .admit_state_write(&key, written_bytes, params_size)
+                {
                     tracing::warn!(
                         contract = %key,
                         %over,
@@ -592,6 +630,7 @@ impl Executor<Runtime> {
                 // both callers, the fresh install and the re-store from a fetched
                 // copy. Reset before the write; clearing early only loses skips.
                 op_manager.ring.applied_payloads.reset(&key);
+                op_manager.broadcast_dedup_cache.remove_contract(&key);
             }
             if let Err(err) = self
                 .state_store
@@ -633,6 +672,10 @@ impl Executor<Runtime> {
         // its rustdoc and `RuntimePool::remove_contract` for the
         // EvictContract re-host race this closes.
         if let Some(op_manager) = &self.op_manager {
+            // Parameters first, so the hosting-cache refresh in
+            // `commit_state_write` charges them. A re-store records the same
+            // size again, which moves nothing.
+            op_manager.ring.record_params_write(&key, params_size);
             op_manager.ring.commit_state_write(&key, written_bytes);
         }
 
@@ -674,6 +717,10 @@ impl Executor<Runtime> {
     ) -> Result<ReclaimOutcome, ExecutorError> {
         let state_result = match self.state_store.delete(key).await {
             Ok(()) => {
+                self.recovery_guard
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(key);
                 // Disk-usage accounting (#4683): drop this contract's state
                 // contribution from the aggregate on-disk total. Observational
                 // only in this PR. No-op until the tracker is seeded.
@@ -682,6 +729,7 @@ impl Executor<Runtime> {
                     // The state is gone: no recorded payload describes what a
                     // later install will hold (`crate::ring::applied_payloads`).
                     op_manager.ring.applied_payloads.reset(key);
+                    op_manager.broadcast_dedup_cache.remove_contract(key);
                 }
                 Ok(())
             }

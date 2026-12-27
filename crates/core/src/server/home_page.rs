@@ -1,7 +1,10 @@
 //! Homepage served at `/` when a user navigates to their local Freenet node.
 //!
-//! Renders a card-based dashboard showing connection status, peers, subscriptions,
-//! and operation stats. Styled to match the global telemetry dashboard.
+//! Renders a tabbed dashboard with an Apps view (links to apps, data import,
+//! and app permissions) as the default tab and node diagnostics (connection
+//! status, peers, data transfer, hosting decisions, ban list, subscriptions,
+//! and operation stats) under the Diagnostics tab. Styled to match the global
+//! telemetry dashboard.
 
 mod assets;
 mod cards;
@@ -9,6 +12,7 @@ mod charts;
 mod contract_detail;
 mod estimator;
 mod favicon;
+mod known_apps;
 mod peer_detail;
 mod routing;
 
@@ -22,7 +26,7 @@ pub(super) use std::fmt::Write;
 
 use assets::{CSS, JS};
 use cards::{
-    build_ban_list_card, build_contracts_card, build_governance_card, build_hosting_card,
+    build_ban_list_card, build_contracts_card, build_counters_card, build_hosting_card,
     build_ops_card, build_peers_card, build_status_card,
 };
 use contract_detail::contract_detail_html;
@@ -101,6 +105,11 @@ pub(super) const RABBIT_SVG_PATH: &str = concat!(
 /// Wrap a dashboard HTML page with anti-framing and MIME-sniffing headers so
 /// the local/hosted status UI (including the secret import modal) cannot be
 /// embedded in a cross-origin iframe.
+///
+/// `no-store` because the page shows the node's state at one moment, and
+/// `dashboard.js` takes loading it as proof that the node answered just now.
+/// Without it, Back shows an old copy from the browser's cache and dates it to
+/// the moment of going back.
 fn dashboard_html_response(body: String) -> impl IntoResponse {
     (
         [
@@ -115,6 +124,10 @@ fn dashboard_html_response(body: String) -> impl IntoResponse {
             (
                 axum::http::header::X_CONTENT_TYPE_OPTIONS,
                 axum::http::HeaderValue::from_static("nosniff"),
+            ),
+            (
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
             ),
         ],
         Html(body),
@@ -150,9 +163,104 @@ pub(super) async fn contract_detail(Path(key): Path<String>) -> impl IntoRespons
     dashboard_html_response(contract_detail_html(&key))
 }
 
+/// Static files the dashboard pages reference: the self-hosted fonts and the
+/// official rabbit logo. Served from the binary so the dashboard makes no
+/// third-party request for its own chrome (the logo used to be hotlinked from
+/// freenet.org, so an offline or firewalled node showed a broken image).
+///
+/// A fixed allowlist, matched exactly: the path segment is never used to touch
+/// the filesystem. Cached for a day; the files only change with the binary.
+pub(super) async fn dashboard_asset(Path(file): Path<String>) -> axum::response::Response {
+    use axum::http::{StatusCode, header};
+    let Some((content_type, body)) = dashboard_asset_bytes(&file) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+fn dashboard_asset_bytes(file: &str) -> Option<(&'static str, &'static [u8])> {
+    Some(match file {
+        "inter-latin.woff2" => (
+            "font/woff2",
+            include_bytes!("home_page/assets/static/inter-latin.woff2").as_slice(),
+        ),
+        "ibm-plex-mono-400-latin.woff2" => (
+            "font/woff2",
+            include_bytes!("home_page/assets/static/ibm-plex-mono-400-latin.woff2").as_slice(),
+        ),
+        "ibm-plex-mono-600-latin.woff2" => (
+            "font/woff2",
+            include_bytes!("home_page/assets/static/ibm-plex-mono-600-latin.woff2").as_slice(),
+        ),
+        "freenet-logo.svg" => (
+            "image/svg+xml",
+            include_bytes!("home_page/assets/static/freenet-logo.svg").as_slice(),
+        ),
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 fn homepage_html() -> String {
     homepage_html_for(network_status::get_snapshot(), false)
+}
+
+/// Compact connection/health notice shown at the top of the default Apps tab
+/// only when the node needs attention (starting up, connecting, degraded,
+/// compile-isolation warning, or trouble). Returns an empty string when the
+/// node is healthy so the default view stays focused on apps.
+fn apps_status_notice(snap: &Option<network_status::NetworkStatusSnapshot>) -> String {
+    let trouble_help;
+    let (class, icon, text) = match snap {
+        None => ("health-connecting", "&#x231B;", "Starting up..."),
+        Some(s) => match s.health {
+            network_status::HealthLevel::Healthy => {
+                if s.compile_isolation_degraded && s.compile_isolation_explicit {
+                    (
+                        "health-degraded",
+                        "&#x26A0;",
+                        "Compile isolation is requested but not running on this node",
+                    )
+                } else if s.compile_isolation_refusing_for_memory {
+                    (
+                        "health-degraded",
+                        "&#x26A0;",
+                        "Node is short of memory under its service limit",
+                    )
+                } else {
+                    return String::new();
+                }
+            }
+            network_status::HealthLevel::Connecting => (
+                "health-connecting",
+                "&#x231B;",
+                "Connecting to the network...",
+            ),
+            network_status::HealthLevel::Degraded => {
+                let detail = if s.gateway_only_persisting {
+                    "Only connected to gateways: no peer-to-peer connections yet"
+                } else {
+                    "Connected, but NAT traversal is failing"
+                };
+                ("health-degraded", "&#x26A0;", detail)
+            }
+            network_status::HealthLevel::Trouble => {
+                trouble_help = cards::trouble_help_html(s);
+                ("health-trouble", "&#x2716;", trouble_help.as_str())
+            }
+        },
+    };
+    format!(
+        r##"<div class="health-banner {class} dash-status-notice" id="dash-status-notice"><div class="dash-status-body"><span class="health-icon" aria-hidden="true">{icon}</span><div>{text}</div></div><a class="dash-status-link" href="#diagnostics">View diagnostics</a></div>"##
+    )
 }
 
 /// The "Apps and permissions" card. Empty on a hosted node, which does not
@@ -166,6 +274,33 @@ fn apps_card(hosted: bool) -> &'static str {
             <p class="note">Permissions you have given apps, such as running in the background. <a href="/permission/apps">Review or revoke</a>.</p>
         </div>"#
     }
+}
+
+/// The Diagnostics tab: links that jump to each card, then the cards.
+///
+/// Takes `(id, link text, card html)`. A card that renders nothing (an empty
+/// string) gets neither a section nor a link, so a link never points at a card
+/// that is not on the page. Ids start with `diag-`, which is how `dashboard.js`
+/// knows that a URL ending in one of them belongs to the Diagnostics tab.
+fn diagnostics_sections(sections: &[(&str, &str, String)]) -> String {
+    let mut links = String::new();
+    let mut cards = String::new();
+    for (id, label, card) in sections {
+        if card.is_empty() {
+            continue;
+        }
+        // Infallible: writing to a String cannot fail.
+        write!(links, r##"<li><a href="#{id}">{label}</a></li>"##).unwrap();
+        // Infallible: writing to a String cannot fail.
+        write!(
+            cards,
+            r#"<section class="diag-section" id="{id}">{card}</section>"#
+        )
+        .unwrap();
+    }
+    format!(
+        r#"<nav class="diag-jump" aria-label="Diagnostics sections"><ul>{links}</ul></nav>{cards}"#
+    )
 }
 
 /// Renders the homepage from an explicit snapshot rather than reading the
@@ -191,14 +326,30 @@ fn homepage_html_for(snap: Option<network_status::NetworkStatusSnapshot>, hosted
     let favicon = build_favicon_data_uri(&snap);
     let title = build_dashboard_title(&snap);
 
-    let status_card = build_status_card(&snap);
-    let peers_card = build_peers_card(&snap);
-    let hosting_card = build_hosting_card(&snap);
-    let governance_card = build_governance_card(&snap);
-    let ban_list_card = build_ban_list_card(&snap);
-    let contracts_card = build_contracts_card(&snap);
-    let ops_card = build_ops_card(&snap);
-    let transfer_card = cards::build_transfer_card_for(&snap, hosted);
+    let diagnostics = diagnostics_sections(&[
+        ("diag-status", "Status", build_status_card(&snap)),
+        ("diag-peers", "Peers", build_peers_card(&snap)),
+        (
+            "diag-transfer",
+            "Data transfer",
+            cards::build_transfer_card_for(&snap, hosted),
+        ),
+        (
+            "diag-telemetry",
+            "Telemetry",
+            cards::build_telemetry_card_for(&snap, hosted),
+        ),
+        ("diag-hosting", "Hosting", build_hosting_card(&snap)),
+        ("diag-bans", "Ban list", build_ban_list_card(&snap)),
+        (
+            "diag-subscriptions",
+            "Subscriptions",
+            build_contracts_card(&snap),
+        ),
+        ("diag-operations", "Operations", build_ops_card(&snap)),
+        ("diag-counters", "More counters", build_counters_card(&snap)),
+    ]);
+    let telemetry_prompt = cards::build_telemetry_prompt_for(&snap, hosted);
 
     let peer_id = snap
         .as_ref()
@@ -249,17 +400,16 @@ fn homepage_html_for(snap: Option<network_status::NetworkStatusSnapshot>, hosted
         peer_copy_btn = peer_copy_btn,
         pub_key = html_escape(pub_key),
         pub_copy_btn = pub_copy_btn,
-        status_card = status_card,
-        peers_card = peers_card,
-        transfer_card = transfer_card,
-        hosting_card = hosting_card,
-        governance_card = governance_card,
-        ban_list_card = ban_list_card,
-        contracts_card = contracts_card,
-        ops_card = ops_card,
+        diagnostics = diagnostics,
+        apps_status_notice = apps_status_notice(&snap),
+        telemetry_prompt = telemetry_prompt,
+        app_list = known_apps::app_list_html(),
         apps_card = apps_card(hosted),
     )
 }
+
+#[cfg(test)]
+mod diagnostics_tab_tests;
 
 #[cfg(test)]
 mod tests {
@@ -294,7 +444,7 @@ mod tests {
             "0.2.164",
             31350,
         );
-        assert!(!card.contains("update required"), "{card}");
+        assert!(!card.contains("Version mismatch"), "{card}");
         assert!(!card.contains("Version mismatch"), "{card}");
         assert!(!card.contains("--version 0.2.117"), "{card}");
     }
@@ -312,7 +462,7 @@ mod tests {
             "0.2.164",
             31352,
         );
-        assert!(!card.contains("update required"), "{card}");
+        assert!(!card.contains("Version mismatch"), "{card}");
         assert!(!card.contains("--version 0.2.117"), "{card}");
     }
 
@@ -329,7 +479,7 @@ mod tests {
             "0.2.164",
             31351,
         );
-        assert!(card.contains("update required"), "{card}");
+        assert!(card.contains("Version mismatch"), "{card}");
         assert!(card.contains("--version 0.2.170"), "{card}");
     }
 
@@ -350,12 +500,227 @@ mod tests {
         assert!(body(Some(false)).await.contains("/permission/apps"));
         assert!(body(None).await.contains("/permission/apps"));
     }
+
+    /// Verifies emitted homepage markup only: Apps tab and panel precede
+    /// Diagnostics, diagnostic cards live inside the hidden Diagnostics panel,
+    /// initial ARIA/roving-tabindex attributes are set, healthy nodes omit the
+    /// status notice on Apps while trouble nodes surface a link to Diagnostics,
+    /// and hosted mode omits Apps and permissions. Interactive tab switching,
+    /// auto-refresh restoration, and layout are guarded by Playwright
+    /// (`dashboard-tabs.spec.ts` and `dashboard-layout.spec.ts`).
+    #[test]
+    fn homepage_defaults_to_apps_tab_with_diagnostics_panel_hidden() {
+        let make_healthy_snap = || {
+            let mut snap = base_snapshot();
+            snap.health = HealthLevel::Healthy;
+            snap.open_connections = 1;
+            snap.elapsed_secs = 60;
+            snap
+        };
+        let html = homepage_html_for(Some(make_healthy_snap()), false);
+
+        assert!(
+            html.contains(r#"<div class="dash-nav" role="tablist""#),
+            "tablist container must use a div rather than overriding <nav>"
+        );
+        let apps_tab = html
+            .find(r#"id="dash-tab-apps""#)
+            .expect("Apps tab button present");
+        let diag_tab = html
+            .find(r#"id="dash-tab-diagnostics""#)
+            .expect("Diagnostics tab button present");
+        assert!(apps_tab < diag_tab, "Apps tab must precede Diagnostics tab");
+
+        let apps_tab_line = extract_element_line(&html, r#"id="dash-tab-apps""#);
+        let diag_tab_line = extract_element_line(&html, r#"id="dash-tab-diagnostics""#);
+        assert!(
+            apps_tab_line.contains(r#"aria-selected="true""#)
+                && apps_tab_line.contains(r#"tabindex="0""#)
+                && apps_tab_line.contains(r#"aria-controls="dash-panel-apps""#),
+            "Apps tab must start selected and focusable: {apps_tab_line}"
+        );
+        assert!(
+            diag_tab_line.contains(r#"aria-selected="false""#)
+                && diag_tab_line.contains(r#"tabindex="-1""#)
+                && diag_tab_line.contains(r#"aria-controls="dash-panel-diagnostics""#),
+            "Diagnostics tab must start unselected with roving tabindex -1: {diag_tab_line}"
+        );
+
+        let apps_panel = html
+            .find(r#"id="dash-panel-apps""#)
+            .expect("Apps panel present");
+        let diag_panel = html
+            .find(r#"id="dash-panel-diagnostics""#)
+            .expect("Diagnostics panel present");
+        assert!(
+            apps_panel < diag_panel,
+            "Apps panel must precede Diagnostics panel"
+        );
+
+        let apps_panel_line = extract_element_line(&html, r#"id="dash-panel-apps""#);
+        let diag_panel_line = extract_element_line(&html, r#"id="dash-panel-diagnostics""#);
+        assert!(
+            !apps_panel_line.contains("hidden"),
+            "Apps panel must not start hidden: {apps_panel_line}"
+        );
+        assert!(
+            diag_panel_line.contains("hidden"),
+            "Diagnostics panel must start hidden in initial HTML: {diag_panel_line}"
+        );
+
+        let apps_slice = &html[apps_panel..diag_panel];
+        // Apps first: on a fresh install the import card (for users moving off
+        // a hosted node) is not the first thing to act on.
+        let apps_pos = apps_slice
+            .find("Apps and permissions")
+            .expect("apps card in the Apps panel");
+        let import_pos = apps_slice
+            .find("Import your data")
+            .expect("import card in the Apps panel");
+        assert!(
+            apps_pos < import_pos,
+            "the Apps and permissions card must come before Import your data"
+        );
+        let diag_slice = &html[diag_panel..];
+        assert!(
+            apps_slice.contains("<h2>Apps</h2>")
+                && apps_slice.contains("River Chat")
+                && apps_slice.contains("Import your data")
+                && apps_slice.contains("import-open-btn")
+                && apps_slice.contains("Apps and permissions"),
+            "Apps, Import your data, and Apps and permissions must live inside the default Apps panel"
+        );
+        assert!(
+            !apps_slice.contains(r#"id="dash-status-notice""#),
+            "Healthy node must not show a status notice banner on the default Apps tab"
+        );
+        assert!(
+            diag_slice.contains("Connection Status")
+                && diag_slice.contains("Network Peers")
+                && diag_slice.contains("Data Transfer")
+                && diag_slice.contains("Subscribed Contracts")
+                && diag_slice.contains("Operations")
+                && diag_slice.contains(r#"href="/routing""#),
+            "Diagnostics cards must live inside the Diagnostics panel"
+        );
+        assert!(
+            !apps_slice.contains("Connection Status") && !apps_slice.contains("Network Peers"),
+            "Diagnostics cards must not leak into the default Apps panel"
+        );
+
+        // Hosted mode keeps Apps first without Apps and permissions, and keeps Diagnostics hidden.
+        let hosted_html = homepage_html_for(Some(make_healthy_snap()), true);
+        let h_apps = hosted_html.find(r#"id="dash-panel-apps""#).unwrap();
+        let h_diag = hosted_html.find(r#"id="dash-panel-diagnostics""#).unwrap();
+        assert!(hosted_html[h_apps..h_diag].contains("<h2>Apps</h2>"));
+        assert!(!hosted_html[h_apps..h_diag].contains("Apps and permissions"));
+        assert!(
+            extract_element_line(&hosted_html, r#"id="dash-panel-diagnostics""#).contains("hidden")
+        );
+
+        // Trouble state surfaces a compact notice on the Apps tab linking to #diagnostics.
+        let mut trouble_snap = make_healthy_snap();
+        trouble_snap.health = HealthLevel::Trouble;
+        let trouble_html = homepage_html_for(Some(trouble_snap), false);
+        let t_apps = trouble_html.find(r#"id="dash-panel-apps""#).unwrap();
+        let t_diag = trouble_html.find(r#"id="dash-panel-diagnostics""#).unwrap();
+        let t_apps_slice = &trouble_html[t_apps..t_diag];
+        assert!(
+            t_apps_slice.contains(r#"id="dash-status-notice""#)
+                && t_apps_slice.contains("Unable to connect")
+                && t_apps_slice.contains(r##"href="#diagnostics""##),
+            "Trouble node must show a compact notice linking to #diagnostics on the Apps tab"
+        );
+    }
+
+    #[test]
+    fn apps_status_notice_covers_all_health_and_isolation_branches() {
+        // None snapshot -> starting up.
+        let none_html = apps_status_notice(&None);
+        assert!(none_html.contains("health-connecting") && none_html.contains("Starting up..."));
+
+        // Healthy with no alerts -> silent.
+        let mut healthy = base_snapshot();
+        healthy.health = HealthLevel::Healthy;
+        assert!(apps_status_notice(&Some(healthy)).is_empty());
+
+        // Boundary: compile_isolation_degraded true with explicit false must stay silent.
+        let mut implicit_degraded = base_snapshot();
+        implicit_degraded.health = HealthLevel::Healthy;
+        implicit_degraded.compile_isolation_degraded = true;
+        implicit_degraded.compile_isolation_explicit = false;
+        assert!(apps_status_notice(&Some(implicit_degraded)).is_empty());
+
+        // Healthy + explicit compile_isolation_degraded -> degraded warning.
+        let mut explicit_degraded = base_snapshot();
+        explicit_degraded.health = HealthLevel::Healthy;
+        explicit_degraded.compile_isolation_degraded = true;
+        explicit_degraded.compile_isolation_explicit = true;
+        let explicit_html = apps_status_notice(&Some(explicit_degraded));
+        assert!(
+            explicit_html.contains("health-degraded")
+                && explicit_html.contains("Compile isolation")
+        );
+
+        // Healthy + compile_isolation_refusing_for_memory -> degraded warning.
+        let mut mem_refusing = base_snapshot();
+        mem_refusing.health = HealthLevel::Healthy;
+        mem_refusing.compile_isolation_refusing_for_memory = true;
+        let mem_html = apps_status_notice(&Some(mem_refusing));
+        assert!(mem_html.contains("health-degraded") && mem_html.contains("short of memory"));
+
+        // Connecting -> connecting notice.
+        let mut connecting = base_snapshot();
+        connecting.health = HealthLevel::Connecting;
+        let conn_html = apps_status_notice(&Some(connecting));
+        assert!(
+            conn_html.contains("health-connecting")
+                && conn_html.contains("Connecting to the network...")
+        );
+
+        // Degraded (NAT traversal vs gateway-only).
+        let mut degraded_nat = base_snapshot();
+        degraded_nat.health = HealthLevel::Degraded;
+        degraded_nat.gateway_only_persisting = false;
+        let nat_html = apps_status_notice(&Some(degraded_nat));
+        assert!(nat_html.contains("health-degraded") && nat_html.contains("NAT traversal"));
+
+        let mut degraded_gw = base_snapshot();
+        degraded_gw.health = HealthLevel::Degraded;
+        degraded_gw.gateway_only_persisting = true;
+        let gw_html = apps_status_notice(&Some(degraded_gw));
+        assert!(
+            gw_html.contains("health-degraded") && gw_html.contains("Only connected to gateways")
+        );
+
+        // Trouble without and with a version mismatch failure.
+        let mut trouble_generic = base_snapshot();
+        trouble_generic.health = HealthLevel::Trouble;
+        let generic_html = apps_status_notice(&Some(trouble_generic));
+        assert!(
+            generic_html.contains("health-trouble") && generic_html.contains("Unable to connect")
+        );
+
+        let mut trouble_mismatch = base_snapshot();
+        trouble_mismatch.health = HealthLevel::Trouble;
+        trouble_mismatch
+            .failures
+            .push(crate::node::network_status::FailureSnapshot {
+                address: "10.0.0.1:31337".parse().unwrap(),
+                reason_html: "Version mismatch (peer expects 0.2.200)".to_string(),
+            });
+        let mismatch_html = apps_status_notice(&Some(trouble_mismatch));
+        assert!(
+            mismatch_html.contains("health-trouble")
+                && mismatch_html
+                    .contains("Version mismatch: this Freenet is older than the network needs")
+        );
+    }
     // Explicit imports from submodules (not re-exported from root).
     use super::assets::JS;
     use super::cards::{
-        build_ban_list_card, build_contracts_card, build_governance_card, build_ops_card,
-        build_peers_card, build_ring_svg, build_status_card, build_transfer_card, format_bytes,
-        format_last_evaluated,
+        build_ban_list_card, build_contracts_card, build_ops_card, build_peers_card,
+        build_ring_svg, build_status_card, build_transfer_card, format_bytes,
     };
     use super::contract_detail::contract_detail_html_from;
     use super::estimator::{
@@ -376,13 +741,63 @@ mod tests {
     use std::net::SocketAddr;
 
     #[test]
+    fn nat_failures_note_only_when_some_attempts_failed() {
+        const NOTE: &str = "Failed attempts are normal";
+        let html_for = |successes: u64, attempts: u64| {
+            let mut snap = base_snapshot();
+            snap.open_connections = 1;
+            snap.nat_stats.attempts = attempts as _;
+            snap.nat_stats.successes = successes as _;
+            let snap = Some(snap);
+            build_status_card(&snap) + &build_counters_card(&snap)
+        };
+        assert!(html_for(3, 10).contains(NOTE), "some failures: note shown");
+        assert!(
+            !html_for(10, 10).contains(NOTE),
+            "no failures: the note would describe failures that did not happen"
+        );
+        let all_failed = html_for(0, 10);
+        assert!(
+            !all_failed.contains(NOTE),
+            "all failed: the port-forward advice applies instead"
+        );
+        assert!(all_failed.contains("nat-advice"));
+    }
+
+    #[test]
+    fn external_address_comes_with_the_ip_visibility_note() {
+        let mut snap = base_snapshot();
+        snap.external_address = Some("203.0.113.7:31337".parse().unwrap());
+        let html = build_status_card(&Some(snap));
+        assert!(html.contains("Peers you connect to can see your IP address"));
+        assert!(html.contains("not an anonymity network"));
+        let html = build_status_card(&Some(base_snapshot()));
+        assert!(
+            !html.contains("can see your IP address"),
+            "the note belongs with the external address line"
+        );
+    }
+
+    #[test]
     fn compile_isolation_banners_say_exactly_what_is_happening() {
-        // Startup fail-open: compiles run unchecked.
+        // Startup fail-open of a mode the operator chose: compiles run
+        // unchecked, and the page warns.
         let mut snap = base_snapshot();
         snap.compile_isolation_degraded = true;
+        snap.compile_isolation_explicit = true;
         let html = build_status_card(&Some(snap));
         assert!(html.contains("compiled without its CPU and memory limits"));
         assert!(!html.contains("short of memory"));
+
+        // The same under the default mode: no banner (the gauge records it).
+        let mut snap = base_snapshot();
+        snap.compile_isolation_degraded = true;
+        snap.compile_isolation_explicit = false;
+        let html = build_status_card(&Some(snap));
+        assert!(
+            !html.contains("Compile isolation"),
+            "a degraded default must not show as a warning"
+        );
 
         // Runtime headroom shortage: isolation is on and compiles are refused.
         let mut snap = base_snapshot();
@@ -400,7 +815,7 @@ mod tests {
         assert!(!html.contains("Compile isolation"));
     }
 
-    fn base_snapshot() -> NetworkStatusSnapshot {
+    pub(super) fn base_snapshot() -> NetworkStatusSnapshot {
         NetworkStatusSnapshot {
             failures: Vec::new(),
             connection_attempts: 0,
@@ -419,15 +834,17 @@ mod tests {
             bytes_downloaded: 0,
             transfer_totals: Default::default(),
             bandwidth_control: Default::default(),
+            telemetry_control: Default::default(),
             bandwidth_history: Vec::new(),
             health: HealthLevel::Connecting,
             ring_stats: RingStatsSnapshot::default(),
             fair_queue: Default::default(),
             transport_snapshot: TransportSnapshot::default(),
-            governance: Default::default(),
+            transport_period_age: None,
             ban_list: Default::default(),
             hosting: Default::default(),
             compile_isolation_degraded: false,
+            compile_isolation_explicit: false,
             compile_isolation_refusing_for_memory: false,
         }
     }
@@ -667,17 +1084,6 @@ mod tests {
     }
 
     #[test]
-    fn last_evaluated_footer_has_single_ago() {
-        // Regression: format_ago already appends " ago", so the footer
-        // template must not add a second one. Previously rendered
-        // "Last evaluated 18s ago ago".
-        assert_eq!(format_last_evaluated(18), "Last evaluated 18s ago");
-        assert!(!format_last_evaluated(18).contains("ago ago"));
-        // Under 5s, format_ago returns "just now" (no "ago" suffix at all).
-        assert_eq!(format_last_evaluated(2), "Last evaluated just now");
-    }
-
-    #[test]
     fn favicon_connected_overrides_failures() {
         let mut snap = base_snapshot();
         snap.open_connections = 1;
@@ -800,7 +1206,12 @@ mod tests {
             address: "1.2.3.4:1234".parse().unwrap(),
             reason_html: "NAT traversal failed".to_string(),
         });
-        let html = build_status_card(&Some(snap));
+        let snap = Some(snap);
+        assert!(
+            !build_status_card(&snap).contains("NAT traversal failed"),
+            "ordinary failures do not belong in the first card"
+        );
+        let html = build_counters_card(&snap);
         // Should use <details> (collapsed) instead of prominent .diagnostics
         assert!(
             html.contains("diagnostics-muted"),
@@ -818,14 +1229,201 @@ mod tests {
     }
 
     #[test]
+    fn failures_prominent_when_gateway_only_or_nat_blocked() {
+        // Both cards: the warning is in the first, routine failures are in
+        // "More counters", and neither may contradict the other.
+        let connection_cards = |snap: NetworkStatusSnapshot| {
+            let snap = Some(snap);
+            build_status_card(&snap) + &build_counters_card(&snap)
+        };
+
+        // Connected only to gateways with persisting firewall warning:
+        // failures must be prominent diagnostics, NOT demoted with "(normal)".
+        let mut snap = base_snapshot();
+        snap.open_connections = 1;
+        snap.health = HealthLevel::Degraded;
+        snap.gateway_only_persisting = true;
+        snap.failures.push(FailureSnapshot {
+            address: "1.2.3.4:1234".parse().unwrap(),
+            reason_html: "NAT traversal failed".to_string(),
+        });
+        let html = connection_cards(snap);
+        assert!(
+            html.contains(r#"class="diagnostics""#),
+            "failures should be prominent when gateway_only_persisting is true"
+        );
+        assert!(
+            !html.contains("diagnostics-muted"),
+            "failures must not be demoted when gateway_only_persisting is true"
+        );
+        assert!(
+            !html.contains("(normal)"),
+            "must not label failures '(normal)' when gateway_only_persisting is true"
+        );
+        assert!(
+            !html.contains(r#"class="attempts""#),
+            "should not show misleading 0-attempts line when open_connections > 0"
+        );
+
+        // Connected to peers but all NAT hole-punching attempts failed
+        // (looks_blocked): failures must also be prominent, NOT "(normal)".
+        let mut snap = base_snapshot();
+        snap.open_connections = 2;
+        snap.health = HealthLevel::Degraded;
+        snap.gateway_only_persisting = false;
+        snap.nat_stats.attempts = 10;
+        snap.nat_stats.successes = 0;
+        snap.nat_stats.recent_attempts = 5;
+        snap.nat_stats.recent_successes = 0;
+        snap.failures.push(FailureSnapshot {
+            address: "5.6.7.8:5678".parse().unwrap(),
+            reason_html: "timeout".to_string(),
+        });
+        let html = connection_cards(snap);
+        assert!(
+            html.contains(r#"class="diagnostics""#),
+            "failures should be prominent when NAT looks blocked"
+        );
+        assert!(
+            !html.contains("diagnostics-muted"),
+            "failures must not be demoted when NAT looks blocked"
+        );
+        assert!(
+            !html.contains("(normal)"),
+            "must not label failures '(normal)' when NAT looks blocked"
+        );
+
+        // Even before NAT attempts reach the looks_blocked threshold, a
+        // persisting gateway-only warning must not contradict itself with
+        // "Failed attempts are normal".
+        let mut snap = base_snapshot();
+        snap.open_connections = 1;
+        snap.health = HealthLevel::Degraded;
+        snap.gateway_only_persisting = true;
+        snap.nat_stats.attempts = 2;
+        snap.nat_stats.successes = 0;
+        let html = connection_cards(snap);
+        assert!(
+            !html.contains("Failed attempts are normal"),
+            "must not say 'Failed attempts are normal' while showing firewall warning"
+        );
+
+        // Even with some NAT successes (not looks_blocked), persisting
+        // gateway-only warning must still suppress "Failed attempts are normal"
+        // and keep failures prominent.
+        let mut snap = base_snapshot();
+        snap.open_connections = 1;
+        snap.health = HealthLevel::Degraded;
+        snap.gateway_only_persisting = true;
+        snap.nat_stats.attempts = 4;
+        snap.nat_stats.successes = 2;
+        snap.failures.push(FailureSnapshot {
+            address: "5.6.7.8:5678".parse().unwrap(),
+            reason_html: "timeout".to_string(),
+        });
+        let html = connection_cards(snap);
+        assert!(html.contains(r#"class="diagnostics""#));
+        assert!(!html.contains("diagnostics-muted"));
+        assert!(!html.contains("(normal)"));
+        assert!(!html.contains("Failed attempts are normal"));
+
+        // Positive control: a healthy connected node (not gateway-only, not
+        // NAT-blocked) MUST still demote occasional failures with "(normal)"
+        // and show "Failed attempts are normal".
+        let mut snap = base_snapshot();
+        snap.open_connections = 3;
+        snap.health = HealthLevel::Healthy;
+        snap.gateway_only_persisting = false;
+        snap.nat_stats.attempts = 4;
+        snap.nat_stats.successes = 2;
+        snap.failures.push(FailureSnapshot {
+            address: "5.6.7.8:5678".parse().unwrap(),
+            reason_html: "timeout".to_string(),
+        });
+        let html = connection_cards(snap);
+        assert!(
+            html.contains(r#"class="diagnostics-muted""#),
+            "healthy connected node should still demote routine failures"
+        );
+        assert!(
+            html.contains("(normal)"),
+            "healthy connected node should still mark routine failures '(normal)'"
+        );
+        assert!(
+            html.contains("Failed attempts are normal"),
+            "healthy connected node with partial NAT failures should still show reassurance"
+        );
+
+        // Disconnected node (open_connections == 0) with failures must keep the
+        // attempts counter line inside the prominent diagnostics box.
+        let mut snap = base_snapshot();
+        snap.open_connections = 0;
+        snap.connection_attempts = 5;
+        snap.elapsed_secs = 12;
+        snap.failures.push(FailureSnapshot {
+            address: "5.6.7.8:5678".parse().unwrap(),
+            reason_html: "timeout".to_string(),
+        });
+        let html = connection_cards(snap);
+        assert!(html.contains(r#"class="diagnostics""#));
+        assert!(
+            html.contains("5 connection attempts have failed since this node started 12s ago"),
+            "disconnected node must retain the failure summary line: {html}"
+        );
+    }
+
+    /// Regression for #5538: `connection_attempts` is only ever incremented
+    /// when an attempt fails, so the page must not present it as a count of
+    /// attempts. A node that connected first time would read "0 attempts".
+    #[test]
+    fn status_card_presents_failed_connections_as_failures() {
+        let mut snap = base_snapshot();
+        snap.open_connections = 2;
+        snap.connection_attempts = 7;
+        let snap = Some(snap);
+        // Connected: the count is in "More counters", not on a "Retrying..."
+        // line in the first card.
+        let html = build_status_card(&snap);
+        assert!(!html.contains(r#"class="attempts""#), "{html}");
+        let html = build_counters_card(&snap);
+        assert!(!html.contains("Conn attempts"), "{html}");
+        assert!(
+            html.contains(r#"<dt>Failed connection attempts</dt><dd class="counter-value">7</dd>"#),
+            "{html}"
+        );
+
+        // Disconnected, no failure details kept: the sentence stands alone.
+        for (count, expected) in [
+            (
+                1,
+                "1 connection attempt has failed since this node started 10s ago. Retrying...",
+            ),
+            (
+                2,
+                "2 connection attempts have failed since this node started 10s ago. Retrying...",
+            ),
+        ] {
+            let mut snap = base_snapshot();
+            snap.connection_attempts = count;
+            let html = build_status_card(&Some(snap));
+            assert!(html.contains(expected), "{html}");
+            assert!(!html.contains("Attempted"), "{html}");
+        }
+
+        // Nothing has failed: no sentence at all.
+        let html = build_status_card(&Some(base_snapshot()));
+        assert!(!html.contains(r#"class="attempts""#), "{html}");
+    }
+
+    #[test]
     fn rate_limit_stats_hidden_when_no_traffic() {
         // A fresh node (no relayed UPDATEs yet) must not render the
         // UPDATE rate-limiter row — keeps the idle dashboard uncluttered.
         let snap = base_snapshot();
         assert_eq!(snap.ring_stats.updates_accepted, 0);
-        let html = build_status_card(&Some(snap));
+        let html = build_counters_card(&Some(snap));
         assert!(
-            !html.contains("Rate-limited"),
+            !html.contains("Over the rate limit"),
             "rate-limit row should be hidden when the limiter has seen no traffic"
         );
     }
@@ -836,9 +1434,9 @@ mod tests {
         // uncluttered-dashboard rule as the rate limiter above.
         let snap = base_snapshot();
         assert_eq!(snap.fair_queue.high_water, 0);
-        let html = build_status_card(&Some(snap));
+        let html = build_counters_card(&Some(snap));
         assert!(
-            !html.contains("Queue depth"),
+            !html.contains("Waiting now"),
             "queue row should be hidden until the queue has been used"
         );
     }
@@ -852,14 +1450,17 @@ mod tests {
         snap.fair_queue.depth_total = 0;
         snap.fair_queue.high_water = 4096;
         snap.fair_queue.rejected_global_capacity = 17;
-        let html = build_status_card(&Some(snap));
-        assert!(html.contains("Peak depth"), "peak-depth label missing");
+        let html = build_counters_card(&Some(snap));
         assert!(
-            html.contains("4096</span>"),
+            html.contains("Most waiting at once"),
+            "peak-depth label missing"
+        );
+        assert!(
+            html.contains("4096</dd>"),
             "peak depth must be shown even though the queue has since drained"
         );
         assert!(
-            html.contains("Queue-full rejects") && html.contains("17</span>"),
+            html.contains("Refused, queue full") && html.contains("17</dd>"),
             "queue-full reject count missing"
         );
     }
@@ -875,13 +1476,13 @@ mod tests {
         snap.fair_queue.high_water = 100;
         snap.fair_queue.rejected_per_contract = 42;
         snap.fair_queue.rejected_global_capacity = 0;
-        let html = build_status_card(&Some(snap));
+        let html = build_counters_card(&Some(snap));
         assert!(
-            html.contains("Contract-cap rejects"),
+            html.contains("Refused, one contract too busy"),
             "per-contract rejections need their own label"
         );
         assert!(
-            html.contains("42</span>"),
+            html.contains("42</dd>"),
             "per-contract reject count must be displayed, not silently dropped"
         );
     }
@@ -894,16 +1495,19 @@ mod tests {
         snap.ring_stats.updates_accepted = 1234;
         snap.ring_stats.updates_rate_limited = 56;
         snap.ring_stats.updates_capacity_dropped = 7;
-        let html = build_status_card(&Some(snap));
-        assert!(html.contains("UPDATEs relayed"), "accepted label missing");
-        assert!(html.contains("1234</span>"), "accepted count missing");
-        assert!(html.contains("Rate-limited"), "rate-limited label missing");
-        assert!(html.contains("56</span>"), "rate-limited count missing");
+        let html = build_counters_card(&Some(snap));
+        assert!(html.contains("Updates accepted"), "accepted label missing");
+        assert!(html.contains("1234</dd>"), "accepted count missing");
         assert!(
-            html.contains("Capacity-dropped"),
+            html.contains("Over the rate limit"),
+            "rate-limited label missing"
+        );
+        assert!(html.contains("56</dd>"), "rate-limited count missing");
+        assert!(
+            html.contains("Dropped, table full"),
             "capacity-dropped label missing"
         );
-        assert!(html.contains("7</span>"), "capacity-dropped count missing");
+        assert!(html.contains("7</dd>"), "capacity-dropped count missing");
     }
 
     #[test]
@@ -912,9 +1516,9 @@ mod tests {
         // (operators want to see the limiter is active and healthy).
         let mut snap = base_snapshot();
         snap.ring_stats.updates_accepted = 10;
-        let html = build_status_card(&Some(snap));
+        let html = build_counters_card(&Some(snap));
         assert!(
-            html.contains("UPDATEs relayed"),
+            html.contains("Updates accepted"),
             "row should render once any UPDATE has been accepted"
         );
     }
@@ -928,12 +1532,12 @@ mod tests {
         // surface the signal.
         let mut snap = base_snapshot();
         snap.ring_stats.updates_rate_limited = 1;
-        let html = build_status_card(&Some(snap));
+        let html = build_counters_card(&Some(snap));
         assert!(
-            html.contains("Rate-limited"),
+            html.contains("Over the rate limit"),
             "row must render when the limiter has rate-limited traffic"
         );
-        assert!(html.contains("1</span>"), "rate-limited count missing");
+        assert!(html.contains("1</dd>"), "rate-limited count missing");
     }
 
     #[test]
@@ -943,12 +1547,12 @@ mod tests {
         // node that has ONLY ever capacity-dropped must still surface it.
         let mut snap = base_snapshot();
         snap.ring_stats.updates_capacity_dropped = 1;
-        let html = build_status_card(&Some(snap));
+        let html = build_counters_card(&Some(snap));
         assert!(
-            html.contains("Capacity-dropped"),
+            html.contains("Dropped, table full"),
             "row must render when the limiter has capacity-dropped traffic"
         );
-        assert!(html.contains("1</span>"), "capacity-dropped count missing");
+        assert!(html.contains("1</dd>"), "capacity-dropped count missing");
     }
 
     #[test]
@@ -1009,7 +1613,7 @@ mod tests {
         );
     }
 
-    /// Non-zero transport metrics must render RTT, cwnd, slowdown, and
+    /// Non-zero transport metrics must render RTT, cwnd, and
     /// transfer sub-sections — currently every test uses default zeros,
     /// which skips those branches entirely.
     #[test]
@@ -1033,14 +1637,104 @@ mod tests {
         assert!(html.contains("8.0ms"), "min RTT missing");
         assert!(html.contains("45.0ms"), "max RTT missing");
         assert!(html.contains("cwnd"), "cwnd row missing");
-        assert!(html.contains("LEDBAT"), "slowdown row missing");
-        assert!(html.contains("23</span>"), "slowdown count missing");
+        assert!(
+            html.contains("32.0 KB / 11.0 KB"),
+            "avg and min cwnd: {html}"
+        );
+        // Neither figure belongs to the period the card states (#4860): the
+        // peak is a connection's all-time one, and the slowdown count repeats
+        // each connection's running total once per upload.
+        assert!(!html.contains("96.0 KB"), "{html}");
+        assert!(!html.contains("slowdowns"), "{html}");
         assert!(html.contains("847"), "transfers completed missing");
         assert!(html.contains("3"), "transfers failed missing");
         assert!(
             html.contains("1.200s avg"),
             "a real average must still render when transfers completed"
         );
+    }
+
+    /// A snapshot with every transport row present.
+    fn transfer_snapshot() -> NetworkStatusSnapshot {
+        let mut snap = base_snapshot();
+        snap.bytes_uploaded = 5000;
+        snap.bytes_downloaded = 6000;
+        snap.transport_snapshot.avg_rtt_us = 12500;
+        snap.transport_snapshot.avg_cwnd_bytes = Some(32768);
+        snap.transport_snapshot.transfers_completed = 847;
+        snap.transport_snapshot.peak_throughput_bps = 2048;
+        snap
+    }
+
+    const SINCE_START: &str = "Since this node started";
+    const SINCE_RESET: &str = "Recorded in the last ";
+    const PERIOD_ROWS: [&str; 4] = ["Fastest upload", "Uploads (", "RTT (", "cwnd ("];
+
+    /// Regression for #4860: byte totals count from node start, while the
+    /// other rows restart at every telemetry snapshot. Each group must sit
+    /// under a heading naming its own period.
+    #[test]
+    fn transfer_card_separates_periods_when_telemetry_resets_counters() {
+        let mut snap = transfer_snapshot();
+        snap.transport_period_age = Some(std::time::Duration::from_millis(22_400));
+        let html = build_transfer_card(&Some(snap));
+        let pos = |needle: &str| {
+            html.find(needle)
+                .unwrap_or_else(|| panic!("{needle}: {html}"))
+        };
+        let (start, reset) = (pos(SINCE_START), pos(SINCE_RESET));
+        for row in [">Uploaded<", ">Downloaded<"] {
+            assert!(start < pos(row) && pos(row) < reset, "{row}: {html}");
+        }
+        for row in PERIOD_ROWS {
+            assert!(reset < pos(row), "{row}: {html}");
+        }
+        // The peak used to sit inside the Uploaded row, whose period differs.
+        assert!(!html.contains("(peak"), "{html}");
+        assert!(html[pos("Fastest upload")..].contains("2.0 KB/s"), "{html}");
+    }
+
+    /// The stated period is rounded up, never down, also past one hour where
+    /// `format_duration` drops the seconds.
+    #[test]
+    fn transfer_card_never_understates_the_period() {
+        for (millis, shown) in [
+            (0, "1s"),
+            (22_400, "23s"),
+            (3_598_500, "59m 59s"),
+            (3_599_500, "1h"),
+            (3_658_000, "1h 1m"),
+            (86_459_000, "24h 1m"),
+        ] {
+            let mut snap = transfer_snapshot();
+            snap.transport_period_age = Some(std::time::Duration::from_millis(millis));
+            let html = build_transfer_card(&Some(snap));
+            let expected = format!("Recorded in the last {shown}</h3>");
+            assert!(html.contains(&expected), "{expected}: {html}");
+        }
+    }
+
+    /// With telemetry off nothing resets the counters, so every row covers the
+    /// same period and one heading covers them all.
+    #[test]
+    fn transfer_card_has_one_period_when_counters_were_never_reset() {
+        let html = build_transfer_card(&Some(transfer_snapshot()));
+        assert!(!html.contains(SINCE_RESET), "{html}");
+        let start = html.find(SINCE_START).expect("period heading");
+        for row in PERIOD_ROWS {
+            assert!(start < html.find(row).expect(row), "{row}: {html}");
+        }
+    }
+
+    /// Nothing recorded since the last reset: no heading over an empty group.
+    #[test]
+    fn transfer_card_omits_reset_heading_with_no_rows_under_it() {
+        let mut snap = base_snapshot();
+        snap.bytes_uploaded = 5000;
+        snap.transport_period_age = Some(std::time::Duration::from_millis(22_400));
+        let html = build_transfer_card(&Some(snap));
+        assert!(html.contains(SINCE_START), "{html}");
+        assert!(!html.contains(SINCE_RESET), "{html}");
     }
 
     /// An all-failures window must NOT render an average.
@@ -1258,9 +1952,27 @@ mod tests {
             "hosted dashboard must not expose local upload limit controls"
         );
 
+        // Default peer cap (1 MB/s) activates Home preset with no low-cap warning.
+        let home_html = cards::build_transfer_card_for(
+            &Some(make_snap(Some(
+                crate::config::DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT as u64,
+            ))),
+            false,
+        );
+        assert!(
+            home_html.contains(r#"class="bw-preset bw-preset-active" data-bw-cap="1000000""#),
+            "default 1 MB/s cap must activate Home preset"
+        );
+        assert!(
+            !home_html.contains("bw-cap-warn"),
+            "default 1 MB/s cap must not trigger low-cap warning"
+        );
+
         // Custom cap activates Custom button with formatted speed.
         let custom_html = cards::build_transfer_card_for(&Some(make_snap(Some(750_000))), false);
-        assert!(custom_html.contains("bw-custom-open-btn bw-preset-active"));
+        assert!(custom_html.contains(
+            r#"class="bw-preset bw-custom-open-btn bw-preset-active" data-bw-current="750000""#
+        ));
         assert!(custom_html.contains("750 KB/s"));
 
         // Unlimited (None or defensive Some(0)) activates Unlimited and omits cap legend/line.
@@ -1354,18 +2066,17 @@ mod tests {
         snap.open_connections = 4;
         assert_eq!(
             build_dashboard_title(&Some(snap)),
-            "(4) Dashboard",
+            "Freenet: 4 peers",
             "connected state must show the open connection count"
         );
     }
 
     #[test]
     fn title_shows_connection_count_boundary_one() {
-        // Boundary: exactly one connection still uses the count form, not a
-        // singular/plural variant — the format is purely numeric.
+        // Boundary: exactly one connection uses the singular form.
         let mut snap = base_snapshot();
         snap.open_connections = 1;
-        assert_eq!(build_dashboard_title(&Some(snap)), "(1) Dashboard");
+        assert_eq!(build_dashboard_title(&Some(snap)), "Freenet: 1 peer");
     }
 
     #[test]
@@ -1430,7 +2141,7 @@ mod tests {
         snap.health = HealthLevel::Trouble;
         snap.nat_stats.attempts = 5;
         snap.nat_stats.successes = 0;
-        assert_eq!(build_dashboard_title(&Some(snap)), "(2) Dashboard");
+        assert_eq!(build_dashboard_title(&Some(snap)), "Freenet: 2 peers");
     }
 
     #[test]
@@ -1446,7 +2157,7 @@ mod tests {
             address: "1.2.3.4:1234".parse().unwrap(),
             reason_html: "Timeout".to_string(),
         });
-        assert_eq!(build_dashboard_title(&Some(snap)), "(3) Dashboard");
+        assert_eq!(build_dashboard_title(&Some(snap)), "Freenet: 3 peers");
     }
 
     #[test]
@@ -1962,7 +2673,7 @@ mod tests {
     #[test]
     fn ring_svg_dots_link_to_peer_pages() {
         let peers = vec![sample_peer("127.0.0.1:31337", 0.25)];
-        let svg = build_ring_svg(Some(0.5), &peers, None, &[]);
+        let svg = build_ring_svg(Some(0.5), &peers, &[]);
         assert!(
             svg.contains("<a href=\"/peer/127.0.0.1:31337\""),
             "ring peer dot must be wrapped in a link to /peer/{{addr}}, got: {svg}"
@@ -2005,6 +2716,54 @@ mod tests {
     fn status_card_links_to_the_routing_page() {
         let html = build_status_card(&Some(base_snapshot()));
         assert!(html.contains(r#"href="/routing""#), "{html}");
+    }
+
+    /// A `<th>` cannot take keyboard focus, so sorting needs a button in it.
+    /// What the button does is tested in `dashboard-keyboard.spec.ts`.
+    #[test]
+    fn every_sortable_column_header_holds_a_button() {
+        use crate::node::network_status::{ContractSnapshot, HostedContractEntry};
+        let mut snap = base_snapshot();
+        snap.open_connections = 1;
+        snap.peers = vec![sample_peer("127.0.0.1:31337", 0.25)];
+        snap.contracts = vec![ContractSnapshot {
+            key_short: "ABC1...".to_string(),
+            key_full: "ABC123XYZ".to_string(),
+            instance_id: "ABC123XYZ".to_string(),
+            subscribed_secs: 100,
+            last_updated_secs: Some(5),
+            is_receiving_updates: true,
+            in_use: true,
+        }];
+        snap.hosting.budget_bytes = 1024 * 1024;
+        snap.hosting.contract_count = 1;
+        snap.hosting.contracts = vec![HostedContractEntry {
+            key_full: "ABC123XYZ".to_string(),
+            key_short: "ABC1...".to_string(),
+            size_bytes: 1024,
+            read_count: 0,
+            recency_seq: 0,
+            eviction_eligible: true,
+        }];
+        let snap = Some(snap);
+        for (html, columns) in [
+            (build_peers_card(&snap), 6),
+            (build_hosting_card(&snap), 4),
+            (build_contracts_card(&snap), 4),
+        ] {
+            let (_, table) = html
+                .split_once(r#"<table class="sortable""#)
+                .expect("card has a sortable table");
+            let (head, _) = table.split_once("</thead>").expect("table has a header");
+            let headers: Vec<&str> = head.split("<th ").skip(1).collect();
+            assert_eq!(headers.len(), columns, "{head}");
+            for header in headers {
+                assert!(
+                    header.contains(r#"<button type="button" class="sort-btn">"#),
+                    "column header without a sort button: {header}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2078,7 +2837,7 @@ mod tests {
         // The local node has no /peer/{addr} page, so the self circle
         // must NOT be wrapped in an <a>, but it should still expose a
         // <title> for parity with the peer dots.
-        let svg = build_ring_svg(Some(0.42), &[], None, &[]);
+        let svg = build_ring_svg(Some(0.42), &[], &[]);
         assert!(svg.contains("<svg"), "ring SVG should still render");
         assert!(
             !svg.contains("<a "),
@@ -2110,7 +2869,7 @@ mod tests {
             bytes_received: 0,
         };
         let peer = sample_peer("10.0.0.2:31338", 0.90);
-        let svg = build_ring_svg(Some(0.5), &[gw, peer], None, &[]);
+        let svg = build_ring_svg(Some(0.5), &[gw, peer], &[]);
         assert!(
             svg.contains("<title>Gateway 10.0.0.1:31337"),
             "gateway dot title must say 'Gateway', got: {svg}"
@@ -2139,12 +2898,12 @@ mod tests {
             bytes_sent: 0,
             bytes_received: 0,
         };
-        assert!(build_ring_svg(None, &[no_loc_peer], None, &[]).is_empty());
-        assert!(build_ring_svg(None, &[], None, &[]).is_empty());
+        assert!(build_ring_svg(None, &[no_loc_peer], &[]).is_empty());
+        assert!(build_ring_svg(None, &[], &[]).is_empty());
     }
 
-    /// Pin: build_ring_svg renders hosted contracts as faint dim
-    /// teal dots on the inner ring (non-flagged ones). Without this
+    /// Pin: build_ring_svg renders hosted contracts as faint dots
+    /// (`ring-hosted`) on the inner ring (non-flagged ones). Without this
     /// the inner ring was visually empty in healthy state and made
     /// the renderer look unfinished.
     ///
@@ -2156,10 +2915,7 @@ mod tests {
     /// not a duplicate hosted dot).
     #[test]
     fn ring_svg_renders_hosted_contracts_on_inner_ring() {
-        use crate::node::network_status::{
-            ContractGovernanceEntry, ContractSnapshot, GovernanceSnapshot, GovernanceStateSnapshot,
-            NetworkNorms,
-        };
+        use crate::node::network_status::ContractSnapshot;
 
         let hosted = vec![
             ContractSnapshot {
@@ -2180,72 +2936,22 @@ mod tests {
                 is_receiving_updates: true,
                 in_use: true,
             },
-            // This one is ALSO flagged — should be skipped in the
-            // hosted dim-dot loop to avoid a duplicate marker.
-            ContractSnapshot {
-                key_short: "FLAG1...".to_string(),
-                key_full: "FLAG1_with_params".to_string(),
-                instance_id: "FLAG1".to_string(),
-                subscribed_secs: 60,
-                last_updated_secs: Some(5),
-                is_receiving_updates: true,
-                in_use: true,
-            },
         ];
 
-        let governance = GovernanceSnapshot {
-            mode: crate::node::network_status::GovernanceModeSnapshot::DryRun,
-            contracts: vec![ContractGovernanceEntry {
-                instance_id: "FLAG1".to_string(),
-                instance_id_short: "FLAG1".to_string(),
-                state: GovernanceStateSnapshot::WouldEvict,
-                cost_used: 1.0,
-                benefit_score: 1.0,
-                log_ratio: Some(0.0),
-                age_secs: 100,
-                last_transition_secs_ago: 1,
-                history: Vec::new(),
-            }],
-            observed_count: 3,
-            min_samples: 30,
-            norms: NetworkNorms::default(),
-            last_tick_at: None,
-            state_by_id: std::collections::HashMap::new(),
-        };
-
-        let svg = build_ring_svg(Some(0.5), &[], Some(&governance), &hosted);
-
-        // The faint hosted-contract dot uses the brand teal at 0.45
-        // opacity. Pin both attributes so a future refactor that
-        // changes the style triggers the test, AND count the dots so
-        // we know flagged-skipping worked.
-        let hosted_dot_count = svg
-            .matches("fill=\"#43c178\" fill-opacity=\"0.45\"")
-            .count();
+        let svg = build_ring_svg(Some(0.5), &[], &hosted);
+        let hosted_dot_count = svg.matches("class=\"ring-hosted\"").count();
         assert_eq!(
             hosted_dot_count, 2,
-            "expected exactly 2 hosted-contract dim dots (HOST1, HOST2). \
-             FLAG1 should be skipped because it's already in the flagged set. \
-             Got {hosted_dot_count} hosted dots in SVG:\n{svg}"
-        );
-
-        // FLAG1 must still appear, just via the brighter flagged-
-        // dot rendering (the WouldEvict color, with glow).
-        assert!(
-            svg.contains("#ff8a3d"),
-            "FLAG1 should render with its WouldEvict color regardless of being in hosted set"
+            "expected exactly 2 hosted-contract dim dots (HOST1, HOST2), got {hosted_dot_count}"
         );
     }
 
-    /// Pin: when the hosted-contracts slice is empty, the inner ring
-    /// emits no hosted-dot circles. Sanity check that the
-    /// `&[] → no rendering` path still works as before.
     #[test]
     fn ring_svg_no_hosted_contracts_means_no_dim_dots() {
-        let svg = build_ring_svg(Some(0.5), &[], None, &[]);
+        let svg = build_ring_svg(Some(0.5), &[], &[]);
         assert!(
-            !svg.contains("fill-opacity=\"0.45\""),
-            "empty hosted slice must produce no dim-dot fill-opacity attribute, got:\n{svg}"
+            !svg.contains("ring-hosted"),
+            "empty hosted slice must produce no hosted-contract dots, got:\n{svg}"
         );
     }
 
@@ -2270,7 +2976,7 @@ mod tests {
         }];
         let html = build_peers_card(&Some(snap));
         assert!(
-            html.contains("data-sort=\"\">—"),
+            html.contains("data-sort=\"\">-<"),
             "peer row with unknown location must emit empty data-sort, got: {html}"
         );
     }
@@ -2338,7 +3044,7 @@ mod tests {
     fn contracts_table_never_updated_sorts_last() {
         // Contracts that have never been updated (last_updated_secs = None)
         // should sink to the bottom in ascending order — represented as
-        // u64::MAX in the data-sort attribute. If we emitted "—" or 0,
+        // u64::MAX in the data-sort attribute. If we emitted "-" or 0,
         // the row would jump to the top and look "freshest".
         use crate::node::network_status::ContractSnapshot;
         let mut snap = base_snapshot();
@@ -2364,7 +3070,7 @@ mod tests {
             },
         ];
         let html = build_contracts_card(&Some(snap));
-        let sentinel = format!("data-sort=\"{}\">—", u64::MAX);
+        let sentinel = format!("data-sort=\"{}\">-<", u64::MAX);
         assert!(
             html.contains(&sentinel),
             "never-updated contract must emit data-sort=\"{}\" so it sorts last in ascending order, got: {html}",
@@ -2573,255 +3279,6 @@ mod tests {
         );
     }
 
-    // ─── Governance card (Phase 4.5) ───────────────────────────────
-
-    use crate::node::network_status::{
-        ContractGovernanceEntry, GovernanceModeSnapshot, GovernanceSnapshot,
-        GovernanceStateSnapshot, NetworkNorms,
-    };
-
-    fn mk_entry(state: GovernanceStateSnapshot, instance_id: &str) -> ContractGovernanceEntry {
-        ContractGovernanceEntry {
-            instance_id: instance_id.to_string(),
-            instance_id_short: instance_id.chars().take(12).collect::<String>(),
-            state,
-            cost_used: 12.5,
-            benefit_score: 1.0,
-            log_ratio: Some(1.1),
-            age_secs: 3600,
-            last_transition_secs_ago: 60,
-            history: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn governance_card_empty_state_when_no_contracts() {
-        // Empty state = "no FLAGGED contracts." Post-polish slice 2 the
-        // card still renders structural skeleton (mode pill, 5-tile
-        // mini-strip with em-dashes, observed/needed progress) so an
-        // operator can see what fields will appear once data arrives.
-        // Pin: the skeleton tiles + mode pill are visible.
-        let snap = base_snapshot();
-        let html = build_governance_card(&Some(snap));
-        assert!(
-            html.contains(r#"g-mode g-mode-dry-run">dry-run<"#),
-            "empty state must show the mode pill — got:\n{html}"
-        );
-        assert!(
-            html.contains("Eviction threshold"),
-            "empty state must render the 5-tile skeleton — got:\n{html}"
-        );
-        assert!(
-            html.contains("—"),
-            "empty state should use em-dashes for missing tile values"
-        );
-        assert!(
-            !html.contains("verdict-alert"),
-            "empty state must not render the alert verdict block"
-        );
-    }
-
-    #[test]
-    fn governance_card_empty_state_shows_observed_progress() {
-        // Pin: the empty state surfaces "N / min_samples" + the
-        // remaining count, using the exact phrases the user sees —
-        // not just digit substrings (Codex review nit).
-        let mut snap = base_snapshot();
-        snap.governance = GovernanceSnapshot {
-            mode: GovernanceModeSnapshot::DryRun,
-            contracts: Vec::new(), // none flagged
-            norms: NetworkNorms::default(),
-            observed_count: 12,
-            min_samples: 30,
-            last_tick_at: None,
-            state_by_id: std::collections::HashMap::new(),
-        };
-        let html = build_governance_card(&Some(snap));
-        assert!(
-            html.contains("Observed 12 / 30 contracts needed"),
-            "empty state should pin the 'Observed X / Y contracts needed' phrase — got:\n{html}"
-        );
-        assert!(
-            html.contains("once 18 more contracts accumulate"),
-            "empty state should name the remaining count by name — got:\n{html}"
-        );
-    }
-
-    #[test]
-    fn governance_card_empty_state_pluralizes_singular_count() {
-        // Pin: when remaining == 1, the message uses "1 more contract"
-        // not "1 more contracts". Codex review nit on pluralization.
-        let mut snap = base_snapshot();
-        snap.governance = GovernanceSnapshot {
-            mode: GovernanceModeSnapshot::DryRun,
-            contracts: Vec::new(),
-            norms: NetworkNorms::default(),
-            observed_count: 29,
-            min_samples: 30,
-            last_tick_at: None,
-            state_by_id: std::collections::HashMap::new(),
-        };
-        let html = build_governance_card(&Some(snap));
-        assert!(
-            html.contains("once 1 more contract accumulates"),
-            "with remaining=1 message must use singular 'contract accumulates' — got:\n{html}"
-        );
-    }
-
-    #[test]
-    fn governance_card_hidden_when_off() {
-        // The MAD governance detector is default-Off and is being replaced by
-        // demand-driven eviction (#4296, #4642). On a default (Off) node the
-        // dashboard must NOT render the dormant, superseded governance card at
-        // all — it only ever said "Governance is off" and misled operators.
-        // The demand-driven eviction card surfaces live retention instead.
-        let mut snap = base_snapshot();
-        snap.governance = GovernanceSnapshot {
-            mode: GovernanceModeSnapshot::Off,
-            contracts: Vec::new(),
-            norms: NetworkNorms::default(),
-            observed_count: 0,
-            min_samples: 30,
-            last_tick_at: None,
-            state_by_id: std::collections::HashMap::new(),
-        };
-        let html = build_governance_card(&Some(snap));
-        assert!(
-            html.is_empty(),
-            "Off-mode governance card must be hidden entirely — got:\n{html}"
-        );
-    }
-
-    #[test]
-    fn governance_card_empty_state_healthy_when_enough_samples() {
-        // Pin: once observed_count >= min_samples but nothing is
-        // flagged, the empty state should read "all N within normal
-        // range" — the healthy-steady-state message — not the
-        // ramp-up-progress one.
-        let mut snap = base_snapshot();
-        snap.governance = GovernanceSnapshot {
-            mode: GovernanceModeSnapshot::DryRun,
-            contracts: Vec::new(),
-            norms: NetworkNorms::default(),
-            observed_count: 50,
-            min_samples: 30,
-            last_tick_at: None,
-            state_by_id: std::collections::HashMap::new(),
-        };
-        let html = build_governance_card(&Some(snap));
-        assert!(
-            html.contains("All 50 tracked contracts within normal range")
-                || html.contains("50 contracts within normal range"),
-            "healthy-steady-state empty card should declare 'normal range' — got:\n{html}"
-        );
-    }
-
-    #[test]
-    fn governance_card_verdict_ok_when_all_normal() {
-        let mut snap = base_snapshot();
-        snap.governance = GovernanceSnapshot {
-            mode: GovernanceModeSnapshot::DryRun,
-            contracts: (0..5)
-                .map(|i| mk_entry(GovernanceStateSnapshot::Normal, &format!("aaa{i}")))
-                .collect(),
-            norms: NetworkNorms::default(),
-            observed_count: 0,
-            min_samples: 30,
-            last_tick_at: None,
-            state_by_id: std::collections::HashMap::new(),
-        };
-        let html = build_governance_card(&Some(snap));
-        assert!(
-            html.contains("verdict-ok"),
-            "5 normal contracts should produce verdict-ok styling — got:\n{html}"
-        );
-        assert!(
-            html.contains("All 5 contracts within normal range"),
-            "verdict should name the total — got:\n{html}"
-        );
-    }
-
-    #[test]
-    fn governance_card_verdict_alert_with_breakdown_when_flagged() {
-        let mut snap = base_snapshot();
-        snap.governance = GovernanceSnapshot {
-            mode: GovernanceModeSnapshot::DryRun,
-            contracts: vec![
-                mk_entry(GovernanceStateSnapshot::WouldEvict, "abuser1"),
-                mk_entry(GovernanceStateSnapshot::Borderline, "warn1"),
-                mk_entry(GovernanceStateSnapshot::Borderline, "warn2"),
-                mk_entry(GovernanceStateSnapshot::Normal, "ok1"),
-            ],
-            norms: NetworkNorms::default(),
-            observed_count: 0,
-            min_samples: 30,
-            last_tick_at: None,
-            state_by_id: std::collections::HashMap::new(),
-        };
-        let html = build_governance_card(&Some(snap));
-        assert!(html.contains("verdict-alert"));
-        // Total flagged = 1 + 2 = 3
-        assert!(
-            html.contains(">3<"),
-            "verdict number should be the flagged count — got:\n{html}"
-        );
-        assert!(html.contains("1 would be evicted"));
-        assert!(html.contains("2 borderline"));
-        // Table renders the flagged ones, not the normal one.
-        assert!(html.contains("abuser1"));
-        assert!(html.contains("warn1"));
-        assert!(!html.contains(r#"<code>ok1</code>"#));
-    }
-
-    #[test]
-    fn governance_card_mode_pill_reflects_snapshot_mode() {
-        // Off is hidden entirely (see governance_card_hidden_when_off); only
-        // the explicitly-enabled modes render, and when they do the pill must
-        // reflect the mode.
-        for (mode, label) in [
-            (GovernanceModeSnapshot::DryRun, "dry-run"),
-            (GovernanceModeSnapshot::Enforce, "enforce"),
-        ] {
-            let mut snap = base_snapshot();
-            snap.governance = GovernanceSnapshot {
-                mode,
-                contracts: vec![mk_entry(GovernanceStateSnapshot::Normal, "ok")],
-                norms: NetworkNorms::default(),
-                observed_count: 0,
-                min_samples: 30,
-                last_tick_at: None,
-                state_by_id: std::collections::HashMap::new(),
-            };
-            let html = build_governance_card(&Some(snap));
-            assert!(
-                html.contains(&format!(r#"g-mode g-mode-{label}">{label}<"#)),
-                "mode pill should reflect {label} — got:\n{html}"
-            );
-        }
-
-        // And the Off mode renders nothing at all.
-        let mut off = base_snapshot();
-        off.governance = GovernanceSnapshot {
-            mode: GovernanceModeSnapshot::Off,
-            contracts: vec![mk_entry(GovernanceStateSnapshot::Normal, "ok")],
-            norms: NetworkNorms::default(),
-            observed_count: 0,
-            min_samples: 30,
-            last_tick_at: None,
-            state_by_id: std::collections::HashMap::new(),
-        };
-        assert!(
-            build_governance_card(&Some(off)).is_empty(),
-            "Off mode must render no governance card"
-        );
-    }
-
-    #[test]
-    fn governance_card_omits_when_snap_is_none() {
-        let html = build_governance_card(&None);
-        assert!(html.is_empty());
-    }
-
     // ─── Demand-driven eviction card (piece A, #4642) ───────────────
 
     #[test]
@@ -2866,7 +3323,7 @@ mod tests {
         };
         let html = build_hosting_card(&Some(snap));
         assert!(
-            html.contains("Demand-driven eviction"),
+            html.contains("Contracts this node hosts"),
             "card title — got:\n{html}"
         );
         assert!(
@@ -2968,12 +3425,12 @@ mod tests {
         let html = build_hosting_card(&Some(snap));
 
         assert!(
-            html.contains(">Recency</th>"),
+            html.contains(">Recency</button></th>"),
             "the ordering column must be a visible header — got:\n{html}"
         );
         // The dormant estimator must not be presented as a ranking column.
         assert!(
-            !html.contains(">Keep-score</th>") && !html.contains(">Demand</th>"),
+            !html.contains(">Keep-score<") && !html.contains(">Demand<"),
             "keep-score/demand are telemetry-only and must not be shown as \
              eviction ranking columns — got:\n{html}"
         );
@@ -3204,7 +3661,7 @@ mod tests {
         };
         let html = build_hosting_card(&Some(snap));
         assert!(
-            html.contains("Demand-driven eviction"),
+            html.contains("Contracts this node hosts"),
             "card still renders (hosting > 0) — got:\n{html}"
         );
         assert!(
@@ -3397,7 +3854,14 @@ mod tests {
             contracts: vec![mk_hosted_entry("A", false)],
             resident_overhead_budget_bytes: 100 * 1024 * 1024,
             resident_overhead_bytes: 30 * 1024 * 1024,
-            resident_overhead_evictions_total: 7,
+            tier0_count_cap: 8_192,
+            tier0_contract_count: 25,
+            evictions_by_axis: [0, 7, 3, 2, 1, 9],
+            evictions_by_tier: [18, 3, 1],
+            shadow_prices: [0.0, 0.0, 0.0, 0.0, 0.0, 0.25],
+            offer_declined_total: 5,
+            alt_retrievability_samples: 40,
+            alt_retrievability_skill: Some(0.18),
             ..Default::default()
         };
         let html = build_hosting_card(&Some(snap));
@@ -3410,12 +3874,118 @@ mod tests {
             "memory headroom = budget(100 MB) - used(30 MB) — got:\n{html}"
         );
         assert!(
-            html.contains(">7<"),
-            "memory-pressure eviction counter renders the snapshot value — got:\n{html}"
+            html.contains("25 unsubscribed / 8192 Tier-0 bound; 9 count-bound evictions"),
+            "Hosted tooltip must render Tier-0 count, cap, and count-bound evictions; got:\n{html}"
+        );
+        assert!(
+            html.contains("tier0_count=2.500e-1")
+                && html.contains("Victim tiers [unsub=18, down_sub=3, local_sub=1]"),
+            "shadow tooltip must render 6th axis shadow price and victim tier breakdown; got:\n{html}"
+        );
+        assert!(
+            html.contains(
+                r#"<div class="g-norm-label">Memory-axis evictions</div><div class="g-norm-value">7</div>"#
+            ),
+            "memory-axis eviction counter must bind to its tile value; got:\n{html}"
+        );
+        assert!(
+            html.contains(
+                r#"<div class="g-norm-label">Cost-axis evictions</div><div class="g-norm-value">6</div>"#
+            ),
+            "cost-axis eviction counter must sum CPU+BW+msgs axes; got:\n{html}"
+        );
+        assert!(
+            html.contains(
+                r#"<div class="g-norm-label">Offers declined</div><div class="g-norm-value">5</div>"#
+            ),
+            "offers declined counter must bind to its tile value; got:\n{html}"
+        );
+        assert!(
+            html.contains("+0.18 (40 obs)"),
+            "P_alt(d) prequential skill tile must display skill and sample count; got:\n{html}"
         );
         assert!(
             !html.contains("Contract slots used") && !html.contains("Slots free"),
             "the slot tiles are gone: there is no per-contract constant to divide by — got:\n{html}"
+        );
+    }
+
+    /// When Tier-0 unsubscribed contracts are the closest ceiling (at or above
+    /// the installed cap), `tier-0 contracts` wins the Closest limit banner
+    /// with neutral cache styling, and over-cap renders `over_note`.
+    #[test]
+    fn hosting_card_renders_tier0_contracts_as_closest_limit_and_over_note() {
+        use crate::node::network_status::HostingSnapshot;
+
+        // At-cap case (8192 of 8192 = 100%) against low disk/mem utilisation.
+        let mut at_cap = base_snapshot();
+        at_cap.hosting = HostingSnapshot {
+            budget_bytes: 1024 * 1024 * 1024,
+            used_bytes: 10 * 1024 * 1024,
+            contract_count: 8_200,
+            resident_overhead_budget_bytes: 512 * 1024 * 1024,
+            resident_overhead_bytes: 64 * 1024 * 1024,
+            tier0_count_cap: 8_192,
+            tier0_contract_count: 8_192,
+            ..Default::default()
+        };
+        let html_at_cap = build_hosting_card(&Some(at_cap));
+        let strips_at_cap = binding_strips(&html_at_cap);
+        assert!(
+            strips_at_cap.contains("Closest limit")
+                && strips_at_cap.contains("tier-0 contracts")
+                && strips_at_cap.contains("8192 of 8192"),
+            "tier-0 contracts must win the Closest limit strip at cap; got:\n{strips_at_cap}"
+        );
+        assert!(
+            !strips_at_cap.contains("var(--danger") && !strips_at_cap.contains("var(--warn"),
+            "tier-0 contracts is a cache ceiling and must render neutral at cap; got:\n{strips_at_cap}"
+        );
+        assert!(
+            !strips_at_cap.contains("Over the Tier-0 count bound"),
+            "at-cap (not strictly over) must not render over_note; got:\n{strips_at_cap}"
+        );
+
+        // Over-cap case (12000 of 8192) renders over_note with neutral cache styling.
+        let mut over_cap = base_snapshot();
+        over_cap.hosting = HostingSnapshot {
+            budget_bytes: 1024 * 1024 * 1024,
+            used_bytes: 10 * 1024 * 1024,
+            contract_count: 12_000,
+            resident_overhead_budget_bytes: 512 * 1024 * 1024,
+            resident_overhead_bytes: 64 * 1024 * 1024,
+            tier0_count_cap: 8_192,
+            tier0_contract_count: 12_000,
+            ..Default::default()
+        };
+        let html_over = build_hosting_card(&Some(over_cap));
+        let strips_over = binding_strips(&html_over);
+        assert!(
+            strips_over.contains("tier-0 contracts")
+                && strips_over.contains("12000 of 8192")
+                && strips_over.contains("Over the Tier-0 count bound"),
+            "over-cap tier-0 contracts must render over_note; got:\n{strips_over}"
+        );
+        assert!(
+            !strips_over.contains("var(--danger") && !strips_over.contains("var(--warn"),
+            "tier-0 contracts cache ceiling must stay neutral even when over cap; got:\n{strips_over}"
+        );
+
+        // Zero cap (`tier0_count_cap == 0`, e.g. default snapshot) skips the axis.
+        let mut zero_cap = base_snapshot();
+        zero_cap.hosting = HostingSnapshot {
+            budget_bytes: 1024 * 1024 * 1024,
+            used_bytes: 10 * 1024 * 1024,
+            contract_count: 50,
+            tier0_count_cap: 0,
+            tier0_contract_count: 50,
+            ..Default::default()
+        };
+        let html_zero = build_hosting_card(&Some(zero_cap));
+        let strips_zero = binding_strips(&html_zero);
+        assert!(
+            !strips_zero.contains("tier-0 contracts"),
+            "zero tier0_count_cap must skip tier-0 contracts from Closest limit; got:\n{strips_zero}"
         );
     }
 
@@ -3932,7 +4502,8 @@ mod tests {
             snap.nat_stats.successes = 0;
             snap.nat_stats.recent_attempts = attempts;
             snap.nat_stats.recent_successes = 0;
-            build_status_card(&Some(snap))
+            let snap = Some(snap);
+            build_status_card(&snap) + &build_counters_card(&snap)
         };
 
         for attempts in [1, NAT_MIN_ATTEMPTS_FOR_VERDICT - 1] {
@@ -4021,8 +4592,17 @@ mod tests {
     }
 
     /// Colours the dashboard uses to mean "something is wrong".
-    const ALARM_COLOURS: [&str; 7] = [
-        "#f87171", "#dc2626", "#ff6b6b", "#b3261e", "#ff8a3d", "--danger", "--warn",
+    const ALARM_COLOURS: [&str; 10] = [
+        "#f87171",
+        "#dc2626",
+        "#ff6b6b",
+        "#b3261e",
+        "#ff8a3d",
+        "--danger",
+        "--warn",
+        "--fn-danger",
+        "--fn-warning",
+        "--dash-caution",
     ];
 
     /// The operations card's failure count is mostly requests the network
@@ -4053,6 +4633,67 @@ mod tests {
             assert!(
                 !rule.contains(colour),
                 "`.hz-next` must not use alarm colour {colour} — rule:\n{rule}"
+            );
+        }
+    }
+
+    /// Every asset a dashboard page references must be one the asset route
+    /// actually serves, or the page silently falls back (system font, broken
+    /// logo) with nothing failing. Also pins that nothing else is served.
+    #[test]
+    fn dashboard_asset_route_serves_exactly_what_pages_reference() {
+        let sources = [
+            include_str!("home_page/assets/style.css"),
+            include_str!("home_page/assets/home.html"),
+            include_str!("home_page/assets/peer.html"),
+            include_str!("home_page/assets/routing.html"),
+            include_str!("home_page/assets/contract.html"),
+            include_str!("home_page/assets/peer_not_found.html"),
+            include_str!("home_page/assets/contract_not_found.html"),
+            include_str!("errors/assets/connecting.html"),
+        ];
+        let mut referenced = std::collections::BTreeSet::new();
+        for src in sources {
+            for part in src.split("/dashboard-assets/").skip(1) {
+                let name: String = part
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                    .collect();
+                // A bare mention in prose ("served by /dashboard-assets/")
+                // names no file; only an actual filename is a reference.
+                if !name.is_empty() {
+                    referenced.insert(name);
+                }
+            }
+        }
+        assert!(
+            referenced.contains("inter-latin.woff2")
+                && referenced.contains("ibm-plex-mono-400-latin.woff2")
+                && referenced.contains("freenet-logo.svg"),
+            "pages should reference the self-hosted font and logo, got {referenced:?}"
+        );
+        for name in &referenced {
+            assert!(
+                dashboard_asset_bytes(name).is_some(),
+                "a page references /dashboard-assets/{name}, which the route does not serve"
+            );
+        }
+        for bad in [
+            "",
+            "../Cargo.toml",
+            "style.css",
+            "OFL-Inter.txt",
+            "freenet-logo.svg/",
+        ] {
+            assert!(
+                dashboard_asset_bytes(bad).is_none(),
+                "{bad:?} must not be served"
+            );
+        }
+        for src in sources {
+            assert!(
+                !src.contains("https://freenet.org/freenet_logo.svg"),
+                "the dashboard must not hotlink the logo"
             );
         }
     }
@@ -4476,194 +5117,6 @@ mod tests {
         assert!(
             fresh.contains("fresh-ok") && !stale.contains("fresh-ok"),
             "the freshness pill must differ between the two states"
-        );
-    }
-
-    /// The abbreviating branch, which nothing else reaches.
-    ///
-    /// `abbreviate()` only runs when a contract has neither a subscription nor
-    /// a hosting record but DOES have a governance one — an Evicted, Banned or
-    /// WouldEvict contract this node no longer holds. That is a real and
-    /// expected state, and every other test supplies a short `key_short` from
-    /// a subscription or hosting entry instead, so the truncation arithmetic
-    /// was never executed.
-    ///
-    /// The multi-byte case is the reason the function uses `.chars()` rather
-    /// than byte slicing: a `&key[..12]` regression would panic on a
-    /// non-ASCII boundary rather than fail politely. Contract keys are base58
-    /// today, so this is defensive — which is exactly why it needs a test
-    /// rather than a reader's confidence.
-    #[test]
-    fn contract_detail_abbreviates_a_long_governance_only_key() {
-        use crate::node::network_status::{ContractGovernanceEntry, GovernanceStateSnapshot};
-
-        let gov_only = |key: &str| {
-            let mut snap = base_snapshot();
-            snap.open_connections = 2;
-            snap.governance.contracts = vec![ContractGovernanceEntry {
-                instance_id: key.to_string(),
-                instance_id_short: key.to_string(),
-                state: GovernanceStateSnapshot::Banned,
-                cost_used: 9.0,
-                benefit_score: 0.1,
-                log_ratio: Some(-2.0),
-                age_secs: 120,
-                last_transition_secs_ago: 30,
-                history: Vec::new(),
-            }];
-            contract_detail_html_from(&Some(snap), key, false, None)
-        };
-
-        // 44 base58 characters, the real shape of a contract key.
-        let long = "7WSdxLxjPvKgGZBqDpRuPMuoprnQBmXtnkHkDpTPTdcJ";
-        let html = gov_only(long);
-        assert!(
-            html.contains("7WSdxLxjPvKg…"),
-            "a governance-only contract has no short form to borrow, so the \
-             page must abbreviate the key itself — got:\n{html}"
-        );
-        assert!(
-            html.contains(long),
-            "and must still show the full key, which is what the copy button \
-             and the filter search on — got:\n{html}"
-        );
-
-        // Exactly at the boundary: 12 chars must NOT be truncated.
-        let twelve = "123456789012";
-        let at_boundary = gov_only(twelve);
-        assert!(
-            !at_boundary.contains("123456789012…"),
-            "a key exactly at the cap is not longer than the cap, so it must \
-             not gain an ellipsis — got:\n{at_boundary}"
-        );
-
-        // Multi-byte, to pin that truncation counts CHARACTERS not bytes. A
-        // byte-slicing regression panics here rather than returning something
-        // wrong, which is the failure mode worth catching early.
-        let wide = "ααααααααααααααα";
-        let multibyte = gov_only(wide);
-        let expected: String = "α".repeat(12);
-        assert!(
-            multibyte.contains(&format!("{expected}…")),
-            "a multi-byte key must abbreviate to 12 CHARACTERS, not 12 bytes. \
-             The first version of this assertion was `contains(\"…\")` behind \
-             an `||`, which is true either way — byte slicing yields 6 of \
-             these 2-byte chars and sailed through it. Counting the characters \
-             is what distinguishes the two — got:\n{multibyte}"
-        );
-    }
-
-    /// A hosted-only contract CAN be cross-referenced against governance,
-    /// and this pins the non-obvious reason why.
-    ///
-    /// `HostedContractEntry` carries no `instance_id` field, and governance is
-    /// keyed by `ContractInstanceId`, so the join looks impossible. It is not:
-    /// `impl Display for ContractKey` delegates to `self.instance` and
-    /// `ContractKey::id()` returns `&self.instance`, so `key.to_string()` and
-    /// `key.id().to_string()` are THE SAME STRING. The requested key is always
-    /// a valid governance lookup value.
-    ///
-    /// This needs a test because the rustdoc on `ContractSnapshot::instance_id`
-    /// asserts the opposite — "Distinct from `key_full` which carries the full
-    /// ContractKey encoding" — which is wrong, and reading it caused a wrong
-    /// turn on this page: a "cannot be cross-referenced" branch was added for
-    /// a case that does not exist. If the stdlib ever makes the two encodings
-    /// genuinely differ, this fails and says where to look.
-    #[test]
-    fn hosted_only_contract_still_joins_to_governance() {
-        use crate::node::network_status::{ContractGovernanceEntry, GovernanceStateSnapshot};
-
-        let key = "HOSTEDONLYKEY";
-        let mut snap = base_snapshot();
-        snap.open_connections = 2;
-        // Hosted, with NO subscription entry to supply an instance id.
-        snap.hosting.contracts = vec![crate::node::network_status::HostedContractEntry {
-            key_full: key.to_string(),
-            key_short: key.to_string(),
-            size_bytes: 1024,
-            read_count: 0,
-            recency_seq: 0,
-            eviction_eligible: true,
-        }];
-        // Governance knows it under the same string, because that string IS
-        // the instance id.
-        snap.governance.contracts = vec![ContractGovernanceEntry {
-            instance_id: key.to_string(),
-            instance_id_short: key.to_string(),
-            state: GovernanceStateSnapshot::Borderline,
-            cost_used: 3.0,
-            benefit_score: 1.0,
-            log_ratio: Some(-0.4),
-            age_secs: 600,
-            last_transition_secs_ago: 60,
-            history: Vec::new(),
-        }];
-
-        let html = contract_detail_html_from(&Some(snap), key, false, None);
-        assert!(
-            html.contains("Borderline"),
-            "a hosted-only contract must still show its governance state — \
-             the requested key is a valid instance id. got:\n{html}"
-        );
-        assert!(
-            !html.contains("Not flagged by the governance manager"),
-            "and must not report it as unflagged when a record was found — \
-             got:\n{html}"
-        );
-    }
-
-    /// Governance history must show the NEWEST transitions.
-    ///
-    /// `GovernanceSnapshot::history` is documented as "newest last", so a
-    /// plain `.take(10)` renders the ten OLDEST and hides everything recent —
-    /// exactly inverted from what someone opening the page wants. The bug is
-    /// invisible until a contract accumulates more than ten transitions, which
-    /// is why it needs a test rather than a look.
-    #[test]
-    fn contract_detail_shows_the_newest_governance_transitions() {
-        use crate::node::network_status::{
-            ContractGovernanceEntry, GovernanceStateSnapshot, GovernanceTransitionEntry,
-            GovernanceTransitionReasonSnapshot,
-        };
-
-        // 14 transitions, oldest first, distinguishable by their age.
-        let history: Vec<GovernanceTransitionEntry> = (0..14)
-            .map(|i| GovernanceTransitionEntry {
-                secs_ago: (14 - i) * 60,
-                from: GovernanceStateSnapshot::Normal,
-                to: GovernanceStateSnapshot::Borderline,
-                reason: GovernanceTransitionReasonSnapshot::ThresholdCrossed,
-            })
-            .collect();
-        let oldest_secs = history[0].secs_ago;
-        let newest_secs = history[13].secs_ago;
-
-        let mut snap = base_snapshot();
-        snap.open_connections = 2;
-        snap.governance.contracts = vec![ContractGovernanceEntry {
-            instance_id: "GOVKEY1".to_string(),
-            instance_id_short: "GOVKEY1".to_string(),
-            state: GovernanceStateSnapshot::Borderline,
-            cost_used: 1.0,
-            benefit_score: 2.0,
-            log_ratio: Some(0.5),
-            age_secs: 900,
-            last_transition_secs_ago: newest_secs,
-            history,
-        }];
-
-        let html = contract_detail_html_from(&Some(snap), "GOVKEY1", false, None);
-        let newest = format_duration(newest_secs);
-        let oldest = format_duration(oldest_secs);
-        assert!(
-            html.contains(&format!("{newest} ago")),
-            "the most recent transition ({newest} ago) must be shown — \
-             got:\n{html}"
-        );
-        assert!(
-            !html.contains(&format!("{oldest} ago")),
-            "the oldest transition ({oldest} ago) must have been dropped by \
-             the cap, not the newest — got:\n{html}"
         );
     }
 
@@ -5957,8 +6410,9 @@ mod tests {
         snap.peers = vec![sample_peer("10.0.0.1:31337", 0.25)];
         let html = build_peers_card(&Some(snap));
 
-        // Every selector `dashboard-table-filter.spec.ts` depends on. Keep
-        // this list and the spec's `fixtureCardHtml` in lockstep.
+        // Every selector `dashboard-table-filter.spec.ts` and
+        // `dashboard-keyboard.spec.ts` depend on. Keep this list, the first
+        // spec's `fixtureCardHtml` and the second's `fixtureHtml` in lockstep.
         for hook in [
             r#"class="table-filter""#,
             r#"data-filter-for="#,
@@ -5971,6 +6425,7 @@ mod tests {
             r#"class="sortable""#,
             r#"data-table-id="#,
             r#"data-sort-type="#,
+            r#"<button type="button" class="sort-btn">"#,
         ] {
             assert!(
                 html.contains(hook),
@@ -6073,6 +6528,19 @@ mod tests {
         }
     }
 
+    /// Regression for #4830: nothing outside tests adds to the ban list, so
+    /// the card stood empty on every node while saying the mechanism was
+    /// "active and currently idle".
+    #[test]
+    fn ban_list_card_hidden_while_list_is_empty() {
+        assert_eq!(build_ban_list_card(&Some(base_snapshot())), "");
+        let page = homepage_html_for(Some(base_snapshot()), false);
+        assert!(!page.contains("Contract Ban List"));
+    }
+
+    // Superseded by #6932: the empty card is no longer rendered (#4830). Replaced by
+    // ban_list_card_hidden_while_list_is_empty.
+    #[ignore]
     #[test]
     fn ban_list_card_empty_state_renders_count_zero_and_idle_message() {
         // Empty list still renders the card so operators can tell the
@@ -6195,6 +6663,23 @@ mod tests {
         );
     }
 
+    /// The dashboard's text does not use em-dashes. `cards.rs` is checked whole,
+    /// comments included, so no card has to be rendered in every state.
+    #[test]
+    fn cards_have_no_em_dashes() {
+        let src = include_str!("home_page/cards.rs");
+        assert!(src.contains("fn build_peers_card"), "wrong file");
+        let found: Vec<_> = (1..)
+            .zip(src.lines())
+            .filter(|(_, line)| {
+                ["\u{2014}", "&mdash;", "&#8212;", "&#x2014;", "\\u{2014}"]
+                    .iter()
+                    .any(|dash| line.contains(dash))
+            })
+            .collect();
+        assert!(found.is_empty(), "em-dashes in cards.rs: {found:#?}");
+    }
+
     #[test]
     fn ban_list_card_hides_capacity_note_when_zero() {
         // Common case: no capacity pressure → no clutter.
@@ -6220,7 +6705,8 @@ mod tests {
     #[tokio::test]
     async fn dashboard_html_routes_set_anti_framing_headers() {
         use axum::http::header::{
-            CONTENT_SECURITY_POLICY, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+            CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
+            X_FRAME_OPTIONS,
         };
 
         let responses = [
@@ -6264,6 +6750,14 @@ mod tests {
                 Some("nosniff"),
                 "{route} must set X-Content-Type-Options: nosniff"
             );
+            assert_eq!(
+                resp.headers()
+                    .get(CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store"),
+                "{route} must not be cached: dashboard.js takes a page load as \
+                 proof that the node answered"
+            );
             let ct = resp
                 .headers()
                 .get(CONTENT_TYPE)
@@ -6274,5 +6768,319 @@ mod tests {
                 "{route} must preserve text/html content-type (got {ct:?})"
             );
         }
+    }
+
+    const CANNOT_CONNECT_PORT: u16 = 31361;
+
+    /// The home page a minute and a bit after start, built the way the node
+    /// builds it (recorded events -> snapshot -> page), after `failures`
+    /// failed attempts to reach one gateway. With `connected`, a peer connects
+    /// before the failures.
+    fn page_after_nat_failures(failures: u32, connected: bool) -> String {
+        use crate::node::network_status as ns;
+        let _lock = ns::lock_global_state_for_test();
+        let _scope = ns::ScopedStatus::new();
+        ns::init(CANNOT_CONNECT_PORT, Default::default(), "0.2.180".into());
+        if connected {
+            ns::record_peer_connected("10.9.8.1:31337".parse().unwrap(), None, None);
+            ns::record_nat_attempt(true);
+        }
+        for _ in 0..failures {
+            ns::record_gateway_failure(
+                "10.9.8.7:31337".parse().unwrap(),
+                ns::FailureReason::NatTraversalFailed,
+            );
+        }
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        homepage_html_for(ns::snapshot_at(later), false)
+    }
+
+    /// Splits a home page into its Apps and Diagnostics panels.
+    fn apps_and_diagnostics(html: &str) -> (&str, &str) {
+        let apps = html.find(r#"id="dash-panel-apps""#).unwrap();
+        let diag = html.find(r#"id="dash-panel-diagnostics""#).unwrap();
+        (&html[apps..diag], &html[diag..])
+    }
+
+    /// The "cannot connect" text of a panel, from its opening tag to its end.
+    fn connection_help(panel: &str) -> &str {
+        let start = panel
+            .find(r#"<div class="connect-help">"#)
+            .unwrap_or_else(|| panic!("no connection help in:\n{panel}"));
+        let end = panel[start..].find("</div>").unwrap();
+        &panel[start..start + end]
+    }
+
+    /// Regression: with 0 peers the page said "Unable to connect" in red and
+    /// "Failed attempts are normal" just below, until the fifth failure.
+    #[test]
+    fn disconnected_page_gives_one_cause_at_any_number_of_failures() {
+        for failures in [0, 1, 2, 5, 12] {
+            let html = page_after_nat_failures(failures, false);
+            let (apps, diag) = apps_and_diagnostics(&html);
+            for panel in [apps, diag] {
+                assert!(panel.contains("health-trouble"), "{failures}: {panel}");
+                assert!(
+                    !panel.contains("are normal")
+                        && !panel.contains("is normal")
+                        && !panel.contains("(normal)"),
+                    "{failures} failure(s): the page calls them normal: {panel}"
+                );
+            }
+            // The banner's steps already say what to do about the port.
+            assert!(!diag.contains("nat-advice"), "{failures}: {diag}");
+            // The one gateway is listed once, however often it failed.
+            assert_eq!(
+                diag.matches("<li><code>10.9.8.7:31337</code>").count(),
+                usize::from(failures > 0),
+                "{failures}: {diag}"
+            );
+            if failures > 1 {
+                assert!(diag.contains(&format!("</code> ({failures} times): ")));
+            }
+        }
+    }
+
+    /// Both tabs name the port and give the same steps, in the same order.
+    #[test]
+    fn disconnected_banner_names_the_port_and_the_same_steps_on_both_tabs() {
+        let html = page_after_nat_failures(2, false);
+        let (apps, diag) = apps_and_diagnostics(&html);
+        let help = connection_help(apps);
+        assert_eq!(help, connection_help(diag));
+        assert!(help.contains("Unable to connect"), "{help}");
+        assert!(
+            help.contains(&format!("UDP port <code>{CANNOT_CONNECT_PORT}</code>")),
+            "{help}"
+        );
+        let steps = ["is online", "firewall", "router"].map(|s| help.find(s).expect(s));
+        assert!(steps.is_sorted(), "steps out of order: {help}");
+        assert_eq!(help.matches("<li>").count(), steps.len());
+        assert!(!help.contains('\u{2014}') && !help.contains("&mdash;"));
+    }
+
+    /// A version mismatch has its own fix, so the port steps and the blocked
+    /// port verdict must not compete with it.
+    #[test]
+    fn disconnected_version_mismatch_does_not_also_blame_the_port() {
+        use crate::node::network_status::NAT_MIN_ATTEMPTS_FOR_VERDICT;
+        let mut snap = base_snapshot();
+        snap.health = HealthLevel::Trouble;
+        snap.nat_stats.attempts = NAT_MIN_ATTEMPTS_FOR_VERDICT;
+        snap.nat_stats.recent_attempts = NAT_MIN_ATTEMPTS_FOR_VERDICT;
+        snap.failures.push(FailureSnapshot {
+            address: "10.0.0.1:31337".parse().unwrap(),
+            reason_html: "<strong>Version mismatch</strong>".to_string(),
+        });
+        let html = homepage_html_for(Some(snap), false);
+        assert!(html.contains("Version mismatch: this Freenet is older"));
+        for port_blame in [
+            r#"class="connect-help""#,
+            "Port may be blocked",
+            r#"class="nat-advice""#,
+        ] {
+            assert!(!html.contains(port_blame), "{port_blame} shown");
+        }
+    }
+
+    /// The same with recorded events: another gateway that could not be reached
+    /// at all must not bring the port advice back through the failure list.
+    #[test]
+    fn disconnected_version_mismatch_leaves_the_port_out_of_the_failure_list() {
+        use crate::node::network_status as ns;
+        let _lock = ns::lock_global_state_for_test();
+        let _scope = ns::ScopedStatus::new();
+        ns::init(CANNOT_CONNECT_PORT, Default::default(), "0.2.164".into());
+        let unreachable = || {
+            ns::record_gateway_failure(
+                "10.9.8.7:31337".parse().unwrap(),
+                ns::FailureReason::NatTraversalFailed,
+            )
+        };
+        unreachable();
+        let port = format!("UDP port <code>{CANNOT_CONNECT_PORT}</code>");
+        assert!(build_status_card(&ns::get_snapshot()).contains(&port));
+        ns::record_gateway_failure(
+            "10.9.8.8:31337".parse().unwrap(),
+            ns::FailureReason::VersionMismatch {
+                local: "0.2.164".into(),
+                gateway: "0.2.170".into(),
+            },
+        );
+        unreachable();
+        let card = build_status_card(&ns::get_snapshot());
+        assert!(card.contains("Can't reach gateway"), "{card}");
+        assert!(!card.contains("UDP port"), "{card}");
+    }
+
+    /// `freenet local` never joins the network: no port to open, no steps.
+    #[test]
+    fn local_mode_gets_no_connection_steps() {
+        let mut snap = base_snapshot();
+        snap.health = HealthLevel::Trouble;
+        snap.listening_port = 0;
+        let html = homepage_html_for(Some(snap), false);
+        let (apps, diag) = apps_and_diagnostics(&html);
+        for panel in [apps, diag] {
+            assert!(panel.contains("runs in local mode"), "{panel}");
+            assert!(!panel.contains("UDP port") && !panel.contains("Unable to connect"));
+        }
+    }
+
+    /// Only the latest failures are kept, so a full record gives a lower bound.
+    #[test]
+    fn failure_count_is_a_lower_bound_once_the_record_is_full() {
+        let max = crate::node::network_status::MAX_RECORDED_FAILURES as u32;
+        let below = page_after_nat_failures(max - 1, false);
+        assert!(below.contains(&format!("({} times)", max - 1)));
+        for failures in [max, max + 30] {
+            assert!(page_after_nat_failures(failures, false).contains(&format!("({max}+ times)")));
+        }
+    }
+
+    /// In the first minute there is no red banner yet, so the advice about a
+    /// port that looks blocked still has to come from the NAT line.
+    #[test]
+    fn connecting_node_keeps_the_port_advice_until_the_banner_gives_it() {
+        let mut snap = base_snapshot();
+        snap.nat_stats.attempts = crate::node::network_status::NAT_MIN_ATTEMPTS_FOR_VERDICT;
+        let html = build_status_card(&Some(snap));
+        assert!(!html.contains("connect-help") && html.contains("nat-advice"));
+        assert!(!html.contains("are normal"), "no peers: {html}");
+
+        // Nor is it called normal before there are enough failures to blame
+        // the port.
+        let mut snap = base_snapshot();
+        snap.nat_stats.attempts = 1;
+        assert!(!build_status_card(&Some(snap)).contains("are normal"));
+    }
+
+    /// A connected node with some failures keeps the reassurance.
+    #[test]
+    fn connected_node_with_some_failures_keeps_the_reassuring_note() {
+        for failures in [1, 2, 5] {
+            let html = page_after_nat_failures(failures, true);
+            let (apps, diag) = apps_and_diagnostics(&html);
+            assert!(!apps.contains("health-trouble") && !diag.contains("health-trouble"));
+            assert!(diag.contains("Failed attempts are normal"), "{diag}");
+            assert!(
+                diag.contains(&format!("{failures} recent connection attempt(s) failed")),
+                "the summary counts attempts, not lines: {diag}"
+            );
+        }
+    }
+
+    /// Regression: the same gateway failure was listed once per attempt.
+    #[test]
+    fn identical_failures_are_listed_once_with_a_count() {
+        let failure = |address: &str, reason: &str| FailureSnapshot {
+            address: address.parse().unwrap(),
+            reason_html: reason.to_string(),
+        };
+        let mut snap = base_snapshot();
+        snap.failures = vec![
+            failure("10.0.0.1:31337", "timed out"),
+            failure("10.0.0.2:31337", "timed out"),
+            failure("10.0.0.1:31337", "timed out"),
+            failure("10.0.0.1:31337", "refused"),
+            failure("10.0.0.1:31337", "timed out"),
+        ];
+        let html = build_status_card(&Some(snap));
+        let items: Vec<&str> = html
+            .split("<li>")
+            .skip(1)
+            .map(|rest| rest.split("</li>").next().unwrap())
+            .collect();
+        assert_eq!(
+            items,
+            [
+                "<code>10.0.0.1:31337</code> (3 times): timed out",
+                "<code>10.0.0.2:31337</code>: timed out",
+                "<code>10.0.0.1:31337</code>: refused",
+            ],
+        );
+    }
+
+    /// The telemetry request waits for a connection, then still appears.
+    #[test]
+    fn telemetry_prompt_waits_until_the_node_is_connected() {
+        let shown = |health, open_connections| {
+            let mut snap = base_snapshot();
+            snap.health = health;
+            snap.open_connections = open_connections;
+            snap.telemetry_control.configurable = true;
+            let html = homepage_html_for(Some(snap), false);
+            assert!(
+                html.contains(r#"id="telemetry-card""#),
+                "the setting itself is always available"
+            );
+            html.contains(r#"id="telemetry-prompt""#)
+        };
+        assert!(!shown(HealthLevel::Connecting, 0));
+        assert!(!shown(HealthLevel::Trouble, 0));
+        assert!(
+            !shown(HealthLevel::Connecting, 1),
+            "the page still says it is connecting"
+        );
+        assert!(!shown(HealthLevel::Trouble, 1), "version mismatch");
+        assert!(shown(HealthLevel::Healthy, 1));
+        assert!(shown(HealthLevel::Degraded, 1));
+    }
+
+    #[test]
+    fn telemetry_prompt_and_card_respect_hosted_prompted_and_restart_state() {
+        let mut snap = Some(base_snapshot());
+        snap.as_mut().unwrap().health = HealthLevel::Healthy;
+        snap.as_mut().unwrap().open_connections = 1;
+        snap.as_mut().unwrap().telemetry_control = network_status::TelemetryControlSnapshot {
+            running_enabled: false,
+            saved_enabled: false,
+            prompted: false,
+            restart_required: false,
+            overridden_by_cli_or_env: false,
+            configurable: true,
+        };
+        let prompt = cards::build_telemetry_prompt_for(&snap, false);
+        assert!(
+            prompt.contains("telemetry.freenet.org"),
+            "prompt must name telemetry.freenet.org"
+        );
+        assert!(
+            prompt.contains("Share telemetry"),
+            "prompt must offer opt-in"
+        );
+        assert!(prompt.contains("Keep off"), "prompt must offer opt-out");
+        assert!(
+            !prompt.contains("anonymous"),
+            "prompt must not call telemetry anonymous"
+        );
+        assert!(
+            cards::build_telemetry_prompt_for(&snap, true).is_empty(),
+            "hidden on hosted"
+        );
+
+        let card = cards::build_telemetry_card_for(&snap, false);
+        // `dashboard-keyboard.spec.ts` has a copy of this button.
+        assert!(
+            card.contains(r#"telemetry-choice-btn" data-telemetry-choice="true""#),
+            "{card}"
+        );
+        assert!(card.contains("id=\"telemetry-card\""));
+        assert!(card.contains("Currently Off"));
+        assert!(
+            cards::build_telemetry_card_for(&snap, true).is_empty(),
+            "card hidden on hosted"
+        );
+
+        // Once prompted and saved as On (pending restart): prompt hides, card asks for restart.
+        {
+            let t = &mut snap.as_mut().unwrap().telemetry_control;
+            t.saved_enabled = true;
+            t.prompted = true;
+            t.restart_required = true;
+        }
+        assert!(cards::build_telemetry_prompt_for(&snap, false).is_empty());
+        let card_restart = cards::build_telemetry_card_for(&snap, false);
+        assert!(card_restart.contains("Restart Freenet to start sending telemetry"));
     }
 }

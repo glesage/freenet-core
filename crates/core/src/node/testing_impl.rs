@@ -94,9 +94,11 @@ use crate::{
 
 mod in_memory;
 mod network;
+#[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
 pub mod turmoil_runner;
 
 pub use self::network::{NetworkPeer, PeerMessage, PeerStatus};
+#[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
 pub use self::turmoil_runner::{TurmoilConfig, TurmoilResult, run_turmoil_simulation};
 
 pub(crate) type EventId = u32;
@@ -474,6 +476,7 @@ impl ScheduledOperation {
 /// fault injector's time-based rules. Without this the clock stayed at zero for
 /// the whole run, so none of those timers ever fired and a rule starting after
 /// zero never applied.
+#[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
 pub(crate) fn run_turmoil_on_virtual_time(
     sim: &mut turmoil::Sim<'_>,
     time: &VirtualTime,
@@ -487,24 +490,30 @@ pub(crate) fn run_turmoil_on_virtual_time(
     }
 }
 
-/// Packet-delivery decision consulted by every `SimulationSocket` (via the
-/// per-network delivery callback installed by `run_controlled_simulation` and
-/// `run_simulation_direct`) so an injected node crash or partition actually
-/// drops packets instead of being a silent no-op.
+/// Packet-delivery decision consulted by every `SimulationSocket` of a
+/// `SimNetwork`. `SimNetwork::new` installs it for the network
+/// (`init_default_fault_injection`), so every runner and every manual start
+/// path applies the network's faults (#6496).
 ///
-/// Per-network: it looks up the fault injector for the socket's own network and,
-/// only if that network opted in (`enforce_fault_drops`), DROPS any packet whose
-/// source or destination is a crashed node (counted in
-/// `stats.messages_dropped_crash`) or that is blocked by an active partition
-/// (counted in `stats.messages_dropped_partition`). Every other packet (and
-/// every network that did not opt in) is delivered unchanged, so installing this
-/// callback cannot alter fault behavior for any path that did not opt in.
-/// See #4642 piece F (scripted crashes) and #4694 (direct-runner churn).
+/// It looks up the network's CURRENT fault injector on every datagram, so a
+/// config set with `with_fault_injection` after `SimNetwork::new` applies. It
+/// DROPS a packet whose source or destination is a crashed node (counted in
+/// `stats.messages_dropped_crash`), one blocked by an active partition
+/// (`stats.messages_dropped_partition`), one lost to `message_loss_rate`
+/// (`stats.messages_dropped_loss`), or one lost to either end's own lossy link
+/// (`node_loss_rates`, `stats.messages_dropped_node_loss`). The loss draws use
+/// the injector's own seeded RNG and are made only when a rate applies, so a
+/// network with no loss configured keeps its exact trajectory. A packet that passes every
+/// drop rule (including the QUIC rules below) is delayed by a latency drawn
+/// from `latency_range` (counted in `stats.messages_queued` and
+/// `stats.total_latency_nanos`), drawn from the same RNG and only when a
+/// range is set. Nothing here may panic: it runs with the injector lock held,
+/// and a panic would poison it for every later datagram. Every packet it sees is counted in
+/// `stats.messages_sent`. See #4642 piece F, #4694 and #6496.
 ///
-/// Independently of `enforce_fault_drops`, it drops a QUIC-class datagram a
-/// `QuicDatagramDrop` rule matches (counted in
-/// `stats.messages_dropped_quic_datagram`): a rule is only there because a
-/// test added one (`SimNetwork::drop_quic_datagrams_between`).
+/// It also drops a QUIC-class datagram a `QuicDatagramDrop` rule matches
+/// (counted in `stats.messages_dropped_quic_datagram`): a rule is only there
+/// because a test added one (`SimNetwork::drop_quic_datagrams_between`).
 #[cfg(any(test, feature = "testing"))]
 fn fault_injection_delivery_decision(
     network_name: &str,
@@ -515,14 +524,15 @@ fn fault_injection_delivery_decision(
     use crate::transport::in_memory_socket::PacketDeliveryDecision;
     if let Some(injector) = crate::node::network_bridge::get_fault_injector(network_name) {
         let mut inj = injector.lock().unwrap();
-        if inj.enforce_fault_drops {
-            if inj.config.is_crashed(&from) || inj.config.is_crashed(&to) {
-                inj.stats.messages_dropped_crash += 1;
-                return PacketDeliveryDecision::Drop;
-            }
-            // Partitions are time-scoped (start/heal), so use this network's
-            // VirtualTime as the current time; without VirtualTime a partition
-            // cannot be evaluated deterministically, so treat it as inactive.
+        inj.stats.messages_sent += 1;
+        if inj.config.is_crashed(&from) || inj.config.is_crashed(&to) {
+            inj.stats.messages_dropped_crash += 1;
+            return PacketDeliveryDecision::Drop;
+        }
+        // Partitions are time-scoped (start/heal), so use this network's
+        // VirtualTime as the current time; without VirtualTime a partition
+        // cannot be evaluated deterministically, so treat it as inactive.
+        {
             use crate::simulation::TimeSource;
             if let Some(now) = inj.virtual_time.as_ref().map(|vt| vt.now_nanos()) {
                 if inj.config.is_partitioned(&from, &to, now) {
@@ -530,6 +540,16 @@ fn fault_injection_delivery_decision(
                     return PacketDeliveryDecision::Drop;
                 }
             }
+        }
+        // `should_drop_message` draws only when the rate is above zero.
+        if inj.config.should_drop_message(&inj.rng) {
+            inj.stats.messages_dropped_loss += 1;
+            return PacketDeliveryDecision::Drop;
+        }
+        // Per-node loss draws only when either end has a rate.
+        if inj.config.should_drop_for_node_loss(&from, &to, &inj.rng) {
+            inj.stats.messages_dropped_node_loss += 1;
+            return PacketDeliveryDecision::Drop;
         }
         if !inj.config.quic_datagram_drops.is_empty() || !inj.quic_datagram_cuts.is_empty() {
             use crate::simulation::TimeSource;
@@ -563,17 +583,37 @@ fn fault_injection_delivery_decision(
                 }
             }
         }
+        // One-way latency from `latency_range`, drawn per delivered datagram
+        // (after every drop rule, so a dropped datagram is not counted as
+        // delayed) and only when a range is set. It adds to any
+        // class-specific delay below.
+        let latency = inj
+            .config
+            .generate_latency(&inj.rng)
+            .unwrap_or(Duration::ZERO);
+        // Only a nonzero latency delays a datagram, so only it is counted;
+        // the mean is over the same datagrams.
+        if !latency.is_zero() {
+            inj.stats.messages_queued += 1;
+            inj.stats.total_latency_nanos = inj
+                .stats
+                .total_latency_nanos
+                .saturating_add(u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX));
+        }
         if let Some(delay) = inj.quic_datagram_delay {
             use crate::transport::demux::classify;
             use crate::transport::metrics::DemuxClass;
             if classify(datagram) == DemuxClass::Quic {
-                return PacketDeliveryDecision::DelayedDelivery(delay);
+                return PacketDeliveryDecision::DelayedDelivery(delay.saturating_add(latency));
             }
         }
         if let Some(delay) = inj.udp_intro_delay {
             if crate::transport::demux::is_legacy_intro(datagram) {
-                return PacketDeliveryDecision::DelayedDelivery(delay);
+                return PacketDeliveryDecision::DelayedDelivery(delay.saturating_add(latency));
             }
+        }
+        if !latency.is_zero() {
+            return PacketDeliveryDecision::DelayedDelivery(latency);
         }
     }
     PacketDeliveryDecision::Deliver
@@ -584,6 +624,7 @@ fn fault_injection_delivery_decision(
 /// This struct captures the simulation result along with topology snapshots
 /// taken at the end of the simulation (before cleanup). This allows tests
 /// to validate subscription topology after the simulation completes.
+#[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
 pub struct ControlledSimulationResult {
     /// The Turmoil simulation result
     pub turmoil_result: turmoil::Result,
@@ -641,9 +682,57 @@ pub struct ControlledSimulationResult {
     /// fail when its operations started against a partly-formed network
     /// instead of only logging it.
     pub join_convergence: Option<JoinConvergence>,
+    /// How the link barrier ended, when the test asked for one
+    /// (`wait_for_links_before_ops`); `None` otherwise.
+    pub link_wait: Option<LinkWait>,
+    /// Ring-connection counts recorded at the virtual times the test asked
+    /// for (`with_connection_count_probes`), in time order; empty otherwise.
+    pub connection_count_probes: Vec<ConnectionCountProbe>,
+}
+
+/// Every started node's established ring-connection count at one virtual time
+/// of a controlled simulation. A node that has not started yet (no live Ring)
+/// is absent from `counts`.
+#[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+#[derive(Debug, Clone)]
+pub struct ConnectionCountProbe {
+    /// Virtual time since the simulation started.
+    pub at: Duration,
+    pub counts: HashMap<NodeLabel, usize>,
+}
+
+/// How a controlled simulation's link barrier ended.
+#[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+#[derive(Debug, Clone)]
+pub struct LinkWait {
+    /// Virtual time the barrier waited.
+    pub waited: Duration,
+    /// Links still missing when it ended; empty when every link formed, in
+    /// which case the scheduled operations ran.
+    pub missing: Vec<(NodeLabel, NodeLabel)>,
+}
+
+#[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+impl LinkWait {
+    /// Panics naming the missing links unless every link formed.
+    #[track_caller]
+    pub fn assert_formed(&self) {
+        assert!(
+            self.missing.is_empty(),
+            "precondition: these ring links did not form within {:?}, so no \
+             operation ran: {}",
+            self.waited,
+            self.missing
+                .iter()
+                .map(|(a, b)| format!("{a} <-> {b}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
 }
 
 /// How a controlled simulation's join-convergence barrier ended.
+#[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
 #[derive(Debug, Clone, Copy)]
 pub struct JoinConvergence {
     /// Whether the target fraction of peers had joined before the cap.
@@ -669,6 +758,14 @@ impl ControlledSimulationResult {
         self.node_rings
             .get(label)
             .is_some_and(|ring| ring.is_hosting_contract(key))
+    }
+
+    /// `label`'s established ring-connection count at the end of the run, read
+    /// from its live Ring, or `None` if the node never published its Ring.
+    pub fn node_connection_count(&self, label: &NodeLabel) -> Option<usize> {
+        self.node_rings
+            .get(label)
+            .map(|ring| ring.connection_manager.connection_count())
     }
 
     /// `(failures, successes)` route events ingested by `label`'s router over
@@ -744,6 +841,27 @@ impl ControlledSimulationResult {
             .get(label)
             .map(|ring| ring.hosting_contracts_count())
             .unwrap_or(0)
+    }
+
+    /// Hosting snapshot for `label`'s node at the end of the run (`None` when
+    /// the node never published its Ring).
+    pub fn node_hosting_snapshot(
+        &self,
+        label: &NodeLabel,
+    ) -> Option<crate::node::network_status::HostingSnapshot> {
+        self.node_rings
+            .get(label)
+            .map(|ring| ring.dashboard_hosting_snapshot())
+    }
+
+    /// Number of contracts `label`'s node had a downstream subscriber for while
+    /// not hosting them, at the end of the run (0 is correct). `None` when the
+    /// node never published its Ring. See
+    /// [`Ring::in_use_unhosted_count`](crate::ring::Ring::in_use_unhosted_count).
+    pub fn node_in_use_unhosted_count(&self, label: &NodeLabel) -> Option<u64> {
+        self.node_rings
+            .get(label)
+            .map(|ring| ring.in_use_unhosted_count())
     }
 
     /// Number of active network subscription leases `label`'s node held at the
@@ -1512,9 +1630,8 @@ fn derive_peer_seed(master_seed: u64, peer_index: usize) -> u64 {
 
 /// The share of joins a default simulation decides native: this release's
 /// [`QUIC_NATIVE_PERCENT`](crate::operations::connect::native::QUIC_NATIVE_PERCENT),
-/// what production runs. A configuration value only: a default simulation
-/// makes no native connect until it turns on the version ack
-/// (`enable_gateway_ack_version`, #5161), which `SimNetwork` pins off;
+/// what production runs. With the version ack (#5161) on, as it is by
+/// default, a default simulation decides that share of its connects native;
 /// `test_simulation_with_the_version_ack_connects_natively` pins the
 /// behaviour.
 pub(crate) const SIM_NATIVE_CONNECT_PERCENT: u8 =
@@ -1527,11 +1644,13 @@ pub(crate) const SIM_NATIVE_GATEWAY_JOIN_PERCENT: u8 =
 /// Whether a default simulation marks every gateway native in its nodes'
 /// gateway lists, as the published index marks a gateway that admits native
 /// joins. Without the mark no joiner dials a gateway natively, whatever
-/// [`SIM_NATIVE_GATEWAY_JOIN_PERCENT`] is. Off, as in the published index
-/// today, which marks no gateway: the field joins every gateway over UDP and
-/// connects natively only between peers. `SimNetwork::with_marked_gateways`
-/// runs the marked shape.
-pub(crate) const SIM_GATEWAYS_MARKED_NATIVE: bool = false;
+/// [`SIM_NATIVE_GATEWAY_JOIN_PERCENT`] is. On: simulations run the network
+/// as it will be once the index marks gateways (the native gateway join
+/// trial, then UDP removal), so joiners try a native gateway join first.
+/// The published index today marks no gateway, so the field still joins
+/// every gateway over UDP; `SimNetwork::with_unmarked_gateways` runs that
+/// shape, for a test whose premise is a UDP gateway join (#6492).
+pub(crate) const SIM_GATEWAYS_MARKED_NATIVE: bool = true;
 
 /// Band of loopback ports [`SimNetwork`] derives peer ports from.
 const SIM_PORT_BASE: u16 = 50000;
@@ -1551,9 +1670,10 @@ fn next_free_sim_port(peer_seed: u64, taken: &HashSet<u16>) -> u16 {
 
 /// For each target ring location, find a distinct IPv6-loopback port whose
 /// `Location::from_address((::1, port))` is closest (in ring distance) to that
-/// target. Used by [`SimNetwork::new_with_node_locations`] to place nodes at
-/// chosen locations without decoupling a peer's advertised location from its
-/// address-derived one.
+/// target. Used by [`SimNetwork::new_with_node_locations`] and
+/// [`SimNetwork::new_with_peer_locations`] to place peers at chosen locations
+/// without decoupling a peer's advertised location from its address-derived
+/// one.
 ///
 /// Ports are unique across the returned vector (a port already chosen for an
 /// earlier target is skipped for later targets), so the resulting peers occupy
@@ -1632,6 +1752,9 @@ pub struct SimNetwork {
     max_connections: usize,
     min_connections: usize,
     start_backoff: Duration,
+    /// Per-node virtual-time start delays for `run_controlled_simulation`,
+    /// allowing late-joiner scenarios where early peers form a ring first.
+    node_start_delays: HashMap<NodeLabel, Duration>,
     /// Master seed for deterministic RNG - used to derive per-peer seeds
     seed: u64,
     /// VirtualTime for deterministic simulation - always enabled
@@ -1640,7 +1763,7 @@ pub struct SimNetwork {
     running_nodes: HashMap<NodeLabel, RunningNode>,
     /// Map from label to socket address for quick lookup
     node_addresses: HashMap<NodeLabel, SocketAddr>,
-    /// Each node's state store, registered by [`Self::run_simulation`] so a
+    /// Each node's state store, registered by `Self::run_simulation` so a
     /// convergence check can read what every node ACTUALLY holds at the end
     /// of the run. See [`FinalStateHandle`].
     final_states: FinalStateHandle,
@@ -1675,7 +1798,7 @@ pub struct SimNetwork {
     /// Optional churn (crash/restart) configuration for the chaos driver.
     churn_config: Option<ChurnConfig>,
     /// Optional pre-operation join-convergence barrier for
-    /// [`run_controlled_simulation`](Self::run_controlled_simulation). When
+    /// `Self::run_controlled_simulation`. When
     /// `Some((min_fraction, max_wait))`, the controlled-event client waits —
     /// before firing any scheduled operation — until at least `min_fraction`
     /// of the network's peers have completed their network join, or `max_wait`
@@ -1695,6 +1818,14 @@ pub struct SimNetwork {
     /// reliability. See `test_get_reliability_diagnostic`. Opt in via
     /// [`wait_for_join_convergence_before_ops`](Self::wait_for_join_convergence_before_ops).
     wait_for_join_before_ops: Option<(f64, Duration)>,
+    /// Ring links that must all exist before any scheduled operation fires,
+    /// and the most virtual time to wait for them. See
+    /// [`wait_for_links_before_ops`](Self::wait_for_links_before_ops).
+    wait_for_links_before_ops: Option<(Vec<(NodeLabel, NodeLabel)>, Duration)>,
+    /// Virtual times at which `run_controlled_simulation` records every node's
+    /// ring-connection count. See
+    /// [`with_connection_count_probes`](Self::with_connection_count_probes).
+    connection_count_probes: Vec<Duration>,
     /// Optional override for the delay the controlled-event client waits after
     /// triggering each scheduled operation before triggering the next one.
     /// `None` (default) uses the historical fixed 3s settle. A test whose
@@ -1706,23 +1837,6 @@ pub struct SimNetwork {
     /// (clock advance, crash/recover) keep their own fixed settle. See
     /// [`with_controlled_op_interval`](Self::with_controlled_op_interval).
     controlled_op_interval: Option<Duration>,
-    /// Optional governance-manager config override applied to every node
-    /// this network builds. Lets governance sim tests compress the
-    /// production minute-to-hour timescales and lower `min_samples` so the
-    /// rate-limit → MAD → evict → ban chain fires within a paused-time sim.
-    /// Pair with `use_mock_wasm = true` so the production cost-reporting
-    /// path actually feeds the detector. See #4301.
-    governance_config_override: Option<crate::contract::governance::GovernanceConfig>,
-    /// Per-node placement-migration version-floor override (see
-    /// [`SimNetwork::enable_placement_migration`]). Defaults to
-    /// `Some(SIM_MIGRATION_DISABLED_FLOOR)` (an unreachable floor) so the
-    /// `SubscribeHint` cascade is FAIL-CLOSED — OFF — in every sim regardless of
-    /// build version, and only a test that explicitly calls
-    /// `enable_placement_migration` gets the cascade. This keeps migration from
-    /// perturbing unrelated simulations now that the crate version is past the
-    /// real production floor (#4601). Production is untouched: `NodeConfig::new`
-    /// sets this to `None`, which resolves to the real `SUBSCRIBE_HINT_MIN_VERSION`.
-    subscribe_hint_floor_override: Option<(u8, u8, u16)>,
     /// Per-node summary-first PUT probe version-floor override (see
     /// [`SimNetwork::enable_summary_first_put`]). Mirrors
     /// `subscribe_hint_floor_override` exactly: defaults to
@@ -1751,17 +1865,13 @@ pub struct SimNetwork {
     /// Per-node version-carrying-ack version-floor override (#5161, see
     /// [`SimNetwork::enable_gateway_ack_version`]).
     ///
-    /// **Defaults to `Some(SIM_MIGRATION_DISABLED_FLOOR)` — OFF**, like the two
-    /// cascade gates and unlike `hash_first_summaries_floor_override`. The gate
-    /// is encoding-only where it fires, but the version it teaches is the INPUT
-    /// to every other `version_supports_*` gate, so enabling it network-wide
-    /// makes node->gateway links newly eligible for those features. Measured,
-    /// not assumed: defaulting it ON changed the outcome of unrelated sims.
-    ///
-    /// The cost of OFF, stated plainly: sims keep the pre-0.2.120 topology
-    /// asymmetry (a regular node never learns its gateway's version) even after
-    /// production stops having it. `enable_gateway_ack_version` is how a test
-    /// that cares opts in.
+    /// **Defaults to `None`, the production floor**, so a node learns its
+    /// gateway's version from the ack as production nodes do. The version it
+    /// teaches is the input to every other `version_supports_*` gate, and
+    /// native connects need it: with the ack off no pair connects natively,
+    /// so the default used to run a transport production does not.
+    /// [`SimNetwork::disable_gateway_ack_version`] turns it off for a test of
+    /// the pre-#5161 behaviour, with the reason at the call site.
     ack_version_floor_override: Option<(u8, u8, u16)>,
     /// Per-node override for the originator-target-list version floor (#5147).
     ///
@@ -1795,12 +1905,19 @@ pub struct SimNetwork {
     /// the capability-derived default, so a test can force cache pressure with a
     /// tiny budget and observe demand-driven eviction (#4642 piece A).
     hosting_budget_override: Option<u64>,
+    /// Optional Tier-0 (unsubscribed) hosted-contract count bound override
+    /// `(cap, hold_existing)` for every node this network builds
+    /// ([`SimNetwork::with_tier0_count_cap`]).
+    tier0_count_cap_override: Option<(u64, bool)>,
     /// Transient connection budget (`--transient-budget`) for every node this
     /// network builds, when set ([`SimNetwork::with_transient_budget`]).
     transient_budget_override: Option<usize>,
     /// Base interval of every node's connect-failure backoff, when set
     /// ([`SimNetwork::with_connect_backoff_base`]).
     connect_backoff_base_override: Option<Duration>,
+    /// How often every node probes a gateway for its version, when set
+    /// ([`SimNetwork::with_gateway_version_probe_interval`]).
+    gateway_version_probe_interval_override: Option<Duration>,
     /// Per-node capture slots for the live `Arc<Ring>`, populated by
     /// `run_controlled_simulation` so governance sim tests can read each
     /// node's `contract_ban_list` after the simulation completes. Keyed by
@@ -1814,6 +1931,9 @@ pub struct SimNetwork {
     /// as write-only.
     #[allow(dead_code)]
     shared_rings: HashMap<NodeLabel, Arc<parking_lot::Mutex<Option<Arc<crate::ring::Ring>>>>>,
+    /// Optional explicit loopback ports for gateways, indexed by gateway order
+    /// (`0..number_of_gateways`). Build via [`Self::new_with_peer_locations`].
+    gateway_port_override: Option<Vec<u16>>,
     /// Optional explicit loopback ports for regular nodes, indexed by
     /// regular-node order (i.e. `node_no - number_of_gateways`). When present,
     /// `config_nodes` uses these instead of `allocate_deterministic_port`, which
@@ -1821,12 +1941,20 @@ pub struct SimNetwork {
     /// `Location::from_address(&addr)`, a pure function of the loopback port, so
     /// choosing the port chooses the location *consistently* (the address-derived
     /// location and the advertised `own_location` stay equal, exactly as the
-    /// default port path keeps them). Build via `new_with_node_locations`.
+    /// default port path keeps them). Build via `new_with_node_locations` or
+    /// `new_with_peer_locations`.
     node_port_override: Option<Vec<u16>>,
     /// QUIC datagram drop rules added by `drop_quic_datagrams_between`, kept
     /// here so replacing the fault injector (`with_fault_injection`,
     /// `clear_fault_injection`) carries them over.
     quic_datagram_drops: Vec<crate::simulation::QuicDatagramDrop>,
+    /// How many fault injectors this network has installed. Each install
+    /// replaces the previous injector and its counters.
+    fault_injector_installs: u32,
+    /// The injector this network installed last, to tell at drop time whether
+    /// someone replaced it with `set_fault_injector`.
+    installed_fault_injector:
+        std::sync::Weak<std::sync::Mutex<crate::node::network_bridge::FaultInjectorState>>,
     /// QUIC datagram cuts added by `drop_quic_datagrams_between_after`. Their
     /// byte counts live in the fault injector; a replaced injector takes them
     /// over ([`Self::carry_quic_datagram_cuts`]).
@@ -1849,17 +1977,15 @@ impl SimNetwork {
     /// Default seed for deterministic simulation
     pub const DEFAULT_SEED: u64 = 0xDEADBEEF_CAFEBABE;
 
-    /// Placement-migration version floor that pins the `SubscribeHint` cascade
-    /// OFF for a simulation: an unreachable value above any real or simulated
-    /// crate version, so `version_supports_subscribe_hint` always returns false.
-    /// This is the per-node default for every `SimNetwork` (see `new_inner`),
-    /// making migration genuinely OPT-IN in sims; `enable_placement_migration`
-    /// lowers it to [`Self::SIM_MIGRATION_ENABLED_FLOOR`]. See #4601.
+    /// Sentinel version floor that pins an opt-in wire feature OFF in a
+    /// simulation: an unreachable value above any real or simulated crate
+    /// version. Used as the default floor for opt-in sim features (e.g.
+    /// `summary_first_put`, `hash_first_summaries`).
     pub(crate) const SIM_MIGRATION_DISABLED_FLOOR: (u8, u8, u16) = (255, 255, 65535);
 
-    /// Placement-migration version floor that forces the `SubscribeHint` cascade
-    /// ON for a simulation regardless of build version (every peer's version is
-    /// `>= (0,0,0)`). Set by [`Self::enable_placement_migration`].
+    /// Sentinel version floor that forces an opt-in wire feature ON in a
+    /// simulation regardless of build version (every peer's version is
+    /// `>= (0,0,0)`).
     pub(crate) const SIM_MIGRATION_ENABLED_FLOOR: (u8, u8, u16) = (0, 0, 0);
 
     #[allow(clippy::too_many_arguments)]
@@ -1882,6 +2008,7 @@ impl SimNetwork {
             max_connections,
             min_connections,
             seed,
+            None,
             None,
             None,
         )
@@ -1925,7 +2052,55 @@ impl SimNetwork {
             max_connections,
             min_connections,
             seed,
+            None,
             Some(ports),
+            None,
+        )
+        .await
+    }
+
+    /// Like [`new_with_node_locations`](Self::new_with_node_locations), but
+    /// also places each gateway at a chosen ring location so a test's geometry
+    /// does not depend on where a seed's random gateway happens to land.
+    /// Gateway and regular-node ports are allocated in one pass so all peer
+    /// addresses remain distinct.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `gateway_target_locations` or `node_target_locations` is empty.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_with_peer_locations(
+        name: &str,
+        ring_max_htl: usize,
+        rnd_if_htl_above: usize,
+        max_connections: usize,
+        min_connections: usize,
+        seed: u64,
+        gateway_target_locations: &[f64],
+        node_target_locations: &[f64],
+    ) -> Self {
+        let gateways = gateway_target_locations.len();
+        let nodes = node_target_locations.len();
+        assert!(gateways > 0, "should have at least one gateway");
+        assert!(nodes > 0, "should have at least one node");
+        let combined: Vec<f64> = gateway_target_locations
+            .iter()
+            .chain(node_target_locations.iter())
+            .copied()
+            .collect();
+        let mut all_ports = loopback_ports_for_locations(&combined);
+        let node_ports = all_ports.split_off(gateways);
+        Self::new_inner(
+            name,
+            gateways,
+            nodes,
+            ring_max_htl,
+            rnd_if_htl_above,
+            max_connections,
+            min_connections,
+            seed,
+            Some(all_ports),
+            Some(node_ports),
             None,
         )
         .await
@@ -1941,10 +2116,15 @@ impl SimNetwork {
         max_connections: usize,
         min_connections: usize,
         seed: u64,
+        gateway_port_override: Option<Vec<u16>>,
         node_port_override: Option<Vec<u16>>,
         nat: Option<SimNat>,
     ) -> Self {
         assert!(nodes > 0);
+        debug_assert!(
+            nat.is_none() || (gateway_port_override.is_none() && node_port_override.is_none()),
+            "loopback_ports_for_locations targets [::1]:port, incompatible with SimNat ULA IPs"
+        );
 
         // Seed GlobalRng for deterministic location generation
         // This ensures Location::random() calls in config_gateways/config_nodes are deterministic
@@ -1976,6 +2156,7 @@ impl SimNetwork {
             max_connections,
             min_connections,
             start_backoff: Duration::from_millis(1),
+            node_start_delays: HashMap::new(),
             seed,
             virtual_time,
             running_nodes: HashMap::new(),
@@ -1989,21 +2170,11 @@ impl SimNetwork {
             skip_convergence_wait: false,
             churn_config: None,
             wait_for_join_before_ops: None,
+            wait_for_links_before_ops: None,
+            connection_count_probes: Vec::new(),
             controlled_op_interval: None,
-            governance_config_override: None,
-            // Fail-closed by default: pin the placement-migration (`SubscribeHint`)
-            // cascade OFF for every simulation unless a test explicitly opts in
-            // via `enable_placement_migration`. The cascade gates on the build
-            // version being `>= SUBSCRIBE_HINT_MIN_VERSION` (0.2.80); since this
-            // crate is now past that floor, a `None` override (real floor) would
-            // run migration in EVERY sim and pile directed-subscribe + renewal
-            // load onto unrelated simulations — the #4601 regression that turned
-            // the 500-node nightly red. Defaulting to an unreachable floor keeps
-            // migration genuinely opt-in, as the docs have always claimed.
-            subscribe_hint_floor_override: Some(Self::SIM_MIGRATION_DISABLED_FLOOR),
-            // Fail-closed by default, same rationale as
-            // `subscribe_hint_floor_override` above: summary-first PUT is
-            // genuinely opt-in per sim via `enable_summary_first_put`.
+            // Fail-closed by default: summary-first PUT is genuinely opt-in per
+            // sim via `enable_summary_first_put`.
             summary_first_put_floor_override: Some(Self::SIM_MIGRATION_DISABLED_FLOOR),
             // Fail-OPEN by default, deliberately unlike the two above (#4965).
             // See the field's rustdoc: hash-first is an encoding change, not a
@@ -2011,23 +2182,27 @@ impl SimNetwork {
             // version-gated wire change simulation coverage BEFORE the release
             // that lifts the crate version past its floor.
             hash_first_summaries_floor_override: Some(Self::SIM_MIGRATION_ENABLED_FLOOR),
-            // Fail-CLOSED by default, like the two cascade gates and unlike
-            // hash-first. This gate is encoding-only where it fires, but what
-            // it teaches — the remote's version — is the INPUT to every other
-            // `version_supports_*` gate, so switching it on network-wide is a
-            // cascade in effect. Opt in per sim via `enable_gateway_ack_version`.
-            ack_version_floor_override: Some(Self::SIM_MIGRATION_DISABLED_FLOOR),
+            // The production floor, unlike the two cascade gates above:
+            // production nodes learn the gateway's version from its ack, and
+            // without it no pair connects natively, so a default simulation
+            // would test a transport production does not run.
+            ack_version_floor_override: None,
             // Fail-CLOSED by default, like the two behavioural gates above and
             // unlike hash-first (#5147). See the field's rustdoc.
             broadcast_target_list_floor_override: Some(Self::SIM_MIGRATION_DISABLED_FLOOR),
             plumtree_floor_override: None,
             hosting_clock: None,
             hosting_budget_override: None,
+            tier0_count_cap_override: None,
             transient_budget_override: None,
             connect_backoff_base_override: None,
+            gateway_version_probe_interval_override: None,
             shared_rings: HashMap::new(),
+            gateway_port_override,
             node_port_override,
             quic_datagram_drops: Vec::new(),
+            fault_injector_installs: 0,
+            installed_fault_injector: std::sync::Weak::new(),
             quic_datagram_cuts: Vec::new(),
             quic_datagram_delay: None,
             udp_intro_delay: None,
@@ -2079,6 +2254,7 @@ impl SimNetwork {
             max_connections,
             min_connections,
             seed,
+            None,
             None,
             Some(nat),
         )
@@ -2139,10 +2315,27 @@ impl SimNetwork {
         crate::transport::in_memory_socket::nat_filtered(&self.name)
     }
 
-    /// Initializes the default fault injection with VirtualTime but no faults.
+    /// Initializes the default fault injection with VirtualTime but no faults,
+    /// and installs the delivery callback that applies this network's faults.
     /// Users can call with_fault_injection() to add message loss, latency, etc.
+    ///
+    /// The callback is installed here, when the network is built, so that no
+    /// runner can leave it out: before #6496 only some runners installed it,
+    /// and crashes, partitions and message loss on the others were recorded
+    /// but never dropped a datagram.
+    /// Registers `state` as this network's fault injector, replacing the
+    /// previous one and its counters.
+    fn install_fault_injector(&mut self, state: crate::node::network_bridge::FaultInjectorState) {
+        let injector = std::sync::Arc::new(std::sync::Mutex::new(state));
+        self.fault_injector_installs = self.fault_injector_installs.saturating_add(1);
+        self.installed_fault_injector = std::sync::Arc::downgrade(&injector);
+        crate::node::network_bridge::set_fault_injector(&self.name, Some(injector));
+    }
+
     fn init_default_fault_injection(&mut self) {
-        use crate::node::network_bridge::{FaultInjectorState, set_fault_injector};
+        use crate::node::network_bridge::FaultInjectorState;
+        #[cfg(any(test, feature = "testing"))]
+        self.install_fault_delivery_callback();
         let fault_seed = self.seed.wrapping_add(0xFA01_7777);
         let state = FaultInjectorState::new(
             self.with_quic_datagram_drops(FaultConfig::default()),
@@ -2150,10 +2343,7 @@ impl SimNetwork {
         )
         .with_virtual_time(self.virtual_time.clone());
         let state = self.carry_quic_datagram_cuts(state);
-        set_fault_injector(
-            &self.name,
-            Some(std::sync::Arc::new(std::sync::Mutex::new(state))),
-        );
+        self.install_fault_injector(state);
     }
 
     /// Sets the streaming threshold for operations.
@@ -2203,25 +2393,11 @@ impl SimNetwork {
         derive_peer_seed(self.seed, peer_index)
     }
 
-    /// Makes this network's injected crashes and partitions REAL packet
-    /// drops: installs the fault-injection delivery callback for this network
-    /// only, and opts its fault injector in via `enforce_fault_drops`.
-    ///
-    /// The callback is keyed by this network's name and removed by
-    /// `SimNetwork::Drop`, so another simulation in the same process can
-    /// neither replace it nor clear it (#5673).
-    #[cfg(any(test, feature = "testing"))]
-    fn enable_fault_drop_enforcement(&self) {
-        self.install_fault_delivery_callback();
-        if let Some(injector) = crate::node::network_bridge::get_fault_injector(&self.name) {
-            injector.lock().unwrap().enforce_fault_drops = true;
-        }
-    }
-
     /// Installs [`fault_injection_delivery_decision`] as this network's
-    /// packet-delivery callback, without opting in to crash and partition
-    /// drops. Idempotent; it replaces any other callback set for this
-    /// network with `set_packet_delivery_callback`.
+    /// packet-delivery callback. `SimNetwork::new` calls it, so every network
+    /// applies its faults whichever runner starts it (#6496). Idempotent; it
+    /// replaces any other callback set for this network with
+    /// `set_packet_delivery_callback`.
     #[cfg(any(test, feature = "testing"))]
     fn install_fault_delivery_callback(&self) {
         crate::transport::in_memory_socket::set_packet_delivery_callback(
@@ -2492,10 +2668,10 @@ impl SimNetwork {
 
     /// Leaves every gateway unmarked in each node's gateway list, as the
     /// published index is today: it marks no gateway native, so production
-    /// joins every gateway over UDP and goes native only between peers. The
-    /// simulation default today ([`SIM_GATEWAYS_MARKED_NATIVE`]); a test that
-    /// depends on that join path says so with this, so it keeps its shape if
-    /// the default ever marks gateways. Call before the simulation starts.
+    /// joins every gateway over UDP and goes native only between peers. Not
+    /// the simulation default ([`SIM_GATEWAYS_MARKED_NATIVE`] marks them); a
+    /// test whose premise is a UDP gateway join says so with this, with the
+    /// reason at the call site. Call before the simulation starts.
     #[cfg(any(test, feature = "testing"))]
     pub fn with_unmarked_gateways(&mut self) -> &mut Self {
         self.mark_gateways(false)
@@ -2505,8 +2681,10 @@ impl SimNetwork {
     /// published index marks a gateway that admits native joins, so joiners
     /// try a native join first at this release's `GATEWAY_NATIVE_JOIN_PERCENT`.
     /// The shape of a network once gateways are marked again (the native
-    /// gateway join trial, then UDP removal). Call before the simulation
-    /// starts.
+    /// gateway join trial, then UDP removal), and the simulation default
+    /// ([`SIM_GATEWAYS_MARKED_NATIVE`]); a test that depends on native
+    /// gateway joins says so with this, so it keeps its shape if the default
+    /// changes. Call before the simulation starts.
     #[cfg(any(test, feature = "testing"))]
     pub fn with_marked_gateways(&mut self) -> &mut Self {
         self.mark_gateways(true)
@@ -2537,6 +2715,38 @@ impl SimNetwork {
                 gateway.native = false;
             }
         }
+        self
+    }
+
+    /// Gives the node `label` its own connection limits, leaving the rest of
+    /// the network at the network-wide values. Capping `max` makes a node
+    /// sparse; it does not by itself make it under-connected for PUT purposes,
+    /// since that floor derives from `min(min, max)` (see
+    /// [`Self::with_node_relay_ready_connections`] for that). Call before the
+    /// simulation starts.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_node_connection_limits(
+        &mut self,
+        label: &NodeLabel,
+        min: usize,
+        max: usize,
+    ) -> &mut Self {
+        let config = self.node_config_mut(label);
+        config.min_number_of_connections(min);
+        config.max_number_of_connections(max);
+        self
+    }
+
+    /// Gives the node `label` its own readiness threshold
+    /// (`relay_ready_connections`), leaving the rest of the network at the sim
+    /// default of 0 (gate disabled). A node whose threshold is above the
+    /// connections it can reach (its `max_connections`) stays "still joining"
+    /// for good, which is what makes a PUT relay under-connected through the
+    /// production decision (`put_is_underconnected`). Call before the
+    /// simulation starts.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_node_relay_ready_connections(&mut self, label: &NodeLabel, n: usize) -> &mut Self {
+        self.node_config_mut(label).relay_ready_connections(Some(n));
         self
     }
 
@@ -3013,6 +3223,14 @@ impl SimNetwork {
         self.start_backoff = value;
     }
 
+    /// Make a specific node in `run_controlled_simulation` wait `delay` of
+    /// virtual time before starting, so it joins after earlier nodes have
+    /// already formed (or saturated) the ring.
+    pub fn with_node_start_delay(&mut self, label: NodeLabel, delay: Duration) -> &mut Self {
+        self.node_start_delays.insert(label, delay);
+        self
+    }
+
     /// Enables the chaos driver which periodically crashes and restarts nodes.
     pub fn with_churn(&mut self, config: ChurnConfig) -> &mut Self {
         self.churn_config = Some(config);
@@ -3077,6 +3295,30 @@ impl SimNetwork {
         self
     }
 
+    /// Have every node this network builds probe a gateway for its version
+    /// every `interval` (with the probe's jitter), in place of the production
+    /// interval (`ring::GATEWAY_VERSION_PROBE_INTERVAL`, 4 h), so a run of a
+    /// few minutes sees probes. Call before `start*`.
+    ///
+    /// # Panics
+    ///
+    /// If `interval` is under 1 s: the probe loop works in whole seconds, so
+    /// a shorter interval would run as a 1 s period with no jitter.
+    pub fn with_gateway_version_probe_interval(&mut self, interval: Duration) -> &mut Self {
+        assert!(
+            interval >= Duration::from_secs(1),
+            "gateway version probe interval must be at least 1 s, got {interval:?}"
+        );
+        self.gateway_version_probe_interval_override = Some(interval);
+        for (builder, _) in self.gateways.iter_mut() {
+            builder.config.gateway_version_probe_interval = Some(interval);
+        }
+        for (builder, _) in self.nodes.iter_mut() {
+            builder.config.gateway_version_probe_interval = Some(interval);
+        }
+        self
+    }
+
     /// Give every node this network builds `base` as the base interval of its
     /// connect-failure backoff, in place of `FREENET_BACKOFF_BASE_SECS` (which
     /// the CI workflow sets to 5 s). A test whose outcome depends on how long
@@ -3112,50 +3354,23 @@ impl SimNetwork {
         self
     }
 
-    /// Inject a governance-manager config override into every node this
-    /// network builds. Compresses the production minute-to-hour governance
-    /// timescales and lowers `min_samples` so the rate-limit → MAD → evict
-    /// → ban chain can be exercised within a paused-time sim. Pair with
-    /// `use_mock_wasm = true` so the production cost-reporting path feeds
-    /// the detector. Test-only; see #4301.
-    ///
-    /// `allow(dead_code)`: consumed only by the `cfg(test)` governance
-    /// e2e module, so the lib-only build sees it as unused.
-    #[allow(dead_code)]
-    pub(crate) fn with_governance_config(
-        &mut self,
-        config: crate::contract::governance::GovernanceConfig,
-    ) -> &mut Self {
-        self.governance_config_override = Some(config.clone());
-        // `config_gateways` / `config_nodes` already ran during
-        // `SimNetwork::new()`, when `governance_config_override` was still
-        // `None`, so the builders captured `None`. Patch the already-built
-        // node/gateway configs here so the override actually reaches each
-        // node's `Ring::new` → `GovernanceManager`. Without this, the
-        // builders keep the production default (e.g. `min_samples = 30`)
-        // and the override is silently a no-op.
+    /// Override the Tier-0 (unsubscribed) hosted-contract count bound on every
+    /// node this network builds. When `hold_existing` is true, each node holds
+    /// its startup-seeded Tier-0 count through `STARTUP_SHRINK_GRACE` and then
+    /// paces down toward `cap` on each 60 s maintenance sweep, mirroring an
+    /// upgraded node restoring an over-bound set from storage.
+    pub fn with_tier0_count_cap(&mut self, cap: u64, hold_existing: bool) -> &mut Self {
+        self.tier0_count_cap_override = Some((cap, hold_existing));
         for (builder, _) in self.gateways.iter_mut() {
-            builder.config.governance_config_override = Some(config.clone());
+            builder.config.tier0_count_cap_override = Some((cap, hold_existing));
         }
         for (builder, _) in self.nodes.iter_mut() {
-            builder.config.governance_config_override = Some(config.clone());
+            builder.config.tier0_count_cap_override = Some((cap, hold_existing));
         }
         self
     }
 
-    /// Enable the placement-migration (`SubscribeHint`) cascade for this
-    /// simulation by lowering the version floor to
-    /// [`Self::SIM_MIGRATION_ENABLED_FLOOR`] (`(0,0,0)`) on every node.
-    ///
-    /// Migration is OFF by default in every `SimNetwork` (the per-node floor
-    /// defaults to the unreachable [`Self::SIM_MIGRATION_DISABLED_FLOOR`], so the
-    /// `SubscribeHint` gate never fires — see `new_inner` and #4601). This makes
-    /// the cascade genuinely opt-in: only a test that specifically exercises
-    /// migration calls this to force it ON regardless of build version; every
-    /// other sim is left untouched and cannot be perturbed by migration load.
-    /// Like `with_governance_config`, this patches the already-built node/gateway
-    /// configs (config_* ran during construction with the disabled default).
-    /// Make [`run_controlled_simulation`](Self::run_controlled_simulation) wait
+    /// Make `Self::run_controlled_simulation` wait
     /// for the ring to form before firing any scheduled operation: the
     /// controlled-event client blocks until at least `min_fraction` of this
     /// network's peers (gateways + nodes) have joined — registered a topology
@@ -3181,6 +3396,47 @@ impl SimNetwork {
         self
     }
 
+    /// Make `Self::run_controlled_simulation` wait, after any join barrier,
+    /// until every listed ring link exists (each node holds the other, by
+    /// public key, as a ring connection) before firing any scheduled
+    /// operation, polling once a virtual second. If `max_wait` passes first,
+    /// NO scheduled operation fires, and
+    /// [`ControlledSimulationResult::link_wait`] names the links still
+    /// missing. The caller must assert [`LinkWait::assert_formed`]: the run
+    /// itself still returns normally when the links never formed.
+    ///
+    /// For a test whose operation needs particular links in place: a join
+    /// barrier only counts peers with one ring connection.
+    pub fn wait_for_links_before_ops(
+        &mut self,
+        links: Vec<(NodeLabel, NodeLabel)>,
+        max_wait: Duration,
+    ) -> &mut Self {
+        self.wait_for_links_before_ops = Some((links, max_wait));
+        self
+    }
+
+    /// Make `Self::run_controlled_simulation` record every node's established
+    /// ring-connection count, read from its live Ring, at each of the given
+    /// virtual times since the start (`ControlledSimulationResult::
+    /// connection_count_probes`). End-of-run snapshots only show the final
+    /// state; probes let a test check a premise at a given moment (for
+    /// example that gateways were full before a join flood) or bound a peak.
+    /// Nodes shut down once the operations client finishes, so a probe due
+    /// after that is not recorded; a test can compare the number of probes
+    /// recorded with the number it asked for to tell whether the run lasted.
+    #[allow(dead_code)]
+    pub fn with_connection_count_probes(
+        &mut self,
+        at: impl IntoIterator<Item = Duration>,
+    ) -> &mut Self {
+        let mut at: Vec<Duration> = at.into_iter().collect();
+        at.sort();
+        at.dedup();
+        self.connection_count_probes = at;
+        self
+    }
+
     /// Override the delay the controlled-event client waits after triggering
     /// each scheduled *regular* operation (GET/PUT/etc.) before triggering the
     /// next. Default is a fixed 3s settle. Lower it for a test whose operations
@@ -3191,19 +3447,6 @@ impl SimNetwork {
     #[allow(dead_code)]
     pub fn with_controlled_op_interval(&mut self, interval: Duration) -> &mut Self {
         self.controlled_op_interval = Some(interval);
-        self
-    }
-
-    #[allow(dead_code)]
-    pub fn enable_placement_migration(&mut self) -> &mut Self {
-        let floor = Some(Self::SIM_MIGRATION_ENABLED_FLOOR);
-        self.subscribe_hint_floor_override = floor;
-        for (builder, _) in self.gateways.iter_mut() {
-            builder.config.subscribe_hint_floor_override = floor;
-        }
-        for (builder, _) in self.nodes.iter_mut() {
-            builder.config.subscribe_hint_floor_override = floor;
-        }
         self
     }
 
@@ -3218,8 +3461,7 @@ impl SimNetwork {
     /// historical behavior), so a key-routed GET to a non-hosting region still
     /// dead-ends — which the migration dead-end controls rely on. A test that
     /// exercises the consult opts in here. Patches the already-built
-    /// node/gateway configs, mirroring
-    /// [`enable_placement_migration`](Self::enable_placement_migration).
+    /// node/gateway configs.
     #[allow(dead_code)]
     pub fn enable_seeded_host_advertisements(&mut self) -> &mut Self {
         for (builder, _) in self.gateways.iter_mut() {
@@ -3227,33 +3469,6 @@ impl SimNetwork {
         }
         for (builder, _) in self.nodes.iter_mut() {
             builder.config.advertise_seeded_hosts = true;
-        }
-        self
-    }
-
-    /// Force the placement-migration (`SubscribeHint`) cascade OFF for this
-    /// simulation by pinning the per-node version floor to the unreachable
-    /// [`Self::SIM_MIGRATION_DISABLED_FLOOR`].
-    ///
-    /// The mirror of [`enable_placement_migration`](Self::enable_placement_migration).
-    /// Since #4601 the cascade is already OFF by default in every sim (the
-    /// per-node floor defaults to this same unreachable value), so this is now
-    /// belt-and-suspenders: it makes a test's "migration must stay off" premise
-    /// explicit at the call site. Calling it is harmless and recommended for
-    /// tests whose correctness depends on migration NOT running. Like
-    /// `enable_placement_migration`, this patches the already-built node/gateway
-    /// configs.
-    #[allow(dead_code)]
-    pub fn disable_placement_migration(&mut self) -> &mut Self {
-        // Unreachable floor: no real or simulated peer version reaches it, so
-        // `version_supports_subscribe_hint` always returns false → cascade off.
-        let floor = Some(Self::SIM_MIGRATION_DISABLED_FLOOR);
-        self.subscribe_hint_floor_override = floor;
-        for (builder, _) in self.gateways.iter_mut() {
-            builder.config.subscribe_hint_floor_override = floor;
-        }
-        for (builder, _) in self.nodes.iter_mut() {
-            builder.config.subscribe_hint_floor_override = floor;
         }
         self
     }
@@ -3267,10 +3482,8 @@ impl SimNetwork {
     /// [`Self::SIM_MIGRATION_DISABLED_FLOOR`] — see `new_inner`), so this
     /// makes the probe/dispatch cascade genuinely opt-in: only a test that
     /// specifically exercises it calls this to force it ON regardless of
-    /// build version; every other sim is left untouched. Mirrors
-    /// [`enable_placement_migration`](Self::enable_placement_migration) —
-    /// same sentinel floors, same patch-already-built-configs shape, distinct
-    /// override field (`summary_first_put_floor_override`).
+    /// build version; every other sim is left untouched. Patches already-built
+    /// configs via `summary_first_put_floor_override`.
     #[allow(dead_code)]
     pub fn enable_summary_first_put(&mut self) -> &mut Self {
         let floor = Some(Self::SIM_MIGRATION_ENABLED_FLOOR);
@@ -3307,35 +3520,30 @@ impl SimNetwork {
         self
     }
 
-    /// Opt this simulation into the version-carrying connection ack (#5161) by
-    /// pinning the per-node floor to the always-passing
+    /// Turn the version-carrying connection ack (#5161) on by pinning the
+    /// per-node floor to the always-passing
     /// [`Self::SIM_MIGRATION_ENABLED_FLOOR`], so a joiner learns the version of
-    /// the gateway (or ack-racing peer) it connects to.
-    ///
-    /// Genuinely opt-in, unlike
-    /// [`enable_hash_first_summaries`](Self::enable_hash_first_summaries) which
-    /// only restates a default. The reasoning is the fail-closed criterion this
-    /// codebase already applies: hash-first is opt-OUT because it changes only
-    /// the ENCODING of an exchange every sim already runs. This gate looks like
-    /// that from the inside — it changes only how one ack is encoded — but its
-    /// EFFECT is a cascade, because the version it teaches is the input to
-    /// every other `version_supports_*` gate. Turning it on network-wide makes
-    /// node->gateway links newly eligible for summary-first PUT probes and
-    /// hash-first digests in whatever sims have those enabled, which is exactly
-    /// the "piles load onto unrelated simulations" shape that
-    /// `subscribe_hint_floor_override` and `summary_first_put_floor_override`
-    /// default OFF to avoid. Measured, not assumed: defaulting it ON changed
-    /// the outcome of several unrelated sims.
-    ///
-    /// Note this leaves the sim suite pinned OFF even after the production
-    /// floor is reached, so sims and production diverge on this from 0.2.120
-    /// onwards. That is the deliberate trade — the alternative is every sim
-    /// silently changing behaviour at a release — and the coverage it costs is
-    /// bought back by `test_joiner_records_gateway_version_through_sim_handshake`
-    /// plus the transport-level tests in `connection_handler`.
+    /// the gateway (or ack-racing peer) it connects to. The default (the
+    /// production floor) passes it while this crate's version is at or above
+    /// that floor; this pins it on for a test that must not depend on the
+    /// floor.
     #[allow(dead_code)]
     pub fn enable_gateway_ack_version(&mut self) -> &mut Self {
-        let floor = Some(Self::SIM_MIGRATION_ENABLED_FLOOR);
+        self.set_gateway_ack_version_floor(Some(Self::SIM_MIGRATION_ENABLED_FLOOR))
+    }
+
+    /// Turn the version-carrying connection ack (#5161) off by pinning the
+    /// per-node floor out of reach ([`Self::SIM_MIGRATION_DISABLED_FLOOR`]): a
+    /// regular node then never learns its gateway's version, as before #5161,
+    /// so no version-gated feature runs on that link and no pair connects
+    /// natively. For a test of that behaviour only, with the reason at the
+    /// call site.
+    #[allow(dead_code)]
+    pub fn disable_gateway_ack_version(&mut self) -> &mut Self {
+        self.set_gateway_ack_version_floor(Some(Self::SIM_MIGRATION_DISABLED_FLOOR))
+    }
+
+    fn set_gateway_ack_version_floor(&mut self, floor: Option<(u8, u8, u16)>) -> &mut Self {
         self.ack_version_floor_override = floor;
         for (builder, _) in self.gateways.iter_mut() {
             builder.config.ack_version_floor_override = floor;
@@ -3430,11 +3638,11 @@ impl SimNetwork {
     /// Note the override is per-node (`builder.config`), so a genuinely MIXED
     /// simulation — one peer at the floor, one below — is constructible by
     /// setting the two builders differently rather than using this helper,
-    /// which sets every node uniformly. No such test exists yet; the mixed
-    /// case that IS covered today is incidental rather than constructed: unless
-    /// a sim calls [`enable_gateway_ack_version`](Self::enable_gateway_ack_version),
-    /// a regular node never learns its gateway's version, so every gateway link
-    /// already runs digests one way and full bytes the other.
+    /// which sets every node uniformly. No such test exists yet. A sim that
+    /// calls [`disable_gateway_ack_version`](Self::disable_gateway_ack_version)
+    /// gets a one-sided version of it: a regular node never learns its
+    /// gateway's version, so every gateway link runs digests one way and full
+    /// bytes the other. Default sims no longer do (the ack is on).
     #[allow(dead_code)]
     pub fn disable_hash_first_summaries(&mut self) -> &mut Self {
         let floor = Some(Self::SIM_MIGRATION_DISABLED_FLOOR);
@@ -3452,11 +3660,9 @@ impl SimNetwork {
     /// per-node probe version floor to the unreachable
     /// [`Self::SIM_MIGRATION_DISABLED_FLOOR`].
     ///
-    /// The mirror of [`enable_summary_first_put`](Self::enable_summary_first_put),
-    /// following [`disable_placement_migration`](Self::disable_placement_migration)'s
-    /// belt-and-suspenders rationale: the cascade is already OFF by default in
-    /// every sim, so this just makes a test's "summary-first PUT must stay
-    /// off" premise explicit at the call site.
+    /// The mirror of [`enable_summary_first_put`](Self::enable_summary_first_put):
+    /// the cascade is already OFF by default in every sim, so this just makes a
+    /// test's "summary-first PUT must stay off" premise explicit at the call site.
     #[allow(dead_code)]
     pub fn disable_summary_first_put(&mut self) -> &mut Self {
         let floor = Some(Self::SIM_MIGRATION_DISABLED_FLOOR);
@@ -3517,7 +3723,8 @@ impl SimNetwork {
     /// Only the ring `Connection`/`Location` state is injected (via
     /// [`Ring::add_connection`](crate::ring::Ring::add_connection) at node
     /// startup). The underlying transport connection is materialized lazily on
-    /// first send, and each subscriber's interest/subscription is registered
+    /// first send (until then the entry is marked preseeded, so the ghost
+    /// sweep of #6666 leaves it), and each subscriber's interest/subscription is registered
     /// organically when it runs its real `Subscribe` op (which now routes
     /// directly to the host over the injected connection). So the genuine
     /// subscribe + interest + broadcast machinery is exercised unchanged; only
@@ -3626,17 +3833,14 @@ impl SimNetwork {
     /// sim.advance_virtual_time();
     /// ```
     pub fn with_fault_injection(&mut self, config: FaultConfig) {
-        use crate::node::network_bridge::{FaultInjectorState, set_fault_injector};
+        use crate::node::network_bridge::FaultInjectorState;
         // Use a derived seed for fault injection to maintain determinism
         let fault_seed = self.seed.wrapping_add(0xFA01_7777);
         // Always use VirtualTime for deterministic behavior
         let state = FaultInjectorState::new(self.with_quic_datagram_drops(config), fault_seed)
             .with_virtual_time(self.virtual_time.clone());
         let state = self.carry_quic_datagram_cuts(state);
-        set_fault_injector(
-            &self.name,
-            Some(std::sync::Arc::new(std::sync::Mutex::new(state))),
-        );
+        self.install_fault_injector(state);
     }
 
     /// `config` with every QUIC datagram drop rule this network holds:
@@ -3680,15 +3884,12 @@ impl SimNetwork {
         config: FaultConfig,
         virtual_time: VirtualTime,
     ) {
-        use crate::node::network_bridge::{FaultInjectorState, set_fault_injector};
+        use crate::node::network_bridge::FaultInjectorState;
         let fault_seed = self.seed.wrapping_add(0xFA01_7777);
         let state = FaultInjectorState::new(self.with_quic_datagram_drops(config), fault_seed)
             .with_virtual_time(virtual_time);
         let state = self.carry_quic_datagram_cuts(state);
-        set_fault_injector(
-            &self.name,
-            Some(std::sync::Arc::new(std::sync::Mutex::new(state))),
-        );
+        self.install_fault_injector(state);
     }
 
     /// Advances virtual time and delivers pending messages.
@@ -4042,6 +4243,38 @@ impl SimNetwork {
             .map(|cm| cm.connection_count())
     }
 
+    /// Add a ring entry at `addr` to `label`'s ring with no transport behind
+    /// it, under a fresh key, as an upstream skew leaves one (#6666). Returns
+    /// whether the ring holds it afterwards.
+    pub fn add_ring_entry_without_transport(&self, label: &NodeLabel, addr: SocketAddr) -> bool {
+        self.connection_managers.get(label).is_some_and(|cm| {
+            cm.add_connection(
+                Location::from_address(&addr),
+                addr,
+                crate::transport::TransportKeypair::new().public().clone(),
+                false,
+            );
+            cm.is_in_ring(addr)
+        })
+    }
+
+    /// Mark `label`'s ring entry at `addr` as preseeded, so the ghost sweep
+    /// leaves it (a control for a test that injects one).
+    #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+    pub fn mark_ring_entry_preseeded(&self, label: &NodeLabel, addr: SocketAddr) -> bool {
+        self.connection_managers.get(label).is_some_and(|cm| {
+            cm.mark_preseeded(addr);
+            cm.is_preseeded(addr)
+        })
+    }
+
+    /// Whether `label`'s ring holds an entry at exactly `addr`.
+    pub fn ring_holds(&self, label: &NodeLabel, addr: SocketAddr) -> bool {
+        self.connection_managers
+            .get(label)
+            .is_some_and(|cm| cm.is_in_ring(addr))
+    }
+
     /// Returns the number of pending reservations (including stale ones) for a node.
     pub fn reserved_connections_count(&self, label: &NodeLabel) -> Option<usize> {
         self.connection_managers
@@ -4103,8 +4336,13 @@ impl SimNetwork {
         let mut configs = Vec::with_capacity(num.into());
         for node_no in 0..num.into() {
             let label = NodeLabel::gateway(&self.name, node_no);
-            // Use deterministic port for simulation instead of querying system
-            let port = self.allocate_deterministic_port(node_no);
+            // Use an explicit per-gateway port when the test requested specific
+            // ring locations (see `new_with_peer_locations`); otherwise the
+            // deterministic derived port.
+            let port = match &self.gateway_port_override {
+                Some(ports) => ports[node_no],
+                None => self.allocate_deterministic_port(node_no),
+            };
             let keypair = crate::transport::TransportKeypair::new();
             let ip = self.sim_ip(node_no);
             let addr: SocketAddr = (ip, port).into();
@@ -4128,6 +4366,11 @@ impl SimNetwork {
                     // change of the node default does not move simulations.
                     transport_quic: Some(crate::transport::quic::QuicMode::PREFER.to_string()),
                     quic_data_percent: Some("100".to_string()),
+                    // Pin uncapped in simulations unless a test opts in via
+                    // `with_node_total_bandwidth_limit`, so UDP-only sims
+                    // (`with_transport_quic("off")`, where EgressCap uses RealTime)
+                    // and throughput sims are unaffected by the production peer default (#6045).
+                    total_bandwidth_limit: Some(0),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -4136,8 +4379,6 @@ impl SimNetwork {
             let mut config = NodeConfig::new(config_args.build().await.unwrap())
                 .await
                 .unwrap();
-            config.governance_config_override = self.governance_config_override.clone();
-            config.subscribe_hint_floor_override = self.subscribe_hint_floor_override;
             config.summary_first_put_floor_override = self.summary_first_put_floor_override;
             config.hash_first_summaries_floor_override = self.hash_first_summaries_floor_override;
             config.ack_version_floor_override = self.ack_version_floor_override;
@@ -4150,10 +4391,14 @@ impl SimNetwork {
             if let Some(budget) = self.hosting_budget_override {
                 std::sync::Arc::make_mut(&mut config.config).max_hosting_storage = budget;
             }
+            config.tier0_count_cap_override = self.tier0_count_cap_override;
             if let Some(budget) = self.transient_budget_override {
                 config.transient_budget = budget;
             }
             config.connect_backoff_base = self.connect_backoff_base_override;
+            if let Some(interval) = self.gateway_version_probe_interval_override {
+                config.gateway_version_probe_interval = Some(interval);
+            }
             // Pinned to the release's own shares, like the QUIC mode and data
             // share above: a default simulation runs the native connect
             // configuration production runs. Pinned to the constants (not left
@@ -4252,6 +4497,11 @@ impl SimNetwork {
                     // change of the node default does not move simulations.
                     transport_quic: Some(crate::transport::quic::QuicMode::PREFER.to_string()),
                     quic_data_percent: Some("100".to_string()),
+                    // Pin uncapped in simulations unless a test opts in via
+                    // `with_node_total_bandwidth_limit`, so UDP-only sims
+                    // (`with_transport_quic("off")`, where EgressCap uses RealTime)
+                    // and throughput sims are unaffected by the production peer default (#6045).
+                    total_bandwidth_limit: Some(0),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -4259,8 +4509,6 @@ impl SimNetwork {
             let mut config = NodeConfig::new(config_args.build().await.unwrap())
                 .await
                 .unwrap();
-            config.governance_config_override = self.governance_config_override.clone();
-            config.subscribe_hint_floor_override = self.subscribe_hint_floor_override;
             config.summary_first_put_floor_override = self.summary_first_put_floor_override;
             config.hash_first_summaries_floor_override = self.hash_first_summaries_floor_override;
             config.ack_version_floor_override = self.ack_version_floor_override;
@@ -4273,10 +4521,14 @@ impl SimNetwork {
             if let Some(budget) = self.hosting_budget_override {
                 std::sync::Arc::make_mut(&mut config.config).max_hosting_storage = budget;
             }
+            config.tier0_count_cap_override = self.tier0_count_cap_override;
             if let Some(budget) = self.transient_budget_override {
                 config.transient_budget = budget;
             }
             config.connect_backoff_base = self.connect_backoff_base_override;
+            if let Some(interval) = self.gateway_version_probe_interval_override {
+                config.gateway_version_probe_interval = Some(interval);
+            }
             // Pinned like the gateway site above: the release's native shares.
             config.native_connect_override = Some(SIM_NATIVE_CONNECT_PERCENT);
             config.native_gateway_join_override = Some(SIM_NATIVE_GATEWAY_JOIN_PERCENT);
@@ -4286,16 +4538,18 @@ impl SimNetwork {
                 ..
             } in &gateways
             {
-                // Unmarked, as in today's published index: a default joiner
-                // joins the gateway over UDP. `with_marked_gateways` marks
-                // them.
+                // Marked by default (`SIM_GATEWAYS_MARKED_NATIVE`): a default
+                // joiner tries a native gateway join first.
+                // `with_unmarked_gateways` runs today's published index, which
+                // marks no gateway.
                 config.add_gateway(
                     InitPeerNode::new(peer_key_location.clone(), *location)
                         .with_native(SIM_GATEWAYS_MARKED_NATIVE),
                 );
             }
             // Use an explicit per-node port when the test requested specific
-            // ring locations (see `new_with_node_locations`); otherwise the
+            // ring locations (see `new_with_node_locations` /
+            // `new_with_peer_locations`); otherwise the
             // deterministic derived port. Either way location is computed from
             // the address below, so it stays consistent with what other peers
             // compute from this peer's address.
@@ -4372,7 +4626,7 @@ impl SimNetwork {
         let mut peers = vec![];
 
         // Phase 1: Start all gateways first and collect their addresses
-        let gateways: Vec<_> = self.gateways.drain(..).collect();
+        let gateways: Vec<_> = std::mem::take(&mut self.gateways);
         let mut gateway_addrs = Vec::with_capacity(gateways.len());
 
         for (mut node, config) in gateways {
@@ -4496,7 +4750,7 @@ impl SimNetwork {
         }
 
         // Phase 3: Start all regular nodes
-        let nodes: Vec<_> = self.nodes.drain(..).collect();
+        let nodes: Vec<_> = std::mem::take(&mut self.nodes);
         for (mut node, label) in nodes {
             // Get node address from tracked addresses
             let node_addr = self
@@ -4637,7 +4891,7 @@ impl SimNetwork {
         }
 
         // Phase 1: Start all gateways first and collect their addresses
-        let gateways: Vec<_> = self.gateways.drain(..).collect();
+        let gateways: Vec<_> = std::mem::take(&mut self.gateways);
         let mut gateway_addrs = Vec::with_capacity(gateways.len());
 
         for (node, config) in gateways {
@@ -5146,8 +5400,8 @@ impl SimNetwork {
     }
 
     /// Handle to every node's state store, populated by
-    /// [`Self::run_simulation`], [`Self::run_controlled_simulation`] and
-    /// [`Self::run_simulation_direct`]. Take it before the run (the run
+    /// `Self::run_simulation`, `Self::run_controlled_simulation`, and
+    /// `Self::run_simulation_direct`. Take it before the run (the run
     /// consumes the network) and pass it to
     /// [`check_convergence_from_logs_and_state`].
     pub fn final_state_handle(&self) -> FinalStateHandle {
@@ -5680,11 +5934,12 @@ impl SimNetwork {
     /// # Returns
     /// * `Ok(OperationSummary)` - If all operations completed
     /// * `Err(OperationSummary)` - If timeout reached with pending operations
+    ///   (boxed: the summary is large and this is the cold path)
     pub async fn await_operation_completion(
         &self,
         timeout: Duration,
         poll_interval: Duration,
-    ) -> Result<OperationSummary, OperationSummary> {
+    ) -> Result<OperationSummary, Box<OperationSummary>> {
         // Use tokio::time::Instant for deterministic behavior in simulation
         let start = tokio::time::Instant::now();
 
@@ -5703,7 +5958,7 @@ impl SimNetwork {
                     completed,
                     pending.saturating_sub(completed)
                 );
-                return Err(summary);
+                return Err(Box::new(summary));
             }
 
             tokio::time::sleep(poll_interval).await;
@@ -5841,6 +6096,7 @@ impl SimNetwork {
     /// - Reproducing bugs
     /// - Property-based testing
     /// - CI reliability
+    #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
     pub fn run_simulation<R, F, Fut>(
         mut self,
         seed: u64,
@@ -5886,7 +6142,7 @@ impl SimNetwork {
         // Register all gateways as Turmoil hosts
         // Turmoil's sim.host requires Fn (can be called multiple times),
         // so we wrap non-Clone values in Arc<Mutex<Option<T>>> and take them on first call
-        let gateways: Vec<_> = self.gateways.drain(..).collect();
+        let gateways: Vec<_> = std::mem::take(&mut self.gateways);
         for (node, config) in gateways {
             let label = config.label.clone();
             let host_name = label.to_string();
@@ -5955,7 +6211,7 @@ impl SimNetwork {
         }
 
         // Register all regular nodes as Turmoil hosts
-        let nodes: Vec<_> = self.nodes.drain(..).collect();
+        let nodes: Vec<_> = std::mem::take(&mut self.nodes);
         for (node, label) in nodes {
             let host_name = label.to_string();
             let receiver_ch = self.receiver_ch.clone();
@@ -6131,12 +6387,6 @@ impl SimNetwork {
 
         // Save network name for topology retrieval after simulation
         let network_name = self.name.clone();
-
-        // Make `SimOperation::CrashNode` a REAL crash: DROP every packet
-        // to/from a crashed node of this network. Without this, a "crashed"
-        // node kept exchanging packets and piece-F crash tests were
-        // false-green (#4642 piece F).
-        self.enable_fault_drop_enforcement();
 
         // Build Turmoil simulation with seeded RNG for deterministic execution
         let mut sim = turmoil::Builder::new()
@@ -6363,7 +6613,7 @@ impl SimNetwork {
         let use_mock_wasm = self.use_mock_wasm;
 
         // Register all gateways as Turmoil hosts
-        let gateways: Vec<_> = self.gateways.drain(..).collect();
+        let gateways: Vec<_> = std::mem::take(&mut self.gateways);
         for (mut node, config) in gateways {
             let label = config.label.clone();
             let host_name = label.to_string();
@@ -6409,6 +6659,11 @@ impl SimNetwork {
             let shared_storage = Arc::new(Mutex::new(Some(shared_storage)));
             let contract_stores = contract_stores.clone();
             let label_for_closure = label.clone();
+            let start_delay = self
+                .node_start_delays
+                .get(&label)
+                .copied()
+                .unwrap_or(Duration::ZERO);
 
             sim.host(host_name, move || {
                 let node = node.clone();
@@ -6419,6 +6674,9 @@ impl SimNetwork {
                 let label = label_for_closure.clone();
 
                 async move {
+                    if !start_delay.is_zero() {
+                        tokio::time::sleep(start_delay).await;
+                    }
                     let node = node
                         .lock()
                         .unwrap()
@@ -6461,7 +6719,7 @@ impl SimNetwork {
         }
 
         // Register all regular nodes as Turmoil hosts
-        let nodes: Vec<_> = self.nodes.drain(..).collect();
+        let nodes: Vec<_> = std::mem::take(&mut self.nodes);
         for (mut node, label) in nodes {
             let host_name = label.to_string();
             let receiver_ch = self.receiver_ch.clone();
@@ -6506,6 +6764,11 @@ impl SimNetwork {
             let shared_storage = Arc::new(Mutex::new(Some(shared_storage)));
             let contract_stores = contract_stores.clone();
             let label_for_closure = label.clone();
+            let start_delay = self
+                .node_start_delays
+                .get(&label)
+                .copied()
+                .unwrap_or(Duration::ZERO);
 
             sim.host(host_name, move || {
                 let node = node.clone();
@@ -6516,6 +6779,9 @@ impl SimNetwork {
                 let label = label_for_closure.clone();
 
                 async move {
+                    if !start_delay.is_zero() {
+                        tokio::time::sleep(start_delay).await;
+                    }
                     let node = node
                         .lock()
                         .unwrap()
@@ -6604,6 +6870,9 @@ impl SimNetwork {
         // `wait_for_join_convergence_before_ops`). Captured by value into the
         // client closure.
         let wait_for_join_before_ops = self.wait_for_join_before_ops;
+        let wait_for_links_before_ops = self.wait_for_links_before_ops.clone();
+        let link_record: Arc<std::sync::Mutex<Option<LinkWait>>> = Default::default();
+        let link_record_client = link_record.clone();
         let total_peers_expected = self.number_of_nodes + self.number_of_gateways;
         // Delay between triggering successive regular operations (default 3s).
         let controlled_op_interval = self
@@ -6627,8 +6896,47 @@ impl SimNetwork {
         let join_record: Arc<std::sync::Mutex<Option<JoinConvergence>>> = Default::default();
         let join_record_client = join_record.clone();
 
+        // Optional connection-count probes (see `with_connection_count_probes`).
+        // Registered only when asked for, so other runs keep their timing.
+        let probe_record: Arc<std::sync::Mutex<Vec<ConnectionCountProbe>>> = Default::default();
+        // Dropped when the operations client below finishes (on any path),
+        // which stops the probes: nodes shut down after that. Stopping then
+        // also ends the run, so `node_connection_count` reads the Rings as
+        // they were when the operations finished.
+        let (probe_stop, mut probe_stopped) = tokio::sync::oneshot::channel::<()>();
+        if !self.connection_count_probes.is_empty() {
+            let probe_times = self.connection_count_probes.clone();
+            let probe_rings = self.shared_rings.clone();
+            let probe_record_client = probe_record.clone();
+            sim.client("connection-count-probe", async move {
+                let start = tokio::time::Instant::now();
+                for at in probe_times {
+                    // `biased`: on a tie the stop wins, deterministically.
+                    tokio::select! {
+                        biased;
+                        _ = &mut probe_stopped => break,
+                        _ = tokio::time::sleep_until(start + at) => {}
+                    }
+                    let counts = probe_rings
+                        .iter()
+                        .filter_map(|(label, slot)| {
+                            slot.lock().as_ref().map(|ring| {
+                                (label.clone(), ring.connection_manager.connection_count())
+                            })
+                        })
+                        .collect();
+                    probe_record_client
+                        .lock()
+                        .unwrap()
+                        .push(ConnectionCountProbe { at, counts });
+                }
+                Ok(())
+            });
+        }
+
         // Register the test client that triggers controlled events
         sim.client("test", async move {
+            let _probe_stop = probe_stop;
             // Give nodes time to start and establish connections
             tokio::time::sleep(Duration::from_secs(3)).await;
 
@@ -6687,6 +6995,59 @@ impl SimNetwork {
                     }
                     tokio::time::sleep(poll_interval).await;
                     waited += poll_interval;
+                }
+            }
+
+            // Optional link barrier: every listed link must exist before any
+            // operation fires. If the bound passes first, no operation fires.
+            if let Some((links, max_wait)) = wait_for_links_before_ops {
+                // A link exists when each end holds the other as a ring
+                // connection, matched by public key so another peer at the
+                // same location cannot stand in for it.
+                let missing_links = || -> Vec<(NodeLabel, NodeLabel)> {
+                    let ring = |label: &NodeLabel| {
+                        rings_for_client
+                            .get(label)
+                            .and_then(|slot| slot.lock().clone())
+                    };
+                    let holds = |holder: &crate::ring::Ring, peer: &crate::ring::Ring| {
+                        let key = peer.connection_manager.own_location().pub_key().clone();
+                        holder
+                            .connection_manager
+                            .get_connections_by_location()
+                            .values()
+                            .flatten()
+                            .any(|conn| *conn.location.pub_key() == key)
+                    };
+                    links
+                        .iter()
+                        .filter(|(a, b)| {
+                            !matches!(
+                                (ring(a), ring(b)),
+                                (Some(ra), Some(rb)) if holds(&ra, &rb) && holds(&rb, &ra)
+                            )
+                        })
+                        .cloned()
+                        .collect()
+                };
+                let mut waited = Duration::ZERO;
+                loop {
+                    let missing = missing_links();
+                    if missing.is_empty() || waited >= max_wait {
+                        let formed = missing.is_empty();
+                        tracing::info!(
+                            waited_secs = waited.as_secs(),
+                            ?missing,
+                            "controlled sim: link barrier ended"
+                        );
+                        *link_record_client.lock().unwrap() = Some(LinkWait { waited, missing });
+                        if !formed {
+                            return Ok(());
+                        }
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    waited += Duration::from_secs(1);
                 }
             }
 
@@ -6872,6 +7233,8 @@ impl SimNetwork {
             summarize_wasm_calls,
             zombie_sweep_observations,
             join_convergence: *join_record.lock().unwrap(),
+            link_wait: link_record.lock().unwrap().clone(),
+            connection_count_probes: std::mem::take(&mut *probe_record.lock().unwrap()),
         }
     }
 
@@ -6920,7 +7283,7 @@ impl SimNetwork {
         let total_peer_num = self.gateways.len() + self.nodes.len();
 
         // Register all gateways as Turmoil hosts
-        let gateways: Vec<_> = self.gateways.drain(..).collect();
+        let gateways: Vec<_> = std::mem::take(&mut self.gateways);
         for (node, config) in gateways {
             let label = config.label.clone();
             let host_name = label.to_string();
@@ -6987,7 +7350,7 @@ impl SimNetwork {
         }
 
         // Register all regular nodes as Turmoil hosts
-        let nodes: Vec<_> = self.nodes.drain(..).collect();
+        let nodes: Vec<_> = std::mem::take(&mut self.nodes);
         for (node, label) in nodes {
             let host_name = label.to_string();
             let receiver_ch = self.receiver_ch.clone();
@@ -7164,24 +7527,6 @@ impl SimNetwork {
 
         set_current_network_name(&self.name);
 
-        // Make direct-runner ChurnConfig crashes REAL packet drops (#4694).
-        //
-        // The chaos driver below marks nodes crashed in this network's fault
-        // injector, but a crash only drops packets if this network's
-        // packet-delivery callback is installed AND it opted in via
-        // `enforce_fault_drops`. Neither happened on the direct runner, so churn
-        // faults were inert: a "crashed" node kept exchanging packets and every
-        // near-K churn / partition validation on this runner was false-green
-        // (#4694; blocker for the demand-driven-hosting release-2 gate, #4642).
-        //
-        // Gated on `churn_config.is_some()` so non-churn direct-runner tests are
-        // byte-for-byte unchanged (the callback is inert unless a node is
-        // actually crashed/partitioned, but gating keeps the change surgical and
-        // makes the wiring impossible to miss when churn IS configured).
-        if self.churn_config.is_some() {
-            self.enable_fault_drop_enforcement();
-        }
-
         // Single-threaded runtime with paused time for deterministic execution
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -7225,7 +7570,7 @@ impl SimNetwork {
             // Spawn gateway nodes
             let mut node_handles = Vec::new();
 
-            let gateways: Vec<_> = self.gateways.drain(..).collect();
+            let gateways: Vec<_> = std::mem::take(&mut self.gateways);
             for (node, config) in gateways {
                 let label = config.label.clone();
                 let receiver_ch = self.receiver_ch.clone();
@@ -7280,7 +7625,7 @@ impl SimNetwork {
             }
 
             // Spawn regular nodes with staggered start
-            let nodes: Vec<_> = self.nodes.drain(..).collect();
+            let nodes: Vec<_> = std::mem::take(&mut self.nodes);
             for (i, (node, label)) in nodes.into_iter().enumerate() {
                 let receiver_ch = self.receiver_ch.clone();
                 let addr = *self.node_addresses.get(&label).expect("node address");
@@ -7967,6 +8312,48 @@ impl Drop for SimNetwork {
             set_packet_delivery_callback, set_queue_packet_callback,
         };
 
+        // Report what the network's faults actually did, so a simulation's log
+        // shows whether its injected crashes, partitions and loss applied.
+        if let Some(injector) = crate::node::network_bridge::get_fault_injector(&self.name) {
+            // A panic elsewhere may have poisoned the lock; this only reads
+            // counters, and a second panic during unwinding would abort the
+            // process and lose the first panic's message.
+            let stats = injector
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .stats
+                .clone();
+            // The counters belong to the live injector only: every install
+            // (`with_fault_injection`, `clear_fault_injection`) or outside
+            // replacement starts them at zero, so a zero here can mean the
+            // fault was cleared, not that it was inert.
+            let counters_since = if !std::ptr::eq(
+                std::sync::Arc::as_ptr(&injector),
+                self.installed_fault_injector.as_ptr(),
+            ) {
+                "an injector replaced outside SimNetwork (set_fault_injector)"
+            } else if self.fault_injector_installs > 1 {
+                "the last injector install (with_fault_injection or clear_fault_injection), \
+                 which reset them"
+            } else {
+                "network creation"
+            };
+            tracing::info!(
+                network = %self.name,
+                counters_since,
+                injector_installs = self.fault_injector_installs,
+                datagrams_seen = stats.messages_sent,
+                dropped_crash = stats.messages_dropped_crash,
+                dropped_partition = stats.messages_dropped_partition,
+                dropped_loss = stats.messages_dropped_loss,
+                dropped_quic_datagram = stats.messages_dropped_quic_datagram,
+                dropped_node_loss = stats.messages_dropped_node_loss,
+                delayed_by_latency = stats.messages_queued,
+                mean_latency_ms = stats.average_latency().as_millis(),
+                "Simulation fault injection totals"
+            );
+        }
+
         // Per-network cleanup (safe for parallel tests)
         set_fault_injector(&self.name, None);
         unregister_network_time_source(&self.name);
@@ -8216,7 +8603,7 @@ pub async fn check_convergence_from_logs(
     }
 }
 
-/// Every node's state store from a [`SimNetwork::run_simulation`] run, keyed
+/// Every node's state store from a `SimNetwork::run_simulation` run, keyed
 /// by the node's address (the same address its event-log entries carry).
 ///
 /// Exists because the log alone cannot say what a node holds at the end. A
@@ -8247,6 +8634,7 @@ impl FinalStateHandle {
     /// Register a node's store under the address its event-log entries carry.
     /// Callers index `node_addresses` directly, so a node with no address
     /// panics instead of being silently left out of the state-based check.
+    #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
     fn register(&self, addr: &SocketAddr, storage: &crate::wasm_runtime::MockStateStorage) {
         self.0
             .lock()
@@ -8349,6 +8737,34 @@ use crate::contract::OperationMode;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `LinkWait::assert_formed` passes when every link formed and, when any
+    /// did not, panics naming each missing link and the time waited.
+    #[test]
+    fn link_wait_assert_formed_names_every_missing_link() {
+        LinkWait {
+            waited: Duration::from_secs(3),
+            missing: Vec::new(),
+        }
+        .assert_formed();
+
+        let a = NodeLabel::node("lw", 1);
+        let b = NodeLabel::node("lw", 2);
+        let gw = NodeLabel::gateway("lw", 0);
+        let wait = LinkWait {
+            waited: Duration::from_secs(7),
+            missing: vec![(a.clone(), b.clone()), (gw.clone(), a.clone())],
+        };
+        let panic = std::panic::catch_unwind(|| wait.assert_formed())
+            .expect_err("missing links must panic");
+        let message = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+        for expected in [format!("{a} <-> {b}"), format!("{gw} <-> {a}"), "7s".into()] {
+            assert!(
+                message.contains(&expected),
+                "the panic names {expected}: {message}"
+            );
+        }
+    }
 
     /// A label's role is the segment before its id, whatever the network is
     /// called: a network name containing "-gateway-" or "-node-" makes no
@@ -8544,6 +8960,74 @@ mod tests {
         }
     }
 
+    /// `with_connection_count_probes` records each probe in time order
+    /// (whatever order they were given in), leaves out a node that has not
+    /// started yet, and records nothing after the operations client is done
+    /// (nodes shut down then) without holding the run open.
+    #[test]
+    fn connection_count_probes_record_in_order_and_skip_unstarted_nodes() {
+        const SEED: u64 = 0xF15A_7E00_0002;
+        const NAME: &str = "connection-count-probes";
+        let gateway = NodeLabel::gateway(NAME, 0);
+        let late = NodeLabel::node(NAME, 2);
+        let mut sim = small_sim(NAME, SEED);
+        sim.with_node_start_delay(late.clone(), Duration::from_secs(20));
+        // Unsorted on purpose. With no operations the client finishes at
+        // about 43 s (3 s warmup, 40 s post-operations wait), so the 55 s
+        // probe must be dropped.
+        sim.with_connection_count_probes([
+            Duration::from_secs(35),
+            Duration::from_secs(55),
+            Duration::from_secs(10),
+            Duration::from_secs(35),
+        ]);
+        let result = sim.run_controlled_simulation(
+            SEED,
+            Vec::new(),
+            Duration::from_secs(120),
+            Duration::from_secs(40),
+        );
+        assert!(
+            result.turmoil_result.is_ok(),
+            "run_controlled_simulation failed: {:?}",
+            result.turmoil_result.err()
+        );
+        let probes = &result.connection_count_probes;
+        let at: Vec<Duration> = probes.iter().map(|p| p.at).collect();
+        assert_eq!(
+            at,
+            [Duration::from_secs(10), Duration::from_secs(35)],
+            "probes during the run must fire once each, in time order, and none after it"
+        );
+        assert!(
+            !probes[0].counts.contains_key(&late),
+            "a node delayed to 20 s must be absent at 10 s: {:?}",
+            probes[0].counts
+        );
+        assert!(
+            probes[0].counts.contains_key(&gateway),
+            "a started node must be present at 10 s: {:?}",
+            probes[0].counts
+        );
+        assert!(
+            probes[1].counts.get(&late).is_some_and(|&n| n >= 1),
+            "the delayed node must have joined by 35 s: {:?}",
+            probes[1].counts
+        );
+        for label in [&gateway, &late] {
+            assert!(
+                result.node_connection_count(label).is_some_and(|n| n >= 1),
+                "{label} must end the run connected: {:?}",
+                result.node_connection_count(label)
+            );
+        }
+        assert_eq!(
+            result.node_connection_count(&NodeLabel::node(NAME, 99)),
+            None,
+            "an unknown node has no Ring"
+        );
+    }
+
     #[test]
     fn run_controlled_simulation_registers_every_node_store() {
         const SEED: u64 = 0xF15A_7E00_0001;
@@ -8580,6 +9064,10 @@ mod tests {
             result.turmoil_result.err()
         );
         assert_every_node_registered("run_controlled_simulation", &finals, &addrs);
+        assert!(
+            result.connection_count_probes.is_empty(),
+            "no probes were asked for, so none may be recorded"
+        );
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -8601,6 +9089,596 @@ mod tests {
             sim.run_simulation_direct::<rand::rngs::SmallRng>(SEED, 1, 1, Duration::from_secs(1));
         assert!(result.is_ok(), "run_simulation_direct failed: {result:?}");
         assert_every_node_registered("run_simulation_direct", &finals, &addrs);
+    }
+
+    /// Which runner a fault-enforcement guard drives.
+    #[derive(Clone, Copy, Debug)]
+    enum GuardRunner {
+        Turmoil,
+        Controlled,
+        Fdev,
+        Direct,
+        DirectChurn,
+    }
+
+    /// Which fault a guard sets on node 2 of a 1-gateway, 2-node network.
+    #[derive(Clone, Copy, Debug)]
+    enum GuardFault {
+        /// Node 2 crashed through `SimNetwork::crash_node`.
+        Crash,
+        /// Node 2 partitioned from the gateway and node 1, from time zero.
+        Partition,
+        /// The same partition, starting at `LATE_PARTITION_START` of virtual
+        /// time and healing 30 s later. A runner whose VirtualTime never
+        /// reaches the injector stays before the start and drops nothing.
+        LatePartition,
+        /// `message_loss_rate` 0.2 on every datagram.
+        Loss,
+        /// `latency_range` 20..40 ms on every datagram.
+        Latency,
+    }
+
+    /// How a guard sets up its network before the run.
+    #[derive(Clone, Copy, Debug)]
+    struct GuardSetup {
+        runner: GuardRunner,
+        fault: GuardFault,
+        /// Run the nodes on legacy UDP (`transport-quic = off`) instead of QUIC.
+        legacy_udp: bool,
+        /// Replace the injector `SimNetwork::new` installed before the fault
+        /// is set, so the delivery callback must read the network's CURRENT
+        /// injector. `Partition`, `Loss` and `Latency` always replace it
+        /// (`with_fault_injection`).
+        replace_injector: bool,
+    }
+
+    impl GuardSetup {
+        fn new(runner: GuardRunner, fault: GuardFault) -> Self {
+            Self {
+                runner,
+                fault,
+                legacy_udp: false,
+                replace_injector: false,
+            }
+        }
+    }
+
+    /// What a guard run produced.
+    struct GuardOutcome {
+        /// The fault injector's stats after the run.
+        stats: crate::node::network_bridge::NetworkStats,
+        /// `Connected` events the gateway logged for a peer other than node 2.
+        /// The gateway logs a joiner it accepts before it knows the joiner's
+        /// address (`connected` has no address), so an unknown address counts.
+        /// Under `Crash` and `Partition` every datagram of node 2 is dropped,
+        /// so such a joiner can only be node 1, the node no fault touches.
+        gateway_accepted: usize,
+        /// Every `Connected` (this, connected) pair logged, by label, for the
+        /// failure message.
+        connected_pairs: Vec<(String, String)>,
+    }
+
+    /// Runs a 1-gateway, 2-node network on `setup.runner` with `setup.fault`
+    /// set before the run, and returns the fault injector's stats and the
+    /// connections the untouched pair (gateway, node 1) logged.
+    ///
+    /// The stats come from an `Arc` of the injector taken before the run:
+    /// `SimNetwork::drop` removes the injector from the registry, but the
+    /// `Arc` keeps it.
+    /// When `GuardFault::LatePartition` starts. Node 2 still exchanges
+    /// datagrams with the others after this (it joins and keeps its links),
+    /// so a runner that moves the injector's VirtualTime past it records
+    /// partition drops.
+    const LATE_PARTITION_START: Duration = Duration::from_millis(500);
+
+    /// The (this, connected) addresses of every `Connected` event logged so far.
+    async fn connected_addrs(
+        logs: &Arc<tokio::sync::Mutex<Vec<crate::tracing::NetLogMessage>>>,
+    ) -> Vec<(Option<SocketAddr>, Option<SocketAddr>)> {
+        use crate::tracing::{EventKind, event_kind::ConnectEvent};
+        logs.lock()
+            .await
+            .iter()
+            .filter_map(|log| {
+                let EventKind::Connect(ConnectEvent::Connected {
+                    this, connected, ..
+                }) = &log.kind
+                else {
+                    return None;
+                };
+                Some((this.socket_addr(), connected.socket_addr()))
+            })
+            .collect()
+    }
+
+    /// `Connected` events the gateway logged for a peer other than `node2`.
+    fn gateway_accepted(
+        connected: &[(Option<SocketAddr>, Option<SocketAddr>)],
+        gateway: SocketAddr,
+        node2: SocketAddr,
+    ) -> usize {
+        connected
+            .iter()
+            .filter(|(this, other)| *this == Some(gateway) && *other != Some(node2))
+            .count()
+    }
+
+    fn run_guard(name: &str, seed: u64, setup: GuardSetup) -> GuardOutcome {
+        use crate::simulation::Partition;
+
+        let mut sim = small_sim(name, seed);
+        if setup.legacy_udp {
+            sim.with_transport_quic("off");
+        }
+        if setup.replace_injector {
+            sim.with_fault_injection(FaultConfig::default());
+        }
+        if let GuardRunner::DirectChurn = setup.runner {
+            // Never fires during the run: the guard is about the pre-set
+            // fault, and the churn config only selects the churn code path.
+            sim.with_churn(ChurnConfig {
+                crash_probability: 0.0,
+                warmup_delay: Duration::from_secs(3600),
+                ..ChurnConfig::default()
+            });
+        }
+        let gateway = sim.node_addresses[&NodeLabel::gateway(name, 0)];
+        let node1 = sim.node_addresses[&NodeLabel::node(name, 1)];
+        let node2 = sim.node_addresses[&NodeLabel::node(name, 2)];
+        match setup.fault {
+            GuardFault::Crash => {
+                sim.crash_node(&NodeLabel::node(name, 2));
+                assert!(
+                    sim.is_node_crashed(&NodeLabel::node(name, 2)),
+                    "precondition: the crash is set in the network's current injector"
+                );
+            }
+            GuardFault::Partition => {
+                let partition = Partition::new([node2].into(), [gateway, node1].into());
+                sim.with_fault_injection(FaultConfig::builder().partition(partition).build());
+            }
+            GuardFault::LatePartition => {
+                let start = u64::try_from(LATE_PARTITION_START.as_nanos()).unwrap();
+                let partition = Partition::new([node2].into(), [gateway, node1].into())
+                    .with_duration(start, Duration::from_secs(30));
+                sim.with_fault_injection(FaultConfig::builder().partition(partition).build());
+            }
+            GuardFault::Loss => {
+                sim.with_fault_injection(FaultConfig::builder().message_loss_rate(0.2).build());
+            }
+            GuardFault::Latency => {
+                sim.with_fault_injection(
+                    FaultConfig::builder()
+                        .latency_range(Duration::from_millis(20)..Duration::from_millis(40))
+                        .build(),
+                );
+            }
+        }
+        let injector = crate::node::network_bridge::get_fault_injector(name)
+            .expect("SimNetwork::new registers a fault injector");
+        let logs = sim.event_logs_handle();
+        let runner = setup.runner;
+        match runner {
+            GuardRunner::Turmoil => {
+                let result = sim.run_simulation::<rand::rngs::SmallRng, _, _>(
+                    seed,
+                    1,
+                    3,
+                    Duration::from_secs(60),
+                    Duration::from_secs(1),
+                    || async {
+                        tokio::time::sleep(Duration::from_secs(20)).await;
+                        Ok(())
+                    },
+                );
+                assert!(result.is_ok(), "{runner:?} failed: {result:?}");
+            }
+            GuardRunner::Controlled => {
+                let result = sim.run_controlled_simulation(
+                    seed,
+                    Vec::new(),
+                    Duration::from_secs(60),
+                    Duration::from_secs(20),
+                );
+                assert!(
+                    result.turmoil_result.is_ok(),
+                    "{runner:?} failed: {:?}",
+                    result.turmoil_result.err()
+                );
+            }
+            GuardRunner::Fdev => {
+                let result = sim.run_fdev_test::<rand::rngs::SmallRng>(
+                    seed,
+                    1,
+                    3,
+                    Duration::from_secs(60),
+                    Duration::from_secs(1),
+                );
+                assert!(result.is_ok(), "{runner:?} failed: {result:?}");
+            }
+            GuardRunner::Direct | GuardRunner::DirectChurn => {
+                let result = sim.run_simulation_direct::<rand::rngs::SmallRng>(
+                    seed,
+                    1,
+                    1,
+                    Duration::from_secs(1),
+                );
+                assert!(result.is_ok(), "{runner:?} failed: {result:?}");
+            }
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let connected = rt.block_on(connected_addrs(&logs));
+        let gateway_accepted = gateway_accepted(&connected, gateway, node2);
+        let label_of = |addr: Option<SocketAddr>| -> String {
+            match addr {
+                Some(a) if a == gateway => "gw".into(),
+                Some(a) if a == node1 => "n1".into(),
+                Some(a) if a == node2 => "n2".into(),
+                other => format!("{other:?}"),
+            }
+        };
+        let connected_pairs = connected
+            .iter()
+            .map(|(a, b)| (label_of(*a), label_of(*b)))
+            .collect();
+        let stats = injector.lock().unwrap().stats.clone();
+        GuardOutcome {
+            stats,
+            gateway_accepted,
+            connected_pairs,
+        }
+    }
+
+    /// The guard's assertions for `fault`:
+    /// - every datagram went through the delivery decision (`messages_sent`
+    ///   is counted, so a decision that is skipped reads as zero);
+    /// - the fault itself applied: crash and partition drops counted, about
+    ///   20% lost for `Loss`, a delay inside 20..40 ms for `Latency`;
+    /// - the gateway logged an accepted connection for a peer other than
+    ///   node 2. Under `Crash` and `Partition` that peer can only be node 1,
+    ///   so the fault cut node 2 off and left the rest of the network working;
+    ///   under `LatePartition` node 2 may have joined before the start, so it
+    ///   says only that the network formed, as under `Loss` and `Latency`.
+    fn assert_fault_enforced(label: &str, fault: GuardFault, outcome: &GuardOutcome) {
+        let stats = &outcome.stats;
+        assert!(
+            stats.messages_sent > 0,
+            "{label}: the delivery decision saw no datagram ({stats:?}); the runner does \
+             not consult the network's faults (#6496)"
+        );
+        match fault {
+            GuardFault::Crash => assert!(
+                stats.messages_dropped_crash > 0,
+                "{label}: no datagram to or from the crashed node was dropped ({stats:?}); \
+                 the runner does not apply the network's faults (#6496)"
+            ),
+            GuardFault::Partition | GuardFault::LatePartition => assert!(
+                stats.messages_dropped_partition > 0,
+                "{label}: no datagram across the partition was dropped ({stats:?}); the \
+                 runner does not apply partitions, or its VirtualTime is not the \
+                 injector's (#6496)"
+            ),
+            GuardFault::Loss => {
+                assert!(
+                    stats.messages_sent >= 200,
+                    "{label}: test setup: too few datagrams to judge a loss rate ({stats:?})"
+                );
+                assert_eq!(
+                    stats.total_dropped(),
+                    stats.messages_dropped_loss,
+                    "{label}: {stats:?}"
+                );
+                let ratio = stats.loss_ratio();
+                assert!(
+                    (0.1..=0.3).contains(&ratio),
+                    "{label}: expected about 20% of datagrams lost, got {ratio:.3} ({stats:?})"
+                );
+            }
+            GuardFault::Latency => {
+                assert!(
+                    stats.messages_queued > 0,
+                    "{label}: no datagram was delayed ({stats:?}); the runner does not \
+                     apply latency (#6496)"
+                );
+                let mean = stats.average_latency();
+                assert!(
+                    mean >= Duration::from_millis(20) && mean < Duration::from_millis(40),
+                    "{label}: mean applied latency {mean:?} is outside 20..40 ms ({stats:?})"
+                );
+            }
+        }
+        assert!(
+            outcome.gateway_accepted > 0,
+            "{label}: the gateway accepted no joiner other than node 2 ({stats:?}); \
+             Connected pairs logged: {:?}",
+            outcome.connected_pairs
+        );
+    }
+
+    fn guard(label: &str, name: &str, seed: u64, setup: GuardSetup) {
+        let outcome = run_guard(name, seed, setup);
+        assert_fault_enforced(label, setup.fault, &outcome);
+    }
+
+    /// #6496: before the fix only `run_controlled_simulation` and the churn
+    /// path of `run_simulation_direct` applied crashes and partitions; every
+    /// other runner recorded them and delivered every datagram. One guard per
+    /// runner and fault, so a runner that stops applying faults fails here.
+    #[test]
+    fn crash_is_enforced_on_run_simulation() {
+        guard(
+            "run_simulation (QUIC)",
+            "crash-guard-turmoil",
+            0x6496_0001,
+            GuardSetup::new(GuardRunner::Turmoil, GuardFault::Crash),
+        );
+    }
+
+    #[test]
+    fn crash_is_enforced_on_run_simulation_legacy_udp() {
+        guard(
+            "run_simulation (legacy UDP)",
+            "crash-guard-turmoil-udp",
+            0x6496_0002,
+            GuardSetup {
+                legacy_udp: true,
+                ..GuardSetup::new(GuardRunner::Turmoil, GuardFault::Crash)
+            },
+        );
+    }
+
+    #[test]
+    fn crash_is_enforced_on_run_simulation_after_injector_replaced() {
+        guard(
+            "run_simulation, injector replaced",
+            "crash-guard-turmoil-replaced",
+            0x6496_0003,
+            GuardSetup {
+                replace_injector: true,
+                ..GuardSetup::new(GuardRunner::Turmoil, GuardFault::Crash)
+            },
+        );
+    }
+
+    #[test]
+    fn crash_is_enforced_on_run_controlled_simulation() {
+        guard(
+            "run_controlled_simulation",
+            "crash-guard-controlled",
+            0x6496_0004,
+            GuardSetup::new(GuardRunner::Controlled, GuardFault::Crash),
+        );
+    }
+
+    #[test]
+    fn crash_is_enforced_on_run_fdev_test() {
+        guard(
+            "run_fdev_test",
+            "crash-guard-fdev",
+            0x6496_0005,
+            GuardSetup::new(GuardRunner::Fdev, GuardFault::Crash),
+        );
+    }
+
+    #[test]
+    fn crash_is_enforced_on_run_simulation_direct() {
+        guard(
+            "run_simulation_direct (QUIC)",
+            "crash-guard-direct",
+            0x6496_0006,
+            GuardSetup::new(GuardRunner::Direct, GuardFault::Crash),
+        );
+    }
+
+    #[test]
+    fn crash_is_enforced_on_run_simulation_direct_legacy_udp() {
+        guard(
+            "run_simulation_direct (legacy UDP)",
+            "crash-guard-direct-udp",
+            0x6496_0007,
+            GuardSetup {
+                legacy_udp: true,
+                ..GuardSetup::new(GuardRunner::Direct, GuardFault::Crash)
+            },
+        );
+    }
+
+    #[test]
+    fn crash_is_enforced_on_run_simulation_direct_after_injector_replaced() {
+        guard(
+            "run_simulation_direct, injector replaced",
+            "crash-guard-direct-replaced",
+            0x6496_0008,
+            GuardSetup {
+                replace_injector: true,
+                ..GuardSetup::new(GuardRunner::Direct, GuardFault::Crash)
+            },
+        );
+    }
+
+    #[test]
+    fn crash_is_enforced_on_run_simulation_direct_with_churn() {
+        guard(
+            "run_simulation_direct with churn",
+            "crash-guard-direct-churn",
+            0x6496_0009,
+            GuardSetup::new(GuardRunner::DirectChurn, GuardFault::Crash),
+        );
+    }
+
+    /// A partition set before the run is evaluated on the injector's
+    /// VirtualTime, which the turmoil runners move after each step.
+    #[test]
+    fn partition_is_enforced_on_run_simulation() {
+        guard(
+            "run_simulation partition",
+            "partition-guard-turmoil",
+            0x6496_0012,
+            GuardSetup::new(GuardRunner::Turmoil, GuardFault::Partition),
+        );
+    }
+
+    /// The direct runner moves the injector's VirtualTime from tokio's paused
+    /// clock.
+    #[test]
+    fn partition_is_enforced_on_run_simulation_direct() {
+        guard(
+            "run_simulation_direct partition",
+            "partition-guard-direct",
+            0x6496_0013,
+            GuardSetup::new(GuardRunner::Direct, GuardFault::Partition),
+        );
+    }
+
+    /// A partition that starts after time zero drops datagrams only once the
+    /// injector's VirtualTime reaches its start, so these fail on a runner
+    /// that never moves that clock, which a partition from time zero cannot
+    /// show (#6496).
+    #[test]
+    fn late_partition_is_enforced_on_run_simulation() {
+        guard(
+            "run_simulation late partition",
+            "late-partition-guard-turmoil",
+            0x6496_0019,
+            GuardSetup::new(GuardRunner::Turmoil, GuardFault::LatePartition),
+        );
+    }
+
+    #[test]
+    fn late_partition_is_enforced_on_run_controlled_simulation() {
+        guard(
+            "run_controlled_simulation late partition",
+            "late-partition-guard-controlled",
+            0x6496_001A,
+            GuardSetup::new(GuardRunner::Controlled, GuardFault::LatePartition),
+        );
+    }
+
+    #[test]
+    fn late_partition_is_enforced_on_run_fdev_test() {
+        guard(
+            "run_fdev_test late partition",
+            "late-partition-guard-fdev",
+            0x6496_001B,
+            GuardSetup::new(GuardRunner::Fdev, GuardFault::LatePartition),
+        );
+    }
+
+    #[test]
+    fn late_partition_is_enforced_on_run_simulation_direct() {
+        guard(
+            "run_simulation_direct late partition",
+            "late-partition-guard-direct",
+            0x6496_001C,
+            GuardSetup::new(GuardRunner::Direct, GuardFault::LatePartition),
+        );
+    }
+
+    /// #6496: `message_loss_rate` set with `with_fault_injection` drops
+    /// datagrams on a real run, at about the configured rate.
+    #[test]
+    fn message_loss_is_applied_on_run_simulation_direct() {
+        guard(
+            "run_simulation_direct loss",
+            "loss-guard-direct",
+            0x6496_0010,
+            GuardSetup::new(GuardRunner::Direct, GuardFault::Loss),
+        );
+    }
+
+    #[test]
+    fn message_loss_is_applied_on_run_simulation() {
+        guard(
+            "run_simulation loss",
+            "loss-guard-turmoil",
+            0x6496_0014,
+            GuardSetup::new(GuardRunner::Turmoil, GuardFault::Loss),
+        );
+    }
+
+    #[test]
+    fn message_loss_is_applied_on_run_fdev_test() {
+        guard(
+            "run_fdev_test loss",
+            "loss-guard-fdev",
+            0x6496_0015,
+            GuardSetup::new(GuardRunner::Fdev, GuardFault::Loss),
+        );
+    }
+
+    #[test]
+    fn latency_is_applied_on_run_simulation() {
+        guard(
+            "run_simulation latency",
+            "latency-guard-turmoil",
+            0x6496_0016,
+            GuardSetup::new(GuardRunner::Turmoil, GuardFault::Latency),
+        );
+    }
+
+    #[test]
+    fn latency_is_applied_on_run_fdev_test() {
+        guard(
+            "run_fdev_test latency",
+            "latency-guard-fdev",
+            0x6496_0017,
+            GuardSetup::new(GuardRunner::Fdev, GuardFault::Latency),
+        );
+    }
+
+    /// The manual start path (`start_with_rand_gen`, used by the smoke tests)
+    /// runs the nodes on the caller's runtime and moves VirtualTime with
+    /// `advance_time`. A crash set before the start must drop datagrams there
+    /// too.
+    #[tokio::test(flavor = "current_thread")]
+    async fn crash_is_enforced_on_start_with_rand_gen() {
+        const NAME: &str = "crash-guard-manual";
+        const SEED: u64 = 0x6496_0018;
+        let mut sim = SimNetwork::new(NAME, 1, 2, 7, 3, 10, 2, SEED).await;
+        sim.with_start_backoff(Duration::from_millis(50));
+        // Before the start there is no task to abort, so `crash_node` returns
+        // false; the crash is still recorded in the injector.
+        sim.crash_node(&NodeLabel::node(NAME, 2));
+        assert!(sim.is_node_crashed(&NodeLabel::node(NAME, 2)));
+        let injector = crate::node::network_bridge::get_fault_injector(NAME)
+            .expect("SimNetwork::new registers a fault injector");
+        let gateway = sim.node_addresses[&NodeLabel::gateway(NAME, 0)];
+        let node2 = sim.node_addresses[&NodeLabel::node(NAME, 2)];
+        let logs = sim.event_logs_handle();
+        let _handles = sim
+            .start_with_rand_gen::<rand::rngs::SmallRng>(SEED, 1, 3)
+            .await;
+        // Run until both facts hold: a datagram to or from node 2 was
+        // dropped, and the gateway accepted a peer other than node 2 (only
+        // node 1 can reach it). Both come from the nodes' startup handshakes
+        // (node 2's intro, node 1's join), not from a periodic task, so they
+        // follow within a few steps. The loop is bounded by REAL time
+        // because those tasks also run on tokio's unpaused clock; 30 s is
+        // far above the few hundred milliseconds measured.
+        let real_start = std::time::Instant::now();
+        let mut accepted = 0;
+        while real_start.elapsed() < Duration::from_secs(30) {
+            accepted = gateway_accepted(&connected_addrs(&logs).await, gateway, node2);
+            if accepted > 0 && injector.lock().unwrap().stats.messages_dropped_crash > 0 {
+                break;
+            }
+            sim.advance_time(Duration::from_millis(100));
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let stats = injector.lock().unwrap().stats.clone();
+        assert!(
+            stats.messages_dropped_crash > 0,
+            "start_with_rand_gen: no datagram to or from the crashed node was dropped \
+             ({stats:?}) (#6496)"
+        );
+        assert!(
+            accepted > 0,
+            "start_with_rand_gen: the gateway accepted no joiner other than node 2 ({stats:?})"
+        );
     }
 
     /// A registered store with no copy of a contract is EXCLUDED from the
@@ -8881,7 +9959,6 @@ mod tests {
         let is_drop = |d: PacketDeliveryDecision| matches!(d, PacketDeliveryDecision::Drop);
 
         let b = build(NET_B, 0x5673_000B);
-        b.enable_fault_drop_enforcement();
         let mut addrs: Vec<SocketAddr> = b.all_node_addresses().values().copied().collect();
         addrs.sort();
         let (crashed, live_x, live_y) = (addrs[0], addrs[1], addrs[2]);
@@ -8898,7 +9975,6 @@ mod tests {
 
         std::thread::spawn(move || {
             let a = build(NET_A, 0x5673_000A);
-            a.enable_fault_drop_enforcement();
             assert!(has_packet_delivery_callback(NET_A));
             drop(a);
         })
@@ -9025,18 +10101,17 @@ mod tests {
         );
     }
 
-    /// Unit test for the fault-injection delivery decision (#4694 / #4642 piece F).
+    /// Unit test for the fault-injection delivery decision (#4694 / #4642
+    /// piece F / #6496).
     ///
-    /// Directly exercises `fault_injection_delivery_decision` — the callback the
-    /// direct/controlled runners install so injected crashes and partitions
-    /// become real packet drops. Verifies:
-    ///   1. Without `enforce_fault_drops`, every packet is delivered (the inert
-    ///      state that made fault injection false-green before #4694).
-    ///   2. With `enforce_fault_drops`, packets to/from a crashed node are
-    ///      dropped (either direction) and counted in `messages_dropped_crash`.
-    ///   3. With `enforce_fault_drops`, partitioned pairs are dropped and counted
-    ///      in `messages_dropped_partition`.
-    ///   4. Unaffected pairs are still delivered.
+    /// Directly exercises `fault_injection_delivery_decision`, the callback
+    /// every `SimNetwork` installs. Verifies:
+    ///   1. packets to/from a crashed node are dropped (either direction) and
+    ///      counted in `messages_dropped_crash`, with no opt-in step;
+    ///   2. partitioned pairs are dropped and counted in
+    ///      `messages_dropped_partition`;
+    ///   3. unaffected pairs are still delivered;
+    ///   4. every packet seen is counted in `messages_sent`.
     #[test]
     fn test_fault_injection_delivery_decision_drops_crash_and_partition() {
         use crate::node::network_bridge::{FaultInjectorState, set_fault_injector};
@@ -9063,28 +10138,6 @@ mod tests {
         set_fault_injector(NETWORK, Some(injector.clone()));
 
         let is_drop = |d: PacketDeliveryDecision| matches!(d, PacketDeliveryDecision::Drop);
-
-        // (1) Not opted in: faults are inert, everything is delivered.
-        assert!(
-            !is_drop(fault_injection_delivery_decision(
-                NETWORK,
-                crashed,
-                live_a,
-                &[]
-            )),
-            "crash must be inert without enforce_fault_drops (pre-#4694 behavior)"
-        );
-        assert!(
-            !is_drop(fault_injection_delivery_decision(
-                NETWORK,
-                part_x,
-                part_y,
-                &[]
-            )),
-            "partition must be inert without enforce_fault_drops"
-        );
-
-        injector.lock().unwrap().enforce_fault_drops = true;
 
         // (2) Crashed node: dropped in both directions.
         assert!(
@@ -9143,8 +10196,400 @@ mod tests {
             stats.messages_dropped_partition, 2,
             "two partition drops expected"
         );
+        assert_eq!(stats.messages_sent, 5, "every packet seen is counted");
+        assert_eq!(stats.messages_dropped_loss, 0, "no loss configured");
 
         set_fault_injector(NETWORK, None);
+    }
+
+    /// `message_loss_rate` drops datagrams at the configured rate, counted in
+    /// `messages_dropped_loss`, and the run is reproducible per seed (#6496).
+    /// Before #6496 the decision never read the rate, so every "X% loss"
+    /// simulation ran with no loss.
+    #[test]
+    fn fault_injection_delivery_decision_applies_message_loss() {
+        use crate::node::network_bridge::{FaultInjectorState, set_fault_injector};
+        use crate::simulation::{FaultConfig, VirtualTime};
+        use crate::transport::in_memory_socket::PacketDeliveryDecision;
+        use std::sync::{Arc, Mutex};
+
+        const NETWORK: &str = "fault-decision-loss-6496";
+        const SENT: u64 = 10_000;
+        let a: SocketAddr = "127.0.0.1:20011".parse().unwrap();
+        let b: SocketAddr = "127.0.0.1:20012".parse().unwrap();
+
+        let run = |seed: u64| {
+            let config = FaultConfig::builder().message_loss_rate(0.2).build();
+            let state = FaultInjectorState::new(config, seed).with_virtual_time(VirtualTime::new());
+            let injector = Arc::new(Mutex::new(state));
+            set_fault_injector(NETWORK, Some(injector.clone()));
+            let pattern: Vec<bool> = (0..SENT)
+                .map(|_| {
+                    matches!(
+                        fault_injection_delivery_decision(NETWORK, a, b, &[0x02]),
+                        PacketDeliveryDecision::Drop
+                    )
+                })
+                .collect();
+            set_fault_injector(NETWORK, None);
+            let stats = injector.lock().unwrap().stats.clone();
+            (pattern, stats)
+        };
+
+        let (pattern, stats) = run(7);
+        let dropped = pattern.iter().filter(|d| **d).count() as u64;
+        assert_eq!(stats.messages_sent, SENT);
+        assert_eq!(stats.messages_dropped_loss, dropped);
+        assert_eq!(stats.total_dropped(), dropped, "loss is the only cause");
+        // 20% of 10_000 is 2000; the binomial standard deviation is 40, so
+        // [1700, 2300] is more than 7 deviations wide on each side.
+        assert!(
+            (1700..=2300).contains(&dropped),
+            "expected about 2000 of {SENT} dropped at 20% loss, got {dropped}"
+        );
+        assert!((stats.loss_ratio() - 0.2).abs() < 0.03);
+        assert_eq!(run(7).0, pattern, "the same seed gives the same drops");
+    }
+
+    /// `node_loss_rates` drops datagrams from or to a lossy node at its rate,
+    /// both directions, counted in `messages_dropped_node_loss`; a pair of
+    /// clean nodes loses nothing and draws nothing, so its decisions do not
+    /// shift the RNG the lossy pair draws from. Reproducible per seed.
+    #[test]
+    fn fault_injection_delivery_decision_applies_per_node_loss() {
+        use crate::node::network_bridge::{FaultInjectorState, set_fault_injector};
+        use crate::simulation::{FaultConfig, VirtualTime};
+        use crate::transport::in_memory_socket::PacketDeliveryDecision;
+        use std::sync::{Arc, Mutex};
+
+        const NETWORK: &str = "fault-decision-node-loss";
+        const SENT: u64 = 10_000;
+        let lossy: SocketAddr = "127.0.0.1:20021".parse().unwrap();
+        let clean_a: SocketAddr = "127.0.0.1:20022".parse().unwrap();
+        let clean_b: SocketAddr = "127.0.0.1:20023".parse().unwrap();
+
+        // `interleave_clean`: send a clean-pair datagram before each lossy
+        // one, to show the clean pair draws nothing from the shared RNG.
+        let run = |seed: u64, interleave_clean: bool| {
+            let config = FaultConfig::builder().node_loss_rate(lossy, 0.1).build();
+            let state = FaultInjectorState::new(config, seed).with_virtual_time(VirtualTime::new());
+            let injector = Arc::new(Mutex::new(state));
+            set_fault_injector(NETWORK, Some(injector.clone()));
+            let drop = |from, to| {
+                matches!(
+                    fault_injection_delivery_decision(NETWORK, from, to, &[0x02]),
+                    PacketDeliveryDecision::Drop
+                )
+            };
+            let mut clean_dropped = 0u64;
+            let pattern: Vec<bool> = (0..SENT)
+                .map(|i| {
+                    if interleave_clean && drop(clean_a, clean_b) {
+                        clean_dropped += 1;
+                    }
+                    // Alternate directions: the node loses both ways.
+                    if i % 2 == 0 {
+                        drop(lossy, clean_a)
+                    } else {
+                        drop(clean_b, lossy)
+                    }
+                })
+                .collect();
+            set_fault_injector(NETWORK, None);
+            let stats = injector.lock().unwrap().stats.clone();
+            (pattern, clean_dropped, stats)
+        };
+
+        let (pattern, clean_dropped, stats) = run(7, false);
+        assert_eq!(clean_dropped, 0);
+        let dropped = pattern.iter().filter(|d| **d).count() as u64;
+        let (out, inbound) =
+            pattern
+                .iter()
+                .enumerate()
+                .fold((0, 0), |(o, n), (i, d)| match (*d, i % 2 == 0) {
+                    (true, true) => (o + 1, n),
+                    (true, false) => (o, n + 1),
+                    (false, _) => (o, n),
+                });
+        assert_eq!(stats.messages_sent, SENT);
+        assert_eq!(stats.messages_dropped_node_loss, dropped);
+        assert_eq!(stats.messages_dropped_loss, 0, "no network-wide loss set");
+        assert_eq!(stats.total_dropped(), dropped);
+        // 10% of 10_000 is 1000, deviation 30; each direction is 500 of 5000,
+        // deviation about 21.
+        assert!((850..=1150).contains(&dropped), "{dropped} of {SENT}");
+        assert!((400..=600).contains(&out), "from the lossy node: {out}");
+        assert!(
+            (400..=600).contains(&inbound),
+            "to the lossy node: {inbound}"
+        );
+
+        let (interleaved, clean_dropped, stats) = run(7, true);
+        assert_eq!(clean_dropped, 0, "a clean pair loses nothing");
+        assert_eq!(stats.messages_sent, 2 * SENT);
+        assert_eq!(
+            interleaved, pattern,
+            "a clean pair draws nothing, so the lossy pair's drops are unchanged"
+        );
+        assert_eq!(
+            run(7, false).0,
+            pattern,
+            "the same seed gives the same drops"
+        );
+    }
+
+    /// `latency_range` delays every delivered datagram by a latency drawn from
+    /// the range, reproducibly per seed, and adds it to a class-specific
+    /// delay (#6496). Before #6496 the decision never read the range.
+    #[test]
+    fn fault_injection_delivery_decision_applies_latency() {
+        use crate::node::network_bridge::{FaultInjectorState, set_fault_injector};
+        use crate::simulation::{FaultConfig, VirtualTime};
+        use crate::transport::in_memory_socket::PacketDeliveryDecision;
+        use std::sync::{Arc, Mutex};
+
+        const NETWORK: &str = "fault-decision-latency-6496";
+        let a: SocketAddr = "127.0.0.1:20031".parse().unwrap();
+        let b: SocketAddr = "127.0.0.1:20032".parse().unwrap();
+        let range = Duration::from_millis(10)..Duration::from_millis(50);
+
+        let run = |seed: u64, intro_delay: Option<Duration>| {
+            let config = FaultConfig::builder().latency_range(range.clone()).build();
+            let mut state =
+                FaultInjectorState::new(config, seed).with_virtual_time(VirtualTime::new());
+            state.udp_intro_delay = intro_delay;
+            let injector = Arc::new(Mutex::new(state));
+            set_fault_injector(NETWORK, Some(injector.clone()));
+            let delays: Vec<Duration> = (0..500)
+                .map(|_| {
+                    // 0x02 is a legacy symmetric packet, not an intro.
+                    match fault_injection_delivery_decision(NETWORK, a, b, &[0x02]) {
+                        PacketDeliveryDecision::DelayedDelivery(d) => d,
+                        other @ (PacketDeliveryDecision::Deliver
+                        | PacketDeliveryDecision::QueuedDelivery { .. }
+                        | PacketDeliveryDecision::Drop) => {
+                            panic!("expected a delayed delivery, got {other:?}")
+                        }
+                    }
+                })
+                .collect();
+            set_fault_injector(NETWORK, None);
+            let stats = injector.lock().unwrap().stats.clone();
+            (delays, stats)
+        };
+
+        let (delays, stats) = run(11, None);
+        assert!(delays.iter().all(|d| range.contains(d)), "{delays:?}");
+        assert!(
+            delays.iter().any(|d| *d != delays[0]),
+            "latency must vary across the range"
+        );
+        assert_eq!(stats.messages_queued, 500);
+        assert_eq!(stats.total_dropped(), 0);
+        assert_eq!(
+            run(11, None).0,
+            delays,
+            "the same seed gives the same delays"
+        );
+
+        // An intro delay applies only to intros, so the other packets keep
+        // exactly the same latencies.
+        assert_eq!(run(11, Some(Duration::from_secs(1))).0, delays);
+        let config = FaultConfig::builder()
+            .fixed_latency(Duration::from_millis(30))
+            .build();
+        let mut state = FaultInjectorState::new(config, 1).with_virtual_time(VirtualTime::new());
+        state.udp_intro_delay = Some(Duration::from_secs(1));
+        set_fault_injector(NETWORK, Some(Arc::new(Mutex::new(state))));
+        // 0x01 is a legacy intro: it gets the intro delay plus the latency.
+        assert!(matches!(
+            fault_injection_delivery_decision(NETWORK, a, b, &[0x01]),
+            PacketDeliveryDecision::DelayedDelivery(d) if d == Duration::from_millis(1030)
+        ));
+        set_fault_injector(NETWORK, None);
+    }
+
+    /// Runs a 1-gateway, 2-node network on the direct runner with `latency`
+    /// (if any) as a fixed one-way latency, and returns the number of
+    /// `Connected` events logged and the fault injector's stats.
+    fn connections_formed_with_latency(
+        name: &str,
+        seed: u64,
+        latency: Option<Duration>,
+    ) -> (usize, crate::node::network_bridge::NetworkStats) {
+        use crate::tracing::{EventKind, event_kind::ConnectEvent};
+        let mut sim = small_sim(name, seed);
+        if let Some(latency) = latency {
+            sim.with_fault_injection(FaultConfig::builder().fixed_latency(latency).build());
+        }
+        let logs = sim.event_logs_handle();
+        let injector = crate::node::network_bridge::get_fault_injector(name)
+            .expect("SimNetwork::new registers a fault injector");
+        let result =
+            sim.run_simulation_direct::<rand::rngs::SmallRng>(seed, 1, 1, Duration::from_secs(1));
+        assert!(result.is_ok(), "run_simulation_direct failed: {result:?}");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let connected = rt.block_on(async {
+            logs.lock()
+                .await
+                .iter()
+                .filter(|log| {
+                    matches!(log.kind, EventKind::Connect(ConnectEvent::Connected { .. }))
+                })
+                .count()
+        });
+        let state = injector.lock().unwrap();
+        (connected, state.stats.clone())
+    }
+
+    /// #6496: `latency_range` set with `with_fault_injection` delays datagrams
+    /// on a real run. With a one-way latency longer than the whole run, no
+    /// handshake can complete, so no connection forms; the same network
+    /// without latency connects. Before #6496 latency was never applied and
+    /// both runs connected.
+    #[test]
+    fn latency_is_applied_on_run_simulation_direct() {
+        const SEED: u64 = 0x6496_0011;
+        let (baseline, _) = connections_formed_with_latency("latency-guard-none", SEED, None);
+        assert!(
+            baseline > 0,
+            "test setup: the network must connect without latency"
+        );
+        let (delayed, stats) = connections_formed_with_latency(
+            "latency-guard-delayed",
+            SEED,
+            Some(Duration::from_secs(4 * 3600)),
+        );
+        assert!(
+            stats.messages_queued > 0,
+            "no datagram was delayed ({stats:?})"
+        );
+        assert_eq!(
+            delayed, 0,
+            "with a 4 h one-way latency no connection can form within the run, \
+             but {delayed} did ({stats:?})"
+        );
+    }
+
+    /// At `message_loss_rate` 0 the decision drops nothing and does not draw
+    /// from the injector's RNG, so installing the callback on every network
+    /// leaves the trajectory of a simulation without loss unchanged (#6496).
+    #[test]
+    fn fault_injection_delivery_decision_draws_no_rng_without_loss() {
+        use crate::node::network_bridge::{FaultInjectorState, set_fault_injector};
+        use crate::simulation::{FaultConfig, SimulationRng, VirtualTime};
+        use crate::transport::in_memory_socket::PacketDeliveryDecision;
+        use rand::RngCore;
+        use std::sync::{Arc, Mutex};
+
+        const NETWORK: &str = "fault-decision-no-loss-6496";
+        let a: SocketAddr = "127.0.0.1:20021".parse().unwrap();
+        let b: SocketAddr = "127.0.0.1:20022".parse().unwrap();
+
+        let state = FaultInjectorState::new(FaultConfig::default(), 99)
+            .with_virtual_time(VirtualTime::new());
+        let injector = Arc::new(Mutex::new(state));
+        set_fault_injector(NETWORK, Some(injector.clone()));
+        for _ in 0..1000 {
+            assert!(matches!(
+                fault_injection_delivery_decision(NETWORK, a, b, &[0x02]),
+                PacketDeliveryDecision::Deliver
+            ));
+        }
+        set_fault_injector(NETWORK, None);
+
+        let inj = injector.lock().unwrap();
+        assert_eq!(inj.stats.messages_sent, 1000);
+        assert_eq!(inj.stats.total_dropped(), 0);
+        let untouched = SimulationRng::new(99);
+        assert_eq!(
+            inj.rng.lock().next_u64(),
+            untouched.lock().next_u64(),
+            "the injector RNG must not advance when the loss rate is 0"
+        );
+    }
+
+    /// A datagram a QUIC drop rule removes takes no latency draw and is not
+    /// counted as delayed: latency is drawn only for delivered datagrams
+    /// (#6496 review). A legacy datagram on the same pair still gets one, so
+    /// the latency is really configured.
+    #[test]
+    fn a_datagram_dropped_by_a_quic_rule_takes_no_latency() {
+        use crate::node::network_bridge::{FaultInjectorState, set_fault_injector};
+        use crate::simulation::{FaultConfig, QuicDatagramDrop, SimulationRng, VirtualTime};
+        use crate::transport::in_memory_socket::PacketDeliveryDecision;
+        use rand::RngCore;
+        use std::sync::{Arc, Mutex};
+
+        const NETWORK: &str = "fault-decision-quic-drop-latency-6496";
+        let a: SocketAddr = "127.0.0.1:20041".parse().unwrap();
+        let b: SocketAddr = "127.0.0.1:20042".parse().unwrap();
+        let config = FaultConfig::builder()
+            .latency_range(Duration::from_millis(10)..Duration::from_millis(50))
+            .quic_datagram_drop(QuicDatagramDrop::new(a, b, 0))
+            .build();
+        let injector = Arc::new(Mutex::new(
+            FaultInjectorState::new(config, 77).with_virtual_time(VirtualTime::new()),
+        ));
+        set_fault_injector(NETWORK, Some(injector.clone()));
+        // 0xC0: the QUIC long-header bits, classified as a QUIC datagram.
+        for _ in 0..100 {
+            assert!(matches!(
+                fault_injection_delivery_decision(NETWORK, a, b, &[0xC0, 0, 0, 0, 1]),
+                PacketDeliveryDecision::Drop
+            ));
+        }
+        {
+            let inj = injector.lock().unwrap();
+            assert_eq!(inj.stats.messages_dropped_quic_datagram, 100);
+            assert_eq!(inj.stats.messages_queued, 0, "{:?}", inj.stats);
+            assert_eq!(inj.stats.total_latency_nanos, 0, "{:?}", inj.stats);
+            assert_eq!(
+                inj.rng.lock().next_u64(),
+                SimulationRng::new(77).lock().next_u64(),
+                "a dropped datagram must not draw a latency"
+            );
+        }
+        assert!(matches!(
+            fault_injection_delivery_decision(NETWORK, a, b, &[0x02]),
+            PacketDeliveryDecision::DelayedDelivery(_)
+        ));
+        set_fault_injector(NETWORK, None);
+        assert_eq!(injector.lock().unwrap().stats.messages_queued, 1);
+    }
+
+    /// A latency of zero delays nothing, so it is not counted as delayed
+    /// and does not lower the mean of the delayed datagrams.
+    #[test]
+    fn a_zero_latency_is_not_counted_as_delayed() {
+        use crate::node::network_bridge::{FaultInjectorState, set_fault_injector};
+        use crate::simulation::{FaultConfig, VirtualTime};
+        use crate::transport::in_memory_socket::PacketDeliveryDecision;
+        use std::sync::{Arc, Mutex};
+
+        const NETWORK: &str = "fault-decision-zero-latency-6496";
+        let a: SocketAddr = "127.0.0.1:20051".parse().unwrap();
+        let b: SocketAddr = "127.0.0.1:20052".parse().unwrap();
+        let config = FaultConfig::builder().fixed_latency(Duration::ZERO).build();
+        let injector = Arc::new(Mutex::new(
+            FaultInjectorState::new(config, 1).with_virtual_time(VirtualTime::new()),
+        ));
+        set_fault_injector(NETWORK, Some(injector.clone()));
+        for _ in 0..10 {
+            assert!(matches!(
+                fault_injection_delivery_decision(NETWORK, a, b, &[0x02]),
+                PacketDeliveryDecision::Deliver
+            ));
+        }
+        set_fault_injector(NETWORK, None);
+        let stats = injector.lock().unwrap().stats.clone();
+        assert_eq!(stats.messages_sent, 10);
+        assert_eq!(stats.messages_queued, 0, "{stats:?}");
+        assert_eq!(stats.average_latency(), Duration::ZERO);
     }
 
     /// Test that peer locations are deterministic with the same seed.
@@ -9261,9 +10706,10 @@ mod tests {
     /// default simulation makes no native connect without the version ack):
     /// both shares pinned to the release constants (not 0, which hid every
     /// native-only bug from the suite, and not `None`, which would let a
-    /// change to how a node resolves its default move simulations), and no
-    /// gateway marked native, as in today's published index. The helpers
-    /// reach the configs they name.
+    /// change to how a node resolves its default move simulations), and every
+    /// gateway marked native, the index once gateways are marked (today's
+    /// index marks none; `with_unmarked_gateways` runs it). The helpers reach
+    /// the configs they name.
     #[tokio::test(flavor = "current_thread")]
     async fn default_simulation_runs_the_release_native_connect_config() {
         use crate::operations::connect::native::{
@@ -9285,8 +10731,8 @@ mod tests {
                 "{label}"
             );
             assert!(
-                config.gateways.iter().all(|gateway| !gateway.native),
-                "{label}: no gateway is marked native by default"
+                config.gateways.iter().all(|gateway| gateway.native),
+                "{label}: every gateway is marked native by default"
             );
         }
         let regular = &labels[1];
@@ -9995,5 +11441,543 @@ mod tests {
             "the QUIC datagram is dropped"
         );
         assert!(delivered(&[0x02, 1]), "the legacy datagram is delivered");
+    }
+
+    /// Regression test for #6606 at the network level: a large state GET
+    /// whose body takes longer to cross one hop than any relay's
+    /// `relay_deadline` (57 s at most). Every node's uplink is capped at
+    /// 48 KiB/s, so a 3 MiB incompressible state needs about 64 s per hop.
+    /// Before the fix every relay assembled the code-hash body within its
+    /// deadline before forwarding, so the GET could only succeed when the
+    /// requester asked the holder directly. Now relays pipe the body.
+    ///
+    /// The test also requires that some relay received a code-hash stream
+    /// (whether it then piped or assembled it), so a run in which the
+    /// requester reached a holder directly, or every hop used the legacy
+    /// reply, does not count as passing. The counts are read from this
+    /// simulation's own rings, so other tests in the process cannot add to
+    /// them.
+    ///
+    /// The code module is padded to 256 KiB, so the holder streams it in reply
+    /// to `FetchCode` and it takes about 5 s to cross a hop. The relay's own
+    /// code fetch is therefore still arriving when the requester, a moment
+    /// behind it on the body, asks the relay for the code, and the relay
+    /// answers by piping a fork of its incoming code stream
+    /// (`get::piped_code`). The test requires that this happened
+    /// (`code_served_stream`), through real transport. With a small module
+    /// the relay's fetch finishes first and the requester is served from the
+    /// relay's code cache instead, which this assertion would not see.
+    #[test]
+    fn large_get_body_outlasting_relay_deadline_succeeds_through_relays_6606() {
+        use crate::simulation::FaultConfig;
+        const SEED: u64 = 0xDE1A_0008_FACE_B00C;
+        const STATE_BYTES: usize = 3 << 20;
+        const CAP_BYTES_PER_SEC: usize = 48 * 1024;
+        let network = "large-get-relay-pipe-6606";
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        crate::config::GlobalRng::set_seed(SEED);
+        let mut sim = rt.block_on(async {
+            let mut sim = SimNetwork::new(network, 1, 6, 7, 3, 3, 2, SEED).await;
+            sim.with_streaming_threshold(1024);
+            sim
+        });
+        // The CI workflow sets FREENET_BACKOFF_BASE_SECS=5, which changes when
+        // peers join and so which peers end up holding the code. With it, both
+        // relays on the GET path already held the code and answered the
+        // requester from their own store, so the fork path was never taken.
+        // Pin the production base so the topology is the same everywhere.
+        sim.with_connect_backoff_base(crate::ring::PeerConnectionBackoff::DEFAULT_BASE_INTERVAL);
+        sim.with_fault_injection(
+            FaultConfig::builder()
+                .fixed_latency(Duration::from_millis(40))
+                .build(),
+        );
+        for label in labels_in_order(&sim) {
+            sim.with_node_total_bandwidth_limit(&label, CAP_BYTES_PER_SEC);
+        }
+        // Incompressible: wire zstd would shrink a repeating pattern to
+        // nearly nothing and the body would cross every hop at once.
+        let mut x: u64 = 0x5EED_6606 | 1;
+        let mut state = Vec::with_capacity(STATE_BYTES + 8);
+        while state.len() < STATE_BYTES {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            state.extend_from_slice(&x.to_le_bytes());
+        }
+        state.truncate(STATE_BYTES);
+        // Valid WASM without debug sections: holders send code-hash replies
+        // only for such code (`relay_send_found`), and the arbitrary bytes of
+        // `create_test_contract` would make every hop use the legacy
+        // `ResponseStreaming`, which relays already piped before #6606.
+        // A custom section (not a debug one) pads the module to 256 KiB, so
+        // it is streamed and its transfer outlasts the requester's lag behind
+        // the relay.
+        const PAD: usize = 256 * 1024;
+        let mut module = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let name = b"pad";
+        let section_len = 1 + name.len() + PAD;
+        module.push(0x00);
+        let mut n = section_len;
+        loop {
+            let byte = (n & 0x7f) as u8;
+            n >>= 7;
+            if n == 0 {
+                module.push(byte);
+                break;
+            }
+            module.push(byte | 0x80);
+        }
+        module.push(name.len() as u8);
+        module.extend_from_slice(name);
+        module.extend(std::iter::repeat_n(0xA5u8, PAD));
+        assert!(crate::contract::wasm_is_valid_without_debug_sections(&module).is_ok());
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            Arc::new(ContractCode::from(module)),
+            Parameters::from(vec![0xB6]),
+        )));
+        let key = contract.key();
+        let requester = NodeLabel::node(network, 5);
+        let operations = vec![
+            ScheduledOperation::new(
+                NodeLabel::gateway(network, 0),
+                SimOperation::Put {
+                    contract,
+                    state: state.clone(),
+                    subscribe: false,
+                },
+            ),
+            ScheduledOperation::new(
+                requester.clone(),
+                SimOperation::Get {
+                    contract_id: *key.id(),
+                    return_contract_code: false,
+                    subscribe: false,
+                },
+            ),
+        ];
+        let result = sim.run_controlled_simulation(
+            SEED,
+            operations,
+            Duration::from_secs(1500),
+            Duration::from_secs(900),
+        );
+        // Per node, so tests sharing the process cannot add to them. Only
+        // the GET produces code-hash streams, and a relay's count excludes
+        // the originator's loopback, so `received > 0` means the body crossed
+        // a relay rather than being served from a copy the PUT left at the
+        // requester.
+        let count = |pick: fn(&crate::ring::RelayCodeHashStreamCounts) -> u64| -> u64 {
+            result
+                .node_rings
+                .values()
+                .map(|ring| pick(&ring.relay_code_hash_streams))
+                .sum()
+        };
+        let received = count(|c| c.received.load(std::sync::atomic::Ordering::Relaxed));
+        let piped = count(|c| c.piped.load(std::sync::atomic::Ordering::Relaxed));
+        let piping_relays = result
+            .node_rings
+            .values()
+            .filter(|ring| {
+                ring.relay_code_hash_streams
+                    .piped
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    > 0
+            })
+            .count();
+        let code_served_stream = count(|c| {
+            c.code_served_stream
+                .load(std::sync::atomic::Ordering::Relaxed)
+        });
+        let code_served_inline = count(|c| {
+            c.code_served_inline
+                .load(std::sync::atomic::Ordering::Relaxed)
+        });
+        let requester_retries = result.node_rings.get(&requester).map(|ring| {
+            ring.relay_code_hash_streams
+                .get_assembly_retries
+                .load(std::sync::atomic::Ordering::Relaxed)
+        });
+        let got = result
+            .node_storages
+            .get(&requester)
+            .and_then(|s| s.get_stored_state(&key))
+            .map(|s| s.as_ref() == state.as_slice());
+        assert!(
+            received > 0,
+            "a relay must receive a code-hash stream for this test to mean anything"
+        );
+        assert_eq!(
+            got,
+            Some(true),
+            "the requester must receive the full state through relays (#6606)"
+        );
+        assert!(
+            piped > 0,
+            "the relays must have piped the body, not assembled it"
+        );
+        // A broken fork would still pass the checks above if the requester's
+        // retry then got the code from the relay's cache, so the GET must also
+        // have succeeded on its first code-hash attempt.
+        assert_eq!(
+            requester_retries,
+            Some(0),
+            "the requester's GET must not need an assembly retry"
+        );
+        assert!(
+            code_served_stream > 0,
+            "a relay must have served its upstream a fork of its own code stream \
+             (piping relays: {piping_relays}, received: {received}, piped: {piped}, \
+             served inline: {code_served_inline})"
+        );
+    }
+
+    /// #6756 (a): a large streamed GET survives a relay link going silent
+    /// mid-stream and completes via an alternative route.
+    ///
+    /// Deterministic 5-node topology (`G`, `O`, `A`, `M`, `H`):
+    /// - `O` (`+0.49`) connects only to `{A, G}` (partitioned from `M` and `H`).
+    /// - `A` (`+0.10`) connects to `{O, M, G}` (partitioned from `H`).
+    /// - `M` (`-0.04`) and `H` (`+0.01`) are closest to `key_loc`; `M` PUTs a
+    ///   1 MiB incompressible state with valid WASM code (which descends to `H`
+    ///   and stops there, so GETs use the piped `ResponseCodeHashStreaming`
+    ///   path).
+    /// - `O`'s first GET routes to its closest neighbor `A` (`0.10 < 0.30`),
+    ///   which forwards to `M` (`0.04 < 0.30`). After 256 KiB of QUIC data has
+    ///   crossed `A <-> M`, that link permanently drops all QUIC datagrams,
+    ///   cancelling `A`'s inbound stream and its piped stream to `O` while
+    ///   `O <-> A` remains connected.
+    /// - `O` must detect the cancelled stream, exclude `A` via
+    ///   `first_hop_exclusions`, re-issue the GET through `G -> H`, and store
+    ///   the full 1 MiB state.
+    #[test]
+    fn large_get_survives_mid_stream_relay_drop_6756() {
+        use crate::simulation::{FaultConfig, Partition};
+        const SEED: u64 = 0x6756_A000_0001;
+        const STATE_BYTES: usize = 1 << 20;
+        const CUT_AFTER_BYTES: u64 = 256 * 1024;
+        const NETWORK: &str = "large-get-mid-stream-drop-6756";
+
+        crate::config::GlobalRng::set_seed(SEED);
+
+        // Incompressible payload so wire compression cannot shrink it below
+        // CUT_AFTER_BYTES.
+        let mut x: u64 = 0x5EED_6756 | 1;
+        let mut state = Vec::with_capacity(STATE_BYTES + 8);
+        while state.len() < STATE_BYTES {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            state.extend_from_slice(&x.to_le_bytes());
+        }
+        state.truncate(STATE_BYTES);
+
+        // Valid WASM module without debug sections so holders answer with
+        // `ResponseCodeHashStreaming` piped through relays (0.2.175 path).
+        const PAD: usize = 128 * 1024;
+        let mut module = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let name = b"pad";
+        let section_len = 1 + name.len() + PAD;
+        module.push(0x00);
+        let mut n = section_len;
+        loop {
+            let byte = (n & 0x7f) as u8;
+            n >>= 7;
+            if n == 0 {
+                module.push(byte);
+                break;
+            }
+            module.push(byte | 0x80);
+        }
+        module.push(name.len() as u8);
+        module.extend_from_slice(name);
+        module.extend(std::iter::repeat_n(0xA7u8, PAD));
+        assert!(crate::contract::wasm_is_valid_without_debug_sections(&module).is_ok());
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            Arc::new(ContractCode::from(module)),
+            Parameters::from(vec![0x56]),
+        )));
+        let key = contract.key();
+        let key_loc = Location::from(&key).as_f64();
+        let wrap = |v: f64| v.rem_euclid(1.0);
+
+        let gw_locs = [wrap(key_loc - 0.30)];
+        // 1 = Requester (O), 2 = RelayA (A), 3 = MidRelay (M), 4 = Holder (H)
+        let node_locs = [
+            wrap(key_loc + 0.49),
+            wrap(key_loc + 0.10),
+            wrap(key_loc - 0.04),
+            wrap(key_loc + 0.01),
+        ];
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (sim, gw, requester, relay_a, mid_relay, holder) = rt.block_on(async {
+            let mut sim = SimNetwork::new_with_peer_locations(
+                NETWORK, 10, 7, 6, 5, SEED, &gw_locs, &node_locs,
+            )
+            .await;
+            sim.with_udp_connect();
+            sim.enable_gateway_ack_version();
+            sim.with_streaming_threshold(64 * 1024);
+            sim.with_connect_backoff_base(Duration::from_secs(1));
+            sim.with_controlled_op_interval(Duration::from_secs(30));
+            sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(120));
+
+            let labels = labels_in_order(&sim);
+            for label in &labels {
+                sim.with_node_transport_quic(label, "prefer");
+                sim.with_node_quic_data_percent(label, 100);
+            }
+            sim.with_quic_idle_timeout(Duration::from_secs(60));
+
+            let gw = NodeLabel::gateway(NETWORK, 0);
+            let requester = NodeLabel::node(NETWORK, 1);
+            let relay_a = NodeLabel::node(NETWORK, 2);
+            let mid_relay = NodeLabel::node(NETWORK, 3);
+            let holder = NodeLabel::node(NETWORK, 4);
+
+            // Prevent under-connected PUT forwarding from pushing the PUT past
+            // MidRelay onto RelayA/Requester before the GET even runs.
+            sim.with_node_relay_ready_connections(&holder, 2);
+            sim.with_node_relay_ready_connections(&mid_relay, 2);
+            sim.with_node_relay_ready_connections(&relay_a, 2);
+            sim.with_node_relay_ready_connections(&gw, 2);
+
+            let addr = |label: &NodeLabel| sim.node_address(label).expect("peer address");
+            let (a_o, a_a, a_m, a_h) = (
+                addr(&requester),
+                addr(&relay_a),
+                addr(&mid_relay),
+                addr(&holder),
+            );
+
+            // Fix the graph: O connects only to {A, G}; A connects only to
+            // {O, M, G} (not H).
+            sim.with_fault_injection(
+                FaultConfig::builder()
+                    .fixed_latency(Duration::from_millis(20))
+                    .partition(
+                        Partition::new(
+                            [a_o].into_iter().collect(),
+                            [a_m, a_h].into_iter().collect(),
+                        )
+                        .permanent(0),
+                    )
+                    .partition(
+                        Partition::new([a_a].into_iter().collect(), [a_h].into_iter().collect())
+                            .permanent(0),
+                    )
+                    .build(),
+            );
+            sim.wait_for_links_before_ops(
+                vec![
+                    (requester.clone(), relay_a.clone()),
+                    (requester.clone(), gw.clone()),
+                    (relay_a.clone(), mid_relay.clone()),
+                    (mid_relay.clone(), holder.clone()),
+                    (gw.clone(), holder.clone()),
+                ],
+                Duration::from_secs(120),
+            );
+            // Silence the relay_a <-> mid_relay link mid-stream after 256 KiB.
+            sim.drop_quic_datagrams_between_after(
+                &relay_a,
+                &mid_relay,
+                Duration::ZERO,
+                CUT_AFTER_BYTES,
+            );
+            (sim, gw, requester, relay_a, mid_relay, holder)
+        });
+        drop(rt);
+
+        let warm_up = SimOperation::create_test_contract(0x6D);
+        let operations = vec![
+            // Warm up QUIC data paths before the large transfer.
+            ScheduledOperation::new(
+                mid_relay.clone(),
+                SimOperation::Put {
+                    contract: warm_up,
+                    state: vec![1; 64],
+                    subscribe: false,
+                },
+            ),
+            // Originate PUT from MidRelay (-0.04) so it descends to Holder
+            // (+0.01) and terminates there without touching RelayA or
+            // Requester before the GET runs.
+            ScheduledOperation::new(
+                mid_relay.clone(),
+                SimOperation::Put {
+                    contract,
+                    state: state.clone(),
+                    subscribe: false,
+                },
+            ),
+            ScheduledOperation::new(
+                requester.clone(),
+                SimOperation::Get {
+                    contract_id: *key.id(),
+                    return_contract_code: false,
+                    subscribe: false,
+                },
+            ),
+        ];
+
+        let result = sim.run_controlled_simulation(
+            SEED,
+            operations,
+            Duration::from_secs(450),
+            Duration::from_secs(90),
+        );
+        assert!(
+            result.turmoil_result.is_ok(),
+            "simulation failed: {:?}",
+            result.turmoil_result.err()
+        );
+        let requester_retries = result
+            .node_rings
+            .get(&requester)
+            .map(|ring| {
+                ring.relay_code_hash_streams
+                    .get_assembly_retries
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            })
+            .unwrap_or(0);
+        let relay_a_piped = result
+            .node_rings
+            .get(&relay_a)
+            .map(|ring| {
+                ring.relay_code_hash_streams
+                    .piped
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            })
+            .unwrap_or(0);
+        let gw_piped = result
+            .node_rings
+            .get(&gw)
+            .map(|ring| {
+                ring.relay_code_hash_streams
+                    .piped
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            })
+            .unwrap_or(0);
+        let holder_got = result
+            .node_storages
+            .get(&holder)
+            .and_then(|s| s.get_stored_state(&key))
+            .map(|s| s.as_ref() == state.as_slice());
+        let got = result
+            .node_storages
+            .get(&requester)
+            .and_then(|s| s.get_stored_state(&key))
+            .map(|s| s.as_ref() == state.as_slice());
+
+        assert_eq!(
+            holder_got,
+            Some(true),
+            "premise: Holder must store the PUT state so the alternative G -> H route can serve it"
+        );
+        assert_eq!(
+            relay_a_piped, 1,
+            "first GET attempt must stream through RelayA once before the cut without re-piping it \
+             (relay_a_piped={relay_a_piped}, gw_piped={gw_piped}, mid_relay={mid_relay:?})"
+        );
+        assert_eq!(
+            requester_retries, 1,
+            "mid-stream relay drop must trigger one stream-assembly recovery retry on requester \
+             (requester_retries={requester_retries}, relay_a_piped={relay_a_piped}, gw_piped={gw_piped})"
+        );
+        assert!(
+            gw_piped >= 1,
+            "recovery retry must switch to alternative route via gateway instead of stalling on RelayA \
+             (gw_piped={gw_piped}, relay_a_piped={relay_a_piped}, requester_retries={requester_retries})"
+        );
+        assert_eq!(
+            got,
+            Some(true),
+            "requester must receive the full 1 MiB state via the alternative route after RelayA's mid-stream drop"
+        );
+    }
+
+    #[tokio::test]
+    async fn new_with_peer_locations_places_gateways_and_nodes_deterministically() {
+        let ring_dist = |a: f64, b: f64| {
+            let d = (a - b).abs();
+            d.min(1.0 - d)
+        };
+        let gw_targets = [0.10, 0.60];
+        let node_targets = [0.10, 0.35, 0.85];
+
+        let sim_a = SimNetwork::new_with_peer_locations(
+            "peer-locs-a",
+            10,
+            7,
+            6,
+            4,
+            0x1111,
+            &gw_targets,
+            &node_targets,
+        )
+        .await;
+        let sim_b = SimNetwork::new_with_peer_locations(
+            "peer-locs-b",
+            10,
+            7,
+            6,
+            4,
+            0x9999,
+            &gw_targets,
+            &node_targets,
+        )
+        .await;
+
+        let locs_a = sim_a.get_peer_locations();
+        let locs_b = sim_b.get_peer_locations();
+        assert_eq!(locs_a.len(), gw_targets.len() + node_targets.len());
+        assert_eq!(
+            locs_a, locs_b,
+            "peer locations must be independent of the simulation seed"
+        );
+
+        let all_targets: Vec<f64> = gw_targets.into_iter().chain(node_targets).collect();
+        for (idx, (&achieved, &target)) in locs_a.iter().zip(all_targets.iter()).enumerate() {
+            assert!(
+                ring_dist(achieved, target) < 1e-3,
+                "peer {idx}: achieved location {achieved} too far from target {target}"
+            );
+        }
+
+        // Single-pass port allocation keeps addresses distinct even when a
+        // gateway and a regular node share the exact same target (0.10).
+        let addrs_a: HashSet<SocketAddr> = sim_a.all_node_addresses().values().copied().collect();
+        assert_eq!(
+            addrs_a.len(),
+            all_targets.len(),
+            "all gateways and nodes must receive distinct addresses"
+        );
+        let addrs_b: HashSet<SocketAddr> = sim_b.all_node_addresses().values().copied().collect();
+        assert_eq!(addrs_a, addrs_b);
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "should have at least one gateway")]
+    async fn new_with_peer_locations_panics_without_gateways() {
+        let _ =
+            SimNetwork::new_with_peer_locations("peer-locs-no-gw", 10, 7, 6, 4, 1, &[], &[0.25])
+                .await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "should have at least one node")]
+    async fn new_with_peer_locations_panics_without_nodes() {
+        let _ =
+            SimNetwork::new_with_peer_locations("peer-locs-no-nodes", 10, 7, 6, 4, 1, &[0.25], &[])
+                .await;
     }
 }

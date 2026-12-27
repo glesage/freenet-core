@@ -12,6 +12,7 @@ use std::future::Future;
 use std::hash::Hash;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -20,7 +21,7 @@ use futures::Stream;
 use freenet_stdlib::client_api::{DelegateRequest, RequestError};
 use freenet_stdlib::prelude::*;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{self, UnboundedSender};
 
 use super::ExecutorError;
 use super::executor::RuntimePool;
@@ -32,15 +33,80 @@ use crate::message::{QueryResult, Transaction};
 use crate::node::OpManager;
 use crate::wasm_runtime::UserSecretContext;
 
-pub(crate) struct ClientResponsesReceiver(UnboundedReceiver<(ClientId, RequestId, HostResult)>);
+/// Operation results queued between the session actor and the client event
+/// loop, across every client of the node (#3333).
+///
+/// The client event loop passes each response on without waiting (to the
+/// combinator's queue for the client's transport), so this queue only fills if
+/// that loop stops running. The capacity is set well above any backlog a
+/// running loop leaves: the busiest gateway peaked at 36 responses a second
+/// when it was chosen (2026-12-22), and the two queues that feed the session
+/// actor hold 1000 results each.
+///
+/// It bounds the COUNT of responses, not their bytes: a stalled loop can still
+/// hold this many contract states.
+pub(crate) const CLIENT_RESPONSES_CAPACITY: usize = 4096;
+
+/// Responses dropped because the queue above was full.
+static CLIENT_RESPONSES_DROPPED: AtomicU64 = AtomicU64::new(0);
+static CLIENT_RESPONSES_PEAK: PeakDepth = PeakDepth::new("client responses");
+
+/// Fill the router snapshot's fields for the client response queue and the
+/// control lane (#3333).
+pub(crate) fn fill_queue_router_snapshot(snapshot: &mut crate::router::RouterSnapshotInfo) {
+    snapshot.client_responses_dropped_total =
+        Some(CLIENT_RESPONSES_DROPPED.load(Ordering::Relaxed));
+    snapshot.client_response_queue_peak = Some(CLIENT_RESPONSES_PEAK.get());
+    snapshot.contract_lane_refused_control_total = Some(lane_refusals(Lane::Control));
+    snapshot.contract_control_lane_peak = Some(CONTROL_LANE_PEAK.get());
+}
+
+/// The deepest a queue has been since the process started, so that telemetry
+/// sampled every few minutes still shows a short burst.
+struct PeakDepth {
+    queue: &'static str,
+    peak: AtomicU64,
+}
+
+impl PeakDepth {
+    const fn new(queue: &'static str) -> Self {
+        Self {
+            queue,
+            peak: AtomicU64::new(0),
+        }
+    }
+
+    fn get(&self) -> u64 {
+        self.peak.load(Ordering::Relaxed)
+    }
+
+    /// Record the depth of the queue behind `tx` after a send. Warns the first
+    /// time it is half full, while nothing has been refused yet.
+    fn record<T>(&self, tx: &mpsc::Sender<T>) {
+        let capacity = tx.max_capacity() as u64;
+        let depth = capacity - tx.capacity() as u64;
+        let before = self.peak.fetch_max(depth, Ordering::Relaxed);
+        if before < capacity / 2 && depth >= capacity / 2 {
+            tracing::warn!(
+                queue = self.queue,
+                depth,
+                capacity,
+                "A contract-handler queue is half full: its consumer is not keeping up. \
+                 Logged once per process"
+            );
+        }
+    }
+}
+
+pub(crate) struct ClientResponsesReceiver(mpsc::Receiver<(ClientId, RequestId, HostResult)>);
 
 pub(crate) fn client_responses_channel() -> (ClientResponsesReceiver, ClientResponsesSender) {
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (tx, rx) = mpsc::channel(CLIENT_RESPONSES_CAPACITY);
     (ClientResponsesReceiver(rx), ClientResponsesSender(tx))
 }
 
 impl std::ops::Deref for ClientResponsesReceiver {
-    type Target = UnboundedReceiver<(ClientId, RequestId, HostResult)>;
+    type Target = mpsc::Receiver<(ClientId, RequestId, HostResult)>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -54,13 +120,53 @@ impl std::ops::DerefMut for ClientResponsesReceiver {
 }
 
 #[derive(Clone)]
-pub(crate) struct ClientResponsesSender(UnboundedSender<(ClientId, RequestId, HostResult)>);
+pub(crate) struct ClientResponsesSender(mpsc::Sender<(ClientId, RequestId, HostResult)>);
 
-impl std::ops::Deref for ClientResponsesSender {
-    type Target = UnboundedSender<(ClientId, RequestId, HostResult)>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
+impl ClientResponsesSender {
+    /// Queue `result` for the client event loop. Returns whether it was queued;
+    /// a refusal is counted and logged here.
+    ///
+    /// Never waits. The session actor also takes the registrations and results
+    /// that the client event loop and the result router send it, so an actor
+    /// waiting for room here would stall both (channel-safety rules). A dropped
+    /// response leaves its client to time out, which only happens once
+    /// [`CLIENT_RESPONSES_CAPACITY`] responses are waiting on a loop that has
+    /// stopped taking them.
+    pub(crate) fn deliver(
+        &self,
+        client_id: ClientId,
+        request_id: RequestId,
+        result: HostResult,
+    ) -> bool {
+        match self.0.try_send((client_id, request_id, result)) {
+            Ok(()) => {
+                CLIENT_RESPONSES_PEAK.record(&self.0);
+                true
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let total = CLIENT_RESPONSES_DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
+                if total.is_power_of_two() {
+                    tracing::warn!(
+                        %client_id,
+                        %request_id,
+                        capacity = self.0.max_capacity(),
+                        total_dropped = total,
+                        "Dropped a client response: the client event loop is not taking \
+                         responses and its queue is full. Logged at powers of two of the \
+                         running total"
+                    );
+                }
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                tracing::warn!(
+                    %client_id,
+                    %request_id,
+                    "Dropped a client response: the client event loop is gone"
+                );
+                false
+            }
+        }
     }
 }
 
@@ -98,12 +204,17 @@ impl ContractHandler for NetworkContractHandler {
     where
         Self: Sized + 'static,
     {
-        // One shared source (`config::runtime_pool_size`) so the per-worker cache
-        // budgets, which must divide by this to stay within the node's memory
-        // limit, can never disagree with the pool actually created (#5268).
-        let pool_size = crate::config::runtime_pool_size();
+        // One shared source (`Config::runtime_pool_size`) so desktop peers use
+        // the smaller desktop pool cap while gateways/hosted servers keep full
+        // parallelism, and per-worker Store arenas divide by the exact same
+        // pool size (#5268).
+        let pool_size = config.runtime_pool_size();
 
-        tracing::info!(pool_size = %pool_size, "Creating RuntimePool");
+        tracing::info!(
+            pool_size = %pool_size,
+            memory_profile = ?config.memory_profile(),
+            "Creating RuntimePool"
+        );
 
         let executor = RuntimePool::new(config.clone(), op_manager.clone(), pool_size).await?;
 
@@ -128,10 +239,6 @@ impl ContractHandler for NetworkContractHandler {
             config.hosting_disk_pct,
             config.max_hosting_disk,
         );
-        // Share of the memory limit hosted contracts may hold in RAM (#5647).
-        op_manager
-            .ring
-            .configure_resident_overhead_mem_share(config.hosting_mem_share);
         // Hydrate broken-invariants flags from the same backing store so a
         // node that previously detected a non-idempotent contract doesn't
         // re-engage its broadcast storm after restart.
@@ -194,10 +301,15 @@ impl ContractHandler for NetworkContractHandler {
         // hits a locally hosted contract sees it as local; BEFORE this
         // function returns, which is before the event loop exists, so no
         // delegate can run while its subscriptions are still missing. The
-        // registry half is synchronous; the network half is paced in the
-        // background (`delegate_restore`). Inert when nothing was persisted.
+        // registry half is synchronous, and so is the local demand for pairs
+        // whose contract this node hosts with state (#6733), which is why this
+        // must stay after the rehydrate above. The other pairs' network
+        // subscribes are paced in the background (`delegate_restore`). Inert
+        // when nothing was persisted.
         let restored = crate::wasm_runtime::delegate_subscriptions::restore_from_storage(&storage);
-        super::delegate_restore::spawn_reestablish(op_manager.clone(), restored);
+        super::delegate_restore::spawn_reestablish(op_manager.clone(), restored, |id| {
+            executor.code_hash_from_id(id)
+        });
 
         Ok(Self { executor, channel })
     }
@@ -281,14 +393,29 @@ pub(crate) const RELAY_CHANNEL_CAPACITY: usize = 1024;
 /// re-runs on its next cycle when refused.
 pub(crate) const BACKGROUND_CHANNEL_CAPACITY: usize = 256;
 
+/// Capacity of the lane carrying `ClientDisconnect` and `EvictContract`. The
+/// loop empties this lane on every iteration, so it only builds up while one
+/// iteration is stuck, by one small event per client that leaves or contract
+/// that is evicted meanwhile, plus one per minute for each eviction still
+/// waiting in the periodic reclamation retry. The capacity is far above that,
+/// because these events are cleanup that should not be refused. A full lane
+/// holds about 65 MB, at 1 KB per event (#3333).
+pub(crate) const CONTROL_CHANNEL_CAPACITY: usize = 65_536;
+
+static CONTROL_LANE_PEAK: PeakDepth = PeakDepth::new("contract handler control lane");
+
 /// Which admission channel an event travels on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lane {
-    /// `ClientDisconnect` and `EvictContract`. Unbounded and never refused:
-    /// it grows only with the number of clients and with hosting churn, and
-    /// dropping either event would leak state (a client's registrations, an
-    /// evicted contract's disk). Its events still take their own priority
-    /// once in the fair queue.
+    /// `ClientDisconnect` and `EvictContract`, whatever their priority, so a
+    /// full lane of other work never refuses them. They are cleanup, so its
+    /// capacity is a memory bound rather than admission control. A refused
+    /// eviction is queued for the periodic reclamation retry
+    /// (`operations::reclaim_evicted_contract`). A refused disconnect is not
+    /// retried: the client's notification channels are closed, so the executor
+    /// drops each one at that contract's next update, and until then it still
+    /// counts toward the contract's subscriber limit.
+    /// Its events still take their own priority once in the fair queue.
     Control,
     Client,
     Relay,
@@ -322,8 +449,7 @@ impl Lane {
     }
 }
 
-/// Events refused at admission so far, per lane (the control lane never
-/// refuses, so its slot stays zero).
+/// Events refused at admission so far, per lane.
 static LANE_REFUSALS: [std::sync::atomic::AtomicU64; 4] = [
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
@@ -368,21 +494,28 @@ fn record_lane_refusal(lane: Lane, ev: &ContractHandlerEvent) {
 /// the error path is the rare one.
 type LaneSendError = Box<mpsc::error::TrySendError<InternalCHEvent>>;
 
+/// Non-blocking send into the control lane, recording how deep it got.
+fn send_control(
+    tx: &mpsc::Sender<InternalCHEvent>,
+    ev: InternalCHEvent,
+) -> Result<(), LaneSendError> {
+    tx.try_send(ev).map_err(Box::new)?;
+    CONTROL_LANE_PEAK.record(tx);
+    Ok(())
+}
+
 struct LaneSenders {
-    control: mpsc::UnboundedSender<InternalCHEvent>,
+    control: mpsc::Sender<InternalCHEvent>,
     client: mpsc::Sender<InternalCHEvent>,
     relay: mpsc::Sender<InternalCHEvent>,
     background: mpsc::Sender<InternalCHEvent>,
 }
 
 impl LaneSenders {
-    /// Non-blocking: a full bounded lane hands the event back as `Full`.
+    /// Non-blocking: a full lane hands the event back as `Full`.
     fn try_send(&self, ev: InternalCHEvent) -> Result<(), LaneSendError> {
         match Lane::of(&ev.ev, ev.priority) {
-            Lane::Control => self
-                .control
-                .send(ev)
-                .map_err(|err| Box::new(mpsc::error::TrySendError::Closed(err.0))),
+            Lane::Control => send_control(&self.control, ev),
             Lane::Client => self.client.try_send(ev).map_err(Box::new),
             Lane::Relay => self.relay.try_send(ev).map_err(Box::new),
             Lane::Background => self.background.try_send(ev).map_err(Box::new),
@@ -401,7 +534,7 @@ impl LaneSenders {
 
 #[derive(Clone)]
 struct WeakLaneSenders {
-    control: mpsc::WeakUnboundedSender<InternalCHEvent>,
+    control: mpsc::WeakSender<InternalCHEvent>,
     client: mpsc::WeakSender<InternalCHEvent>,
     relay: mpsc::WeakSender<InternalCHEvent>,
     background: mpsc::WeakSender<InternalCHEvent>,
@@ -421,9 +554,7 @@ impl WeakLaneSenders {
         }
         match Lane::of(&ev.ev, ev.priority) {
             Lane::Control => match self.control.upgrade() {
-                Some(tx) => tx
-                    .send(ev)
-                    .map_err(|err| Box::new(mpsc::error::TrySendError::Closed(err.0))),
+                Some(tx) => send_control(&tx, ev),
                 None => Err(Box::new(mpsc::error::TrySendError::Closed(ev))),
             },
             Lane::Client => bounded(&self.client, ev),
@@ -434,7 +565,7 @@ impl WeakLaneSenders {
 }
 
 struct LaneReceivers {
-    control: mpsc::UnboundedReceiver<InternalCHEvent>,
+    control: mpsc::Receiver<InternalCHEvent>,
     client: mpsc::Receiver<InternalCHEvent>,
     relay: mpsc::Receiver<InternalCHEvent>,
     background: mpsc::Receiver<InternalCHEvent>,
@@ -587,7 +718,6 @@ pub(crate) enum WaitingTransaction {
 
 /// Session message definitions for actor-based client management
 #[allow(dead_code)]
-#[derive(Debug)]
 pub enum SessionMessage {
     #[allow(dead_code)]
     RegisterClient {
@@ -626,6 +756,60 @@ pub enum SessionMessage {
     },
 }
 
+impl std::fmt::Debug for SessionMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::HostResultSummary;
+        match self {
+            Self::RegisterClient {
+                client_id,
+                request_id,
+                transport_tx,
+                token,
+            } => f
+                .debug_struct("RegisterClient")
+                .field("client_id", client_id)
+                .field("request_id", request_id)
+                .field("transport_tx", transport_tx)
+                .field("token", token)
+                .finish(),
+            Self::RegisterTransaction {
+                tx,
+                client_id,
+                request_id,
+            } => f
+                .debug_struct("RegisterTransaction")
+                .field("tx", tx)
+                .field("client_id", client_id)
+                .field("request_id", request_id)
+                .finish(),
+            Self::DeliverResult { tx, result } => f
+                .debug_struct("DeliverResult")
+                .field("tx", tx)
+                .field("result", result)
+                .finish(),
+            Self::DeliverHostResponse { tx, response } => f
+                .debug_struct("DeliverHostResponse")
+                .field("tx", tx)
+                .field("response", &HostResultSummary(response))
+                .finish(),
+            Self::DeliverHostResponseWithRequestId {
+                tx,
+                response,
+                request_id,
+            } => f
+                .debug_struct("DeliverHostResponseWithRequestId")
+                .field("tx", tx)
+                .field("response", &HostResultSummary(response))
+                .field("request_id", request_id)
+                .finish(),
+            Self::ClientDisconnect { client_id } => f
+                .debug_struct("ClientDisconnect")
+                .field("client_id", client_id)
+                .finish(),
+        }
+    }
+}
+
 impl From<Transaction> for WaitingTransaction {
     fn from(tx: Transaction) -> Self {
         WaitingTransaction::Transaction(tx)
@@ -651,7 +835,7 @@ pub(crate) fn contract_handler_channel() -> (
     ContractHandlerChannel<ContractHandlerHalve>,
     ContractHandlerChannel<WaitingResolution>,
 ) {
-    let (control_tx, control_rx) = mpsc::unbounded_channel();
+    let (control_tx, control_rx) = mpsc::channel(CONTROL_CHANNEL_CAPACITY);
     let (client_tx, client_rx) = mpsc::channel(CLIENT_CHANNEL_CAPACITY);
     let (relay_tx, relay_rx) = mpsc::channel(RELAY_CHANNEL_CAPACITY);
     let (background_tx, background_rx) = mpsc::channel(BACKGROUND_CHANNEL_CAPACITY);
@@ -734,6 +918,12 @@ impl Stream for ContractHandlerChannel<WaitingResolution> {
     }
 }
 
+enum DelegateLaneOffer {
+    Enqueued,
+    FallbackToLoop(Box<InternalCHEvent>),
+    Refused(Box<ContractHandlerEvent>),
+}
+
 impl ContractHandlerChannel<SenderHalve> {
     // TODO: the timeout should be derived from whatever is the worst
     // case we are willing to accept for waiting out for an event;
@@ -785,40 +975,53 @@ impl ContractHandlerChannel<SenderHalve> {
         };
         // Client delegate requests go to the delegate lane when one is
         // running, so they do not wait behind contract WASM on the loop.
-        if let Some(internal) = self.offer_to_delegate_lane(internal) {
-            match self.end.event_sender.try_send(internal).map_err(|err| *err) {
-                Ok(()) => {}
-                // A full lane refuses at once, with the response the fair
-                // queue gives a refused event (ANT-2026-K0YQ8CG4), so every
-                // caller handles it on the path it already has.
-                Err(mpsc::error::TrySendError::Full(refused)) => {
-                    record_lane_refusal(Lane::of(&refused.ev, refused.priority), &refused.ev);
-                    return super::queue_full_response_for(&refused.ev)
-                        .ok_or(ContractError::NoEvHandlerResponse);
-                }
-                Err(mpsc::error::TrySendError::Closed(refused)) => {
-                    return Err(ContractError::ChannelDropped(Box::new(refused.ev)));
+        match self.offer_to_delegate_lane(internal) {
+            DelegateLaneOffer::Enqueued => {}
+            DelegateLaneOffer::Refused(response) => return Ok(*response),
+            DelegateLaneOffer::FallbackToLoop(internal) => {
+                match self
+                    .end
+                    .event_sender
+                    .try_send(*internal)
+                    .map_err(|err| *err)
+                {
+                    Ok(()) => {}
+                    // A full lane refuses at once, with the response the fair
+                    // queue gives a refused event (ANT-2026-K0YQ8CG4), so every
+                    // caller handles it on the path it already has.
+                    Err(mpsc::error::TrySendError::Full(refused)) => {
+                        record_lane_refusal(Lane::of(&refused.ev, refused.priority), &refused.ev);
+                        return super::queue_full_response_for(&refused.ev)
+                            .ok_or(ContractError::NoEvHandlerResponse);
+                    }
+                    Err(mpsc::error::TrySendError::Closed(refused)) => {
+                        return Err(ContractError::ChannelDropped(Box::new(refused.ev)));
+                    }
                 }
             }
         }
         match tokio::time::timeout(timeout, result_receiver).await {
             Ok(Ok((_, res))) => Ok(res),
-            Ok(Err(_)) | Err(_) => Err(ContractError::NoEvHandlerResponse),
+            Ok(Err(_)) => Err(ContractError::NoEvHandlerResponse),
+            Err(_) => Err(ContractError::HandlerTimeout(timeout)),
         }
     }
 
-    /// Hand a `DelegateRequest` to the delegate lane. Returns the event back
-    /// when it is not a delegate request, when no lane is installed, or when
-    /// the lane has exited, so the caller sends it to the loop as before.
+    /// Hand a `DelegateRequest` to the delegate lane.
     ///
-    /// A FULL lane refuses the request: the responder is dropped, so the
-    /// client sees an error at once, the same shape the fair queue's own
-    /// refusal produces. Falling back to the loop instead would let a later
-    /// request for the same delegate overtake it on the lane.
-    fn offer_to_delegate_lane(&self, internal: InternalCHEvent) -> Option<InternalCHEvent> {
+    /// Returns [`DelegateLaneOffer::FallbackToLoop`] when the event is not a
+    /// delegate request, when no lane is installed, or when the lane has
+    /// exited, so the caller sends it to the loop as before.
+    ///
+    /// A FULL lane (or one at `LOCAL_INTAKE_RESERVE` for non-local clients)
+    /// returns [`DelegateLaneOffer::Refused`] carrying a typed
+    /// `DelegateResponse(Err(...))` rather than dropping the responder into
+    /// `ContractError::NoEvHandlerResponse`. Falling back to the loop instead
+    /// would let a later request for the same delegate overtake it on the lane.
+    fn offer_to_delegate_lane(&self, internal: InternalCHEvent) -> DelegateLaneOffer {
         use super::delegate_lane::LaneRequest;
         let Some(lane) = self.end.delegate_lane.get() else {
-            return Some(internal);
+            return DelegateLaneOffer::FallbackToLoop(Box::new(internal));
         };
         let InternalCHEvent {
             ev,
@@ -834,12 +1037,12 @@ impl ContractHandlerChannel<SenderHalve> {
             lane_ticket: _,
         } = ev
         else {
-            return Some(InternalCHEvent {
+            return DelegateLaneOffer::FallbackToLoop(Box::new(InternalCHEvent {
                 ev,
                 id,
                 priority,
                 result,
-            });
+            }));
         };
         // The LOCAL reserve (`delegate_lane::LOCAL_INTAKE_RESERVE`): a
         // request that is not from the node's own local client may not take
@@ -859,8 +1062,11 @@ impl ContractHandlerChannel<SenderHalve> {
                      of the running total"
                 );
             }
-            // `result` (the responder) drops here: the client sees an error.
-            return None;
+            return DelegateLaneOffer::Refused(Box::new(ContractHandlerEvent::DelegateResponse(
+                Err(ExecutorError::other(anyhow::anyhow!(
+                    "delegate lane intake full"
+                ))),
+            )));
         }
         let request = LaneRequest {
             id,
@@ -872,7 +1078,7 @@ impl ContractHandlerChannel<SenderHalve> {
             priority,
         };
         match lane.tx.try_send(request) {
-            Ok(()) => None,
+            Ok(()) => DelegateLaneOffer::Enqueued,
             Err(mpsc::error::TrySendError::Full(request)) => {
                 let total = super::delegate_lane::record_refusal();
                 if super::delegate_lane::log_this_refusal(total) {
@@ -884,7 +1090,9 @@ impl ContractHandlerChannel<SenderHalve> {
                          Logged at powers of two of the running total"
                     );
                 }
-                None
+                DelegateLaneOffer::Refused(Box::new(ContractHandlerEvent::DelegateResponse(Err(
+                    ExecutorError::other(anyhow::anyhow!("delegate lane intake full")),
+                ))))
             }
             Err(mpsc::error::TrySendError::Closed(request)) => {
                 // No lane (its task exited): the request goes to the loop.
@@ -894,7 +1102,7 @@ impl ContractHandlerChannel<SenderHalve> {
                 // only tells the lane to forward, and no lane is left to
                 // check it.
                 super::delegate_lane::record_forward(super::delegate_lane::ForwardReason::LaneDown);
-                Some(InternalCHEvent {
+                DelegateLaneOffer::FallbackToLoop(Box::new(InternalCHEvent {
                     ev: ContractHandlerEvent::DelegateRequest {
                         req: request.req,
                         origin_contract: request.origin_contract,
@@ -905,7 +1113,7 @@ impl ContractHandlerChannel<SenderHalve> {
                     id: request.id,
                     priority: request.priority,
                     result: request.responder,
-                })
+                }))
             }
         }
     }
@@ -968,8 +1176,7 @@ impl ContractHandlerChannel<SenderHalve> {
         });
         match sent.map_err(|err| *err) {
             Ok(()) => Ok(()),
-            // Only a non-control event can be refused (`Lane::Control` is
-            // unbounded); the caller logs the error.
+            // The caller logs the error, and re-queues an eviction.
             Err(mpsc::error::TrySendError::Full(refused)) => {
                 record_lane_refusal(Lane::of(&refused.ev, refused.priority), &refused.ev);
                 Err(ContractError::NoEvHandlerResponse)
@@ -1267,10 +1474,22 @@ impl ContractHandlerChannel<ContractHandlerHalve> {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct StoreResponse {
     pub state: Option<WrappedState>,
     pub contract: Option<ContractContainer>,
+}
+
+impl std::fmt::Debug for StoreResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::OptContractContainerSummary;
+        let Self { state, contract } = self;
+        f.debug_struct("StoreResponse")
+            .field("state", state)
+            .field("state_bytes", &state.as_ref().map(|s| s.size()))
+            .field("contract", &OptContractContainerSummary(contract.as_ref()))
+            .finish()
+    }
 }
 
 struct InternalCHEvent {
@@ -1284,7 +1503,7 @@ struct InternalCHEvent {
 
 /// A user token carried on a [`ContractHandlerEvent::ExportUserSecrets`] event,
 /// held in `Zeroizing` so it is wiped on drop. Its `Debug` redacts the bytes:
-/// `ContractHandlerEvent` derives `Debug` and is logged, and the token is a
+/// `ContractHandlerEvent`'s `Debug` formats this field and is logged, and the token is a
 /// high-value, durable credential that must NEVER reach a log line (mirrors how
 /// `UserSecretContext`'s `Debug` redacts its `dek_secret`).
 pub(crate) struct RedactedToken(zeroize::Zeroizing<Vec<u8>>);
@@ -1331,8 +1550,8 @@ pub(crate) enum ImportTargetScope {
 
 /// The raw bundle bytes carried on a [`ContractHandlerEvent::ImportSecrets`]
 /// event. Wraps `Vec<u8>` only so its `Debug` prints the byte LENGTH instead of
-/// dumping the (up-to-256-MiB) ciphertext into a log line — `ContractHandlerEvent`
-/// derives `Debug` and is logged. The bytes are encrypted-at-rest ciphertext
+/// dumping the (up-to-256-MiB) ciphertext into a log line — `ContractHandlerEvent`'s
+/// `Debug` formats this field and is logged. The bytes are encrypted-at-rest ciphertext
 /// (the plaintext is only ever materialized inside `import_bundle`'s `Zeroizing`
 /// buffers), not a secret; the wrapper exists purely to keep a multi-hundred-
 /// megabyte `?event` log line from ever forming.
@@ -1365,13 +1584,23 @@ impl std::fmt::Debug for ImportBundle {
 pub(crate) enum PutOrigin {
     /// This node's own client's PUT (or a store made on its behalf).
     LocalClient,
-    /// Caching the result of a GET this node ran.
+    /// Caching the result of a GET this node ran. Fresh initial installs whose
+    /// stored bytes match the fetched payload and whose contract is not
+    /// currently in use (`!ring.contract_in_use`) suppress
+    /// `BroadcastStateChange` (stale co-hosts are repaired via
+    /// `ChangeInterests` / summary sync), while overwrites/merges of
+    /// already-hosted state and in-use contracts still broadcast.
     GetCacheWrite,
+    /// Auto-fetch triggered when an inbound UPDATE/Broadcast arrives for a
+    /// contract this node does not yet hold (`OpManager::try_auto_fetch_contract`).
+    /// Unlike [`PutOrigin::GetCacheWrite`], a fresh install here MUST still emit
+    /// `BroadcastStateChange` so downstream subscribers waiting on this relay
+    /// receive the fetched update.
+    UpdateAutoFetch,
     /// The local store of a PUT relayed by another peer.
     RelayedPutStore,
 }
 
-#[derive(Debug)]
 pub(crate) enum ContractHandlerEvent {
     DelegateRequest {
         req: DelegateRequest<'static>,
@@ -1440,6 +1669,8 @@ pub(crate) enum ContractHandlerEvent {
         key_kind: BundleKeyKind,
         /// Collision policy: `false` skips+reports an entry whose secret already
         /// exists; `true` overwrites it (the prior value is snapshotted first).
+        /// A delegate's own list of what it holds is combined either way
+        /// (`import_bundle`).
         overwrite: bool,
     },
     /// Response to an `ImportSecrets` request: the per-entry import accounting,
@@ -1490,7 +1721,10 @@ pub(crate) enum ContractHandlerEvent {
         key: ContractInstanceId,
         client_id: ClientId,
         summary: Option<StateSummary<'static>>,
-        subscriber_listener: mpsc::Sender<HostResult>,
+        subscriber_listener: mpsc::Sender<crate::client_events::HostNotification>,
+        /// Hosted-mode user that owns this subscription (`None` outside hosted
+        /// mode or for tokenless connections).
+        user: Option<crate::wasm_runtime::UserId>,
     },
     RegisterSubscriberListenerResponse {
         /// `Ok(())` when the subscriber notifier was registered, `Err` when
@@ -1498,6 +1732,16 @@ pub(crate) enum ContractHandlerEvent {
         /// the result lets the client-facing caller surface a real failure
         /// instead of a fake successful subscribe (#4681).
         result: Result<(), Box<RequestError>>,
+    },
+    /// Remove one client's subscriber listener for one contract (the client's
+    /// `ContractRequest::Unsubscribe`).
+    UnregisterSubscriberListener {
+        key: ContractInstanceId,
+        client_id: ClientId,
+    },
+    UnregisterSubscriberListenerResponse {
+        /// Whether the client had a listener registered for the contract.
+        was_subscribed: bool,
     },
     #[allow(dead_code)]
     QuerySubscriptions {
@@ -1573,6 +1817,249 @@ pub(crate) enum ContractHandlerEvent {
     },
 }
 
+impl std::fmt::Debug for ContractHandlerEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::{
+            BytesPreview, DelegateRequestSummary, OptBytesPreview, OptContractContainerSummary,
+            RelatedContractsSummary, SliceCount, UpdateDataSummary,
+        };
+        match self {
+            Self::DelegateRequest {
+                req,
+                origin_contract,
+                connection_scope,
+                user_context,
+                lane_ticket,
+            } => f
+                .debug_struct("DelegateRequest")
+                .field("req", &DelegateRequestSummary(req))
+                .field("origin_contract", origin_contract)
+                .field("connection_scope", connection_scope)
+                .field("user_context", user_context)
+                .field("lane_ticket", lane_ticket)
+                .finish(),
+            Self::DelegateResponse(res) => match res {
+                Ok(msgs) => f
+                    .debug_tuple("DelegateResponse")
+                    .field(&Ok::<_, &ExecutorError>(SliceCount(msgs.len())))
+                    .finish(),
+                Err(e) => f
+                    .debug_tuple("DelegateResponse")
+                    .field(&Err::<(), _>(e))
+                    .finish(),
+            },
+            Self::ExportUserSecrets {
+                user_context,
+                token,
+            } => f
+                .debug_struct("ExportUserSecrets")
+                .field("user_context", user_context)
+                .field("token", token)
+                .finish(),
+            Self::ExportUserSecretsResponse(res) => match res {
+                Ok(bytes) => f
+                    .debug_tuple("ExportUserSecretsResponse")
+                    .field(&Ok::<_, &ExecutorError>(format_args!(
+                        "<{} bytes>",
+                        bytes.len()
+                    )))
+                    .finish(),
+                Err(e) => f
+                    .debug_tuple("ExportUserSecretsResponse")
+                    .field(&Err::<(), _>(e))
+                    .finish(),
+            },
+            Self::ImportSecrets {
+                target_scope,
+                bundle,
+                key_material,
+                key_kind,
+                overwrite,
+            } => f
+                .debug_struct("ImportSecrets")
+                .field("target_scope", target_scope)
+                .field("bundle", bundle)
+                .field("key_material", key_material)
+                .field("key_kind", key_kind)
+                .field("overwrite", overwrite)
+                .finish(),
+            Self::ImportSecretsResponse(res) => {
+                f.debug_tuple("ImportSecretsResponse").field(res).finish()
+            }
+            Self::PutQuery {
+                key,
+                state,
+                related_contracts,
+                contract,
+                origin,
+            } => f
+                .debug_struct("PutQuery")
+                .field("key", key)
+                .field("state", state)
+                .field("state_bytes", &state.size())
+                .field(
+                    "related_contracts",
+                    &RelatedContractsSummary(related_contracts),
+                )
+                .field("contract", &OptContractContainerSummary(contract.as_ref()))
+                .field("origin", origin)
+                .finish(),
+            Self::PutResponse {
+                new_value,
+                state_changed,
+            } => f
+                .debug_struct("PutResponse")
+                .field("new_value", new_value)
+                .field("state_changed", state_changed)
+                .finish(),
+            Self::GetQuery {
+                instance_id,
+                return_contract_code,
+            } => f
+                .debug_struct("GetQuery")
+                .field("instance_id", instance_id)
+                .field("return_contract_code", return_contract_code)
+                .finish(),
+            Self::GetResponse { key, response } => f
+                .debug_struct("GetResponse")
+                .field("key", key)
+                .field("response", response)
+                .finish(),
+            Self::UpdateQuery {
+                key,
+                data,
+                related_contracts,
+            } => f
+                .debug_struct("UpdateQuery")
+                .field("key", key)
+                .field("data", &UpdateDataSummary(data))
+                .field(
+                    "related_contracts",
+                    &RelatedContractsSummary(related_contracts),
+                )
+                .finish(),
+            Self::UpdateResponse {
+                new_value,
+                state_changed,
+            } => f
+                .debug_struct("UpdateResponse")
+                .field("new_value", new_value)
+                .field("state_changed", state_changed)
+                .finish(),
+            Self::UpdateNoChange { key } => {
+                f.debug_struct("UpdateNoChange").field("key", key).finish()
+            }
+            Self::RegisterSubscriberListener {
+                key,
+                client_id,
+                summary,
+                subscriber_listener,
+                user,
+            } => f
+                .debug_struct("RegisterSubscriberListener")
+                .field("key", key)
+                .field("client_id", client_id)
+                .field(
+                    "summary",
+                    &OptBytesPreview(summary.as_ref().map(|s| s.as_ref())),
+                )
+                .field("subscriber_listener", subscriber_listener)
+                .field("user", user)
+                .finish(),
+            Self::UnregisterSubscriberListener { key, client_id } => f
+                .debug_struct("UnregisterSubscriberListener")
+                .field("key", key)
+                .field("client_id", client_id)
+                .finish(),
+            Self::UnregisterSubscriberListenerResponse { was_subscribed } => f
+                .debug_struct("UnregisterSubscriberListenerResponse")
+                .field("was_subscribed", was_subscribed)
+                .finish(),
+            Self::RegisterSubscriberListenerResponse { result } => {
+                let mut ds = f.debug_struct("RegisterSubscriberListenerResponse");
+                match result {
+                    Ok(()) => ds.field("result", &Ok::<(), ()>(())),
+                    Err(e) => ds.field(
+                        "result",
+                        &Err::<(), _>(crate::util::bounded_debug::RequestErrorSummary(e.as_ref())),
+                    ),
+                };
+                ds.finish()
+            }
+            Self::QuerySubscriptions { callback } => f
+                .debug_struct("QuerySubscriptions")
+                .field("callback", callback)
+                .finish(),
+            Self::QuerySubscriptionsResponse => f.write_str("QuerySubscriptionsResponse"),
+            Self::GetSummaryQuery { key } => {
+                f.debug_struct("GetSummaryQuery").field("key", key).finish()
+            }
+            Self::GetSummaryResponse { key, summary } => {
+                let mut ds = f.debug_struct("GetSummaryResponse");
+                ds.field("key", key);
+                match summary {
+                    Ok(s) => ds.field(
+                        "summary",
+                        &Ok::<_, &ExecutorError>(BytesPreview(s.as_ref())),
+                    ),
+                    Err(e) => ds.field("summary", &Err::<(), _>(e)),
+                };
+                ds.finish()
+            }
+            Self::GetDeltaQuery { key, their_summary } => f
+                .debug_struct("GetDeltaQuery")
+                .field("key", key)
+                .field("their_summary", &BytesPreview(their_summary.as_ref()))
+                .finish(),
+            Self::GetDeltaResponse { key, delta } => {
+                let mut ds = f.debug_struct("GetDeltaResponse");
+                ds.field("key", key);
+                match delta {
+                    Ok(d) => ds.field("delta", &Ok::<_, &ExecutorError>(BytesPreview(d.as_ref()))),
+                    Err(e) => ds.field("delta", &Err::<(), _>(e)),
+                };
+                ds.finish()
+            }
+            Self::GetStateAndSummaryQuery { key } => f
+                .debug_struct("GetStateAndSummaryQuery")
+                .field("key", key)
+                .finish(),
+            Self::GetStateAndSummaryResponse { key, snapshot } => {
+                let mut ds = f.debug_struct("GetStateAndSummaryResponse");
+                ds.field("key", key);
+                match snapshot {
+                    Ok((state, summary)) => ds.field(
+                        "snapshot",
+                        &Ok::<_, &ExecutorError>((state, BytesPreview(summary.as_ref()))),
+                    ),
+                    Err(e) => ds.field("snapshot", &Err::<(), _>(e)),
+                };
+                ds.finish()
+            }
+            Self::ClientDisconnect { client_id } => f
+                .debug_struct("ClientDisconnect")
+                .field("client_id", client_id)
+                .finish(),
+            Self::EvictContract {
+                key,
+                expected_generation,
+            } => f
+                .debug_struct("EvictContract")
+                .field("key", key)
+                .field("expected_generation", expected_generation)
+                .finish(),
+            Self::FetchCodeByHash { code_hash } => f
+                .debug_struct("FetchCodeByHash")
+                .field("code_hash", code_hash)
+                .finish(),
+            Self::FetchCodeByHashResponse { code } => f
+                .debug_struct("FetchCodeByHashResponse")
+                .field("code", &code.as_ref().map(|c| (c.hash(), c.data().len())))
+                .finish(),
+        }
+    }
+}
+
 impl std::fmt::Display for ContractHandlerEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1599,7 +2086,8 @@ impl std::fmt::Display for ContractHandlerEvent {
                     use std::fmt::Write;
                     let mut params = String::new();
                     params.push_str("0x");
-                    for b in contract.params().as_ref().iter().take(8) {
+                    let param_bytes = crate::util::bounded_debug::contract_params_bytes(contract);
+                    for b in param_bytes.iter().take(8) {
                         write!(&mut params, "{b:02x}")?;
                     }
                     params.push_str("...");
@@ -1664,6 +2152,18 @@ impl std::fmt::Display for ContractHandlerEvent {
                 Ok(()) => write!(f, "register subscriber listener response"),
                 Err(e) => write!(f, "register subscriber listener failed {{ {e} }}"),
             },
+            ContractHandlerEvent::UnregisterSubscriberListener { key, client_id } => {
+                write!(
+                    f,
+                    "unregister subscriber listener {{ {key}, client_id: {client_id} }}",
+                )
+            }
+            ContractHandlerEvent::UnregisterSubscriberListenerResponse { was_subscribed } => {
+                write!(
+                    f,
+                    "unregister subscriber listener response {{ was_subscribed: {was_subscribed} }}",
+                )
+            }
             ContractHandlerEvent::QuerySubscriptions { .. } => {
                 write!(f, "query subscriptions")
             }
@@ -1758,8 +2258,6 @@ impl std::fmt::Display for ContractHandlerEvent {
 
 #[cfg(test)]
 pub mod test {
-    use freenet_stdlib::prelude::*;
-
     use super::*;
     use crate::config::GlobalExecutor;
 
@@ -1808,8 +2306,9 @@ pub mod test {
     /// an error) and does NOT fall back to the loop, which would let a later
     /// request for the same delegate overtake it on the lane.
     ///
-    /// FALSIFY: in `offer_to_delegate_lane`, return `Some(..)` (fall back) from
-    /// the `Full` arm; the request reaches the loop's channel.
+    /// FALSIFY: in `offer_to_delegate_lane`, return
+    /// `DelegateLaneOffer::FallbackToLoop(..)` from the `Full` arm; the
+    /// request reaches the loop's channel.
     #[tokio::test]
     async fn a_full_delegate_lane_refuses_without_falling_back() -> anyhow::Result<()> {
         let (send, mut rcv, _) = contract_handler_channel();
@@ -1821,10 +2320,17 @@ pub mod test {
             send.send_to_handler(lane_delegate_request()),
         )
         .await?;
-        assert!(
-            matches!(result, Err(super::ContractError::NoEvHandlerResponse)),
-            "a full lane refuses the request with an error, got {result:?}"
-        );
+        match result {
+            Ok(ContractHandlerEvent::DelegateResponse(Err(err))) => {
+                assert!(
+                    err.to_string().contains("delegate lane intake full"),
+                    "expected typed intake-full error, got: {err}"
+                );
+            }
+            other => {
+                panic!("a full lane must refuse with typed DelegateResponse(Err), got {other:?}")
+            }
+        }
         assert!(
             rcv.try_recv_from_sender()?.is_none(),
             "a refused request must not fall back to the loop"
@@ -1838,6 +2344,48 @@ pub mod test {
         Ok(())
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn send_to_handler_distinguishes_dropped_responder_from_timeout() {
+        // 1. Handler drops the responder without answering -> NoEvHandlerResponse.
+        let (send, mut rcv, _) = contract_handler_channel();
+        let req_task = tokio::spawn(async move {
+            send.send_to_handler_with_timeout(
+                lane_delegate_request(),
+                Duration::from_secs(5),
+                crate::contract::fair_queue::Priority::ClientLocal,
+            )
+            .await
+        });
+        let (id, _ev, _prio) = rcv.recv_from_sender().await.expect("receive event");
+        rcv.drop_waiting_response(id);
+        let dropped_res = req_task.await.expect("join");
+        assert!(
+            matches!(dropped_res, Err(super::ContractError::NoEvHandlerResponse)),
+            "dropped responder must return NoEvHandlerResponse, got {dropped_res:?}"
+        );
+
+        // 2. Handler keeps the responder open until the timeout elapses -> HandlerTimeout.
+        let (send2, mut rcv2, _) = contract_handler_channel();
+        let timeout = Duration::from_secs(5);
+        let req_task2 = tokio::spawn(async move {
+            send2
+                .send_to_handler_with_timeout(
+                    lane_delegate_request(),
+                    timeout,
+                    crate::contract::fair_queue::Priority::ClientLocal,
+                )
+                .await
+        });
+        let (_id2, _ev2, _prio2) = rcv2.recv_from_sender().await.expect("receive event");
+        // Keep `rcv2` (and its waiting_response entry) alive across the timeout.
+        tokio::time::advance(timeout + Duration::from_secs(1)).await;
+        let timeout_res = req_task2.await.expect("join");
+        assert!(
+            matches!(timeout_res, Err(super::ContractError::HandlerTimeout(d)) if d == timeout),
+            "elapsed timeout must return HandlerTimeout({timeout:?}), got {timeout_res:?}"
+        );
+    }
+
     /// A CLOSED lane (its task died) sends the request to the loop instead,
     /// with the same event id, the same priority and the client's own
     /// responder, so the loop's answer reaches the client.
@@ -1846,9 +2394,9 @@ pub mod test {
     /// does not read as no traffic. The counter is process-global and only
     /// increases, so the assertion is on a delta.
     ///
-    /// FALSIFY: refuse in the `Closed` arm (return `None`), or rebuild the
-    /// event with a fresh id/responder (the client is not answered); or drop
-    /// the `record_forward(LaneDown)` call (the count does not move).
+    /// FALSIFY: refuse in the `Closed` arm (return `DelegateLaneOffer::Refused(..)`),
+    /// or rebuild the event with a fresh id/responder (the client is not answered);
+    /// or drop the `record_forward(LaneDown)` call (the count does not move).
     #[tokio::test]
     async fn a_closed_delegate_lane_falls_back_to_the_loop() -> anyhow::Result<()> {
         use crate::contract::delegate_lane::{ForwardReason, routing_counts};
@@ -1930,7 +2478,13 @@ pub mod test {
                     lane_ticket: Default::default(),
                 };
                 tasks.push(GlobalExecutor::spawn(async move {
-                    if s.send_to_handler(ev).await.is_err() {
+                    if let Ok(ContractHandlerEvent::DelegateResponse(Err(err))) =
+                        s.send_to_handler(ev).await
+                    {
+                        assert!(
+                            err.to_string().contains("delegate lane intake full"),
+                            "expected typed intake-full refusal, got: {err}"
+                        );
                         r.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                 }));
@@ -2035,13 +2589,13 @@ pub mod test {
     /// a fire-and-forget send gets an error, an awaited one the typed
     /// `ContractQueueFull` response. The other lanes are unaffected, and the
     /// control lane takes `EvictContract` and `ClientDisconnect` whatever
-    /// their priority, so neither is ever refused.
+    /// their priority, so a full lane of other work refuses neither.
     ///
     /// FALSIFY: route `EvictContract` by its priority in `Lane::of` (the
     /// eviction is refused), or make the `Full` arm of
     /// `send_to_handler_with_timeout` wait (the awaited send times out).
     #[tokio::test]
-    async fn a_full_lane_refuses_at_once_and_the_control_lane_never_does() -> anyhow::Result<()> {
+    async fn a_full_lane_refuses_at_once_but_not_control_events() -> anyhow::Result<()> {
         use crate::contract::fair_queue::Priority;
         let (send, mut rcv, _) = contract_handler_channel();
         for _ in 0..BACKGROUND_CHANNEL_CAPACITY {
@@ -2101,6 +2655,66 @@ pub mod test {
         Ok(())
     }
 
+    /// While the loop is stuck, the control lane stops growing at its capacity
+    /// (#3333): the next event is refused at once and counted, and the lane
+    /// takes events again once the loop drains it. Full, it is a bounded
+    /// amount of memory.
+    ///
+    /// FALSIFY: make the control lane unbounded again.
+    #[tokio::test]
+    async fn the_control_lane_stops_growing_at_its_capacity() -> anyhow::Result<()> {
+        let (send, mut rcv, _) = contract_handler_channel();
+        let disconnect = || ContractHandlerEvent::ClientDisconnect {
+            client_id: ClientId::FIRST,
+        };
+        for _ in 0..CONTROL_CHANNEL_CAPACITY {
+            send.send_to_handler_fire_and_forget(disconnect())?;
+        }
+        let before = lane_refusals(Lane::Control);
+        assert!(
+            send.send_to_handler_fire_and_forget(disconnect()).is_err(),
+            "a full control lane refuses"
+        );
+        // Not exact counts: the counters are process-global.
+        let mut snapshot = crate::router::Router::new(&[]).snapshot();
+        fill_queue_router_snapshot(&mut snapshot);
+        assert!(snapshot.contract_lane_refused_control_total > Some(before));
+        assert!(snapshot.contract_control_lane_peak >= Some(CONTROL_CHANNEL_CAPACITY as u64));
+        assert_eq!(rcv.lane_len(Lane::Control), CONTROL_CHANNEL_CAPACITY);
+
+        assert!(rcv.try_recv_lane(Lane::Control)?.is_some());
+        send.send_to_handler_fire_and_forget(disconnect())?;
+
+        // Each event also keeps its response oneshot alive, which has room for
+        // the response and some bookkeeping.
+        let per_event = std::mem::size_of::<InternalCHEvent>()
+            + std::mem::size_of::<(EventId, ContractHandlerEvent)>()
+            + 128;
+        assert!(
+            CONTROL_CHANNEL_CAPACITY * per_event <= 128 * 1024 * 1024,
+            "a full control lane holds {per_event} bytes per event"
+        );
+        Ok(())
+    }
+
+    /// The recorded peak is the deepest the queue has been, not its depth now,
+    /// so a burst between two telemetry snapshots still shows.
+    #[test]
+    fn peak_depth_survives_a_drain() {
+        let peak = PeakDepth::new("test");
+        let (tx, mut rx) = mpsc::channel(4);
+        assert_eq!(peak.get(), 0);
+        for depth in 1..=3 {
+            tx.try_send(()).unwrap();
+            peak.record(&tx);
+            assert_eq!(peak.get(), depth);
+        }
+        while rx.try_recv().is_ok() {}
+        tx.try_send(()).unwrap();
+        peak.record(&tx);
+        assert_eq!(peak.get(), 3);
+    }
+
     /// The delegate lane's forwarder never waits on a full contract lane: it
     /// refuses the request, answers the client at once with the typed
     /// `ContractQueueFull` refusal, and releases the loop-owned mark.
@@ -2154,6 +2768,7 @@ pub mod test {
         for signature in [
             "impl LaneSenders",
             "impl WeakLaneSenders",
+            "fn send_control(",
             "fn forward(",
             "pub async fn send_to_handler_with_timeout(",
             "pub fn send_to_handler_fire_and_forget_prioritized(",
@@ -2170,12 +2785,11 @@ pub mod test {
                 "`{signature}` must go through the lanes' non-blocking `try_send`"
             );
             if signature.starts_with("impl ") {
-                // A plain `.send(` only on the unbounded control lane, where
-                // it cannot wait; every bounded lane uses `try_send`.
+                // Every lane is bounded, so a plain `.send(` could wait.
                 assert_eq!(
                     body.matches(".send(").count(),
-                    1,
-                    "`{signature}`: only the control lane may use `send`"
+                    0,
+                    "`{signature}`: no lane may use `send`"
                 );
                 for lane in ["client", "relay", "background"] {
                     assert!(

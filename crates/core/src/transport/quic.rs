@@ -45,6 +45,7 @@ pub(crate) mod control;
 pub(crate) mod error;
 pub(crate) mod fatal_exit;
 pub(crate) mod framing;
+pub(crate) mod hybrid_kx;
 pub(crate) mod identity;
 pub(crate) mod liveness;
 pub(crate) mod native;
@@ -232,6 +233,9 @@ pub(crate) struct EndpointCore {
     /// The transport settings of a native client
     /// (`config::native_client_transport_config`).
     native_transport: Arc<quinn::TransportConfig>,
+    /// The same two with FloorGate in front of Cubic, and which connections
+    /// take them ([`recycle::floor_selected`]).
+    floor: Arc<FloorTransports>,
     /// The server settings every accepted connection starts from
     /// (`config::server_config`), with TLS that refuses every client: each
     /// accepted attempt replaces the TLS with one pinned to the client it
@@ -250,6 +254,9 @@ pub(crate) struct EndpointCore {
     /// The node's buffer budget, from which each data path's windows are set
     /// (`budget`).
     buffer_budget: Arc<budget::QuicBudget>,
+    /// Where each path records its per-peer packet counts for routing
+    /// (`QuicSettings::link_quality`).
+    link_quality: Option<Arc<crate::ring::link_quality::LinkQuality>>,
     /// Admission of native joins from sources nobody named, set on a gateway
     /// by [`QuicEndpoint::enable_gateway_admission`] (on for gateways since the
     /// floor release: see [`admission::GATEWAY_NATIVE_ADMISSION`]).
@@ -258,6 +265,9 @@ pub(crate) struct EndpointCore {
     /// against ([`QuicEndpoint::attach_joiner_cap`]). Until it is set, no
     /// joiner is admitted.
     joiner_cap: Arc<OnceLock<QuicPathPermits>>,
+    /// The version bytes this node's native Hello advertises
+    /// (`QuicSettings::hello_version`, `native_version::OWN` when unset).
+    hello_version: [u8; 8],
     /// Test hooks that inject faults into quinn's drivers.
     #[cfg(any(test, feature = "testing"))]
     faults: Arc<socket::SocketFaults>,
@@ -499,9 +509,20 @@ enum Ingress {
 }
 
 impl EndpointCore {
+    /// The version bytes this node's native Hello advertises: what its UDP
+    /// intro packet advertises (`QuicSettings::hello_version`).
+    pub(crate) fn hello_version(&self) -> [u8; 8] {
+        self.hello_version
+    }
+
     /// The node's buffer budget, which sets each data path's windows.
     pub(crate) fn buffer_budget(&self) -> &Arc<budget::QuicBudget> {
         &self.buffer_budget
+    }
+
+    /// Where the node's paths record their per-peer packet counts.
+    pub(crate) fn link_quality(&self) -> Option<&Arc<crate::ring::link_quality::LinkQuality>> {
+        self.link_quality.as_ref()
     }
 
     /// Connection pollers this endpoint's socket built outside
@@ -673,6 +694,28 @@ impl QuicEndpoint {
         let sources: Arc<dyn QuicSources> = socket.clone();
         let transport = Arc::new(config::transport_config(settings, &time));
         let native_transport = Arc::new(config::native_client_transport_config(settings, &time));
+        // At most this many connections run FloorGate at once; the pool's
+        // memory comes out of the buffer budget (`quic_window_budget_for`).
+        let slots = recycle::floor_gate::FloorSlots::new(config::quic_floor_slots(
+            settings.memory_limit,
+            settings.floor_gate_percent,
+        ));
+        let floor = Arc::new(FloorTransports {
+            transport: Arc::new(config::transport_config_with(
+                settings,
+                &time,
+                recycle::LossFilter::Floor(slots.clone()),
+            )),
+            native_transport: Arc::new(config::native_client_transport_config_with(
+                settings,
+                &time,
+                recycle::LossFilter::Floor(slots.clone()),
+            )),
+            percent: settings.floor_gate_percent,
+            own: keypair.public().clone(),
+            slots,
+        });
+        let floor_gate_slots = floor.slots.capacity();
         let clock = config::system_clock(time.clone());
         let server = Arc::new(config::server_config(
             Arc::new(refusing),
@@ -724,7 +767,8 @@ impl QuicEndpoint {
             }),
         }??;
         let buffer_budget = budget::QuicBudget::new(
-            config::quic_buffer_budget_for(settings.memory_limit) as u64,
+            config::quic_window_budget_for(settings.memory_limit, settings.floor_gate_percent)
+                as u64,
             settings.window_bytes(),
             &super::TRANSPORT_METRICS.quic_data,
         );
@@ -732,6 +776,7 @@ impl QuicEndpoint {
             %local_addr,
             floor_window_bytes = settings.window_bytes(),
             buffer_budget_bytes = buffer_budget.total(),
+            floor_gate_slots,
             "QUIC endpoint built; a data path's windows grow from the floor within the buffer budget"
         );
         Ok(Self {
@@ -745,6 +790,7 @@ impl QuicEndpoint {
                 sources,
                 transport,
                 native_transport,
+                floor,
                 server,
                 identity,
                 expected_clients: Arc::new(ExpectedClients::default()),
@@ -752,8 +798,12 @@ impl QuicEndpoint {
                 // Set by the closure, which ran: `endpoint` is built.
                 cap_holds: cap_holds.expect("the QUIC socket's cap holds"),
                 buffer_budget,
+                link_quality: settings.link_quality.clone(),
                 admission: Arc::default(),
                 joiner_cap: Arc::default(),
+                hello_version: settings
+                    .hello_version
+                    .unwrap_or(super::connection_handler::native_version::OWN),
                 #[cfg(any(test, feature = "testing"))]
                 faults: faults.unwrap_or_default(),
                 #[cfg(any(test, feature = "testing"))]
@@ -1037,7 +1087,19 @@ impl QuicEndpoint {
     }
 
     /// A client configuration with this endpoint's settings over `crypto`
-    /// (`config::client_config`).
+    /// for a connection to `remote` (`config::client_config`), with the loss
+    /// filter selected for it.
+    fn client_config_for(
+        &self,
+        crypto: Arc<dyn quinn::crypto::ClientConfig>,
+        remote: SocketAddr,
+    ) -> quinn::ClientConfig {
+        config::client_config(crypto, self.transport_for(remote, &self.transport, false))
+    }
+
+    /// [`Self::client_config_for`] with the loss gate whatever the remote.
+    /// Tests only.
+    #[cfg(test)]
     fn client_config(&self, crypto: Arc<dyn quinn::crypto::ClientConfig>) -> quinn::ClientConfig {
         config::client_config(crypto, self.transport.clone())
     }
@@ -1066,7 +1128,7 @@ impl QuicEndpoint {
     ) -> Result<QuicConnection, QuicConnectError> {
         let peer = PeerKey::of(expected)?;
         let tls = self.identity.client_tls(&peer)?;
-        let config = self.client_config(Arc::new(tls));
+        let config = self.client_config_for(Arc::new(tls), addr);
         self.connect_with(addr, config, peer).await
     }
 
@@ -1089,7 +1151,7 @@ impl QuicEndpoint {
         let (_, mut connection) = client
             .connect(
                 now,
-                self.client_config(Arc::new(tls)),
+                self.client_config_for(Arc::new(tls), to),
                 to,
                 config::SERVER_NAME,
             )
@@ -1117,6 +1179,7 @@ impl QuicEndpoint {
             .sources
             .allow(addr)
             .ok_or(QuicConnectError::AllowSetFull)?;
+        let peer_stats = super::TRANSPORT_METRICS.track_peer(addr);
         let holds = Arc::new(self.cap_holds.like());
         let connecting = socket::with_poller_holds(&holds, || {
             self.endpoint
@@ -1130,6 +1193,7 @@ impl QuicEndpoint {
             peer,
             self.health.clone(),
             holds,
+            peer_stats,
         ))
     }
 }
@@ -1208,6 +1272,7 @@ impl EndpointCore {
             };
             let mut config = (*self.server).clone();
             config.crypto = Arc::new(tls);
+            config.transport = self.transport_for(remote, &self.transport, false);
             return Some(EndpointAttempt::Allowed(QuicIncoming {
                 health: self.health.clone(),
                 incoming,
@@ -1284,10 +1349,15 @@ impl EndpointCore {
             permit,
             charge: JoinerCharge { cap: charge, mark },
             queued_at: None,
-            config: gate.config.clone(),
+            config: {
+                let mut config = (*gate.config).clone();
+                config.transport = self.transport_for(remote, &self.transport, false);
+                Arc::new(config)
+            },
             ticket,
             health: self.health.clone(),
             cap_holds: Arc::new(self.cap_holds.like()),
+            hello_version: self.hello_version,
         })
     }
 }
@@ -1297,6 +1367,39 @@ impl EndpointCore {
 struct GatewayAdmission {
     decisions: Arc<admission::Admission>,
     config: Arc<quinn::ServerConfig>,
+}
+
+/// The transport settings of connections that run FloorGate
+/// (`recycle::floor_gate`), the share of connections selected for it, and
+/// the pool of slots that bounds how many run it at once.
+struct FloorTransports {
+    transport: Arc<quinn::TransportConfig>,
+    native_transport: Arc<quinn::TransportConfig>,
+    percent: u8,
+    own: TransportPublicKey,
+    slots: Arc<recycle::floor_gate::FloorSlots>,
+}
+
+impl EndpointCore {
+    /// The transport settings for a connection with `remote`: FloorGate's when
+    /// the connection is selected for it, otherwise `gate` (the loss gate's).
+    fn transport_for(
+        &self,
+        remote: SocketAddr,
+        gate: &Arc<quinn::TransportConfig>,
+        native: bool,
+    ) -> Arc<quinn::TransportConfig> {
+        let floor = &self.floor;
+        if recycle::floor_selected(&floor.own, remote, floor.percent) {
+            if native {
+                floor.native_transport.clone()
+            } else {
+                floor.transport.clone()
+            }
+        } else {
+            gate.clone()
+        }
+    }
 }
 
 /// What [`EndpointCore::accept_attempt`] gives.
@@ -1341,6 +1444,9 @@ pub(crate) struct JoinerIncoming {
     ticket: admission::AdmissionTicket,
     health: Arc<EndpointHealth>,
     cap_holds: Arc<socket::CapHolds>,
+    /// The version the gateway's Hello advertises to the joiner
+    /// ([`EndpointCore::hello_version`]).
+    hello_version: [u8; 8],
 }
 
 /// What an admitted, unpromoted native joiner holds, from its admission until
@@ -1395,6 +1501,12 @@ impl JoinerIncoming {
         self.permit.addr()
     }
 
+    /// The version the gateway's Hello advertises to this joiner
+    /// ([`EndpointCore::hello_version`]).
+    pub(crate) fn hello_version(&self) -> [u8; 8] {
+        self.hello_version
+    }
+
     /// Record when the join was queued, on the clock `establish_gateway_join` runs on,
     /// so time spent waiting for a free join slot comes out of the join
     /// window instead of extending the joiner's charge.
@@ -1413,6 +1525,7 @@ impl JoinerIncoming {
     /// it. The charge comes back with the connection, to be held until the
     /// join ends or is promoted.
     pub(crate) async fn establish(self) -> Result<(QuicConnection, JoinerCharge), JoinerError> {
+        let peer_stats = super::TRANSPORT_METRICS.track_peer(self.source());
         self.ticket.keep();
         let connecting =
             socket::with_poller_holds(&self.cap_holds, || self.incoming.accept_with(self.config))?;
@@ -1429,6 +1542,7 @@ impl JoinerIncoming {
                 peer,
                 self.health,
                 self.cap_holds,
+                peer_stats,
             ),
             self.charge,
         ))
@@ -1513,6 +1627,7 @@ impl QuicIncoming {
     /// `a_*_panic_during_connect_ends_the_handshake` tests.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn establish(self) -> Result<QuicConnection, quinn::ConnectionError> {
+        let peer_stats = super::TRANSPORT_METRICS.track_peer(self.source());
         let connecting =
             socket::with_poller_holds(&self.cap_holds, || self.incoming.accept_with(self.config))?;
         let connection = connecting.await?;
@@ -1523,6 +1638,7 @@ impl QuicIncoming {
             self.peer,
             self.health,
             self.cap_holds,
+            peer_stats,
         ))
     }
 }
@@ -1540,6 +1656,11 @@ pub(crate) struct QuicConnection {
     /// This connection's record of cap-held transmits, for the path's watch,
     /// stall count and send gaps.
     cap_holds: Arc<socket::CapHolds>,
+    /// Keeps `TRANSPORT_METRICS.per_peer_stats` tracked for this peer while
+    /// the connection lives, and removes + fences it on drop (after
+    /// `QuicConnection::drop` initiates the close so async `CONNECTION_CLOSE`
+    /// datagrams cannot recreate the entry).
+    _peer_stats: super::metrics::PeerStatsGuard,
 }
 
 impl std::fmt::Debug for QuicConnection {
@@ -1558,6 +1679,7 @@ impl QuicConnection {
         peer: PeerKey,
         health: Arc<EndpointHealth>,
         cap_holds: Arc<socket::CapHolds>,
+        peer_stats: super::metrics::PeerStatsGuard,
     ) -> Self {
         let mut availability = health.watch();
         let mut adapter_panic = health.adapter_panic_watch();
@@ -1623,6 +1745,7 @@ impl QuicConnection {
             closer,
             peer,
             cap_holds,
+            _peer_stats: peer_stats,
         }
     }
 
@@ -1648,6 +1771,11 @@ impl QuicConnection {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn close(&self, code: QuicCloseCode) {
         self.closer.close(code);
+    }
+
+    /// The key the peer proved in the handshake.
+    pub(crate) fn peer(&self) -> &PeerKey {
+        &self.peer
     }
 
     /// This connection's record of the QUIC transmits the egress cap holds.

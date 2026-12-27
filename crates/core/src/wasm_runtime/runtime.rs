@@ -46,7 +46,7 @@ use super::ModuleCache;
 /// retained one copy of identical machine code per PARAMETER SET: a measured
 /// ~17x duplication on a production gateway (3,746 cached modules for 215
 /// distinct `.wasm` files), which is issue #5268's largest single contributor to
-/// peers being OOM-killed at the shipped 2 GiB `MemoryMax`. The source-bytes
+/// peers being OOM-killed at the 2 GiB `MemoryMax` service units then set. The source-bytes
 /// cache one layer down (`ContractStore::contract_cache`) already keys this way.
 pub(crate) type SharedModuleCache<K> = Arc<Mutex<ModuleCache<K, <Engine as WasmEngine>::Module>>>;
 
@@ -70,91 +70,17 @@ fn wasm_code_hash(contract: &ContractContainer) -> RuntimeResult<CodeHash> {
     }
 }
 
-/// Warn, at most once per contract code hash per process, that a contract reads
-/// the host wall clock.
-///
-/// Returns whether this call emitted the warning, so the once-per-contract
-/// DECISION can be unit-tested cheaply, without a subscriber and without a
-/// compiled contract.
-///
-/// That return value is a convenience, not the guard. A return value cannot
-/// distinguish `warn!` from `debug!`, so on its own it leaves the whole
-/// operator-facing deliverable removable by one token with every test green.
-/// The emission itself is pinned behaviourally by
-/// `tests::host_clock::a_clock_reading_contract_warns_at_load`, which drives a
-/// real stdlib-built clock importer through `prepare_contract_call` and asserts
-/// a WARN line. Log capture is safe to do that with:
-/// [`crate::util::test_log_capture::install`] exists precisely to defuse the
-/// process-global callsite-`Interest` problem (#5314/#4927) that an earlier
-/// version of this comment cited as the reason to avoid it.
-///
-/// # Why the load path rather than the store path
-///
-/// `ContractStore::store_contract` is the obvious hook and is the wrong one for
-/// this warning. It returns early whenever the code blob is already cached or
-/// already on disk, so it fires once per code hash per node's DISK lifetime and
-/// never again — which means it would never fire for any of the deployed
-/// clock-reading contracts found by the #5465 census, because those are already
-/// in every affected node's store. An operator upgrading into the deprecation
-/// would see nothing. Warning where the module is COMPILED fires for a contract
-/// that was already stored before the upgrade, and only for contracts the node
-/// actually runs.
-///
-/// # Why it is not noisy
-///
-/// The call site is the module-cache MISS branch, so it is already bounded by
-/// Cranelift compiles rather than by operations — a hosted contract executes
-/// constantly and compiles approximately once. The `SEEN` set then makes it
-/// exactly once per code hash for the life of the process, so module-cache
-/// thrash (#4441) cannot turn a deprecation notice into a log flood.
-///
-/// # Why `SEEN` is capped
-///
-/// The key is remotely influenced: a PUT decides what code hash gets inserted.
-/// An earlier version of this comment justified leaving the set unbounded on the
-/// grounds that every entry requires a WASM blob in the node's own store, which
-/// is wrong twice. The store EVICTS and `SEEN` does not, so the set outlives
-/// what it was claimed to be bounded by; and the insert happens BEFORE
-/// `engine.compile()` at the call site while [`crate::conformance::imports_host_clock`] returns as
-/// soon as it sees the import pair, so roughly 70 bytes of otherwise-malformed
-/// WASM buys a permanent entry with no compile at all.
-///
-/// The practical severity is low — reaching ~100 MB of node RSS takes on the
-/// order of 2M entries and 0.5-2 GB of upload, so the amplification is under 1x
-/// and the same PUTs would surface as store writes long before memory did — but
-/// `.claude/rules/code-style.md` forbids unbounded per-key collections keyed on
-/// externally-influenced data, and the justification for the exception was
-/// false. So it is capped.
-///
-/// Past the cap the warning still fires; only the dedup stops. Be explicit about
-/// what that trades: a process holding 4096+ DISTINCT clock-importing code
-/// hashes re-warns for any further contract on every module-cache miss, so the
-/// log gets noisier. Three reasons that is the right side to fail on:
-///
-/// - the alternative — stop warning past the cap — would silently exempt every
-///   clock-reading contract after the 4096th from a deprecation notice, which is
-///   the one outcome this must not have. Noise is recoverable; silence is not;
-/// - the noise is bounded by COMPILES, not by requests. The call site is the
-///   module-cache miss branch, so a hosted contract that executes constantly
-///   still warns about once. Losing the dedup raises the rate from once-ever to
-///   once-per-compile, not to once-per-operation;
-/// - the census found dozens of such contracts network-wide (37, itself a
-///   floor), so no honest node comes within two orders of magnitude of the cap.
-///   Reaching it means either an attack, in which case the cap is doing its job
-///   and the extra log lines are the signal, or an assumption here has gone
-///   badly stale and the noise is how we find out.
-///
-/// Do NOT instead move the insert after `compile`: a module that fails to
-/// compile would then be re-warned on every retry.
-/// Ceiling on the `SEEN` dedup set in [`warn_on_host_clock_import`].
+/// Ceiling on the `SEEN` dedup set and persisted marker in
+/// [`warn_on_host_clock_import`].
 ///
 /// Enough for every clock-importing contract the network is known to carry,
-/// several orders over. See that function's "Why `SEEN` is capped".
+/// several orders over. See [`warn_on_host_clock_import`]'s "Why `SEEN` is
+/// capped" section.
 ///
 /// Module-level rather than function-local so a test can assert on it: as a
-/// local it was invisible to the test module, and `SEEN_CAP = usize::MAX` — the
+/// local it was invisible to the test module, and `SEEN_CAP = usize::MAX` (the
 /// mutation that restores the unbounded remotely-keyed collection this cap
-/// exists to prevent — left the whole suite green.
+/// exists to prevent) left the whole suite green.
 const SEEN_CAP: usize = 4096;
 
 /// Compile-time guard on the value above.
@@ -177,31 +103,180 @@ const _: () = assert!(
      module-cache miss."
 );
 
-fn warn_on_host_clock_import(key: &ContractKey, code_hash: &CodeHash, code: &[u8]) -> bool {
+/// Persisted marker file inside the contract store directory recording
+/// `(CARGO_PKG_VERSION, code_hash)` pairs that have already emitted the
+/// deprecation WARN on this store. On restart of the same release, repeats
+/// downgrade to DEBUG while new contracts and new releases still WARN once.
+pub(super) const HOST_CLOCK_WARNED_MARKER_FILE: &str = ".host_clock_warned";
+
+static HOST_CLOCK_MARKER_IO_LOCK: Mutex<()> = Mutex::new(());
+static HOST_CLOCK_MARKER_TMP_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Returns `true` if `code_hash` was already recorded in `marker_dir` for
+/// `version` (so a restart can downgrade the notice to DEBUG). Otherwise
+/// records `code_hash` (up to `cap` entries, resetting on version change) and
+/// returns `false` so the caller emits WARN. All I/O is best-effort and never
+/// fails contract loading.
+fn check_and_record_persisted_host_clock_warning(
+    marker_dir: &std::path::Path,
+    version: &str,
+    cap: usize,
+    code_hash: &CodeHash,
+) -> bool {
+    let encoded_hash = code_hash.encode();
+    let expected_header = format!("version={version}");
+    let marker_path = marker_dir.join(HOST_CLOCK_WARNED_MARKER_FILE);
+
+    let _io_guard = HOST_CLOCK_MARKER_IO_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let mut persisted: Vec<String> = Vec::new();
+    let mut seen_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    if let Ok(contents) = std::fs::read_to_string(&marker_path) {
+        let mut lines = contents.lines();
+        if lines.next().is_some_and(|first| first == expected_header) {
+            for line in lines {
+                let entry = line.trim();
+                if entry.is_empty() {
+                    continue;
+                }
+                if persisted.len() >= cap {
+                    break;
+                }
+                if seen_set.insert(entry.to_string()) {
+                    persisted.push(entry.to_string());
+                }
+            }
+        }
+    }
+
+    if seen_set.contains(&encoded_hash) {
+        return true;
+    }
+
+    if persisted.len() < cap {
+        persisted.push(encoded_hash);
+        let mut out = String::with_capacity(expected_header.len() + 1 + persisted.len() * 48);
+        out.push_str(&expected_header);
+        out.push('\n');
+        for hash in &persisted {
+            out.push_str(hash);
+            out.push('\n');
+        }
+        let seq = HOST_CLOCK_MARKER_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_name = format!(
+            "{HOST_CLOCK_WARNED_MARKER_FILE}.tmp.{}.{seq}",
+            std::process::id()
+        );
+        let tmp_path = marker_dir.join(tmp_name);
+        if let Err(err) = std::fs::write(&tmp_path, out.as_bytes())
+            .and_then(|()| std::fs::rename(&tmp_path, &marker_path))
+        {
+            drop(std::fs::remove_file(&tmp_path));
+            tracing::debug!(
+                path = %marker_path.display(),
+                error = %err,
+                "Failed to persist host-clock deprecation marker (non-fatal)"
+            );
+        }
+    }
+
+    false
+}
+
+/// Warn, at most once per contract code hash per release per contract store,
+/// that a contract reads the host wall clock.
+///
+/// Returns whether this call emitted a `WARN`, so the once-per-contract
+/// decision can be unit-tested cheaply without a compiled contract. Within one
+/// process, `SEEN` deduplicates repeated module-cache misses; across restarts
+/// of the same release against the same store, [`HOST_CLOCK_WARNED_MARKER_FILE`]
+/// downgrades already-warned code hashes to `DEBUG` while still emitting `WARN`
+/// once for newly seen contracts or after upgrading to a new release version.
+///
+/// That return value is a convenience, not the guard. A return value cannot
+/// distinguish `warn!` from `debug!`, so on its own it leaves the whole
+/// operator-facing deliverable removable by one token with every test green.
+/// The emission itself is pinned behaviourally by
+/// `tests::host_clock::a_clock_reading_contract_warns_at_load`, which drives a
+/// real stdlib-built clock importer through `prepare_contract_call` and asserts
+/// a WARN line and the persisted marker file. Log capture is safe to do that
+/// with: [`crate::util::test_log_capture::install`] defuses the process-global
+/// callsite-`Interest` problem (#5314/#4927).
+///
+/// # Why the load path rather than the store path
+///
+/// `ContractStore::store_contract` returns early whenever the code blob is
+/// already cached or already on disk, so warning there would never fire for
+/// deployed clock-reading contracts already in an operator's store before
+/// upgrading. Warning where the module is compiled fires once per release for
+/// every clock-reading contract the node actually runs, and the persisted
+/// per-release marker prevents restart storms from re-emitting the same WARNs.
+///
+/// # Why `SEEN` is capped
+///
+/// The key is remotely influenced: a PUT decides what code hash gets inserted,
+/// and the insert happens before `engine.compile()` while
+/// [`crate::conformance::imports_host_clock`] returns as soon as it sees the
+/// import pair. Both the in-memory `SEEN` set and the persisted marker file are
+/// bounded by [`SEEN_CAP`] per `.claude/rules/code-style.md`. Past the cap,
+/// dedup stops and the warning still fires (bounded by compiles, not requests)
+/// so no clock-reading contract is silently exempted. Do NOT move the insert
+/// after `compile`: a module that fails to compile would then re-warn on every
+/// retry.
+fn warn_on_host_clock_import(
+    key: &ContractKey,
+    code_hash: &CodeHash,
+    code: &[u8],
+    marker_dir: Option<&std::path::Path>,
+) -> bool {
     static SEEN: std::sync::OnceLock<Mutex<std::collections::HashSet<CodeHash>>> =
         std::sync::OnceLock::new();
 
     // Parse BEFORE the lock, and take the lock only for a contract that
     // actually imports the clock.
-    //
-    // Restores the ordering this function had before `decide_host_clock_warning`
-    // was extracted. The extraction was for testability and never needed the
-    // parse under the mutex; leaving it there meant EVERY module-cache miss took
-    // a process-global lock, including the overwhelming majority of contracts
-    // that import no clock. (It did not serialise compiles — the guard is
-    // dropped before `engine.compile` runs in the caller — but a global lock
-    // held across a parse for no reason is the wrong shape.)
-    //
-    // `decide_host_clock_warning` re-checks. That is deliberate: it is the
-    // tested unit and has to stand alone, the check is pure, and it
-    // short-circuits at the import section, so for the ~dozens of
-    // clock-importing contracts network-wide the duplicate is sub-microsecond
-    // against a Cranelift compile in the hundreds of milliseconds.
     if !crate::conformance::imports_host_clock(code) {
         return false;
     }
     let seen = SEEN.get_or_init(Default::default);
-    if !decide_host_clock_warning(seen, SEEN_CAP, code_hash, code) {
+    warn_on_host_clock_import_with_marker(
+        seen,
+        SEEN_CAP,
+        key,
+        code_hash,
+        code,
+        marker_dir,
+        env!("CARGO_PKG_VERSION"),
+    )
+}
+
+fn warn_on_host_clock_import_with_marker(
+    seen: &Mutex<std::collections::HashSet<CodeHash>>,
+    cap: usize,
+    key: &ContractKey,
+    code_hash: &CodeHash,
+    code: &[u8],
+    marker_dir: Option<&std::path::Path>,
+    version: &str,
+) -> bool {
+    if !decide_host_clock_warning(seen, cap, code_hash, code) {
+        return false;
+    }
+    let already_persisted = marker_dir.is_some_and(|dir| {
+        check_and_record_persisted_host_clock_warning(dir, version, cap, code_hash)
+    });
+    if already_persisted {
+        tracing::debug!(
+            contract = %key,
+            %code_hash,
+            namespace = crate::conformance::HOST_CLOCK_NAMESPACE,
+            function = crate::conformance::HOST_CLOCK_IMPORT,
+            docs = crate::conformance::HOST_CLOCK_DEPRECATION_DOC,
+            "Contract imports deprecated host wall clock (already warned for this release; see docs)"
+        );
         return false;
     }
     tracing::warn!(
@@ -210,14 +285,7 @@ fn warn_on_host_clock_import(key: &ContractKey, code_hash: &CodeHash, code: &[u8
         namespace = crate::conformance::HOST_CLOCK_NAMESPACE,
         function = crate::conformance::HOST_CLOCK_IMPORT,
         docs = crate::conformance::HOST_CLOCK_DEPRECATION_DOC,
-        "this contract imports the host wall clock, which is DEPRECATED for \
-         contracts: a merge that reads the clock is not a function of its \
-         inputs, so replicas of this contract are not guaranteed to converge. \
-         In a future release the call will TRAP (issue #5465) — the contract \
-         will still load, but any actual call to the clock will fail that \
-         operation. A contract that imports the symbol without reaching it \
-         keeps working and needs no re-key. Delegates are unaffected. See the \
-         docs link for what to do instead"
+        "Contract imports deprecated host wall clock (future releases will trap; see docs)"
     );
     true
 }
@@ -339,6 +407,11 @@ pub(crate) struct InstanceInfo {
     pub start_ptr: i64,
     pub mem_size: usize,
     key: Key,
+    /// Guest-triggered log lines (log calls and host-function diagnostics)
+    /// attempted through this instance, counted whether or not the line was
+    /// emitted. The record lives for one invocation, so this is the
+    /// per-invocation log budget's counter.
+    log_calls: std::sync::atomic::AtomicU32,
 }
 
 impl InstanceInfo {
@@ -347,7 +420,32 @@ impl InstanceInfo {
             start_ptr,
             mem_size,
             key,
+            log_calls: std::sync::atomic::AtomicU32::new(0),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn log_calls_for_test(&self) -> u32 {
+        self.log_calls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_log_calls_for_test(&self, n: u32) {
+        self.log_calls
+            .store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Record one guest-triggered log call and return how many this instance
+    /// has now made. Saturates at `u32::MAX` rather than wrapping.
+    pub(super) fn count_log_call(&self) -> u32 {
+        use std::sync::atomic::Ordering;
+        let previous = self
+            .log_calls
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_add(1))
+            })
+            .unwrap_or(u32::MAX);
+        previous.saturating_add(1)
     }
 
     pub fn key(&self) -> String {
@@ -449,6 +547,15 @@ pub struct RuntimeConfig {
     /// insert until the cache's tracked compiled-byte total is within budget.
     /// See [`default_module_cache_budget_bytes`](super::default_module_cache_budget_bytes).
     pub module_cache_budget_bytes: usize,
+    /// Optional per-Store retired-instance byte budget override. When `Some`,
+    /// the Wasmtime engine uses this value instead of deriving from raw host
+    /// RAM and the server pool size, allowing desktop peers to cap their
+    /// per-executor Store arena from their [`crate::config::MemoryProfile`].
+    pub(crate) store_arena_budget_bytes: Option<usize>,
+    /// Optional effective memory limit in bytes for sizing the standalone
+    /// delegate-context cache in [`Runtime::build_with_config`]. When `None`,
+    /// raw host/cgroup RAM is used.
+    pub(crate) delegate_context_memory_limit_bytes: Option<usize>,
     /// Production opt-in to offload a cache-miss compile to a blocking thread.
     ///
     /// When `true`, `engine.compile` *may* run the Cranelift compile on a
@@ -480,8 +587,15 @@ pub struct RuntimeConfig {
     /// default, see [`crate::config::WasmBackend::default_for_target`].
     pub wasm_backend: crate::config::WasmBackend,
     /// How the node bounds the compile of contract code (config
-    /// `compile-isolation`). Default `off`: the compile path is unchanged.
+    /// `compile-isolation`, whose default is `enforce`). This struct's own
+    /// `Default` is `off`, so tests and simulations that build a
+    /// `RuntimeConfig` directly keep the unchanged compile path; production
+    /// sets it from the node config.
     pub compile_isolation: crate::config::CompileIsolationMode,
+    /// Whether the operator chose `compile_isolation` (CLI flag, environment or
+    /// config.toml) rather than taking the default. Decides how loudly a node
+    /// that cannot run isolation says so.
+    pub compile_isolation_explicit: bool,
     /// Whether delegate code is covered too when enforcing (set on hosted nodes).
     pub compile_isolation_delegates: bool,
     /// Where the compile counters are published; `None` keeps them private to
@@ -522,7 +636,7 @@ pub struct RuntimeConfig {
 /// one room-contract blob — share a single entry. A node hosting hundreds of
 /// contracts does not need hundreds of entries.
 ///
-/// Measured directly on the production gateway (nova,
+/// Measured directly on the production gateway at `OptLevel::None` (nova,
 /// `~freenet/.local/share/freenet/wasmtime-cache`, 2026-07-28): **418 artifacts,
 /// 198.8 MiB total, mean 487 KiB, p50 397 KiB, p90 811 KiB, max 1.70 MiB**,
 /// against **185 live `*.wasm` blobs** in the contracts dir (entries outlive blob
@@ -703,7 +817,7 @@ const WASMTIME_CACHE_DISK_DIVISOR: u64 = 8;
 /// floor's ~161, but a host this disk-constrained also hosts far fewer
 /// distinct contracts, so a smaller working set is the right trade rather
 /// than zero state headroom.
-const MIN_WASMTIME_CACHE_SIZE_BYTES_FOR_DISK: u64 = MIN_WASMTIME_CACHE_SIZE_BYTES / 4;
+pub(crate) const MIN_WASMTIME_CACHE_SIZE_BYTES_FOR_DISK: u64 = MIN_WASMTIME_CACHE_SIZE_BYTES / 4;
 
 /// Pure clamp math for the compile cache's DISK-side term (#5014), the disk
 /// analogue of [`wasmtime_cache_size_for_ram`]. Same ceiling
@@ -876,7 +990,7 @@ pub(crate) fn default_wasmtime_cache_size_bytes_for_dir(
 /// 32 MiB — [`MIN_WASMTIME_CACHE_SIZE_BYTES_FOR_DISK`]'s own value — so this
 /// term never re-opens the floor-collision headroom gap that constant was
 /// added to close.
-const CONFIGURED_DISK_BUDGET_ALLOWANCE_DIVISOR: u64 = 4;
+pub(crate) const CONFIGURED_DISK_BUDGET_ALLOWANCE_DIVISOR: u64 = 4;
 
 /// Further bound `physical_term` (already sized from RAM + raw physical disk)
 /// by a fraction of what the AGGREGATE hosting-disk budget will project to,
@@ -986,6 +1100,8 @@ impl Default for RuntimeConfig {
             safety_margin: 0.2,
             enable_metering: false,
             module_cache_budget_bytes: super::default_module_cache_budget_bytes(),
+            store_arena_budget_bytes: None,
+            delegate_context_memory_limit_bytes: None,
             // Default off so that any code path building a `RuntimeConfig`
             // without explicitly opting in (tests, sim) keeps the deterministic
             // inline compile. Production opts in explicitly — see
@@ -998,6 +1114,7 @@ impl Default for RuntimeConfig {
             wasmtime_cache_size_bytes: None,
             wasm_backend: crate::config::WasmBackend::default_for_target(),
             compile_isolation: crate::config::CompileIsolationMode::Off,
+            compile_isolation_explicit: false,
             compile_isolation_delegates: false,
             compile_metrics: None,
             #[cfg(all(test, target_os = "linux"))]
@@ -1114,6 +1231,16 @@ impl Runtime {
     /// Get a clone of the backend engine for sharing with other runtimes.
     pub(crate) fn clone_backend_engine(&self) -> BackendEngine {
         self.engine.clone_backend_engine()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contract_modules_for_tests(&self) -> &SharedModuleCache<CodeHash> {
+        &self.contract_modules
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delegate_modules_for_tests(&self) -> &SharedModuleCache<CodeHash> {
+        &self.delegate_modules
     }
 
     /// Set the state storage backend read by the delegate
@@ -1283,7 +1410,12 @@ impl Runtime {
 
             contract_store,
             delegate_modules: Arc::new(Mutex::new(ModuleCache::new(budget))),
-            delegate_contexts: super::native_api::new_delegate_context_cache(),
+            delegate_contexts: match config.delegate_context_memory_limit_bytes {
+                Some(limit) => {
+                    super::native_api::new_delegate_context_cache_with_memory_limit(limit)
+                }
+                None => super::native_api::new_delegate_context_cache(),
+            },
             created_delegates_count: super::native_api::new_delegate_counter(),
             inherited_origins: super::native_api::new_inherited_origins(),
             state_store_db: None,
@@ -1305,20 +1437,22 @@ impl Runtime {
         )
     }
 
-    /// Build a runtime that shares compiled module caches AND the backend engine
-    /// with other runtimes.
+    /// Build a runtime that shares a compiled module cache AND the corresponding
+    /// backend engine with peer executors.
     ///
     /// Used by `RuntimePool` to avoid duplicating compiled WASM modules across
-    /// pool executors. Each executor gets its own Store (runtime state:
-    /// memories, globals, instances), but all share the same backend engine
-    /// (compiler) and module cache.
+    /// contract pool executors while keeping `PooledDelegateRunner` on its own
+    /// delegate backend engine and isolated delegate module cache (#6690). Each
+    /// executor gets its own Store (runtime state: memories, globals,
+    /// instances), while executors that share a module cache share one backend
+    /// engine (compiler).
     ///
     /// # Safety requirement
     ///
     /// All runtimes sharing a module cache MUST use the same backend engine.
     /// Compiled modules store references to the compiling Engine's internal data
     /// structures. Using a Module compiled by one Engine in a Store backed by a
-    /// different Engine causes SIGSEGV.
+    /// different Engine causes errors or undefined behavior.
     // Each parameter is a distinct shared resource the pool wires through
     // explicitly; bundling them into a struct just to satisfy the lint
     // would obscure which executor sees which cache.
@@ -1682,7 +1816,12 @@ impl Runtime {
             // Deprecation notice for #5465. On the cache-MISS path on purpose;
             // see `warn_on_host_clock_import` for why here and not
             // `store_contract`, and for the once-per-code-hash bound.
-            warn_on_host_clock_import(key, &code_hash, &code);
+            warn_on_host_clock_import(
+                key,
+                &code_hash,
+                &code,
+                Some(self.contract_store.contracts_dir()),
+            );
             let module = super::classify_compile_result(self.engine.compile_contract(&code))?;
             let compiled_size = self.engine.module_compiled_size(&module);
             // Re-check cache: the lock was released before compilation, so
@@ -1826,7 +1965,7 @@ mod wasmtime_disk_cache_sizing_tests {
         MAX_WASMTIME_CACHE_SIZE_BYTES, MIN_WASMTIME_CACHE_SIZE_BYTES,
         WASMTIME_CACHE_FALLBACK_TOTAL_RAM_BYTES, wasmtime_cache_size_for_ram,
     };
-    use crate::ring::hosting_budget_for_ram;
+    use crate::ring::DEFAULT_MAX_HOSTING_DISK_BYTES;
 
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
@@ -1958,21 +2097,18 @@ mod wasmtime_disk_cache_sizing_tests {
             u64::MAX,
         ] {
             let compile_cache = wasmtime_cache_size_for_ram(total_ram);
-            let state_budget = hosting_budget_for_ram(total_ram);
             assert!(
-                compile_cache <= state_budget,
+                compile_cache <= DEFAULT_MAX_HOSTING_DISK_BYTES,
                 "at total_ram={total_ram} the DEFAULT on-disk compile cache \
-                 ({compile_cache}) must not exceed the DEFAULT contract-state budget \
-                 ({state_budget})"
+                 ({compile_cache}) must not exceed the default hosting disk cap \
+                 ({DEFAULT_MAX_HOSTING_DISK_BYTES})"
             );
         }
 
-        // The exact shape from the defect report: a 2 GiB-cgroup peer whose
-        // entire contract-state budget is 256 MiB used to permit a 512 MiB
-        // compile cache (and was measured holding ~306 MB).
-        assert_eq!(hosting_budget_for_ram(2 * GIB), 256 * MIB);
+        // A 2 GiB-cgroup peer sizes the compile cache to 256 MiB (down from the
+        // legacy 512 MiB flat limit).
         assert_eq!(wasmtime_cache_size_for_ram(2 * GIB), 256 * MIB);
-        assert!(LEGACY_FLAT_SOFT_LIMIT_BYTES > hosting_budget_for_ram(2 * GIB));
+        assert!(LEGACY_FLAT_SOFT_LIMIT_BYTES > wasmtime_cache_size_for_ram(2 * GIB));
 
         // COUNTEREXAMPLE (documenting the scope limit): an operator running
         // `--max-hosting-storage 64MiB` on a 4 GiB box gets a 64 MiB state
@@ -2596,7 +2732,7 @@ mod host_clock_deprecation {
         let code = clock_module("a_clock_importing_contract_warns");
         let (key, hash) = key_for(&code);
         assert!(
-            warn_on_host_clock_import(&key, &hash, &code),
+            warn_on_host_clock_import(&key, &hash, &code, None),
             "a contract importing the host clock must draw the deprecation warning"
         );
     }
@@ -2609,7 +2745,7 @@ mod host_clock_deprecation {
         );
         let (key, hash) = key_for(&code);
         assert!(
-            !warn_on_host_clock_import(&key, &hash, &code),
+            !warn_on_host_clock_import(&key, &hash, &code, None),
             "warning on a contract that imports no clock would make the notice \
              worthless: every contract would carry it"
         );
@@ -2622,10 +2758,10 @@ mod host_clock_deprecation {
     fn the_same_contract_warns_exactly_once_per_process() {
         let code = clock_module("the_same_contract_warns_exactly_once_per_process");
         let (key, hash) = key_for(&code);
-        assert!(warn_on_host_clock_import(&key, &hash, &code));
+        assert!(warn_on_host_clock_import(&key, &hash, &code, None));
         for _ in 0..5 {
             assert!(
-                !warn_on_host_clock_import(&key, &hash, &code),
+                !warn_on_host_clock_import(&key, &hash, &code, None),
                 "the same contract warned more than once; the once-per-code-hash \
                  bound is gone and a module-cache thrash now floods the log"
             );
@@ -2642,11 +2778,242 @@ mod host_clock_deprecation {
         assert_ne!(first, second, "fixtures must be byte-distinct");
         let (key_a, hash_a) = key_for(&first);
         let (key_b, hash_b) = key_for(&second);
-        assert!(warn_on_host_clock_import(&key_a, &hash_a, &first));
+        assert!(warn_on_host_clock_import(&key_a, &hash_a, &first, None));
         assert!(
-            warn_on_host_clock_import(&key_b, &hash_b, &second),
+            warn_on_host_clock_import(&key_b, &hash_b, &second, None),
             "a DIFFERENT clock-reading contract was silenced by the first one's \
              warning; the dedup is keyed on the wrong thing"
+        );
+    }
+
+    /// Persisted marker downgrades repeat host-clock warnings across restarts
+    /// of the same release to DEBUG, while new code hashes and new releases
+    /// still emit WARN, and the marker file stays bounded by `cap`. Also
+    /// verifies unwriteable `marker_dir` and malformed marker files degrade
+    /// safely without failing or suppressing WARN.
+    #[cfg(feature = "trace")]
+    #[test]
+    fn persisted_marker_downgrades_repeat_warning_across_restarts_and_warns_on_new_hash_or_version()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let code_a = clock_module("persisted_marker_a");
+        let code_b = clock_module("persisted_marker_b");
+        let code_c = clock_module("persisted_marker_c");
+        let (key_a, hash_a) = key_for(&code_a);
+        let (key_b, hash_b) = key_for(&code_b);
+        let (key_c, hash_c) = key_for(&code_c);
+
+        // Boot 1 (fresh store): emits WARN carrying docs link and contract key.
+        let boot1_seen = Mutex::new(std::collections::HashSet::new());
+        let (messages, guard) = crate::util::test_log_capture::install();
+        assert!(warn_on_host_clock_import_with_marker(
+            &boot1_seen,
+            2,
+            &key_a,
+            &hash_a,
+            &code_a,
+            Some(dir.path()),
+            "0.2.99",
+        ));
+        drop(guard);
+        let logs = messages.lock().unwrap().clone();
+        assert!(
+            logs.iter().any(|l| {
+                l.starts_with("WARN")
+                    && l.contains(crate::conformance::HOST_CLOCK_DEPRECATION_DOC)
+                    && l.contains(&key_a.to_string())
+            }),
+            "fresh store must emit WARN naming docs and contract key: {logs:#?}"
+        );
+
+        // Boot 2 (simulated restart against same store + same version):
+        // repeat code_hash_a downgrades to DEBUG (no WARN), while new code_hash_b
+        // still emits WARN.
+        let boot2_seen = Mutex::new(std::collections::HashSet::new());
+        let (messages, guard) = crate::util::test_log_capture::install();
+        assert!(
+            !warn_on_host_clock_import_with_marker(
+                &boot2_seen,
+                2,
+                &key_a,
+                &hash_a,
+                &code_a,
+                Some(dir.path()),
+                "0.2.99",
+            ),
+            "restart on same version must downgrade persisted code_hash_a to DEBUG"
+        );
+        assert!(
+            warn_on_host_clock_import_with_marker(
+                &boot2_seen,
+                2,
+                &key_b,
+                &hash_b,
+                &code_b,
+                Some(dir.path()),
+                "0.2.99",
+            ),
+            "new code_hash_b must still emit WARN on restart"
+        );
+        // Cap = 2: code_hash_c exceeds cap so it still warns and is not persisted.
+        assert!(warn_on_host_clock_import_with_marker(
+            &boot2_seen,
+            2,
+            &key_c,
+            &hash_c,
+            &code_c,
+            Some(dir.path()),
+            "0.2.99",
+        ));
+        drop(guard);
+        let logs = messages.lock().unwrap().clone();
+        assert!(
+            logs.iter()
+                .any(|l| l.starts_with("DEBUG") && l.contains(&key_a.to_string())),
+            "code_hash_a must emit DEBUG on restart of same version: {logs:#?}"
+        );
+        assert!(
+            !logs
+                .iter()
+                .any(|l| l.starts_with("WARN") && l.contains(&key_a.to_string())),
+            "code_hash_a must not re-emit WARN on restart of same version: {logs:#?}"
+        );
+        assert!(
+            logs.iter()
+                .any(|l| l.starts_with("WARN") && l.contains(&key_b.to_string())),
+            "code_hash_b must emit WARN: {logs:#?}"
+        );
+        let marker_contents =
+            std::fs::read_to_string(dir.path().join(HOST_CLOCK_WARNED_MARKER_FILE)).unwrap();
+        let persisted_hashes: Vec<&str> = marker_contents.lines().skip(1).collect();
+        assert_eq!(
+            persisted_hashes.len(),
+            2,
+            "marker file must remain capped at cap=2 entries: {marker_contents:?}"
+        );
+
+        // Boot 3 (simulated release upgrade): new version emits WARN again for
+        // code_hash_a and rewrites the marker file to the new release version.
+        let boot3_seen = Mutex::new(std::collections::HashSet::new());
+        let (messages, guard) = crate::util::test_log_capture::install();
+        assert!(
+            warn_on_host_clock_import_with_marker(
+                &boot3_seen,
+                2,
+                &key_a,
+                &hash_a,
+                &code_a,
+                Some(dir.path()),
+                "0.3.0",
+            ),
+            "new release version must warn once again for code_hash_a"
+        );
+        drop(guard);
+        let logs = messages.lock().unwrap().clone();
+        assert!(
+            logs.iter()
+                .any(|l| l.starts_with("WARN") && l.contains(&key_a.to_string())),
+            "upgraded version must emit WARN for code_hash_a: {logs:#?}"
+        );
+        let rewritten_marker =
+            std::fs::read_to_string(dir.path().join(HOST_CLOCK_WARNED_MARKER_FILE)).unwrap();
+        assert_eq!(
+            rewritten_marker,
+            format!("version=0.3.0\n{}\n", hash_a.encode()),
+            "release upgrade must rewrite marker file to the new version and hash: {rewritten_marker:?}"
+        );
+
+        // Boot 4 (restart on upgraded 0.3.0): code_hash_a downgrades to DEBUG again.
+        let boot4_seen = Mutex::new(std::collections::HashSet::new());
+        let (messages, guard) = crate::util::test_log_capture::install();
+        assert!(
+            !warn_on_host_clock_import_with_marker(
+                &boot4_seen,
+                2,
+                &key_a,
+                &hash_a,
+                &code_a,
+                Some(dir.path()),
+                "0.3.0",
+            ),
+            "restart on upgraded version 0.3.0 must downgrade code_hash_a to DEBUG"
+        );
+        drop(guard);
+        let logs = messages.lock().unwrap().clone();
+        assert!(
+            logs.iter()
+                .any(|l| l.starts_with("DEBUG") && l.contains(&key_a.to_string())),
+            "Boot 4 must emit DEBUG for persisted code_hash_a: {logs:#?}"
+        );
+        assert!(
+            !logs
+                .iter()
+                .any(|l| l.starts_with("WARN") && l.contains(&key_a.to_string())),
+            "Boot 4 must not emit WARN for persisted code_hash_a: {logs:#?}"
+        );
+
+        // Edge case 1: unwriteable marker_dir (path points to a regular file)
+        // must be non-fatal and still emit WARN.
+        let regular_file = dir.path().join("not_a_directory");
+        std::fs::write(&regular_file, b"file").unwrap();
+        let unwriteable_seen = Mutex::new(std::collections::HashSet::new());
+        let (messages, guard) = crate::util::test_log_capture::install();
+        assert!(
+            warn_on_host_clock_import_with_marker(
+                &unwriteable_seen,
+                2,
+                &key_a,
+                &hash_a,
+                &code_a,
+                Some(&regular_file),
+                "0.3.0",
+            ),
+            "unwriteable marker_dir must be non-fatal and still emit WARN"
+        );
+        drop(guard);
+        let logs = messages.lock().unwrap().clone();
+        assert!(
+            logs.iter()
+                .any(|l| l.starts_with("WARN") && l.contains(&key_a.to_string())),
+            "unwriteable marker_dir must still emit WARN: {logs:#?}"
+        );
+
+        // Edge case 2: malformed / corrupted marker file is ignored safely,
+        // emits WARN, and is overwritten cleanly with valid version + hash.
+        let corrupt_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            corrupt_dir.path().join(HOST_CLOCK_WARNED_MARKER_FILE),
+            b"corrupt header\n\xFF\xFE\nnot-a-hash\n",
+        )
+        .unwrap();
+        let corrupt_seen = Mutex::new(std::collections::HashSet::new());
+        let (messages, guard) = crate::util::test_log_capture::install();
+        assert!(
+            warn_on_host_clock_import_with_marker(
+                &corrupt_seen,
+                2,
+                &key_a,
+                &hash_a,
+                &code_a,
+                Some(corrupt_dir.path()),
+                "0.3.0",
+            ),
+            "malformed marker file must be ignored safely and emit WARN"
+        );
+        drop(guard);
+        let logs = messages.lock().unwrap().clone();
+        assert!(
+            logs.iter()
+                .any(|l| l.starts_with("WARN") && l.contains(&key_a.to_string())),
+            "malformed marker file must still emit WARN: {logs:#?}"
+        );
+        let healed_marker =
+            std::fs::read_to_string(corrupt_dir.path().join(HOST_CLOCK_WARNED_MARKER_FILE))
+                .unwrap();
+        assert_eq!(
+            healed_marker,
+            format!("version=0.3.0\n{}\n", hash_a.encode()),
+            "malformed marker file must be overwritten cleanly: {healed_marker:?}"
         );
     }
 

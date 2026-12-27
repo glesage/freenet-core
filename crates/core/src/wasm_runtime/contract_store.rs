@@ -5,6 +5,7 @@ use freenet_stdlib::prelude::*;
 use moka::sync::Cache as MokaCache;
 
 use crate::contract::storages::Storage;
+use crate::contract::storages::redb::ContractIndexEntry;
 
 use super::RuntimeResult;
 
@@ -88,7 +89,12 @@ impl ContractStore {
     /// must share one live index across the pool use
     /// [`ContractStore::new_with_shared_index`] (#4218).
     pub fn new(contracts_dir: PathBuf, max_size: u64, db: Storage) -> RuntimeResult<Self> {
-        Self::new_with_shared_index(contracts_dir, max_size, db, Arc::new(DashMap::new()))
+        Self::new_with_shared_index(
+            contracts_dir,
+            max_size,
+            db,
+            Arc::new(crate::util::compact_dashmap()),
+        )
     }
 
     /// [`ContractStore::new_with_shared_index`] plus a caller-owned
@@ -132,14 +138,25 @@ impl ContractStore {
         // same live `Arc` and must not clobber / re-scan it.
         if key_to_code_part.is_empty() {
             match db.load_all_contract_index() {
-                Ok(entries) => {
-                    for (instance_id, code_hash) in entries {
+                Ok(mut index) => {
+                    for (instance_id, code_hash) in index.rows.drain(..) {
                         key_to_code_part.insert(instance_id, code_hash);
                     }
                     tracing::debug!(
                         "Loaded {} contract index entries from ReDb",
                         key_to_code_part.len()
                     );
+                    // A corrupted index row names no code, so its instance is
+                    // not served. The row stays in ReDb; storing the instance
+                    // again replaces it.
+                    if !index.corrupted.is_empty() {
+                        tracing::warn!(
+                            skipped = index.corrupted.len(),
+                            rows = %index.describe_corrupted(),
+                            "Skipped corrupted contract index rows while loading the \
+                             contract index"
+                        );
+                    }
                 }
                 Err(e) => {
                     tracing::warn!("Failed to load contract index from ReDb: {e}");
@@ -565,12 +582,29 @@ impl ContractStore {
 
     /// Remove a contract instance from the store.
     ///
-    /// Removes this instance's index entries (ReDb + in-memory) and any
-    /// delegate subscriptions unconditionally. The on-disk `.wasm` blob and
-    /// the code cache entry are keyed by `code_hash`, which is shared across
-    /// every `ContractInstanceId` using the same code, so they are removed
-    /// only once no remaining instance references that code hash. File
-    /// removal is idempotent — an already-missing `.wasm` is not an error.
+    /// Removes this instance's index entries (ReDb + in-memory) and its
+    /// delegate subscriptions. The on-disk `.wasm` blob and the code cache
+    /// entry are keyed by `code_hash`, which is shared across every
+    /// `ContractInstanceId` using the same code, so they are removed only once
+    /// no OTHER instance references that code hash. File removal is
+    /// idempotent — an already-missing `.wasm` is not an error.
+    ///
+    /// # Order: blob first, then the index row
+    ///
+    /// The instance's index row is removed only after its blob is gone (or is
+    /// kept because another instance references it). If any step before that
+    /// fails, the row stays, so a retry resolves the same code hash from the
+    /// index again instead of falling back to the caller's key. The delegate
+    /// subscription release also runs only once the removal completes.
+    ///
+    /// A failed row removal after the blob delete leaves a row whose blob is
+    /// missing; the caller requeues the removal and its retry finds the file
+    /// already gone and removes the row. A crash at that point leaves the same
+    /// state, but nothing persists the pending removal across a restart, so
+    /// that row stays until the instance is stored again (`store_contract`
+    /// rewrites the blob through its slow path). The instance is not served
+    /// meanwhile: `fetch_contract` finds no code, because the cache entry was
+    /// invalidated and the file is absent.
     ///
     /// The "still referenced?" decision is made against the **persistent
     /// ReDb `contract_index`**, not the in-memory `key_to_code_part` map.
@@ -583,24 +617,173 @@ impl ContractStore {
     /// referenced by another instance — corrupting every surviving
     /// contract that shares the code (e.g. every River room shares one
     /// room-contract WASM, see issue #2380).
+    ///
+    /// # Which code hash is removed
+    ///
+    /// The blob to reclaim is the one the instance index records for
+    /// `key.id()`, not `key.code_hash()`. `ContractKey` equality ignores the
+    /// code hash, so a key reaching this function (for example from the
+    /// hosting cache) can carry a hash other than the one the instance was
+    /// stored under. Using the caller's hash would then leave the instance's
+    /// own blob on disk with no index row referencing it, and could delete a
+    /// different, unreferenced blob.
+    ///
+    /// The caller's hash is used only when the index has no row for the
+    /// instance: the instance was never stored here, or a binary that removed
+    /// the row before the blob left a blob behind. In that case the blob it
+    /// names is deleted only if no index row references it.
+    ///
+    /// A row for the instance whose value is not a 32-byte code hash cannot
+    /// name the instance's code. It is removed first, and the code hash is
+    /// taken from the in-memory index if that still holds the instance (the
+    /// row was corrupted after startup loaded it), else from the caller.
+    ///
+    /// A corrupted row for ANY OTHER instance whose value is still a 32-byte
+    /// code hash (only its key has the wrong length) counts as a reference
+    /// to that hash. Nothing can overwrite or remove such a row, since every
+    /// writer takes a 32-byte instance id, so treating it as "unknown code"
+    /// would stop every later removal from reclaiming anything.
+    ///
+    /// A corrupted row whose value is not a code hash does not say which
+    /// code it references, and an in-memory index cannot stand in for it: a
+    /// store built with [`ContractStore::new`] has a private index that does
+    /// not see instances stored through another store on the same database.
+    /// So while the index holds such a row, removal completes (this
+    /// instance's row is removed) but the blob is kept. Nothing revisits a
+    /// blob kept this way, so it stays on disk; deleting a blob that another
+    /// instance still uses would break that instance. A row with a valid key
+    /// and a bad value is rewritten when its instance is stored again, and
+    /// removed when its instance is removed.
     pub fn remove_contract(&mut self, key: &ContractKey) -> RuntimeResult<()> {
-        let contract_hash = *key.code_hash();
-
         // Serialize against concurrent `store_contract` on the SAME shared code
         // hash across sibling-executor `ContractStore`s (issue #4216). Holding
-        // the shared lock from before the ReDb index removal through the blob
-        // delete guarantees our "is this code still referenced?" scan observes
-        // any concurrent store's committed index entry (that store commits its
-        // entry while holding this same lock), so we never delete a blob a
-        // sibling executor just wrote for a new instance of the same code. All
+        // the shared lock from the index read through the blob delete and the
+        // index-row removal guarantees our "is this code still referenced?"
+        // scan observes any concurrent store's committed index entry (that
+        // store commits its entry while holding this same lock), so we never
+        // delete a blob a sibling executor just wrote for a new instance of
+        // the same code. All
         // sections below are synchronous (no `.await`), so holding a std
         // `Mutex` across the ReDb + filesystem ops is deadlock-safe.
         let blob_lock = self.db.contract_blob_lock();
         let _blob_guard = blob_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Remove this instance's index entries first. The ReDb removal must
-        // happen before the `load_all_contract_index()` scan below so this
-        // instance's own entry is not counted as a remaining reference.
+        // Resolve the code hash from the persistent index (read under the lock,
+        // so it is the row this removal deletes last). A read failure is
+        // returned before anything is removed: falling back to the caller's
+        // hash here would reintroduce the mismatch this lookup exists to avoid.
+        let indexed_entry = self
+            .db
+            .contract_index_entry(key.id())
+            .map_err(|e| anyhow::anyhow!("Failed to read contract index: {e}"))?;
+        let contract_hash = match indexed_entry {
+            ContractIndexEntry::Valid(indexed) => {
+                if indexed != *key.code_hash() {
+                    tracing::warn!(
+                        contract = %key,
+                        indexed_code_hash = %indexed,
+                        caller_code_hash = %key.code_hash(),
+                        "remove_contract: key's code hash differs from the instance \
+                         index; removing the indexed code"
+                    );
+                }
+                indexed
+            }
+            ContractIndexEntry::Absent => *key.code_hash(),
+            ContractIndexEntry::Malformed => {
+                // Removed now, not last: it names no code, so there is no
+                // indexed hash for a retry to resolve, and the scan below
+                // would otherwise count it as a corrupted row. The in-memory
+                // index still holds the instance's code if the row was
+                // corrupted after startup, and it is preferred over the
+                // caller's hash, which this lookup exists to distrust.
+                let in_memory = self.key_to_code_part.get(key.id()).map(|r| *r.value());
+                tracing::warn!(
+                    contract = %key,
+                    in_memory_code_hash = ?in_memory,
+                    "remove_contract: the instance's index row is not a code hash; \
+                     removing it"
+                );
+                self.db
+                    .remove_contract_index(key.id())
+                    .map_err(|e| anyhow::anyhow!("Failed to remove contract index: {e}"))?;
+                self.key_to_code_part.remove(key.id());
+                in_memory.unwrap_or(*key.code_hash())
+            }
+        };
+
+        // The WASM blob on disk is keyed by code hash and shared by every
+        // contract instance with the same code (e.g. all River rooms share
+        // one room-contract WASM — see issue #2380). Only delete the blob
+        // and its cache entry once no OTHER instance references this code
+        // hash, otherwise the surviving instances break on cache miss. This
+        // instance's own row is still present here (it is removed last, see
+        // the doc comment), so it is excluded from the scan.
+        //
+        // Decide from the shared persistent index, NOT the per-executor
+        // in-memory map (see the doc comment above for why). A corrupted row
+        // with a readable value references that code; one with an unreadable
+        // value may reference any code, so while one exists the blob is kept.
+        let code_still_referenced = match self.db.load_all_contract_index() {
+            Ok(index) => {
+                index
+                    .rows
+                    .iter()
+                    .any(|(id, code_hash)| id != key.id() && code_hash == &contract_hash)
+                    || index
+                        .corrupted
+                        .iter()
+                        .any(|row| row.code_hash == Some(contract_hash))
+                    || (index.corrupted.iter().any(|row| row.code_hash.is_none()) && {
+                        log_corrupted_rows_in_removal_scan(&contract_hash, &index);
+                        true
+                    })
+            }
+            Err(e) => {
+                // If we cannot read the shared index we cannot prove the
+                // blob is unreferenced. A leaked blob is recoverable disk
+                // space; deleting a still-referenced shared blob corrupts
+                // every surviving contract using that code. Fail safe:
+                // keep the blob and this instance's row, and return an error
+                // so the caller knows the removal did NOT complete and will
+                // requeue for retry rather than clearing the pending entry.
+                tracing::warn!(
+                    code_hash = %contract_hash,
+                    error = %e,
+                    "Could not load shared contract index while removing a \
+                     contract; keeping the .wasm blob to avoid corrupting \
+                     contracts that may still reference this code"
+                );
+                return Err(anyhow::anyhow!(
+                    "kept WASM blob for {contract_hash}: shared contract \
+                     index read failed: {e}"
+                )
+                .into());
+            }
+        };
+        if !code_still_referenced {
+            // Invalidate the code cache so a removed contract is never served
+            // as a "ghost" (issue #3487). The cache is shared and `fetch_contract`
+            // takes no lock, so a fetch between this invalidate and the unlink
+            // can refill it from the file. Invalidating again once the file
+            // is gone narrows that window; another executor that read the
+            // file before the unlink can still refill the cache afterwards.
+            self.contract_cache.invalidate(&contract_hash);
+            let key_path = self
+                .contracts_dir
+                .join(contract_hash.encode())
+                .with_extension("wasm");
+            match std::fs::remove_file(&key_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                // The row stays, so a retry resolves this same hash.
+                Err(e) => return Err(e.into()),
+            }
+            self.contract_cache.invalidate(&contract_hash);
+        }
+
+        // The blob is gone or still used by another instance: now drop this
+        // instance's index entries.
         self.db
             .remove_contract_index(key.id())
             .map_err(|e| anyhow::anyhow!("Failed to remove contract index: {e}"))?;
@@ -626,54 +809,6 @@ impl ContractStore {
         );
         super::delegate_interest::release_contract(key.id());
 
-        // The WASM blob on disk is keyed by code hash and shared by every
-        // contract instance with the same code (e.g. all River rooms share
-        // one room-contract WASM — see issue #2380). Only delete the blob
-        // and its cache entry once no remaining instance references this
-        // code hash, otherwise the surviving instances break on cache miss.
-        //
-        // Decide from the shared persistent index, NOT the per-executor
-        // in-memory map (see the doc comment above for why).
-        let code_still_referenced = match self.db.load_all_contract_index() {
-            Ok(entries) => entries
-                .iter()
-                .any(|(_, code_hash)| code_hash == &contract_hash),
-            Err(e) => {
-                // If we cannot read the shared index we cannot prove the
-                // blob is unreferenced. A leaked blob is recoverable disk
-                // space; deleting a still-referenced shared blob corrupts
-                // every surviving contract using that code. Fail safe:
-                // keep the blob — and return an error so the caller knows
-                // the code half was NOT fully reclaimed and will requeue
-                // for retry rather than clearing the pending entry.
-                tracing::warn!(
-                    code_hash = %contract_hash,
-                    error = %e,
-                    "Could not load shared contract index while removing a \
-                     contract; keeping the .wasm blob to avoid corrupting \
-                     contracts that may still reference this code"
-                );
-                return Err(anyhow::anyhow!(
-                    "kept WASM blob for {contract_hash}: shared contract \
-                     index read failed: {e}"
-                )
-                .into());
-            }
-        };
-        if !code_still_referenced {
-            // Invalidate the code cache so a removed contract is never served
-            // as a "ghost" (issue #3487).
-            self.contract_cache.invalidate(&contract_hash);
-            let key_path = self
-                .contracts_dir
-                .join(contract_hash.encode())
-                .with_extension("wasm");
-            match std::fs::remove_file(&key_path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
         Ok(())
     }
 
@@ -706,6 +841,10 @@ impl ContractStore {
             .join(code_hash.encode())
             .with_extension("wasm")
             .exists()
+    }
+
+    pub(crate) fn contracts_dir(&self) -> &std::path::Path {
+        &self.contracts_dir
     }
 
     pub fn code_hash_from_key(&self, key: &ContractKey) -> Option<CodeHash> {
@@ -838,6 +977,31 @@ impl ContractStore {
             "Indexed contract instance (same code, different params)"
         );
         Ok(())
+    }
+}
+
+/// Log the corrupted index rows that made a removal keep a blob: at WARN the first time
+/// in this process, at DEBUG after that, since the rows stay in ReDb and every
+/// later removal meets them again.
+fn log_corrupted_rows_in_removal_scan<T>(
+    code_hash: &CodeHash,
+    index: &crate::contract::storages::redb::IndexRows<T>,
+) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            %code_hash,
+            skipped = index.corrupted.len(),
+            rows = %index.describe_corrupted(),
+            "remove_contract: the contract index holds corrupted rows whose code \
+             is unreadable; keeping this code's .wasm blob"
+        );
+    } else {
+        tracing::debug!(
+            %code_hash,
+            skipped = index.corrupted.len(),
+            "remove_contract: corrupted contract index rows; keeping the .wasm blob"
+        );
     }
 }
 
@@ -1237,6 +1401,471 @@ mod test {
             "Removed contract must not be served from cache (ghost contract)"
         );
 
+        Ok(())
+    }
+
+    /// `remove_contract` takes the code hash from the instance index, not from
+    /// the caller's key. `ContractKey` equality ignores the code hash, so a key
+    /// naming instance A with B's code hash reaches removal as "A". Removing by
+    /// the caller's hash would keep B's blob (still referenced by B) and leave
+    /// A's blob on disk with no index row: an orphan nothing reclaims.
+    #[tokio::test]
+    async fn remove_contract_uses_the_indexed_code_hash_not_the_callers_key()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let contract_dir = crate::util::tests::get_temp_dir();
+        std::fs::create_dir_all(contract_dir.path())?;
+        let db = create_test_db(contract_dir.path()).await;
+        let mut store = ContractStore::new(contract_dir.path().into(), 10_000, db)?;
+
+        let a = WrappedContract::new(
+            Arc::new(ContractCode::from(vec![1u8, 2, 3, 4])),
+            [0u8, 1].as_ref().into(),
+        );
+        let key_a = *a.key();
+        let b = WrappedContract::new(
+            Arc::new(ContractCode::from(vec![9u8, 9, 9, 9, 9])),
+            [7u8, 7].as_ref().into(),
+        );
+        let key_b = *b.key();
+        store.store_contract(ContractContainer::Wasm(ContractWasmAPIVersion::V1(a)))?;
+        store.store_contract(ContractContainer::Wasm(ContractWasmAPIVersion::V1(b)))?;
+
+        let blob = |k: &ContractKey| {
+            contract_dir
+                .path()
+                .join(k.code_hash().encode())
+                .with_extension("wasm")
+        };
+        assert!(blob(&key_a).exists() && blob(&key_b).exists());
+
+        // Instance A, B's code hash.
+        let mixed_key = ContractKey::from_id_and_code(*key_a.id(), *key_b.code_hash());
+        assert_eq!(mixed_key, key_a, "key equality ignores the code hash");
+        store.remove_contract(&mixed_key)?;
+
+        assert!(
+            !blob(&key_a).exists(),
+            "the blob the index recorded for the instance must be removed, \
+             not left on disk unreferenced"
+        );
+        assert!(
+            blob(&key_b).exists(),
+            "an unrelated instance's blob must be untouched"
+        );
+        assert_eq!(
+            store.db.get_contract_index(key_b.id())?,
+            Some(*key_b.code_hash())
+        );
+        assert!(store.db.get_contract_index(key_a.id())?.is_none());
+        assert!(store.code_hash_from_id(key_a.id()).is_none());
+        assert!(
+            store.contract_cache.get(key_a.code_hash()).is_none(),
+            "the code cache entry for the indexed hash must be invalidated"
+        );
+        assert!(store.contract_cache.get(key_b.code_hash()).is_some());
+        Ok(())
+    }
+
+    /// Two instances share code C; the key used to remove one of them names
+    /// other code. C must be kept while the other instance still uses it.
+    #[tokio::test]
+    async fn remove_contract_with_a_mismatched_key_keeps_code_another_instance_uses()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let contract_dir = crate::util::tests::get_temp_dir();
+        std::fs::create_dir_all(contract_dir.path())?;
+        let db = create_test_db(contract_dir.path()).await;
+        let mut store = ContractStore::new(contract_dir.path().into(), 10_000, db)?;
+
+        let code = vec![8u8, 8, 1, 2];
+        let a = WrappedContract::new(
+            Arc::new(ContractCode::from(code.clone())),
+            [1u8].as_ref().into(),
+        );
+        let a2 = WrappedContract::new(Arc::new(ContractCode::from(code)), [2u8].as_ref().into());
+        let (key_a, key_a2) = (*a.key(), *a2.key());
+        assert_eq!(key_a.code_hash(), key_a2.code_hash());
+        store.store_contract(ContractContainer::Wasm(ContractWasmAPIVersion::V1(a)))?;
+        store.store_contract(ContractContainer::Wasm(ContractWasmAPIVersion::V1(a2)))?;
+
+        let shared_blob = contract_dir
+            .path()
+            .join(key_a.code_hash().encode())
+            .with_extension("wasm");
+        let other_hash = CodeHash::from_code(&[4u8, 4, 4]);
+        store.remove_contract(&ContractKey::from_id_and_code(*key_a.id(), other_hash))?;
+
+        assert!(
+            shared_blob.exists(),
+            "code still referenced by another instance must be kept"
+        );
+        assert!(store.contract_cache.get(key_a.code_hash()).is_some());
+        assert!(store.db.get_contract_index(key_a.id())?.is_none());
+        assert_eq!(
+            store.db.get_contract_index(key_a2.id())?,
+            Some(*key_a2.code_hash())
+        );
+        Ok(())
+    }
+
+    /// A removal that fails after resolving the code hash keeps the instance's
+    /// index row, so a retry with the same mismatched key resolves the indexed
+    /// code again and reclaims it. The failure is injected by putting a
+    /// non-empty directory where the blob is, which `remove_file` cannot
+    /// remove whatever the process's privileges.
+    #[tokio::test]
+    async fn remove_contract_retry_after_a_failed_blob_delete_reclaims_the_indexed_blob()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let contract_dir = crate::util::tests::get_temp_dir();
+        std::fs::create_dir_all(contract_dir.path())?;
+        let db = create_test_db(contract_dir.path()).await;
+        let mut store = ContractStore::new(contract_dir.path().into(), 10_000, db)?;
+
+        let a = WrappedContract::new(
+            Arc::new(ContractCode::from(vec![2u8, 4, 6, 8])),
+            [3u8].as_ref().into(),
+        );
+        let key_a = *a.key();
+        let b = WrappedContract::new(
+            Arc::new(ContractCode::from(vec![1u8, 3, 5, 7])),
+            [3u8].as_ref().into(),
+        );
+        let key_b = *b.key();
+        store.store_contract(ContractContainer::Wasm(ContractWasmAPIVersion::V1(a)))?;
+        store.store_contract(ContractContainer::Wasm(ContractWasmAPIVersion::V1(b)))?;
+        let mixed_key = ContractKey::from_id_and_code(*key_a.id(), *key_b.code_hash());
+
+        // A delegate subscription to A: it must be released only when the
+        // removal completes. The registry is process-global, so the delegate
+        // key uses a byte pattern ([0x6B; 32]) that no other code in the
+        // workspace uses.
+        let delegate = DelegateKey::new([0x6B; 32], CodeHash::new([0x6B; 32]));
+        let _ = super::super::delegate_subscriptions::subscribe(
+            *key_a.id(),
+            &delegate,
+            super::super::delegate_subscriptions::Durability::InMemoryOnly,
+        );
+        assert!(super::super::delegate_subscriptions::is_subscribed(
+            key_a.id(),
+            &delegate
+        ));
+
+        let a_blob = contract_dir
+            .path()
+            .join(key_a.code_hash().encode())
+            .with_extension("wasm");
+        let a_bytes = std::fs::read(&a_blob)?;
+        std::fs::remove_file(&a_blob)?;
+        std::fs::create_dir(&a_blob)?;
+        std::fs::write(a_blob.join("keep"), b"x")?;
+
+        assert!(
+            store.remove_contract(&mixed_key).is_err(),
+            "the injected blob-delete failure must surface"
+        );
+        assert_eq!(
+            store.db.get_contract_index(key_a.id())?,
+            Some(*key_a.code_hash()),
+            "a failed removal must keep the instance's index row"
+        );
+        assert_eq!(
+            store.code_hash_from_id(key_a.id()),
+            Some(*key_a.code_hash())
+        );
+        assert!(
+            super::super::delegate_subscriptions::is_subscribed(key_a.id(), &delegate),
+            "a failed removal must keep the instance's delegate subscriptions"
+        );
+
+        // The fault clears; the retry uses the same mismatched key.
+        std::fs::remove_dir_all(&a_blob)?;
+        std::fs::write(&a_blob, &a_bytes)?;
+        store.remove_contract(&mixed_key)?;
+
+        assert!(!a_blob.exists(), "the retry must reclaim the indexed blob");
+        assert!(store.db.get_contract_index(key_a.id())?.is_none());
+        let b_blob = contract_dir
+            .path()
+            .join(key_b.code_hash().encode())
+            .with_extension("wasm");
+        assert!(
+            b_blob.exists(),
+            "the other instance's blob must be untouched"
+        );
+        assert!(
+            !super::super::delegate_subscriptions::is_subscribed(key_a.id(), &delegate),
+            "the completed removal must release the delegate subscription"
+        );
+        Ok(())
+    }
+
+    /// A row for the instance that is not a 32-byte code hash names no code:
+    /// removal drops it and uses the key's code hash, and the instance's other
+    /// state is removed as usual.
+    #[tokio::test]
+    async fn remove_contract_with_a_malformed_row_for_the_instance_removes_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let contract_dir = crate::util::tests::get_temp_dir();
+        std::fs::create_dir_all(contract_dir.path())?;
+        let db = create_test_db(contract_dir.path()).await;
+        let mut store = ContractStore::new(contract_dir.path().into(), 10_000, db)?;
+
+        let a = WrappedContract::new(
+            Arc::new(ContractCode::from(vec![3u8, 3, 9, 9])),
+            [6u8].as_ref().into(),
+        );
+        let key_a = *a.key();
+        let b = WrappedContract::new(
+            Arc::new(ContractCode::from(vec![4u8, 4, 9, 9])),
+            [6u8].as_ref().into(),
+        );
+        let key_b = *b.key();
+        store.store_contract(ContractContainer::Wasm(ContractWasmAPIVersion::V1(a)))?;
+        store.store_contract(ContractContainer::Wasm(ContractWasmAPIVersion::V1(b)))?;
+        store
+            .db
+            .insert_raw_contract_index_row(key_a.id().as_ref(), &[1u8, 2, 3])?;
+        assert_eq!(
+            store.db.contract_index_entry(key_a.id())?,
+            ContractIndexEntry::Malformed
+        );
+
+        // A's own blob is now unreferenced, so the key naming it reclaims it;
+        // a mismatched key naming B's code must leave B's blob alone.
+        let blob = |k: &ContractKey| {
+            contract_dir
+                .path()
+                .join(k.code_hash().encode())
+                .with_extension("wasm")
+        };
+        store.remove_contract(&ContractKey::from_id_and_code(
+            *key_a.id(),
+            *key_b.code_hash(),
+        ))?;
+
+        assert_eq!(
+            store.db.contract_index_entry(key_a.id())?,
+            ContractIndexEntry::Absent,
+            "the malformed row must be removed"
+        );
+        assert!(store.code_hash_from_id(key_a.id()).is_none());
+        assert!(
+            blob(&key_b).exists(),
+            "code another instance references must be kept"
+        );
+        assert!(store.db.load_all_contract_index().is_ok());
+
+        // With the row gone, a key that names A's own code reclaims its blob.
+        store.remove_contract(&key_a)?;
+        assert!(!blob(&key_a).exists());
+        Ok(())
+    }
+
+    /// A malformed row for ANOTHER instance may reference this code, so the
+    /// removal completes (the instance's own row goes) but keeps the blob,
+    /// and the other row stays in ReDb.
+    #[tokio::test]
+    async fn remove_contract_keeps_the_blob_while_another_rows_value_is_malformed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let contract_dir = crate::util::tests::get_temp_dir();
+        std::fs::create_dir_all(contract_dir.path())?;
+        let db = create_test_db(contract_dir.path()).await;
+        let mut store = ContractStore::new(contract_dir.path().into(), 10_000, db)?;
+
+        let a = WrappedContract::new(
+            Arc::new(ContractCode::from(vec![5u8, 3, 9, 9])),
+            [7u8].as_ref().into(),
+        );
+        let key_a = *a.key();
+        store.store_contract(ContractContainer::Wasm(ContractWasmAPIVersion::V1(a)))?;
+        store
+            .db
+            .insert_raw_contract_index_row(&[0xEE; 32], &[1u8, 2, 3])?;
+
+        let a_blob = contract_dir
+            .path()
+            .join(key_a.code_hash().encode())
+            .with_extension("wasm");
+        store.remove_contract(&key_a)?;
+
+        assert!(a_blob.exists(), "a corrupted row may still use this code");
+        assert_eq!(
+            store.db.contract_index_entry(key_a.id())?,
+            ContractIndexEntry::Absent
+        );
+        assert!(store.code_hash_from_id(key_a.id()).is_none());
+        assert_eq!(
+            store.db.load_all_contract_index()?.corrupted.len(),
+            1,
+            "the other instance's corrupted row must be kept"
+        );
+        Ok(())
+    }
+
+    /// The instance's own row and another instance's row are both malformed.
+    /// The own row is removed before the scan; the other row stays and may
+    /// reference this code, so the blob is kept.
+    #[tokio::test]
+    async fn remove_contract_with_both_rows_malformed_removes_only_the_own_row()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let contract_dir = crate::util::tests::get_temp_dir();
+        std::fs::create_dir_all(contract_dir.path())?;
+        let db = create_test_db(contract_dir.path()).await;
+        let mut store = ContractStore::new(contract_dir.path().into(), 10_000, db)?;
+
+        let a = WrappedContract::new(
+            Arc::new(ContractCode::from(vec![6u8, 3, 9, 9])),
+            [8u8].as_ref().into(),
+        );
+        let key_a = *a.key();
+        store.store_contract(ContractContainer::Wasm(ContractWasmAPIVersion::V1(a)))?;
+        store
+            .db
+            .insert_raw_contract_index_row(key_a.id().as_ref(), &[1u8, 2, 3])?;
+        store
+            .db
+            .insert_raw_contract_index_row(&[0xED; 32], &[4u8, 5])?;
+        assert_eq!(
+            store.code_hash_from_id(key_a.id()),
+            Some(*key_a.code_hash())
+        );
+
+        let a_blob = contract_dir
+            .path()
+            .join(key_a.code_hash().encode())
+            .with_extension("wasm");
+        store.remove_contract(&key_a)?;
+
+        assert_eq!(
+            store.db.contract_index_entry(key_a.id())?,
+            ContractIndexEntry::Absent
+        );
+        assert!(
+            store.code_hash_from_id(key_a.id()).is_none(),
+            "the in-memory row must go with the malformed ReDb row"
+        );
+        assert!(a_blob.exists(), "a corrupted row may still use this code");
+        let index = store.db.load_all_contract_index()?;
+        assert_eq!(index.corrupted.len(), 1, "the other row must be kept");
+        assert_eq!(index.corrupted[0].key, vec![0xED; 32]);
+        Ok(())
+    }
+
+    /// A crash between the blob delete and the row removal leaves a row whose
+    /// blob is missing. The instance is then not served, a later store of it
+    /// rewrites the blob, and a removal of it finishes and drops the row.
+    #[tokio::test]
+    async fn an_index_row_without_its_blob_is_not_served_and_is_cleaned_up()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let contract_dir = crate::util::tests::get_temp_dir();
+        std::fs::create_dir_all(contract_dir.path())?;
+        let db = create_test_db(contract_dir.path()).await;
+        let mut store = ContractStore::new(contract_dir.path().into(), 10_000, db)?;
+
+        let params: Parameters = [9u8].as_ref().into();
+        let a = WrappedContract::new(
+            Arc::new(ContractCode::from(vec![7u8, 7, 0, 1])),
+            params.clone(),
+        );
+        let key_a = *a.key();
+        let container = ContractContainer::Wasm(ContractWasmAPIVersion::V1(a));
+        store.store_contract(container.clone())?;
+        let a_blob = contract_dir
+            .path()
+            .join(key_a.code_hash().encode())
+            .with_extension("wasm");
+
+        // The state a crash after the blob delete leaves behind.
+        store.contract_cache.invalidate(key_a.code_hash());
+        std::fs::remove_file(&a_blob)?;
+        assert!(store.fetch_contract(&key_a, &params).is_none());
+
+        // A later store restores the blob.
+        store.store_contract(container)?;
+        assert!(a_blob.exists());
+        assert!(store.fetch_contract(&key_a, &params).is_some());
+
+        // With the blob missing again, a removal still drops the row.
+        store.contract_cache.invalidate(key_a.code_hash());
+        std::fs::remove_file(&a_blob)?;
+        store.remove_contract(&key_a)?;
+        assert!(store.db.get_contract_index(key_a.id())?.is_none());
+        assert!(store.code_hash_from_id(key_a.id()).is_none());
+        Ok(())
+    }
+
+    /// The caller's hash names a blob no index row references, and the instance
+    /// being removed is indexed under different code. Removal must delete the
+    /// instance's own blob and leave the other file alone.
+    #[tokio::test]
+    async fn remove_contract_leaves_an_unindexed_blob_alone()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let contract_dir = crate::util::tests::get_temp_dir();
+        std::fs::create_dir_all(contract_dir.path())?;
+        let db = create_test_db(contract_dir.path()).await;
+        let mut store = ContractStore::new(contract_dir.path().into(), 10_000, db)?;
+
+        let a = WrappedContract::new(
+            Arc::new(ContractCode::from(vec![3u8, 1, 4, 1])),
+            [5u8].as_ref().into(),
+        );
+        let key_a = *a.key();
+        store.store_contract(ContractContainer::Wasm(ContractWasmAPIVersion::V1(a)))?;
+
+        // A blob on disk that no index row references.
+        let other_hash = CodeHash::from_code(&[2u8, 7, 1, 8]);
+        let other_blob = contract_dir
+            .path()
+            .join(other_hash.encode())
+            .with_extension("wasm");
+        std::fs::write(&other_blob, b"unindexed")?;
+
+        let a_blob = contract_dir
+            .path()
+            .join(key_a.code_hash().encode())
+            .with_extension("wasm");
+        store.remove_contract(&ContractKey::from_id_and_code(*key_a.id(), other_hash))?;
+
+        assert!(!a_blob.exists(), "the instance's own blob must be removed");
+        assert!(
+            other_blob.exists(),
+            "a blob the instance was never indexed under must not be deleted"
+        );
+        Ok(())
+    }
+
+    /// With no index row for the instance (never stored here, or a blob left
+    /// behind by a binary that removed the row before the blob), the caller's
+    /// code hash is used, so an unreferenced blob it names is reclaimed.
+    #[tokio::test]
+    async fn remove_contract_without_an_index_row_uses_the_callers_code_hash()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let contract_dir = crate::util::tests::get_temp_dir();
+        std::fs::create_dir_all(contract_dir.path())?;
+        let db = create_test_db(contract_dir.path()).await;
+        let mut store = ContractStore::new(contract_dir.path().into(), 10_000, db)?;
+
+        let a = WrappedContract::new(
+            Arc::new(ContractCode::from(vec![6u8, 6, 6])),
+            [1u8].as_ref().into(),
+        );
+        let key_a = *a.key();
+        store.store_contract(ContractContainer::Wasm(ContractWasmAPIVersion::V1(a)))?;
+        // A blob with no row in either index.
+        store.db.remove_contract_index(key_a.id())?;
+        store.key_to_code_part.remove(key_a.id());
+
+        let a_blob = contract_dir
+            .path()
+            .join(key_a.code_hash().encode())
+            .with_extension("wasm");
+        assert!(a_blob.exists());
+        store.remove_contract(&key_a)?;
+        assert!(
+            !a_blob.exists(),
+            "an unreferenced blob named by the key must be deleted"
+        );
+        assert!(store.db.get_contract_index(key_a.id())?.is_none());
+        assert!(store.code_hash_from_id(key_a.id()).is_none());
         Ok(())
     }
 
@@ -2458,5 +3087,234 @@ mod test {
             "corrupted .wasm blob on disk must be rejected by BLAKE3 check"
         );
         Ok(())
+    }
+
+    /// A corrupted index row for another instance does not say which code it
+    /// references, so the removal completes but keeps the blob, and the
+    /// corrupted row stays in ReDb. Once no corrupted row remains, a removal
+    /// reclaims the unreferenced blob again.
+    #[tokio::test]
+    async fn remove_contract_keeps_the_blob_while_another_row_is_corrupted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let contract_dir = crate::util::tests::get_temp_dir();
+        std::fs::create_dir_all(contract_dir.path())?;
+        let db = create_test_db(contract_dir.path()).await;
+        let mut store = ContractStore::new(contract_dir.path().into(), 10_000, db)?;
+
+        let a = WrappedContract::new(
+            Arc::new(ContractCode::from(vec![5u8, 3, 9, 9])),
+            [7u8].as_ref().into(),
+        );
+        let key_a = *a.key();
+        store.store_contract(ContractContainer::Wasm(ContractWasmAPIVersion::V1(a)))?;
+        store
+            .db
+            .insert_raw_contract_index_row(&[0x5C; 32], &[1u8, 2, 3])?;
+
+        let a_blob = contract_dir
+            .path()
+            .join(key_a.code_hash().encode())
+            .with_extension("wasm");
+        store.remove_contract(&key_a)?;
+
+        assert!(a_blob.exists(), "a corrupted row may still use this code");
+        assert_eq!(store.db.get_contract_index(key_a.id())?, None);
+        assert!(store.code_hash_from_id(key_a.id()).is_none());
+        assert_eq!(
+            store.db.load_all_contract_index()?.corrupted.len(),
+            1,
+            "another instance's row is not this removal's to delete"
+        );
+
+        // With the corrupted row gone, the next removal reclaims the blob.
+        store
+            .db
+            .remove_contract_index(&ContractInstanceId::new([0x5C; 32]))?;
+        store.remove_contract(&key_a)?;
+        assert!(!a_blob.exists(), "unreferenced code must be reclaimed");
+        assert!(store.contract_cache.get(key_a.code_hash()).is_none());
+        Ok(())
+    }
+
+    /// The instance's OWN row was corrupted after startup loaded it, and the
+    /// removal arrives with a key naming other code. The in-memory index
+    /// still holds the instance's real code, which is what gets removed; the
+    /// other code's blob is left alone.
+    #[tokio::test]
+    async fn remove_contract_with_own_row_corrupted_uses_the_in_memory_hash()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let contract_dir = crate::util::tests::get_temp_dir();
+        std::fs::create_dir_all(contract_dir.path())?;
+        let db = create_test_db(contract_dir.path()).await;
+        let mut store = ContractStore::new(contract_dir.path().into(), 10_000, db)?;
+
+        let a = WrappedContract::new(
+            Arc::new(ContractCode::from(vec![7u8, 3, 9, 9])),
+            [9u8].as_ref().into(),
+        );
+        let other = WrappedContract::new(
+            Arc::new(ContractCode::from(vec![7u8, 4, 9, 9])),
+            [9u8].as_ref().into(),
+        );
+        let (key_a, key_other) = (*a.key(), *other.key());
+        assert_ne!(key_a.code_hash(), key_other.code_hash());
+        store.store_contract(ContractContainer::Wasm(ContractWasmAPIVersion::V1(a)))?;
+        let other_hash = *key_other.code_hash();
+        let other_blob = contract_dir
+            .path()
+            .join(other_hash.encode())
+            .with_extension("wasm");
+        std::fs::write(&other_blob, b"unindexed")?;
+        store
+            .db
+            .insert_raw_contract_index_row(key_a.id().as_ref(), &[1u8, 2, 3])?;
+
+        let a_blob = contract_dir
+            .path()
+            .join(key_a.code_hash().encode())
+            .with_extension("wasm");
+        store.remove_contract(&ContractKey::from_id_and_code(*key_a.id(), other_hash))?;
+
+        assert!(!a_blob.exists(), "the instance's real code must be removed");
+        assert!(other_blob.exists(), "the caller's code must not be touched");
+        assert_eq!(
+            store.db.contract_index_entry(key_a.id())?,
+            ContractIndexEntry::Absent
+        );
+        assert!(store.code_hash_from_id(key_a.id()).is_none());
+        Ok(())
+    }
+
+    /// A row whose KEY has the wrong length no longer says which instance it
+    /// was, but its value still names its code: it counts as a reference to
+    /// that code (blob kept) and to no other (other code is reclaimed).
+    #[tokio::test]
+    async fn remove_contract_keeps_code_whose_row_key_was_corrupted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let contract_dir = crate::util::tests::get_temp_dir();
+        std::fs::create_dir_all(contract_dir.path())?;
+        let db = create_test_db(contract_dir.path()).await;
+        let mut store = ContractStore::new(contract_dir.path().into(), 10_000, db)?;
+
+        let code = Arc::new(ContractCode::from(vec![10u8, 3, 9, 9]));
+        let a = WrappedContract::new(code.clone(), [13u8].as_ref().into());
+        let b = WrappedContract::new(code, [14u8].as_ref().into());
+        let (key_a, key_b) = (*a.key(), *b.key());
+        store.store_contract(ContractContainer::Wasm(ContractWasmAPIVersion::V1(a)))?;
+        store.store_contract(ContractContainer::Wasm(ContractWasmAPIVersion::V1(b)))?;
+        // B's row now sits under a key of the wrong length.
+        store.db.remove_contract_index(key_b.id())?;
+        store
+            .db
+            .insert_raw_contract_index_row(&key_b.id().as_ref()[..5], key_b.code_hash().as_ref())?;
+        assert_eq!(
+            store.code_hash_from_id(key_b.id()),
+            Some(*key_b.code_hash())
+        );
+
+        let blob = contract_dir
+            .path()
+            .join(key_a.code_hash().encode())
+            .with_extension("wasm");
+        // B's in-memory entry is not what keeps the blob: the row's value is.
+        store.key_to_code_part.remove(key_b.id());
+        store.remove_contract(&key_a)?;
+        assert!(blob.exists(), "the bad-key row still names this code");
+        assert!(store.contract_cache.get(key_a.code_hash()).is_some());
+        assert_eq!(store.db.get_contract_index(key_a.id())?, None);
+
+        // Unrelated code is still reclaimed while that row exists.
+        let c = WrappedContract::new(
+            Arc::new(ContractCode::from(vec![11u8, 3, 9, 9])),
+            [15u8].as_ref().into(),
+        );
+        let key_c = *c.key();
+        store.store_contract(ContractContainer::Wasm(ContractWasmAPIVersion::V1(c)))?;
+        let c_blob = contract_dir
+            .path()
+            .join(key_c.code_hash().encode())
+            .with_extension("wasm");
+        store.remove_contract(&key_c)?;
+        assert!(
+            !c_blob.exists(),
+            "a bad-key row naming other code is no reference"
+        );
+        Ok(())
+    }
+
+    /// Startup loads every valid row when the index also holds corrupted rows
+    /// (a value or a key of the wrong length), and leaves the corrupted rows
+    /// in ReDb.
+    #[tokio::test]
+    async fn startup_loads_valid_rows_and_keeps_corrupted_ones()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let contract_dir = crate::util::tests::get_temp_dir();
+        std::fs::create_dir_all(contract_dir.path())?;
+        let db = create_test_db(contract_dir.path()).await;
+        let mut store = ContractStore::new(contract_dir.path().into(), 10_000, db.clone())?;
+
+        let a = WrappedContract::new(
+            Arc::new(ContractCode::from(vec![8u8, 3, 9, 9])),
+            [11u8].as_ref().into(),
+        );
+        let b = WrappedContract::new(
+            Arc::new(ContractCode::from(vec![9u8, 3, 9, 9])),
+            [12u8].as_ref().into(),
+        );
+        let (key_a, key_b) = (*a.key(), *b.key());
+        let params_a = a.params().clone();
+        store.store_contract(ContractContainer::Wasm(ContractWasmAPIVersion::V1(a)))?;
+        store.store_contract(ContractContainer::Wasm(ContractWasmAPIVersion::V1(b)))?;
+        drop(store);
+        db.insert_raw_contract_index_row(&[0x5C; 32], &[1u8, 2, 3])?;
+        db.insert_raw_contract_index_row(&[0x5D; 5], &[0x5D; 32])?;
+        let expected_corrupted = db.load_all_contract_index()?.corrupted;
+        assert_eq!(expected_corrupted.len(), 2);
+
+        let store = ContractStore::new(contract_dir.path().into(), 10_000, db.clone())?;
+
+        assert_eq!(
+            store.code_hash_from_id(key_a.id()),
+            Some(*key_a.code_hash())
+        );
+        assert_eq!(
+            store.code_hash_from_id(key_b.id()),
+            Some(*key_b.code_hash())
+        );
+        assert!(store.fetch_contract(&key_a, &params_a).is_some());
+        assert!(
+            store
+                .code_hash_from_id(&ContractInstanceId::new([0x5C; 32]))
+                .is_none()
+        );
+        let index = db.load_all_contract_index()?;
+        assert_eq!(
+            index.corrupted, expected_corrupted,
+            "the corrupted rows must stay in ReDb"
+        );
+        assert_eq!(index.rows.len(), 2);
+        Ok(())
+    }
+
+    /// The log description of corrupted rows lists at most 16 and counts the
+    /// rest.
+    #[test]
+    fn describe_corrupted_lists_sixteen_rows_and_counts_the_rest() {
+        use crate::contract::storages::redb::{CorruptedIndexRow, IndexRows};
+        let index: IndexRows<()> = IndexRows {
+            rows: Vec::new(),
+            corrupted: (0..18u8)
+                .map(|i| CorruptedIndexRow {
+                    key: vec![i, 0xAB],
+                    value_len: 3,
+                    code_hash: None,
+                })
+                .collect(),
+        };
+        let text = index.describe_corrupted();
+        assert!(text.starts_with("00ab (value 3 bytes), 01ab (value 3 bytes)"));
+        assert!(text.contains("0fab (value 3 bytes)"));
+        assert!(!text.contains("10ab"));
+        assert!(text.ends_with(", and 2 more"));
     }
 }
