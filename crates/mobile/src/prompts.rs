@@ -418,32 +418,40 @@ mod tests {
         socket.close(None).await.unwrap();
     }
 
+    /// Follow one stub session to its end. The limit turns a request the stub
+    /// waits for in vain into a failure instead of a hang.
+    async fn follow_session(
+        reported: &mut Reported,
+        server: &TcpListener,
+        events: Vec<String>,
+        lists: Vec<Vec<&str>>,
+    ) {
+        let port = server.local_addr().unwrap().port();
+        let both = futures::future::join(session(server, events, lists), reported.follow(port));
+        let (_, followed) = tokio::time::timeout(Duration::from_secs(10), both)
+            .await
+            .expect("the session did not end");
+        followed.unwrap();
+    }
+
     /// Against a stub, because a real node cannot be made to drop this socket
     /// or lag on demand.
     #[tokio::test]
     async fn a_reconnect_and_a_resync_reconcile_with_the_nodes_list() {
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = server.local_addr().unwrap().port();
         let (mut reported, events) = reported();
 
         // The replay repeats the list, and an unreadable event is skipped.
         let replay = vec![added("a"), "{}".into(), added("b")];
-        let (_, followed) = tokio::join!(
-            session(&server, replay, vec![vec!["a", "b"]]),
-            reported.follow(port)
-        );
-        followed.unwrap();
+        follow_session(&mut reported, &server, replay, vec![vec!["a", "b"]]).await;
         assert_eq!(seen(&events), ["+a", "+b"]);
 
         // While the socket was down `a` closed and `c` opened. Then events
         // were lost: `b` closed and `d` opened, which only the list tells.
         let resync = r#"{"event":"resync","data":{}}"#.to_owned();
         let replay = vec![added("b"), added("c"), resync, removed("c"), added("c")];
-        let (_, followed) = tokio::join!(
-            session(&server, replay, vec![vec!["b", "c"], vec!["c", "d"]]),
-            reported.follow(port)
-        );
-        followed.unwrap();
+        let lists = vec![vec!["b", "c"], vec!["c", "d"]];
+        follow_session(&mut reported, &server, replay, lists).await;
         assert_eq!(seen(&events), ["-a", "+c", "-b", "+d", "-c"]);
     }
 }
