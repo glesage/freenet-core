@@ -4,7 +4,7 @@
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use freenet_mobile::bundle::{WebBundle, write_bundle_manifest};
 use freenet_mobile::bundle_server::BundleServer;
@@ -107,6 +107,20 @@ fn http(port: u16, method: &str, path: &str, host: &str) -> HttpReply {
     }
 }
 
+/// Send a GET that leaves the connection open, without reading the reply.
+fn request(port: u16, path: &str) -> std::net::TcpStream {
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+    )
+    .unwrap();
+    stream
+}
+
 fn port_of(origin: &str) -> u16 {
     origin
         .strip_prefix("http://127.0.0.1:")
@@ -156,8 +170,8 @@ fn serves_listed_files_to_loopback_hosts_only() {
     assert_eq!(index.header("content-length"), Some("15"));
     assert_eq!(index.header("cache-control"), Some("no-store"));
     assert_eq!(index.header("x-content-type-options"), Some("nosniff"));
-    assert_eq!(index.header("x-content-sha256").unwrap().len(), 64);
-    let script = http(port, "GET", "/js/app.js?v=2", &format!("localhost:{port}"));
+    assert_eq!(index.header("x-frame-options"), Some("DENY"));
+    let script = http(port, "GET", "/js/app.js?v=2", &host);
     assert_eq!(script.status, 200);
     assert_eq!(script.body, b"console.log(1)");
 
@@ -177,6 +191,8 @@ fn serves_listed_files_to_loopback_hosts_only() {
         "evil.example".to_owned(),
         format!("evil.example:{port}"),
         "127.0.0.1".to_owned(),
+        // Another origin than the one `start` returned.
+        format!("localhost:{port}"),
         format!("127.0.0.1:{}", port.wrapping_add(1)),
     ] {
         assert_eq!(http(port, "GET", "/", &other).status, 421, "{other}");
@@ -194,8 +210,12 @@ fn a_restart_keeps_the_port_and_a_stop_releases_it() {
 
     // An idle keep-alive connection, as a WebView holds, does not delay a stop.
     let port = port_of(&origin);
-    let _idle = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut idle = request(port, "/");
+    let mut reply = vec![0; 4096];
+    assert!(idle.read(&mut reply).unwrap() > 0);
+    let stopping = Instant::now();
     block_on(server.clone().stop()).unwrap();
+    assert!(stopping.elapsed() < Duration::from_secs(1));
     assert!(refused(port));
     assert_eq!(server.origin(), None);
     assert_eq!(server.index_url(), None);
@@ -213,14 +233,35 @@ fn a_restart_keeps_the_port_and_a_stop_releases_it() {
 
     drop(server);
     let moved = port_of(&moved);
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(5);
     while !refused(moved) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "a dropped server still listens"
-        );
+        assert!(Instant::now() < deadline, "a dropped server still listens");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn a_client_that_stops_reading_does_not_hold_up_a_stop() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("big");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("index.html"), INDEX).unwrap();
+    // More than the socket buffers of both ends hold.
+    std::fs::write(dir.join("big.bin"), vec![0; 32 << 20]).unwrap();
+    write_bundle_manifest(dir.display().to_string(), "test".into()).unwrap();
+    let bundle = WebBundle::open(dir.display().to_string()).unwrap();
+    let server = BundleServer::new(bundle, None);
+    let port = port_of(&block_on(server.clone().start()).unwrap());
+
+    let mut stalled = request(port, "/big.bin");
+    // The response has begun.
+    assert_eq!(stalled.read(&mut [0; 1]).unwrap(), 1);
+    let stopping = Instant::now();
+    block_on(server.stop()).unwrap();
+    let took = stopping.elapsed();
+    assert!(took >= Duration::from_secs(1), "nothing was stalled");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
 }
 
 /// A delegate that answers any application message by asking the user `message`
@@ -410,9 +451,16 @@ async fn a_native_prompt_answers_a_bundled_pages_delegate() {
     let again = node.clone().answer_prompt(prompt.id, 1).await;
     assert!(matches!(again, Err(MobileError::PromptClosed)));
 
-    // A prompt still open when the node stops is closed.
+    // Without a listener the prompt is off the host's screen but still open.
     page.send(ask()).await.unwrap();
     let open = next_prompt(&events);
+    node.set_prompt_listener(None);
+    assert!(next_closed(&events) == open.id);
+    let (third, events) = recorder();
+    node.set_prompt_listener(Some(third));
+    assert!(next_prompt(&events).id == open.id);
+
+    // A prompt still open when the node stops is closed.
     node.clone().stop().await.unwrap();
     assert!(next_closed(&events) == open.id);
     let stopped = node.clone().answer_prompt(open.id, 0).await;

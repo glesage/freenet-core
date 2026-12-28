@@ -23,7 +23,7 @@ use crate::error::{ClientErrorKind, MobileError};
 use crate::prompts::{self, PermissionPromptListener};
 use crate::runtime;
 use crate::settings::{
-    Layout, NodeMode, NodeSettings, WasmBackendChoice, bind_loopback, config_args,
+    Layout, NodeMode, NodeSettings, WasmBackendChoice, bind_loopback, config_args, loopback_origin,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, uniffi::Enum)]
@@ -297,22 +297,11 @@ impl MobileNode {
         layout_ms: f64,
         attempts: u32,
     ) -> Result<Running, LaunchError> {
-        let listener = bind_loopback(self.settings.preferred_ws_port).map_err(|e| {
+        let (listener, port) = bind_loopback(self.settings.preferred_ws_port).map_err(|e| {
             MobileError::StartFailed {
                 reason: format!("cannot bind a loopback port for the client API: {e}"),
             }
         })?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| MobileError::StartFailed {
-                reason: e.to_string(),
-            })?;
-        let port = listener
-            .local_addr()
-            .map_err(|e| MobileError::StartFailed {
-                reason: e.to_string(),
-            })?
-            .port();
 
         let phase = Instant::now();
         let args = config_args(&self.settings, layout, port)?;
@@ -364,7 +353,7 @@ impl MobileNode {
 
         let info = NodeInfo {
             ws_port: port,
-            http_base: format!("http://127.0.0.1:{port}"),
+            http_base: loopback_origin(port),
             ws_url: ws_url(port),
             mode: self.settings.mode,
             wasm_backend: self.settings.wasm_backend().into(),
@@ -589,9 +578,8 @@ impl MobileNode {
     /// Where the node serves the web app in website container `contract_id`.
     pub fn web_url(&self, contract_id: String) -> Result<String, MobileError> {
         let port = self.running_port()?;
-        Ok(format!(
-            "http://127.0.0.1:{port}/v1/contract/web/{contract_id}/"
-        ))
+        let origin = loopback_origin(port);
+        Ok(format!("{origin}/v1/contract/web/{contract_id}/"))
     }
 }
 

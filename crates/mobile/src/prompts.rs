@@ -20,6 +20,7 @@ use tokio_tungstenite::tungstenite::http::{HeaderValue, header};
 
 use crate::error::{ClientErrorKind, MobileError};
 use crate::node::MobileNode;
+use crate::settings::loopback_origin;
 
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -36,8 +37,8 @@ pub struct PermissionPrompt {
     /// claim anything: say which one it was next to the text.
     pub from_node: bool,
     pub message: String,
-    /// The answers, one button each, in this order. A delegate chooses how
-    /// many there are and what they say.
+    /// The answers, one button each, in this order: at most 8 of up to 64
+    /// characters. A delegate chooses how many there are and what they say.
     pub labels: Vec<String>,
     pub delegate_key: String,
     /// The contract id of the web app that made the request, when the page
@@ -167,14 +168,14 @@ impl Reported {
             .map_err(MobileError::internal)?;
         request.headers_mut().insert(
             header::ORIGIN,
-            HeaderValue::try_from(node_origin(port)).map_err(MobileError::internal)?,
+            HeaderValue::try_from(loopback_origin(port)).map_err(MobileError::internal)?,
         );
         let (mut events, _) = tokio_tungstenite::connect_async(request)
             .await
             .map_err(|e| MobileError::client(ClientErrorKind::Disconnected, e.to_string()))?;
         // The node subscribes this socket before it answers, so whatever
-        // happens after the list is read follows as an event. Events from
-        // before it repeat prompts that are already reported.
+        // happens after the list is read follows as an event. Earlier events
+        // repeat reported prompts, or briefly open one whose removal follows.
         self.reconcile(pending(port).await?);
         while let Some(Ok(message)) = events.next().await {
             let Message::Text(text) = message else {
@@ -242,10 +243,6 @@ async fn report_prompts(
     }
 }
 
-fn node_origin(port: u16) -> String {
-    format!("http://127.0.0.1:{port}")
-}
-
 /// Send one request to a permission route, as the node's own page would.
 async fn send(
     port: u16,
@@ -258,7 +255,7 @@ async fn send(
         .timeout(REQUEST_TIMEOUT)
         .build()
         .map_err(MobileError::internal)?;
-    let origin = node_origin(port);
+    let origin = loopback_origin(port);
     let url = format!("{origin}/permission/{route}");
     let request = match answer {
         Some(answer) => client.post(url).json(&answer),

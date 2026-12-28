@@ -323,19 +323,30 @@ fn persisted_data_dir(file: &Path) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Bind a loopback listener: the preferred port when it is free, else any free
-/// port.
-pub(crate) fn bind_loopback(preferred: Option<u16>) -> std::io::Result<std::net::TcpListener> {
-    if let Some(port) = preferred.filter(|port| *port != 0) {
-        match std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
-            Ok(listener) => return Ok(listener),
-            Err(e) => tracing::info!(
+/// Bind a non-blocking loopback listener and return its port: the preferred one
+/// when it is free, else any free one.
+pub(crate) fn bind_loopback(
+    preferred: Option<u16>,
+) -> std::io::Result<(std::net::TcpListener, u16)> {
+    let bind = |port| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port));
+    let listener = match preferred.filter(|port| *port != 0) {
+        Some(port) => bind(port).or_else(|e| {
+            tracing::info!(
                 port,
                 "the preferred loopback port is taken ({e}); using a free one"
-            ),
-        }
-    }
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            );
+            bind(0)
+        }),
+        None => bind(0),
+    }?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    Ok((listener, port))
+}
+
+/// The origin of a page served from `port` on this device.
+pub(crate) fn loopback_origin(port: u16) -> String {
+    format!("http://127.0.0.1:{port}")
 }
 
 /// A UDP port that is free right now.
@@ -575,12 +586,12 @@ mod tests {
     fn preferred_port_is_used_when_free_and_skipped_when_taken() {
         let taken = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let taken_port = taken.local_addr().unwrap().port();
-        let listener = bind_loopback(Some(taken_port)).unwrap();
-        assert_ne!(listener.local_addr().unwrap().port(), taken_port);
-        let free_port = listener.local_addr().unwrap().port();
+        let (listener, free_port) = bind_loopback(Some(taken_port)).unwrap();
+        assert_ne!(free_port, taken_port);
+        assert_eq!(listener.local_addr().unwrap().port(), free_port);
         drop(listener);
-        let again = bind_loopback(Some(free_port)).unwrap();
-        assert_eq!(again.local_addr().unwrap().port(), free_port);
+        let (_again, port) = bind_loopback(Some(free_port)).unwrap();
+        assert_eq!(port, free_port);
     }
 
     #[test]

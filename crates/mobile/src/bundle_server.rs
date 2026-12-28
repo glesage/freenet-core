@@ -20,7 +20,7 @@ use tokio::task::JoinHandle;
 use crate::bundle::WebBundle;
 use crate::error::MobileError;
 use crate::runtime;
-use crate::settings::bind_loopback;
+use crate::settings::{bind_loopback, loopback_origin};
 
 struct Serving {
     /// Dropping it stops the server.
@@ -34,7 +34,8 @@ struct Serving {
 /// server when the app goes to the background and start it when it returns, as
 /// they do with the node. A start asks for the port the server had before, but
 /// another app may have taken it: load the URL and rebuild the WebView bridge
-/// for the origin that this start returned.
+/// for the origin that this start returned. What the page stored under the old
+/// origin is then out of its reach.
 #[derive(uniffi::Object)]
 pub struct BundleServer {
     bundle: Arc<WebBundle>,
@@ -47,20 +48,17 @@ pub struct BundleServer {
 impl BundleServer {
     async fn start_on_runtime(self: Arc<Self>) -> Result<String, MobileError> {
         let mut serving = self.serving.lock().await;
-        if let (Some(_), Some(origin)) = (serving.as_ref(), self.origin()) {
+        if let Some(origin) = self.origin() {
             return Ok(origin);
         }
-        let listener = bind_loopback(*self.preferred_port.lock()).map_err(MobileError::internal)?;
-        listener
-            .set_nonblocking(true)
-            .map_err(MobileError::internal)?;
+        let (listener, port) =
+            bind_loopback(*self.preferred_port.lock()).map_err(MobileError::internal)?;
         let listener =
             tokio::net::TcpListener::from_std(listener).map_err(MobileError::internal)?;
-        let port = listener.local_addr().map_err(MobileError::internal)?.port();
 
         let app = Router::new().fallback(respond).with_state(Site {
             bundle: self.bundle.clone(),
-            hosts: [format!("127.0.0.1:{port}"), format!("localhost:{port}")].into(),
+            host: format!("127.0.0.1:{port}").into(),
         });
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
@@ -75,7 +73,7 @@ impl BundleServer {
             }
         });
         *serving = Some(Serving { stop, task });
-        let origin = format!("http://127.0.0.1:{port}");
+        let origin = loopback_origin(port);
         *self.preferred_port.lock() = Some(port);
         *self.origin.lock() = Some(origin.clone());
         Ok(origin)
@@ -83,26 +81,26 @@ impl BundleServer {
 
     async fn stop_on_runtime(self: Arc<Self>) -> Result<(), MobileError> {
         let mut serving = self.serving.lock().await;
-        let Some(Serving { stop, mut task }) = serving.take() else {
+        let Some(Serving { stop, task }) = serving.take() else {
             return Ok(());
         };
         *self.origin.lock() = None;
         drop(stop);
         // The port closes at once. A response still being read may finish, but
-        // a client that stopped reading must not hold up the app.
-        if tokio::time::timeout(Duration::from_secs(2), &mut task)
+        // a client that stopped reading must not hold up the app: its connection
+        // ends when it goes away.
+        tokio::time::timeout(Duration::from_secs(2), task)
             .await
-            .is_err()
-        {
-            task.abort();
-        }
+            .ok();
         Ok(())
     }
 }
 
 #[uniffi::export]
 impl BundleServer {
-    /// `preferred_port` is used for the first start when it is free.
+    /// `preferred_port` is used for the first start when it is free. Save the
+    /// port and pass it on the next launch: the page's `localStorage` and
+    /// IndexedDB belong to its origin, and the port is part of that.
     #[uniffi::constructor]
     pub fn new(bundle: Arc<WebBundle>, preferred_port: Option<u16>) -> Arc<Self> {
         Arc::new(Self {
@@ -138,9 +136,9 @@ impl BundleServer {
 #[derive(Clone)]
 struct Site {
     bundle: Arc<WebBundle>,
-    /// The only `Host` values answered. A web page that points its own name at
+    /// The only `Host` value answered. A web page that points its own name at
     /// 127.0.0.1 (DNS rebinding) still sends that name.
-    hosts: Arc<[String]>,
+    host: Arc<str>,
 }
 
 async fn respond(
@@ -150,7 +148,7 @@ async fn respond(
     headers: HeaderMap,
 ) -> Response {
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
-    if !host.is_some_and(|host| site.hosts.iter().any(|h| h.eq_ignore_ascii_case(host))) {
+    if host != Some(&*site.host) {
         return StatusCode::MISDIRECTED_REQUEST.into_response();
     }
     if method != Method::GET && method != Method::HEAD {
@@ -170,7 +168,8 @@ async fn respond(
             (header::CONTENT_LENGTH.as_str(), file.body.len().to_string()),
             (header::CACHE_CONTROL.as_str(), "no-store".into()),
             (header::X_CONTENT_TYPE_OPTIONS.as_str(), "nosniff".into()),
-            ("x-content-sha256", file.sha256),
+            // A site open in the phone's browser must not frame the page.
+            (header::X_FRAME_OPTIONS.as_str(), "DENY".into()),
         ],
         Body::from(file.body),
     )
