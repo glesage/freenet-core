@@ -11,6 +11,8 @@
 //! | [`settings`] | Host-supplied settings and the per-mode store layout |
 //! | [`client`] | Contract operations for custom Swift and Kotlin screens |
 //! | [`bundle`] | Host-served web bundles checked against a SHA-256 manifest |
+//! | [`bundle_server`] | Serves a bundle on loopback, an origin the node trusts |
+//! | [`prompts`] | Permission prompts for the host's own UI |
 //! | [`bridge`] | The WebView JSON bridge, handled the same on both platforms |
 //! | [`conformance`] | The Wasm backend suite, run on the device |
 //! | [`fixtures`] | Shared protocol fixtures compared with desktop |
@@ -20,6 +22,7 @@ uniffi::setup_scaffolding!();
 
 pub mod bridge;
 pub mod bundle;
+pub mod bundle_server;
 pub mod client;
 pub mod conformance;
 pub mod error;
@@ -28,6 +31,7 @@ pub mod json;
 mod logging;
 pub mod metrics;
 pub mod node;
+pub mod prompts;
 mod runtime;
 pub mod settings;
 
