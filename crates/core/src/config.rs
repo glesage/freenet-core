@@ -31,8 +31,9 @@ pub mod report_redaction;
 mod secret;
 mod wasm_backend;
 pub use kek::{
-    KEK_SIZE, KekBackend, KekBackendKind, KekError, ensure_kek_loaded, load_from_backend,
-    read_backend_marker, replace_backend_marker, resolve_first_start, write_backend_marker,
+    HostKeyStore, HostKeyStoreHandle, KEK_SIZE, KekBackend, KekBackendKind, KekError,
+    ensure_kek_loaded, load_from_backend, read_backend_marker, replace_backend_marker,
+    resolve_first_start, write_backend_marker,
 };
 pub use secret::*;
 pub use wasm_backend::WasmBackend;

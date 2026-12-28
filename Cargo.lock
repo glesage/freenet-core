@@ -2416,6 +2416,7 @@ dependencies = [
  "uniffi",
  "wasmtime",
  "wat",
+ "zeroize",
 ]
 
 [[package]]

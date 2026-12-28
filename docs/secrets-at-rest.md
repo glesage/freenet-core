@@ -37,6 +37,20 @@ After the resolver runs, the choice is persisted in
 recorded backend — transient backend outage is a hard error, never a
 silent demotion.
 
+### Nodes embedded in an app
+
+An iOS or Android app that embeds the node can hold the KEK itself, in the
+Keychain or behind the Android Keystore. The marker then reads `host`. On the
+first start with the app's key store, an existing `node_kek` is copied into it,
+read back, and only then removed. The node refuses to start, and neither removes
+nor replaces a key, when the app's store fails or already holds a different key,
+when no copy of the key is left, or when the key does not match the node's
+secrets. The `freenet secrets` commands cannot
+open such a node: only the app has the key.
+
+The node's identity (`transport_keypair`) stays a file in the secrets
+directory, so the app must also keep that directory out of backups.
+
 ### Platform notes (keyring backend)
 
 | Platform | First write | Subsequent reads | After binary upgrade |

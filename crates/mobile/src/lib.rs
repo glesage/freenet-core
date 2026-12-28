@@ -9,6 +9,7 @@
 //! | --- | --- |
 //! | [`node`] | Start, stop, status, peer count and events |
 //! | [`settings`] | Host-supplied settings and the per-mode store layout |
+//! | [`key_store`] | The app's Keychain or Keystore holding the secrets key |
 //! | [`client`] | Contract operations for custom Swift and Kotlin screens |
 //! | [`bundle`] | Host-served web bundles checked against a SHA-256 manifest |
 //! | [`bundle_server`] | Serves a bundle on loopback, an origin the node trusts |
@@ -28,6 +29,7 @@ pub mod conformance;
 pub mod error;
 pub mod fixtures;
 pub mod json;
+pub mod key_store;
 mod logging;
 pub mod metrics;
 pub mod node;
@@ -36,6 +38,7 @@ mod runtime;
 pub mod settings;
 
 pub use error::{ClientErrorKind, MobileError};
+pub use key_store::{SecretKeyStore, SecretKeyStoreError};
 pub use node::{MobileNode, NodeEvent, NodeEventListener, NodeInfo, NodeState, NodeStatus};
 pub use settings::{GatewayOverride, NodeMode, NodeSettings, WasmBackendChoice};
 
