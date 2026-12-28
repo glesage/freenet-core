@@ -65,6 +65,10 @@ pub enum MobileError {
     Bundle { reason: String },
     #[error("the {backend} Wasm backend is not available on this target")]
     BackendUnavailable { backend: String },
+    #[error("the prompt was already answered or has expired")]
+    PromptClosed,
+    #[error("the prompt has no such choice")]
+    InvalidPromptChoice,
     #[error("internal error: {reason}")]
     Internal { reason: String },
 }

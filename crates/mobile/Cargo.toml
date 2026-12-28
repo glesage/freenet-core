@@ -26,12 +26,14 @@ bindgen-cli = ["uniffi/cli"]
 freenet = { path = "../core" }
 freenet-stdlib = { workspace = true, features = ["net"] }
 anyhow = { workspace = true }
+axum = { workspace = true, features = ["http1", "tokio"] }
 bincode = { workspace = true }
 bs58 = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
 libc = { workspace = true }
 parking_lot = { workspace = true }
+reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -48,3 +50,4 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+wat = { workspace = true }

@@ -3348,12 +3348,15 @@ const MAX_RUNTIME_POOL_SIZE: usize = 16;
 /// address-space reservation per instance until it is replaced, and iOS limits
 /// an app's address space (a 4 GB iPhone 13 mini refused the 23rd
 /// reservation), so the default pool there is two executors; see
-/// `STORE_REFRESH_THRESHOLD`. An explicit `FREENET_RUNTIME_POOL_SIZE` still wins.
-const DEFAULT_RUNTIME_POOL_SIZE_CAP: usize = if cfg!(target_os = "ios") {
-    2
-} else {
-    MAX_RUNTIME_POOL_SIZE
-};
+/// `STORE_REFRESH_THRESHOLD`. So it is on 32-bit targets, whose whole address
+/// space is at most 4 GiB. The desktop profile, which phone nodes use, has the
+/// same cap; this one covers gateways and hosted nodes. An explicit `FREENET_RUNTIME_POOL_SIZE` still wins.
+const DEFAULT_RUNTIME_POOL_SIZE_CAP: usize =
+    if cfg!(target_os = "ios") || cfg!(target_pointer_width = "32") {
+        2
+    } else {
+        MAX_RUNTIME_POOL_SIZE
+    };
 
 /// Pure clamp math behind [`runtime_pool_size`], split out so its boundaries are
 /// unit-testable without mutating the process-global environment (which would
@@ -10217,15 +10220,17 @@ mod tests {
         let size = |cores, over| resolve_pool_size(cores, over).get();
 
         // One core is reserved for the event loop and OS scheduling.
-        assert_eq!(size(Some(20), None), 16, "capped at MAX");
-        assert_eq!(size(Some(17), None), 16, "exactly at MAX after the reserve");
-        assert_eq!(size(Some(8), None), 7);
+        // iOS and 32-bit targets cap the default lower.
+        let capped = |n: usize| n.min(DEFAULT_RUNTIME_POOL_SIZE_CAP);
+        assert_eq!(size(Some(20), None), capped(16), "capped at MAX");
+        assert_eq!(size(Some(17), None), capped(16), "MAX after the reserve");
+        assert_eq!(size(Some(8), None), capped(7));
         assert_eq!(size(Some(2), None), 1, "vega's shape: 2 cores -> 1 worker");
         // Never zero, however few cores are reported.
         assert_eq!(size(Some(1), None), 1);
         assert_eq!(size(Some(0), None), 1);
         // Unknown parallelism falls back to a 4-core assumption.
-        assert_eq!(size(None, None), 3);
+        assert_eq!(size(None, None), capped(3));
 
         // The override wins, and is clamped the same way — a hostile or fat-
         // fingered value must not multiply the per-worker budgets past MAX.

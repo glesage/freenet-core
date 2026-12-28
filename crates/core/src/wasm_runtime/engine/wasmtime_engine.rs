@@ -146,7 +146,8 @@
 //! reservation is sized to match `DEFAULT_MAX_MEMORY_PAGES` (256 MiB)
 //! rather than wasmtime's 4 GiB default, keeping virtual memory usage
 //! manageable on low-RAM / 39-bit ARM64 hosts across up to 16 Stores x 500
-//! retired instances (#3986).
+//! retired instances (#3986). A 32-bit process has at most 4 GiB in all, so
+//! there a contract Store is replaced after every call.
 //!
 //! For the node's single serialized delegate executor (`PooledDelegateRunner`),
 //! a separate `Engine` uses a 4 GiB reservation + 32 MiB guard (`4.0625 GiB` VA
@@ -948,13 +949,28 @@ const _: () = assert!(
 /// arena's RESIDENT footprint, which is what OOM-kills a peer — see
 /// [`store_arena_budget_bytes`], the companion byte bound (#5268).
 ///
-/// iOS is the exception to "well within the address space": it limits an
-/// app's address space, and a 4 GB iPhone 13 mini (iOS 27) refused the 23rd
-/// reservation. Linear memory must not move (host code keeps pointers into it
-/// across guest calls), so the reservation stays and iOS replaces each Store
-/// after a few instances instead. With the two-executor default pool
-/// (`DEFAULT_RUNTIME_POOL_SIZE_CAP`) that bounds reservations near 2 GiB.
-const STORE_REFRESH_THRESHOLD: u64 = if cfg!(target_os = "ios") { 4 } else { 500 };
+/// Two kinds of target are the exception to "well within the address space".
+/// Linear memory must not move (host code keeps pointers into it across guest
+/// calls), so the reservation stays and they replace each Store sooner:
+///
+/// - iOS limits an app's address space, and a 4 GB iPhone 13 mini (iOS 27)
+///   refused the 23rd reservation. With the two-executor default pool
+///   (`DEFAULT_RUNTIME_POOL_SIZE_CAP`), 4 bounds reservations near 2 GiB.
+/// - A 32-bit process has 2 to 4 GiB for everything. Replacing the Store after
+///   every call keeps two contract executors and the delegate executor near
+///   768 MiB, plus one reservation for each timed-out call still unwinding.
+const STORE_REFRESH_THRESHOLD: u64 =
+    store_refresh_threshold_on(cfg!(target_pointer_width = "32"), cfg!(target_os = "ios"));
+
+const fn store_refresh_threshold_on(is_32_bit: bool, is_ios: bool) -> u64 {
+    if is_32_bit {
+        1
+    } else if is_ios {
+        4
+    } else {
+        500
+    }
+}
 
 /// Refresh threshold for a delegate Store using [`MemoryReservation::GuardElided`]
 /// (4 GiB + 32 MiB pre/post guards = 4.0625 GiB VA per instance, #6690).
@@ -971,17 +987,19 @@ const STORE_REFRESH_THRESHOLD: u64 = if cfg!(target_os = "ios") { 4 } else { 500
 /// instances).
 const DELEGATE_STORE_REFRESH_THRESHOLD: u64 = 1;
 
-/// Hard instance-count ceiling before a [`MemoryReservation::GuardElided`]
-/// Store force-refreshes even when orphaned instances prevent
-/// `instances.is_empty()` from being true.
+/// Hard instance-count ceiling before a Store that is replaced after every call
+/// (a [`MemoryReservation::GuardElided`] one, or any on a 32-bit target)
+/// force-refreshes even when orphaned instances prevent `instances.is_empty()`
+/// from being true.
 ///
-/// For 256 MiB bounded Stores, waiting for `STORE_MAX_AGE` (4 hours) is safe.
+/// For 256 MiB bounded Stores in a 64-bit process, waiting for `STORE_MAX_AGE`
+/// (4 hours) is safe; a 32-bit one is out of address space after about 13.
 /// At 4.0625 GiB per guard-elided instance, waiting 4 hours would allow a
 /// leaked instance to exhaust 39-bit ARM64 VA (~125 calls). Because the
 /// delegate executor is serialized and normally holds at most one live
 /// instance, reaching 4 cumulative instances without `instances.is_empty()`
 /// indicates leaked entries and warrants immediate reclamation (<= 16.25 GiB).
-const GUARD_ELIDED_ORPHAN_FORCE_REFRESH_THRESHOLD: u64 = 4;
+const ORPHAN_FORCE_REFRESH_THRESHOLD: u64 = 4;
 
 /// Contract / bounded linear-memory reservation (256 MiB, matching
 /// `DEFAULT_MAX_MEMORY_PAGES * WASM_PAGE_SIZE`).
@@ -2046,7 +2064,7 @@ pub(crate) struct WasmtimeEngine {
     /// Compared against [`Self::store_refresh_threshold`].
     lifetime_instances: u64,
     /// Cumulative instance count at which the Store is replaced when idle:
-    /// [`STORE_REFRESH_THRESHOLD`] (500) for bounded-reservation engines and
+    /// [`STORE_REFRESH_THRESHOLD`] for bounded-reservation engines and
     /// [`DELEGATE_STORE_REFRESH_THRESHOLD`] (1) for guard-elided delegate
     /// engines (#6690).
     store_refresh_threshold: u64,
@@ -2064,7 +2082,7 @@ pub(crate) struct WasmtimeEngine {
     ///
     /// Approximate on purpose: it counts the guest's linear memory, which
     /// dominates, and misses instances leaked without engine cleanup: those
-    /// stay covered by `store_refresh_threshold`, [`GUARD_ELIDED_ORPHAN_FORCE_REFRESH_THRESHOLD`],
+    /// stay covered by `store_refresh_threshold`, [`ORPHAN_FORCE_REFRESH_THRESHOLD`],
     /// and [`STORE_MAX_AGE`].
     retired_instance_bytes: u64,
     /// Retired-instance bytes this Store may hold before it is refreshed.
@@ -2620,15 +2638,15 @@ impl WasmEngine for WasmtimeEngine {
         req_bytes: usize,
     ) -> Result<InstanceHandle, WasmError> {
         // Defense-in-depth orphan VA bound: if leaked handles prevented
-        // `drop_instance` from ever running on a `GuardElided` delegate Store,
-        // force-refresh before mapping another 4.06 GiB reservation.
-        if self.memory_reservation == MemoryReservation::GuardElided
-            && self.lifetime_instances >= GUARD_ELIDED_ORPHAN_FORCE_REFRESH_THRESHOLD
+        // `drop_instance` from ever running on a Store that is replaced after
+        // every call, force-refresh before mapping another reservation.
+        if self.store_refresh_threshold <= 1
+            && self.lifetime_instances >= ORPHAN_FORCE_REFRESH_THRESHOLD
         {
             tracing::warn!(
                 lifetime_instances = self.lifetime_instances,
                 orphaned_instances = self.instances.len(),
-                "Force-refreshing guard-elided engine store before create_instance to bound orphaned VA"
+                "Force-refreshing engine store before create_instance to bound orphaned VA"
             );
             self.replace_store();
         }
@@ -2737,9 +2755,8 @@ impl WasmEngine for WasmtimeEngine {
         let arena_over_budget = self.retired_instance_bytes >= self.arena_budget_bytes;
         let store_expired = self.store_created_at.elapsed() >= STORE_MAX_AGE;
 
-        let guard_elided_orphan_cap_exceeded = self.memory_reservation
-            == MemoryReservation::GuardElided
-            && self.lifetime_instances >= GUARD_ELIDED_ORPHAN_FORCE_REFRESH_THRESHOLD;
+        let orphan_cap_exceeded = self.store_refresh_threshold <= 1
+            && self.lifetime_instances >= ORPHAN_FORCE_REFRESH_THRESHOLD;
         if self.instances.is_empty() && (threshold_exceeded || arena_over_budget) {
             self.note_refresh_cadence(arena_over_budget);
             // Normal path: all instances dropped and either bound exceeded.
@@ -2764,7 +2781,7 @@ impl WasmEngine for WasmtimeEngine {
             );
             self.replace_store();
         } else if ((threshold_exceeded || arena_over_budget) && store_expired)
-            || guard_elided_orphan_cap_exceeded
+            || orphan_cap_exceeded
         {
             // Safety net: orphaned instances (leaked without engine cleanup) are
             // preventing is_empty() from being true. After STORE_MAX_AGE, force
@@ -3764,7 +3781,7 @@ impl WasmtimeEngine {
         // `lifetime_instances` counts creations in the CURRENT Store and resets
         // on every replace, so 1 here means this Store served exactly one call.
         // When `store_refresh_threshold <= 1` (the guard-elided delegate Store,
-        // #6690), refreshing after every call is the intended VA bound, not an
+        // #6690, and every Store on a 32-bit target), refreshing after every call is the intended VA bound, not an
         // arena-budget thrash.
         if self.store_refresh_threshold <= 1 || !arena_over_budget || self.lifetime_instances > 1 {
             return;
@@ -10669,6 +10686,8 @@ mod tests {
     fn store_refresh_fires_on_arena_bytes_before_instance_count() {
         let config = RuntimeConfig::default();
         let mut engine = WasmtimeEngine::new(&config, false).unwrap();
+        // Set here because iOS and 32-bit targets use a lower count.
+        engine.store_refresh_threshold = 500;
         let module = engine.compile(SIMPLE_WASM).unwrap();
 
         // Charge one instance to learn what the arena actually retains per
@@ -10685,10 +10704,10 @@ mod tests {
 
         let mut refreshes = 0;
         let mut previous = engine.lifetime_instances;
-        // Far fewer creations than STORE_REFRESH_THRESHOLD: any refresh seen
+        // Far fewer creations than the count threshold: any refresh seen
         // here is attributable to the byte bound alone.
         let creations = 40;
-        assert!(creations < STORE_REFRESH_THRESHOLD);
+        assert!(creations < engine.store_refresh_threshold);
         for _ in 1..=creations {
             let handle = engine.create_instance(&module, 1024).unwrap();
             engine.drop_instance(&handle);
@@ -10873,6 +10892,63 @@ mod tests {
         assert_eq!(sentinel_engine.arena_budget_bytes, sentinel as u64);
     }
 
+    #[test]
+    fn full_stores_leave_a_32_bit_process_most_of_its_address_space() {
+        // The contract executors of a phone node, and the delegate one.
+        const STORES: u64 = crate::config::DESKTOP_MAX_RUNTIME_POOL_SIZE as u64 + 1;
+        let per_instance = WASM_MEMORY_RESERVATION_BYTES + 2 * WASM_MEMORY_GUARD_BYTES;
+        let reserved = |is_32_bit, is_ios| {
+            STORES * store_refresh_threshold_on(is_32_bit, is_ios) * per_instance
+        };
+        assert!(reserved(true, false) < 1 << 30);
+        // The iOS and 64-bit values stay as they were.
+        assert_eq!(store_refresh_threshold_on(false, true), 4);
+        assert_eq!(store_refresh_threshold_on(false, false), 500);
+    }
+
+    /// The 32-bit bound, on any host: a reservation is given back after its
+    /// call, and a leaked instance holds only a few more in place.
+    #[test]
+    fn a_32_bit_store_gives_back_every_reservation() {
+        let config = RuntimeConfig::default();
+        let mut engine = WasmtimeEngine::new(&config, false).unwrap();
+        // Off, so the instance count alone has to bound the reservations.
+        engine.set_arena_budget_for_test(u64::MAX);
+        engine.store_refresh_threshold = store_refresh_threshold_on(true, false);
+        let module = engine.compile(SIMPLE_WASM).unwrap();
+        for _ in 0..3 {
+            let handle = engine.create_instance(&module, 1024).unwrap();
+            engine.drop_instance(&handle);
+            assert_eq!(engine.lifetime_instances, 0);
+        }
+
+        let leaked = engine.create_instance(&module, 1024).unwrap();
+        for _ in 1..ORPHAN_FORCE_REFRESH_THRESHOLD {
+            assert!(engine.instances.contains_key(&leaked.id));
+            let handle = engine.create_instance(&module, 1024).unwrap();
+            engine.drop_instance(&handle);
+        }
+        assert_eq!(engine.lifetime_instances, 0);
+        assert!(engine.instances.is_empty());
+    }
+
+    /// 64 calls reserve 16 GiB in all, so on a 32-bit target they only succeed
+    /// when the Store gives each reservation back in time.
+    #[test]
+    fn many_calls_fit_the_address_space_of_the_target() {
+        let config = RuntimeConfig::default();
+        let mut engine = WasmtimeEngine::new(&config, false).unwrap();
+        // Off, so the instance count alone has to bound the reservations.
+        engine.set_arena_budget_for_test(u64::MAX);
+        let module = engine.compile(SIMPLE_WASM).unwrap();
+        for i in 0..64 {
+            let handle = engine
+                .create_instance(&module, 1024)
+                .unwrap_or_else(|e| panic!("instance {i} should succeed: {e}"));
+            engine.drop_instance(&handle);
+        }
+    }
+
     /// Verify that the Store is refreshed after STORE_REFRESH_THRESHOLD instances,
     /// reclaiming virtual memory from wasmtime's arena allocator.
     #[test]
@@ -10917,6 +10993,10 @@ mod tests {
     fn test_store_not_refreshed_with_live_instances() {
         let config = RuntimeConfig::default();
         let mut engine = WasmtimeEngine::new(&config, false).unwrap();
+        // Set here because the 32-bit default of 1 leaves no room for a live
+        // instance below the threshold.
+        let threshold = 8;
+        engine.store_refresh_threshold = threshold;
         // Pin the arena byte bound OFF: this test examines the
         // instance-COUNT threshold, which must not depend on the test host's
         // RAM or core count (#5268).
@@ -10925,7 +11005,7 @@ mod tests {
 
         // First, burn through most of the threshold with create/drop cycles
         // so we don't need hundreds of simultaneous live instances.
-        let burn = STORE_REFRESH_THRESHOLD - 3;
+        let burn = threshold - 3;
         for i in 0..burn {
             let handle = engine
                 .create_instance(&module, 1024)
@@ -10936,7 +11016,7 @@ mod tests {
 
         // Now create 3 live instances to cross the threshold
         let mut handles = Vec::new();
-        for i in burn..STORE_REFRESH_THRESHOLD {
+        for i in burn..threshold {
             let handle = engine
                 .create_instance(&module, 1024)
                 .unwrap_or_else(|e| panic!("instance {i} should succeed: {e}"));
@@ -10950,7 +11030,7 @@ mod tests {
 
         // lifetime_instances should NOT be reset — one instance is still live
         assert_eq!(
-            engine.lifetime_instances, STORE_REFRESH_THRESHOLD,
+            engine.lifetime_instances, threshold,
             "lifetime_instances should NOT reset while instances are live"
         );
 
@@ -10967,6 +11047,8 @@ mod tests {
     fn test_recover_store_resets_lifetime_instances() {
         let config = RuntimeConfig::default();
         let mut engine = WasmtimeEngine::new(&config, false).unwrap();
+        // Set here because iOS and 32-bit targets use a lower count.
+        engine.store_refresh_threshold = 500;
         // Pin the arena byte bound OFF: this test examines the
         // instance-COUNT threshold, which must not depend on the test host's
         // RAM or core count (#5268).
@@ -11034,8 +11116,10 @@ mod tests {
     /// /proc/self/maps is process-global, so concurrent tests corrupt the
     /// measurement. We run the actual check in a subprocess (same test binary,
     /// gated by an env var) where it is the only test executing.
+    ///
+    /// 64-bit only: the 32-bit threshold of 1 leaves no maps to accumulate.
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     fn test_store_refresh_reduces_vm_maps() {
         use std::process::Command;
 
@@ -11072,7 +11156,7 @@ mod tests {
     }
 
     /// The actual /proc/self/maps measurement, only called from a subprocess.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     fn vm_maps_check_impl() {
         fn count_maps() -> usize {
             std::fs::read_to_string("/proc/self/maps")
@@ -12588,9 +12672,9 @@ mod tests {
         assert!(MEM_ADDR.contains_key(&leaked.id));
         assert_eq!(engine.lifetime_instances, 1);
 
-        // Below GUARD_ELIDED_ORPHAN_FORCE_REFRESH_THRESHOLD, the orphan keeps
+        // Below ORPHAN_FORCE_REFRESH_THRESHOLD, the orphan keeps
         // the Store from refreshing (we haven't hit the cap yet).
-        for step in 2..GUARD_ELIDED_ORPHAN_FORCE_REFRESH_THRESHOLD {
+        for step in 2..ORPHAN_FORCE_REFRESH_THRESHOLD {
             let h = engine.create_instance(&module, 1024).unwrap();
             engine.drop_instance(&h);
             assert_eq!(
@@ -12600,7 +12684,7 @@ mod tests {
             assert!(engine.instances.contains_key(&leaked.id));
         }
 
-        // At GUARD_ELIDED_ORPHAN_FORCE_REFRESH_THRESHOLD, drop_instance must
+        // At ORPHAN_FORCE_REFRESH_THRESHOLD, drop_instance must
         // force-refresh the Store without waiting 4 hours (STORE_MAX_AGE).
         let final_h = engine.create_instance(&module, 1024).unwrap();
         engine.drop_instance(&final_h);
@@ -12619,18 +12703,15 @@ mod tests {
 
         // Defense-in-depth: even if leaked instances never call drop_instance,
         // create_instance itself force-refreshes once lifetime_instances reaches
-        // GUARD_ELIDED_ORPHAN_FORCE_REFRESH_THRESHOLD.
+        // ORPHAN_FORCE_REFRESH_THRESHOLD.
         let mut leaked_ids = Vec::new();
-        for _ in 0..GUARD_ELIDED_ORPHAN_FORCE_REFRESH_THRESHOLD {
+        for _ in 0..ORPHAN_FORCE_REFRESH_THRESHOLD {
             let h = engine.create_instance(&module, 1024).unwrap();
             record_mem_addr(&mut engine, &h);
             assert!(MEM_ADDR.contains_key(&h.id));
             leaked_ids.push(h.id);
         }
-        assert_eq!(
-            engine.lifetime_instances,
-            GUARD_ELIDED_ORPHAN_FORCE_REFRESH_THRESHOLD
-        );
+        assert_eq!(engine.lifetime_instances, ORPHAN_FORCE_REFRESH_THRESHOLD);
         let fresh = engine.create_instance(&module, 1024).unwrap();
         assert_eq!(
             engine.lifetime_instances, 1,
@@ -12644,19 +12725,19 @@ mod tests {
         engine.drop_instance(&fresh);
 
         // Negative control: a Bounded contract engine with 1 orphaned instance
-        // must NOT force-refresh at GUARD_ELIDED_ORPHAN_FORCE_REFRESH_THRESHOLD
+        // must NOT force-refresh at ORPHAN_FORCE_REFRESH_THRESHOLD
         // (tested through both drop_instance at 4 and create_instance at 4 -> 5).
         let mut bounded_engine =
             WasmtimeEngine::new_with_shared_backend(&config, false, contract_backend).unwrap();
         let bounded_mod = bounded_engine.compile_contract(SIMPLE_WASM).unwrap();
         let bounded_leaked = bounded_engine.create_instance(&bounded_mod, 1024).unwrap();
-        for _ in 1..=GUARD_ELIDED_ORPHAN_FORCE_REFRESH_THRESHOLD {
+        for _ in 1..=ORPHAN_FORCE_REFRESH_THRESHOLD {
             let h = bounded_engine.create_instance(&bounded_mod, 1024).unwrap();
             bounded_engine.drop_instance(&h);
         }
         assert_eq!(
             bounded_engine.lifetime_instances,
-            GUARD_ELIDED_ORPHAN_FORCE_REFRESH_THRESHOLD + 1,
+            ORPHAN_FORCE_REFRESH_THRESHOLD + 1,
             "Bounded contract engine must not trigger GuardElided orphan force-refresh"
         );
         assert!(bounded_engine.instances.contains_key(&bounded_leaked.id));

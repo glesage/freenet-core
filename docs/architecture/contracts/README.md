@@ -105,6 +105,10 @@ instances hold much memory, since a Store is also refreshed at a byte bound),
 which would be up to about 2 TiB of address space per Store across up to 16
 contract Stores.
 
+32-bit targets (ARMv7 Android) have 2 to 4 GiB of address space in all, so a
+Store there is refreshed after every instance and the default pool is two
+executors. That keeps the contract and delegate reservations near 768 MiB.
+
 Delegates run on a single serialized executor (`PooledDelegateRunner`) in
 network and hosted modes, so on 64-bit hosts (all 64-bit Windows and macOS
 hosts, and other 64-bit Unix hosts whose `RLIMIT_AS` is unlimited or at least
